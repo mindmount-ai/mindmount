@@ -1,5 +1,7 @@
 use crate::common;
 
+use std::time::Duration;
+
 use common::{Harness, p, write_mode};
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::{Fh, Kind, ROOT_INO, STATUS_DIR_INO};
@@ -193,15 +195,19 @@ async fn opendir_on_a_file_is_not_a_directory() {
     assert_eq!(h.counts().since(&before).total(), 0);
 }
 
+const NEW_FOLDER_NOTE: Duration = Duration::from_millis(200);
+
 #[tokio::test]
 async fn a_local_folder_lists_another_mounts_files_after_a_lookup_inside() {
-    let h = Harness::new().await;
+    let h = Harness::with_config(|c| c.negative_ttl = NEW_FOLDER_NOTE).await;
     let other = h.second_mount();
     let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
     other.core.mkdir(ROOT_INO, "d").await.unwrap();
     other.write_file("/d/f", b"x").await.unwrap();
     other.settle().await;
 
+    // Another machine's file shows once the new folder's note has run out.
+    tokio::time::sleep(NEW_FOLDER_NOTE + Duration::from_millis(50)).await;
     assert!(matches!(
         h.core.lookup(d_on_a, "f").await.unwrap(),
         Lookup::Found(_)
@@ -213,7 +219,7 @@ async fn a_local_folder_lists_another_mounts_files_after_a_lookup_inside() {
 
 #[tokio::test]
 async fn nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside() {
-    let h = Harness::new().await;
+    let h = Harness::with_config(|c| c.negative_ttl = NEW_FOLDER_NOTE).await;
     let other = h.second_mount();
     let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
     let e_on_a = h.core.mkdir(d_on_a, "e").await.unwrap().attr.ino;
@@ -222,6 +228,8 @@ async fn nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside() {
     other.write_file("/d/e/f", b"x").await.unwrap();
     other.settle().await;
 
+    // Another machine's file shows once the new folder's note has run out.
+    tokio::time::sleep(NEW_FOLDER_NOTE + Duration::from_millis(50)).await;
     assert!(matches!(
         h.core.lookup(e_on_a, "f").await.unwrap(),
         Lookup::Found(_)

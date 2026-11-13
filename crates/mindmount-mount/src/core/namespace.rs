@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use mindmount_proto::api::MoveRequest;
 use mindmount_proto::path::FsPath;
 use uuid::Uuid;
@@ -24,17 +26,22 @@ impl MountCore {
         self.check_create_name(&parent_path, name)?;
         self.check_parent_writable(&parent_path)?;
         let path = parent_path.join(name)?;
-        if self.local_entry(&path).is_some()
-            || self.fetch_meta(&path).await?.is_some()
-            || self.keep_emptied_folder(&path).is_some()
+        if self.local_entry(&path).is_some() {
+            return Err(Errno::EEXIST);
+        }
+        // Inside a new folder the name is known to be free: no `stat`.
+        if self.absent_in_new_folder(&path).is_none()
+            && (self.fetch_meta(&path).await?.is_some()
+                || self.keep_emptied_folder(&path).is_some())
         {
             return Err(Errno::EEXIST);
         }
-        let ino = self
-            .inner
-            .inodes
-            .lock()
-            .add_local(&path, Kind::Dir, Origin::LocalFolder);
+        let ino = {
+            let mut inodes = self.inner.inodes.lock();
+            let ino = inodes.add_local(&path, Kind::Dir, Origin::LocalFolder);
+            inodes.note_created(ino, Instant::now() + self.inner.config.negative_ttl);
+            ino
+        };
         Ok(self.entry(self.local_attr(ino, Kind::Dir, 0)))
     }
 

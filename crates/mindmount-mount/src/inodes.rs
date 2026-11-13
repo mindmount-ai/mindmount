@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use mindmount_proto::path::FsPath;
 
@@ -25,6 +26,10 @@ pub struct Inode {
     /// The attributes last reported for this inode: an orphan answers `getattr` with them,
     /// since its path names another file or nothing.
     pub last_attr: Option<Attr>,
+    /// A folder this mount created: until then, a name in it that the mount does not know is
+    /// absent without asking the server (spec "New folders answer not found locally"). It
+    /// belongs to the inode, so a rename of the folder carries it.
+    pub names_known_until: Option<Instant>,
 }
 
 /// Inode numbers ↔ server paths. Inodes live for the mount's lifetime (`forget` is
@@ -64,6 +69,7 @@ impl InodeTable {
                 origin: Origin::Server,
                 orphaned: false,
                 last_attr: None,
+                names_known_until: None,
             },
         );
         table
@@ -187,6 +193,7 @@ impl InodeTable {
                 origin: Origin::Server,
                 orphaned: false,
                 last_attr: None,
+                names_known_until: None,
             },
         );
         ino
@@ -200,6 +207,33 @@ impl InodeTable {
         }
         self.local.insert(path.clone());
         ino
+    }
+
+    /// Notes that this mount just created the folder `ino`: until `until` it knows every name
+    /// in it.
+    pub fn note_created(&mut self, ino: Ino, until: Instant) {
+        if let Some(inode) = self.by_ino.get_mut(&ino) {
+            inode.names_known_until = Some(until);
+        }
+    }
+
+    /// The server's listing counts from now on.
+    pub fn end_note(&mut self, ino: Ino) {
+        if let Some(inode) = self.by_ino.get_mut(&ino) {
+            inode.names_known_until = None;
+        }
+    }
+
+    /// How long `folder`'s note still holds, when `child` has no inode: the name is absent.
+    pub fn absent_for(&self, folder: &FsPath, child: &FsPath, now: Instant) -> Option<Duration> {
+        let inode = self.by_ino.get(self.by_path.get(folder)?)?;
+        let until = inode.names_known_until?;
+        if self.by_path.contains_key(child) {
+            return None;
+        }
+        until
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
     }
 
     pub fn get(&self, ino: Ino) -> Option<&Inode> {

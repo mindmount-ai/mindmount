@@ -1,6 +1,6 @@
 use crate::common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Harness, PAST_FRESHNESS, p, unreachable_core};
 use mindmount_mount::attr::{ERRORS_FILE_INO, Kind, ROOT_INO, STATUS_DIR_INO};
@@ -163,4 +163,109 @@ async fn a_file_replaced_by_a_folder_gets_a_new_inode_and_its_handle_keeps_readi
     assert_eq!(&h.core.read(opened.fh, 0, 16).await.unwrap()[..], b"file");
     assert_eq!(h.core.getattr(old_ino).await.unwrap().attr.kind, Kind::File);
     h.core.release(opened.fh).await;
+}
+
+const SHORT_NEGATIVE_TTL: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn lookups_in_a_new_folder_send_no_stat() {
+    let h = Harness::new().await;
+    let dir = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    let made = Instant::now();
+    let before = h.counts();
+    for i in 0..50 {
+        let since_mkdir = made.elapsed();
+        let answer = h.core.lookup(dir, &format!("new-{i}")).await.unwrap();
+        let Lookup::NotFound { cache_for } = answer else {
+            panic!("a name nobody has must be not found");
+        };
+        assert!(!cache_for.is_zero());
+        assert!(cache_for <= Duration::from_secs(1).saturating_sub(since_mkdir));
+    }
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+}
+
+#[tokio::test]
+async fn the_note_ends_after_negative_ttl() {
+    let h = Harness::with_config(|c| c.negative_ttl = SHORT_NEGATIVE_TTL).await;
+    let dir = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    tokio::time::sleep(SHORT_NEGATIVE_TTL + Duration::from_millis(50)).await;
+    let before = h.counts();
+    assert!(matches!(
+        h.core.lookup(dir, "x").await.unwrap(),
+        Lookup::NotFound { .. }
+    ));
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+}
+
+#[tokio::test]
+async fn a_listing_ends_the_note() {
+    let h = Harness::new().await;
+    let dir = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    let fh = h.core.opendir(dir).await.unwrap();
+    h.core.releasedir(fh);
+    let before = h.counts();
+    h.core.lookup(dir, "x").await.unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+}
+
+#[tokio::test]
+async fn a_file_saved_here_is_found() {
+    let h = Harness::with_config(|c| c.negative_ttl = SHORT_NEGATIVE_TTL).await;
+    let dir = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    h.write_file("/d/a.md", b"hi").await.unwrap();
+    assert!(matches!(
+        h.core.lookup(dir, "a.md").await.unwrap(),
+        Lookup::Found(_)
+    ));
+    h.settle().await;
+    assert!(matches!(
+        h.core.lookup(dir, "a.md").await.unwrap(),
+        Lookup::Found(_)
+    ));
+    tokio::time::sleep(SHORT_NEGATIVE_TTL + Duration::from_millis(50)).await;
+    assert!(matches!(
+        h.core.lookup(dir, "a.md").await.unwrap(),
+        Lookup::Found(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_file_moved_in_is_found() {
+    let h = Harness::new().await;
+    h.put("/src.md", "x").await;
+    h.ino("/src.md").await;
+    let dir = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    h.core
+        .rename(ROOT_INO, "src.md", dir, "moved.md", false)
+        .await
+        .unwrap();
+    let answer = h.core.lookup(dir, "moved.md").await.unwrap();
+    assert!(matches!(answer, Lookup::Found(_)), "{answer:?}");
+}
+
+#[tokio::test]
+async fn the_note_moves_with_the_folder() {
+    let h = Harness::new().await;
+    let dir = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    h.core
+        .rename(ROOT_INO, "d", ROOT_INO, "e", false)
+        .await
+        .unwrap();
+    let before = h.counts();
+    for i in 0..10 {
+        let answer = h.core.lookup(dir, &format!("n{i}")).await.unwrap();
+        assert!(matches!(answer, Lookup::NotFound { .. }));
+    }
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+}
+
+#[tokio::test]
+async fn mkdir_inside_a_new_folder_sends_no_stat() {
+    let h = Harness::new().await;
+    let dir = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    let before = h.counts();
+    let inner = h.core.mkdir(dir, "e").await.unwrap().attr.ino;
+    h.core.mkdir(inner, "f").await.unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
 }

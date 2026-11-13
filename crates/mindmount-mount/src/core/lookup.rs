@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use mindmount_proto::path::FsPath;
 
@@ -30,6 +30,9 @@ impl MountCore {
         if let Some(entry) = self.local_entry(&path) {
             return Ok(Lookup::Found(entry));
         }
+        if let Some(left) = self.absent_in_new_folder(&path) {
+            return Ok(Lookup::NotFound { cache_for: left });
+        }
         if let Some(meta) = self.fetch_meta(&path).await? {
             return Ok(Lookup::Found(self.entry(self.attr_of(&path, &meta))));
         }
@@ -39,6 +42,19 @@ impl MountCore {
                 cache_for: self.inner.config.negative_ttl,
             }),
         }
+    }
+
+    /// Spec "New folders answer not found locally": in a folder this mount created, and within
+    /// `negative_ttl` of that, a name without an inode or a queue entry is absent. The time
+    /// left is how long the kernel may remember it.
+    pub(crate) fn absent_in_new_folder(&self, path: &FsPath) -> Option<Duration> {
+        let folder = path.parent()?;
+        let left = self
+            .inner
+            .inodes
+            .lock()
+            .absent_for(&folder, path, Instant::now())?;
+        (!self.inner.group_commit.holds_at_or_below(path)).then_some(left)
     }
 
     /// Virtual nodes answer from memory and the root keeps answering while the server is down

@@ -115,6 +115,7 @@ impl MountCore {
         if kind != Kind::Dir {
             return Err(Errno::ENOTDIR);
         }
+        self.inner.inodes.lock().end_note(ino);
         let local_only = origin == Origin::LocalFolder;
         let mut entries = if local_only {
             Vec::new()

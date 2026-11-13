@@ -345,6 +345,16 @@ impl GroupCommit {
             || state.hidden_folders.contains(path)
     }
 
+    /// An entry is queued at `path` or below it.
+    pub fn holds_at_or_below(&self, path: &FsPath) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .queue
+            .holds_at_or_below(path)
+    }
+
     /// A delete at or below `folder` is queued or in flight: the server still lists what this
     /// mount removed there.
     pub fn deletes_at_or_below(&self, folder: &FsPath) -> bool {
