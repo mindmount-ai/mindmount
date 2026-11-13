@@ -17,7 +17,7 @@ use mindmount_proto::types::EntryMeta;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
 
-use super::queue::{DeleteEnd, Pushed};
+use super::queue::{DeleteEnd, Pushed, fitting_byte_cap};
 use super::{Condition, Entry, EntryKind, Queue};
 use crate::attr::Ino;
 use crate::buffer::{GroupSend, PendingUpload, WriteState};
@@ -621,6 +621,18 @@ impl GroupCommit {
         state.window_started.get_or_insert_with(Instant::now);
     }
 
+    /// An entry of the batch being built goes back to its place as it was taken (see
+    /// `Queue::put_back_unsent`), and is no longer counted in flight.
+    fn put_back_unsent(&self, seq: u64, entry: Entry) {
+        let mut state = self.shared.state.lock().unwrap();
+        if let Some(batch) = state.in_flight.as_mut() {
+            batch.paths.retain(|path| *path != entry.path);
+            batch.deletes.remove(&entry.path);
+        }
+        state.queue.put_back_unsent(seq, entry);
+        state.window_started.get_or_insert_with(Instant::now);
+    }
+
     /// A delete of `path` has its answer: the in-flight rule for a put queued behind it.
     fn delete_ended(&self, path: &FsPath, end: DeleteEnd) {
         let mut state = self.shared.state.lock().unwrap();
@@ -738,6 +750,20 @@ enum Item {
 }
 
 impl Item {
+    fn seq(&self) -> u64 {
+        match self {
+            Item::Put(put) => put.seq,
+            Item::Delete { seq, .. } => *seq,
+        }
+    }
+
+    fn body_len(&self) -> u64 {
+        match self {
+            Item::Put(put) => put.body.len() as u64,
+            Item::Delete { .. } => 0,
+        }
+    }
+
     fn path(&self) -> &FsPath {
         match self {
             Item::Put(put) => &put.path,
@@ -790,8 +816,36 @@ impl MountCore {
         for left in direct {
             self.spawn_direct_save(left.inode, left.state);
         }
+        let items = self.keep_within_byte_cap(items).await;
         let end = self.send_items(items).await;
         group.finish_batch(end)
+    }
+
+    /// The queue sized the batch by the bodies as they were at flush; a file written since
+    /// was copied as it is now, so the copies are summed again. From the item that would pass
+    /// the byte cap on, in queue order, the items go back to their places unsent, with their
+    /// keys, for the next batch.
+    async fn keep_within_byte_cap(&self, mut items: Vec<Item>) -> Vec<Item> {
+        items.sort_by_key(Item::seq);
+        let fitting = fitting_byte_cap(items.iter().map(Item::body_len));
+        let group = &self.inner.group_commit;
+        for item in items.split_off(fitting) {
+            match item {
+                Item::Put(put) => {
+                    let _inode = self.lock_inode(put.ino).await;
+                    let mut state = put.state.lock().await;
+                    state.finish_group_send(put.send);
+                    state.mark_queued();
+                    let entry = Entry {
+                        body_len: put.body.len() as u64,
+                        ..put.entry
+                    };
+                    group.put_back_unsent(put.seq, entry);
+                }
+                Item::Delete { seq, entry } => group.put_back_unsent(seq, entry),
+            }
+        }
+        items
     }
 
     /// Saves a file directly in its own task, owning the mount file lock taken for it: a

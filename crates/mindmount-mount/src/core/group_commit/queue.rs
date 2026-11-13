@@ -241,8 +241,19 @@ impl Queue {
     /// entry queued since (spec "Keys and lost answers": it keeps its key and its place). An
     /// entry queued for its path meanwhile merges into it as `push` merges a newer entry.
     pub fn put_back(&mut self, seq: u64, mut entry: Entry) {
-        debug_assert!(seq < self.next_seq, "only a taken entry goes back");
         entry.sent = true;
+        self.restore(seq, entry);
+    }
+
+    /// Puts an entry taken by `take_batch` back at its order number `seq`, as it was: it never
+    /// went out (the batch was cut at a cap after the copy), so it keeps its key and stays as
+    /// sent or unsent as it was taken. An entry queued meanwhile merges into it.
+    pub fn put_back_unsent(&mut self, seq: u64, entry: Entry) {
+        self.restore(seq, entry);
+    }
+
+    fn restore(&mut self, seq: u64, entry: Entry) {
+        debug_assert!(seq < self.next_seq, "only a taken entry goes back");
         let newer = self.by_path.get(&entry.path).copied();
         let newer = newer.map(|newer| self.remove(newer));
         self.body_bytes += entry.body_len;
@@ -361,6 +372,22 @@ impl Queue {
         self.delete_count -= is_delete(&entry);
         entry
     }
+}
+
+/// How many of `lengths` (body sizes in queue order) one batch carries within the byte cap.
+/// The first always goes, as in `Queue::take_batch`, so a single large body cannot block
+/// the queue.
+pub(crate) fn fitting_byte_cap(lengths: impl IntoIterator<Item = u64>) -> usize {
+    let mut bytes = 0u64;
+    let mut fitting = 0;
+    for len in lengths {
+        bytes = bytes.saturating_add(len);
+        if fitting > 0 && bytes > BATCH_MAX_BYTES as u64 {
+            break;
+        }
+        fitting += 1;
+    }
+    fitting
 }
 
 fn is_delete(entry: &Entry) -> usize {
@@ -604,6 +631,46 @@ mod tests {
             BATCH_MAX_BYTES as u64 + 1,
         ));
         assert_eq!(q.take_batch().len(), 1);
+    }
+
+    #[test]
+    fn the_byte_cap_ends_a_batch_before_the_body_that_would_pass_it() {
+        let cap = BATCH_MAX_BYTES as u64;
+        let half = cap / 2;
+        assert_eq!(fitting_byte_cap([]), 0);
+        assert_eq!(fitting_byte_cap([1, 2, 3]), 3);
+        assert_eq!(fitting_byte_cap([half, half]), 2, "exactly the cap");
+        assert_eq!(fitting_byte_cap([half, half, 1, 0]), 2);
+        assert_eq!(fitting_byte_cap([half, cap, 1]), 1);
+        assert_eq!(fitting_byte_cap([cap + 1, 1]), 1, "the first always goes");
+    }
+
+    #[test]
+    fn an_entry_put_back_unsent_keeps_its_place_and_key_and_stays_unsent() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::MustNotExist, true, 1));
+        q.push(put("/b", Condition::None, false, 1));
+        let batch = q.take_batch();
+        q.push(put("/c", Condition::None, false, 1));
+        q.push(put("/b", Condition::None, false, 9));
+        for (seq, entry) in batch.iter().cloned() {
+            q.put_back_unsent(seq, entry);
+        }
+        assert_eq!(q.first_seq(), Some(batch[0].0));
+        assert!(!q.sent_at_or_below(&p("/")), "nothing was sent");
+        let again = q.take_batch();
+        let paths: Vec<_> = again.iter().map(|(_, e)| e.path.clone()).collect();
+        assert_eq!(paths, [p("/a"), p("/b"), p("/c")]);
+        assert_eq!(again[0].1.key, batch[0].1.key);
+        assert_eq!(again[1].1.key, batch[1].1.key);
+        assert_eq!(again[1].1.body_len, 9, "the newer buffer");
+        assert!(again.iter().all(|(_, entry)| !entry.sent));
+        // Never sent: a delete of the first save drops both.
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::MustNotExist, true, 1));
+        let (seq, entry) = q.take_batch().remove(0);
+        q.put_back_unsent(seq, entry);
+        assert_eq!(q.push(delete("/a", "\"x\"")), Pushed::Dropped);
     }
 
     #[test]
