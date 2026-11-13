@@ -64,6 +64,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route(routes::GREP, post(search::grep_handler))
         .route(routes::TREE, get(search::tree_handler))
         .route(routes::CHANGES, get(history::changes_handler))
+        .route(routes::VERSIONS, get(history::versions_handler))
         .route(
             routes::TENANT_SETTINGS,
             get(admin::get_settings).put(admin::put_settings),

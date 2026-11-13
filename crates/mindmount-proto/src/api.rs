@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::{CarrierId, ChangeId, ETag, NodeId, OperationId, Version};
 use crate::path::FsPath;
-use crate::types::{ChangeOp, EntryMeta, NodeKind};
+use crate::types::{ChangeOp, EntryMeta, NodeKind, VersionKind};
 
 /// Stored per-tenant overrides; `None` means "use the server default". A `PUT` replaces
 /// every setting, so an unknown (misspelled) field is rejected rather than silently
@@ -616,6 +616,37 @@ pub struct ChangeEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangesResponse {
     pub changes: Vec<ChangeEntry>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub next_cursor: Option<ChangeId>,
+}
+
+/// One version of a file in `GET /v1/versions`: its start change and the path the file had
+/// then. The op, actor and start time are those of the start change; `updated_at` is its last
+/// merged save. A delete version has no content, size or hash.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionEntry {
+    #[cfg_attr(feature = "openapi", schema(value_type = i64))]
+    pub change_id: ChangeId,
+    pub kind: VersionKind,
+    pub op: ChangeOp,
+    pub path: FsPath,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub actor: String,
+    pub size_bytes: Option<i64>,
+    pub content_sha256: Option<String>,
+    pub has_content: bool,
+}
+
+/// One file's versions, newest first, following its renames. `next_cursor` is passed back as
+/// `cursor` for the next page; `None` on the last one.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionsResponse {
+    #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
+    pub node_id: NodeId,
+    pub versions: Vec<VersionEntry>,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
     pub next_cursor: Option<ChangeId>,
 }

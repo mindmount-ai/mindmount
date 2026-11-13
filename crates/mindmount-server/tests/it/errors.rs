@@ -103,6 +103,7 @@ async fn an_invalid_query_path_answers_invalid_path() {
         (Method::GET, "/v1/list"),
         (Method::GET, "/v1/tree"),
         (Method::GET, "/v1/changes"),
+        (Method::GET, "/v1/versions"),
         (Method::GET, "/v1/acl"),
         (Method::DELETE, "/v1/acl"),
         (Method::DELETE, "/v1/anchors"),

@@ -1,6 +1,7 @@
 //! The change log, and file history: the policy, versions and folder rows, each checked
 //! against the content invariant (`invariant::check`) after every step.
 
+mod access;
 mod expiry;
 mod folders;
 pub(crate) mod invariant;
@@ -22,6 +23,13 @@ use mindmount_proto::types::ChangeOp;
 use mindmount_proto::wire::CONTEXT_HEADER;
 use mindmount_server::store::access::OUTSIDE_PATHS;
 use reqwest::Method;
+
+/// A non-admin who may read files and their history.
+const HISTORY_READER: &str = "fs:read fs:history";
+
+fn historian<'a>(app: &'a TestApp, principal: &str) -> Actor<'a> {
+    app.user(principal).scope(HISTORY_READER)
+}
 
 async fn changes(actor: Actor<'_>, path: &str, recursive: bool) -> ChangesResponse {
     let query = [
@@ -122,7 +130,7 @@ async fn revoking_access_hides_history_even_through_a_new_carrier() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/team/x.md", "x").await;
     assert_eq!(
-        changes(app.user("alice"), "/team", true)
+        changes(historian(&app, "alice"), "/team", true)
             .await
             .changes
             .len(),
@@ -130,13 +138,16 @@ async fn revoking_access_hides_history_even_through_a_new_carrier() {
     );
     app.restrict("/team", "bob").await;
     assert!(
-        changes(app.user("alice"), "/team", true)
+        changes(historian(&app, "alice"), "/team", true)
             .await
             .changes
             .is_empty()
     );
     assert_eq!(
-        changes(app.user("bob"), "/team", true).await.changes.len(),
+        changes(historian(&app, "bob"), "/team", true)
+            .await
+            .changes
+            .len(),
         1,
         "acl row hidden from non-admins"
     );
@@ -148,7 +159,7 @@ async fn rows_whose_recorded_carrier_is_gone_are_admin_only() {
     app.restrict("/team", "alice").await;
     app.root().seed_text("/team/x.md", "x").await;
     assert_eq!(
-        ops(&changes(app.user("alice"), "/team", true).await),
+        ops(&changes(historian(&app, "alice"), "/team", true).await),
         vec!["create"]
     );
 
@@ -161,7 +172,7 @@ async fn rows_whose_recorded_carrier_is_gone_are_admin_only() {
         .unwrap();
     assert_eq!(removed.status(), 204);
     assert!(
-        changes(app.user("alice"), "/team", true)
+        changes(historian(&app, "alice"), "/team", true)
             .await
             .changes
             .is_empty()
@@ -175,7 +186,7 @@ async fn moves_out_of_a_restricted_folder_are_redacted() {
     app.root().seed_text("/team/x.md", "x").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
-    let log = changes(app.user("alice"), "/pub", true).await;
+    let log = changes(historian(&app, "alice"), "/pub", true).await;
     let moved = log.changes.iter().find(|c| c.op == ChangeOp::Move).unwrap();
     assert!(moved.redacted);
     assert!(moved.old_path.is_none());
@@ -188,7 +199,7 @@ async fn moves_into_a_restricted_folder_show_the_departure_only() {
     app.root().seed_text("/pub/y.md", "y").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/pub/y.md", "/team/y.md").await;
-    let log = changes(app.user("alice"), "/pub", true).await;
+    let log = changes(historian(&app, "alice"), "/pub", true).await;
     let moved = log
         .changes
         .iter()
@@ -234,7 +245,7 @@ async fn a_hidden_destination_does_not_select_the_move() {
         .unwrap();
     assert_eq!(moved.status(), 200);
 
-    let alice = || app.user("alice");
+    let alice = || historian(&app, "alice");
     assert_eq!(moves(&changes(alice(), "/team/y.md", false).await), 0);
     assert_eq!(moves(&changes(alice(), "/team", true).await), 0);
     let departure = changes(alice(), "/pub", true).await;
@@ -262,12 +273,18 @@ async fn a_hidden_origin_does_not_select_the_move() {
     app.root().seed_text("/team/x.md", "x").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
-    assert_eq!(moves(&changes(app.user("alice"), "/team", true).await), 0);
     assert_eq!(
-        moves(&changes(app.user("alice"), "/team/x.md", false).await),
+        moves(&changes(historian(&app, "alice"), "/team", true).await),
         0
     );
-    assert_eq!(moves(&changes(app.user("alice"), "/pub", true).await), 1);
+    assert_eq!(
+        moves(&changes(historian(&app, "alice"), "/team/x.md", false).await),
+        0
+    );
+    assert_eq!(
+        moves(&changes(historian(&app, "alice"), "/pub", true).await),
+        1
+    );
 }
 
 #[tokio::test]
@@ -277,7 +294,7 @@ async fn acl_rows_are_admin_only_and_pages_chain() {
         app.root().seed_text(&format!("/d/f{i}.md"), "x").await;
     }
     app.restrict("/d", "alice").await;
-    assert!(!ops(&changes(app.user("alice"), "/d", true).await).contains(&"acl"));
+    assert!(!ops(&changes(historian(&app, "alice"), "/d", true).await).contains(&"acl"));
     assert!(ops(&changes(app.root(), "/d", true).await).contains(&"acl"));
 
     let first: ChangesResponse = app
@@ -318,15 +335,14 @@ async fn a_hidden_link_does_not_reveal_its_targets_history() {
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/shared", true).await;
 
-    let hidden = app
-        .user("alice")
+    let hidden = historian(&app, "alice")
         .request(Method::GET, "/v1/changes")
         .query(&[("path", "/kb/sec/alias"), ("recursive", "true")])
         .send()
         .await
         .unwrap();
     common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
-    let through_link = changes(app.user("bob"), "/kb/sec/alias", true).await;
+    let through_link = changes(historian(&app, "bob"), "/kb/sec/alias", true).await;
     assert_eq!(
         through_link.changes[0].path.as_ref().unwrap().as_str(),
         "/shared/doc.md",
@@ -341,7 +357,7 @@ async fn link_rows_hide_targets_the_caller_cannot_read() {
     app.restrict("/secret", "bob").await;
     app.link("/me/s", "/secret", false).await;
 
-    let alice_log = changes(app.user("alice"), "/me", true).await;
+    let alice_log = changes(historian(&app, "alice"), "/me", true).await;
     assert_eq!(ops(&alice_log), vec!["link"]);
     let text = serde_json::to_string(&alice_log).unwrap();
     assert!(!text.contains("/secret"), "{text}");
@@ -430,7 +446,7 @@ async fn moves_from_outside_the_token_paths_redact_or_hide_the_outside_side() {
         .unwrap();
     assert_eq!(moved.status(), 200);
 
-    let fenced = jwt.token(&app.tenant, "agent", "fs:read", Some(&["/work"]));
+    let fenced = jwt.token(&app.tenant, "agent", HISTORY_READER, Some(&["/work"]));
     let log: ChangesResponse =
         changes_as(&app, &fenced, &[("path", "/work"), ("recursive", "true")])
             .await
@@ -483,7 +499,7 @@ async fn a_page_filtered_entirely_still_carries_a_cursor() {
 
     // The moves' new sides now sit under a carrier Alice cannot read, and their old sides
     // lie outside her paths: each move row reaches Rust and is dropped there.
-    let alice = jwt.token(&app.tenant, "alice", "fs:read", Some(&["/work"]));
+    let alice = jwt.token(&app.tenant, "alice", HISTORY_READER, Some(&["/work"]));
     let query = [("path", "/work"), ("recursive", "true"), ("limit", "2")];
     let first: ChangesResponse = changes_as(&app, &alice, &query).await.json().await.unwrap();
     assert!(first.changes.is_empty());

@@ -12,9 +12,9 @@ use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use mindmount_proto::api::{
     AclEntry, AclResponse, AnchorsResponse, BatchResponse, ChangesResponse, CreateLinkRequest,
     DeleteFolderRequest, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
-    LookupRequest, LookupResponse, MoveRequest, PrincipalType, PutAnchorRequest, ReadBatchLine,
-    ReadBatchRequest, ReadableIdsResponse, SetAclRequest, SetMetadataRequest, TenantSettings,
-    TreeResponse,
+    HistorySetting, LookupRequest, LookupResponse, MoveRequest, PrincipalType, PutAnchorRequest,
+    ReadBatchLine, ReadBatchRequest, ReadableIdsResponse, SetAclRequest, SetMetadataRequest,
+    TenantSettings, TreeResponse, VersionsResponse,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::CarrierId;
@@ -108,8 +108,8 @@ struct TenantAState {
 async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
     let anchor = PutAnchorRequest {
         path: p("/kept"),
-        history: None,
-        window_days: None,
+        history: Some(HistorySetting::On),
+        window_days: Some(30),
     };
     let status = status_of(
         a.request(Method::PUT, "/v1/anchors", "/v1/anchors")
@@ -183,6 +183,16 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
         carrier_ids: vec![acl.carrier_id, root_acl.carrier_id],
         change_count: changes.changes.len(),
     }
+}
+
+fn versions_of(probe: &Probe<'_>, query: &[(&str, String)]) -> RequestBuilder {
+    probe
+        .request(Method::GET, "/v1/versions", "/v1/versions")
+        .query(query)
+}
+
+fn secret_node_query(a: &TenantAState) -> [(&'static str, String); 1] {
+    [("node_id", a.secret.node_id.unwrap().to_string())]
 }
 
 async fn changes_of(probe: &Probe<'_>) -> ChangesResponse {
@@ -383,6 +393,20 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
 
     let changes = changes_of(b).await;
     assert!(changes.changes.is_empty(), "{:?}", changes.changes);
+
+    // GET /v1/versions, by A's path and by A's node id
+    common::assert_refused(
+        sent(versions_of(b, &[("path", SECRET_PATH.to_owned())])).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        sent(versions_of(b, &secret_node_query(a))).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 
     let edit = EditRequest {
         path: p(SECRET_PATH),
@@ -606,6 +630,11 @@ async fn assert_tenant_a_intact(a: &Probe<'_>, before: &TenantAState) {
     assert_eq!(settings, SETTINGS_A);
     assert!(before.change_count > 0);
     assert_eq!(changes_of(a).await.changes.len(), before.change_count);
+    let versions: VersionsResponse = json_of(versions_of(a, &secret_node_query(before))).await;
+    assert!(
+        !versions.versions.is_empty(),
+        "control: A lists its own file's versions"
+    );
 }
 
 /// The object key of a file whose content is `fill` repeated, in `tenant`.
@@ -733,7 +762,7 @@ async fn the_route_list_is_read_from_the_router() {
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 29, "{operations:?}");
+    assert_eq!(operations.len(), 30, "{operations:?}");
 }
 
 #[tokio::test]

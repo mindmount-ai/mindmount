@@ -1,19 +1,23 @@
 use axum::Json;
 use axum::extract::State;
-use mindmount_proto::api::ChangesResponse;
+use mindmount_proto::api::{ChangesResponse, VersionsResponse};
 use mindmount_proto::types::ChangeOp;
-use mindmount_proto::wire::ChangesQuery;
+use mindmount_proto::wire::{ChangesQuery, VersionsQuery};
 
-use super::extract::{ApiQuery, ReadScope, Tenant, parse_query_path};
+use super::extract::{ApiQuery, HistoryScope, Tenant, parse_query_path};
 use crate::app::AppState;
 use crate::config::bounded;
-use crate::error::AppResult;
-use crate::openapi::error_responses::{BadRequest, NotFound};
+use crate::error::{AppError, AppResult};
+use crate::openapi::error_responses::{BadRequest, Forbidden, NotFound};
 use crate::openapi::params::QueryPath;
-use crate::store::history::{ChangesFilter, list_changes};
+use crate::store::history::{
+    ChangesFilter, VersionsFilter, VersionsOf, list_changes, list_versions,
+};
 
 const DEFAULT_CHANGES_LIMIT: usize = 100;
 const MAX_CHANGES_LIMIT: usize = 1_000;
+const DEFAULT_VERSIONS_LIMIT: usize = 100;
+const MAX_VERSIONS_LIMIT: usize = 1_000;
 
 #[utoipa::path(
     get, path = "/v1/changes",
@@ -23,7 +27,7 @@ const MAX_CHANGES_LIMIT: usize = 1_000;
 )]
 pub async fn changes_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    HistoryScope(Tenant { id: tenant, caller }): HistoryScope,
     ApiQuery(query): ApiQuery<ChangesQuery<String>>,
 ) -> AppResult<Json<ChangesResponse>> {
     let filter = ChangesFilter {
@@ -37,4 +41,28 @@ pub async fn changes_handler(
         limit: bounded(query.limit, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT),
     };
     Ok(Json(list_changes(&state, tenant, &caller, &filter).await?))
+}
+
+#[utoipa::path(
+    get, path = "/v1/versions",
+    params(("path" = Option<String>, Query, description = "The file now at this path; or give node_id"), ("node_id" = Option<uuid::Uuid>, Query, description = "A file by id, a deleted one too; or give path"), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
+    responses((status = 200, body = mindmount_proto::api::VersionsResponse), BadRequest, Forbidden, NotFound),
+    tag = "history"
+)]
+pub async fn versions_handler(
+    State(state): State<AppState>,
+    HistoryScope(Tenant { id: tenant, caller }): HistoryScope,
+    ApiQuery(query): ApiQuery<VersionsQuery<String>>,
+) -> AppResult<Json<VersionsResponse>> {
+    let file = match (query.path, query.node_id) {
+        (Some(path), None) => VersionsOf::Path(parse_query_path(&path)?),
+        (None, Some(node_id)) => VersionsOf::Node(node_id),
+        _ => return Err(AppError::invalid_request("give either path or node_id")),
+    };
+    let filter = VersionsFilter {
+        file,
+        cursor: query.cursor,
+        limit: bounded(query.limit, DEFAULT_VERSIONS_LIMIT, MAX_VERSIONS_LIMIT),
+    };
+    Ok(Json(list_versions(&state, tenant, &caller, &filter).await?))
 }

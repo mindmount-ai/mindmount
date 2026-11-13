@@ -631,13 +631,31 @@ mod tests {
         assert_eq!(identity.tenant_external_id, "acme");
         assert_eq!(identity.caller.principal, "user_1");
         assert_eq!(identity.caller.groups, vec!["team_a".to_string()]);
-        assert!(
-            identity.caller.scopes.read
-                && identity.caller.scopes.write
-                && !identity.caller.scopes.admin
+        assert_eq!(
+            identity.caller.scopes,
+            Scopes {
+                read: true,
+                write: true,
+                ..Scopes::default()
+            },
+            "no history without its scope"
         );
         assert!(!identity.caller.bypasses_acl());
         assert_eq!(identity.caller.paths.unwrap()[0].as_str(), "/projects/p-1");
+    }
+
+    #[tokio::test]
+    async fn a_token_carries_the_history_scopes() {
+        let keys = generate_keypair();
+        let mut history = request(now() + 300);
+        history.scope = "fs:read fs:history fs:versions".into();
+        let token = mint_token(&keys.private_pem, &history).unwrap();
+        let identity = authenticator(&keys.public_pem, AUDIENCE)
+            .authenticate(&bearer(&token))
+            .await
+            .unwrap();
+        let scopes = identity.caller.scopes;
+        assert!(scopes.read && scopes.history && scopes.versions && !scopes.write);
     }
 
     #[tokio::test]

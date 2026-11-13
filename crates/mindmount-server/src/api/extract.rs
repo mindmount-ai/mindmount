@@ -106,6 +106,32 @@ impl FromRequestParts<AppState> for ReadScope {
     }
 }
 
+/// A caller whose token may read history (`fs:history`, or a scope that implies it).
+pub struct HistoryScope(pub Tenant);
+
+impl FromRequestParts<AppState> for HistoryScope {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
+        Tenant::with_scope(parts, state, Caller::require_history)
+            .await
+            .map(Self)
+    }
+}
+
+/// A caller whose token may read old content (`fs:versions`, or `fs:admin`).
+pub struct VersionsScope(pub Tenant);
+
+impl FromRequestParts<AppState> for VersionsScope {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
+        Tenant::with_scope(parts, state, Caller::require_versions)
+            .await
+            .map(Self)
+    }
+}
+
 /// A caller whose token holds `fs:admin`, on a route that records no audit context.
 pub struct AdminScope(pub Tenant);
 

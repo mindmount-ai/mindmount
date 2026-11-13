@@ -1,18 +1,21 @@
-use mindmount_proto::api::{ChangeEntry, ChangesResponse};
+use mindmount_proto::api::{ChangeEntry, ChangesResponse, VersionEntry, VersionsResponse};
+use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
+use mindmount_proto::types::VersionKind;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sqlx::PgConnection;
 
-use super::access::{Access, Readable, check_requested_path, paths_allow};
+use super::access::{Access, Need, Readable, check_requested_path, paths_allow};
 use super::audit::{AuditContext, ChangeOp};
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use super::links::LinkAuditFields;
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
@@ -241,6 +244,224 @@ fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResul
             .map_err(|error| AppError::internal_from("writing a link row's context", error))?,
     );
     Ok(())
+}
+
+/// The current carrier of each path: the carrier of the deepest node that exists on its
+/// chain (the file itself, or for a path with no node now, the nearest folder above it).
+/// `$2`, `$3` and `$4` are each path repeated once per step of its chain, the step, and its
+/// depth; Rust computes them, since under row-level security an index condition must compare
+/// against a parameter, never an expression on a column.
+pub const PATH_CARRIERS_SQL: &str = r#"
+SELECT DISTINCT ON (u.path) u.path, n.acl_node_id
+FROM unnest($2::text[], $3::text[], $4::int4[]) AS u(path, step, depth)
+JOIN nodes n ON n.tenant_id = $1 AND n.path = u.step
+ORDER BY u.path, u.depth DESC
+"#;
+
+/// The paths a file's versions were written at.
+pub const VERSION_PATHS_SQL: &str =
+    "SELECT DISTINCT path FROM versions WHERE tenant_id = $1 AND node_id = $2";
+
+/// One page of a file's versions, newest first, at the paths in `$3` only: the filter is in
+/// the query, so a page never comes back short. Op, actor and start time come from the
+/// start change.
+pub const VERSIONS_SQL: &str = r#"
+SELECT v.change_id, v.kind, c.op, v.path, c.created_at, v.updated_at, c.actor, v.size_bytes,
+       v.content_sha256, (v.content IS NOT NULL OR v.object_key IS NOT NULL) AS has_content
+FROM versions v
+JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
+WHERE v.tenant_id = $1 AND v.node_id = $2 AND v.path = ANY($3)
+  AND ($4::bigint IS NULL OR v.change_id < $4)
+ORDER BY v.change_id DESC
+LIMIT $5
+"#;
+
+/// Of a set of paths, those whose current carrier the caller may read (spec 7). Reading the
+/// past checks only this, never the carrier recorded when a version was written: whoever may
+/// read a path now sees its history.
+#[derive(Debug, Clone, Default)]
+pub struct VisibleCarriers {
+    /// Sorted, for `allows`.
+    paths: Vec<String>,
+}
+
+impl VisibleCarriers {
+    fn new(mut paths: Vec<String>) -> Self {
+        paths.sort_unstable();
+        paths.dedup();
+        Self { paths }
+    }
+
+    /// The bind value of a `path = ANY($n)` filter.
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    pub fn allows(&self, path: &FsPath) -> bool {
+        self.paths
+            .binary_search_by(|visible| visible.as_str().cmp(path.as_str()))
+            .is_ok()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
+/// `paths` filtered to those whose current carrier is readable: every one for a caller who
+/// bypasses the ACL, otherwise one query for all their chains. The token's `paths` are the
+/// caller's to apply first.
+pub async fn versions_visibility(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    readable: &Readable,
+    paths: &[FsPath],
+) -> AppResult<VisibleCarriers> {
+    let Readable::Only(_) = readable else {
+        return Ok(VisibleCarriers::new(
+            paths.iter().map(|path| path.as_str().to_owned()).collect(),
+        ));
+    };
+    if paths.is_empty() {
+        return Ok(VisibleCarriers::default());
+    }
+    let mut owners = Vec::new();
+    let mut steps = Vec::new();
+    let mut depths = Vec::new();
+    for path in paths {
+        for (depth, step) in path.ancestors_and_self().iter().enumerate() {
+            owners.push(path.as_str());
+            steps.push(step.as_str().to_owned());
+            depths.push(i32::try_from(depth).unwrap_or(i32::MAX));
+        }
+    }
+    let carriers: Vec<(String, CarrierId)> = sqlx::query_as(PATH_CARRIERS_SQL)
+        .bind(tenant)
+        .bind(&owners)
+        .bind(&steps)
+        .bind(&depths)
+        .fetch_all(&mut *conn)
+        .await
+        .db("path_carriers")?;
+    Ok(VisibleCarriers::new(
+        carriers
+            .into_iter()
+            .filter(|(_, carrier)| readable.allows(*carrier))
+            .map(|(path, _)| path)
+            .collect(),
+    ))
+}
+
+/// Whose versions `GET /v1/versions` lists.
+pub enum VersionsOf {
+    /// The file now at this path.
+    Path(FsPath),
+    /// A file by id, a deleted one too.
+    Node(NodeId),
+}
+
+pub struct VersionsFilter {
+    pub file: VersionsOf,
+    pub cursor: Option<ChangeId>,
+    pub limit: usize,
+}
+
+#[derive(sqlx::FromRow)]
+struct VersionListRow {
+    change_id: ChangeId,
+    kind: VersionKind,
+    op: ChangeOp,
+    path: FsPath,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    actor: String,
+    size_bytes: Option<i64>,
+    content_sha256: Option<Sha256>,
+    has_content: bool,
+}
+
+/// One file's versions, newest first, following its renames: those at a path the caller may
+/// read now and that lies inside the token's `paths`. A path names the file there now, which
+/// the caller must be able to read; a node id may name a deleted file, and answers
+/// `not_found` when none of its versions is visible.
+pub async fn list_versions(
+    state: &AppState,
+    tenant: TenantId,
+    caller: &Caller,
+    filter: &VersionsFilter,
+) -> AppResult<VersionsResponse> {
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let mut access = Access::new(tenant, caller);
+    let node_id = match &filter.file {
+        VersionsOf::Path(path) => {
+            check_requested_path(caller, path)?;
+            let max_hops = state.config.limits.links.max_link_hops;
+            let resolved = resolve(&mut tx, tenant, path, FollowFinal::Yes, max_hops).await?;
+            let (file, _) = access
+                .check_existing_file(&mut tx, &resolved, Need::Read)
+                .await?;
+            file.id
+        }
+        VersionsOf::Node(node_id) => *node_id,
+    };
+    let readable = access.readable(&mut tx).await?;
+    let written_at: Vec<FsPath> = sqlx::query_scalar(VERSION_PATHS_SQL)
+        .bind(tenant)
+        .bind(node_id)
+        .fetch_all(&mut *tx)
+        .await
+        .db("version_paths")?;
+    let inside_paths: Vec<FsPath> = written_at
+        .into_iter()
+        .filter(|path| paths_allow(caller, &[path]))
+        .collect();
+    let visible = versions_visibility(&mut tx, tenant, &readable, &inside_paths).await?;
+    if visible.is_empty() && matches!(filter.file, VersionsOf::Node(_)) {
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "no versions of that file",
+        ));
+    }
+    let mut rows: Vec<VersionListRow> = sqlx::query_as(VERSIONS_SQL)
+        .bind(tenant)
+        .bind(node_id)
+        .bind(visible.paths())
+        .bind(filter.cursor)
+        .bind(
+            i64::try_from(filter.limit)
+                .unwrap_or(i64::MAX)
+                .saturating_add(1),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .db("list_versions")?;
+    tx.rollback().await?;
+
+    let has_more = rows.len() > filter.limit;
+    rows.truncate(filter.limit);
+    let next_cursor = rows.last().filter(|_| has_more).map(|row| row.change_id);
+    Ok(VersionsResponse {
+        node_id,
+        versions: rows.into_iter().map(VersionEntry::from).collect(),
+        next_cursor,
+    })
+}
+
+impl From<VersionListRow> for VersionEntry {
+    fn from(row: VersionListRow) -> Self {
+        Self {
+            change_id: row.change_id,
+            kind: row.kind,
+            op: row.op,
+            path: row.path,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            actor: row.actor,
+            size_bytes: row.size_bytes,
+            content_sha256: row.content_sha256.map(|sha| sha.to_hex()),
+            has_content: row.has_content,
+        }
+    }
 }
 
 #[cfg(test)]

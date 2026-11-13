@@ -118,7 +118,6 @@ fn read_cases() -> Vec<ScopeCase> {
         ScopeCase::new(Method::GET, "/v1/stat", WRITE_ONLY).query(FILE_QUERY),
         ScopeCase::new(Method::GET, "/v1/list", WRITE_ONLY).query(PATH_QUERY),
         ScopeCase::new(Method::GET, "/v1/tree", WRITE_ONLY).query(PATH_QUERY),
-        ScopeCase::new(Method::GET, "/v1/changes", WRITE_ONLY).query(PATH_QUERY),
         ScopeCase::new(Method::POST, "/v1/glob", WRITE_ONLY)
             .json(json!({"path": "/a", "pattern": "*"})),
         ScopeCase::new(Method::POST, "/v1/grep", WRITE_ONLY)
@@ -128,6 +127,14 @@ fn read_cases() -> Vec<ScopeCase> {
         ScopeCase::new(Method::POST, "/v1/lookup", WRITE_ONLY)
             .json(json!({"node_ids": [Uuid::nil()]})),
         ScopeCase::new(Method::GET, "/v1/acl/readable-ids", WRITE_ONLY),
+    ]
+}
+
+/// The change log and the version list need `fs:history`; `fs:read` alone shows no history.
+fn history_cases() -> Vec<ScopeCase> {
+    vec![
+        ScopeCase::new(Method::GET, "/v1/changes", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::GET, "/v1/versions", READ_WRITE_SCOPES).query(FILE_QUERY),
     ]
 }
 
@@ -151,6 +158,7 @@ fn admin_cases() -> Vec<ScopeCase> {
 fn all_cases() -> Vec<ScopeCase> {
     let mut cases = write_cases();
     cases.extend(read_cases());
+    cases.extend(history_cases());
     cases.extend(admin_cases());
     cases
 }
@@ -256,4 +264,42 @@ async fn open_mode_without_identity_is_root() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(app.root().put_text(FILE_PATH, "x").await.status(), 201);
+}
+
+/// The status of each history route for an open-mode caller holding only `scope`, with a
+/// file at `FILE_PATH`.
+async fn history_statuses(app: &TestApp, scope: &str) -> Vec<(String, StatusCode)> {
+    let mut statuses = Vec::new();
+    for case in history_cases() {
+        let request = app
+            .user(SUBJECT)
+            .scope(scope)
+            .request(case.method.clone(), &case.url);
+        let response = case.apply(request).send().await.unwrap();
+        statuses.push((case.operation(), response.status()));
+    }
+    statuses
+}
+
+async fn assert_history_statuses(scope: &str, expected: StatusCode) {
+    let app = TestApp::spawn().await;
+    app.root().seed_text(FILE_PATH, "x").await;
+    for (operation, status) in history_statuses(&app, scope).await {
+        assert_eq!(status, expected, "{scope}: {operation}");
+    }
+}
+
+#[tokio::test]
+async fn fs_read_alone_sees_no_history() {
+    assert_history_statuses(READ_ONLY, StatusCode::FORBIDDEN).await;
+}
+
+#[tokio::test]
+async fn fs_versions_implies_fs_history() {
+    assert_history_statuses("fs:read fs:versions", StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn admin_implies_both() {
+    assert_history_statuses("fs:admin", StatusCode::OK).await;
 }

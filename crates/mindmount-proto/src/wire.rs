@@ -9,7 +9,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::ChangeId;
+use crate::ids::{ChangeId, NodeId};
 use crate::path::FsPath;
 use crate::types::ChangeOp;
 
@@ -36,6 +36,7 @@ pub mod routes {
     pub const GREP: &str = "/v1/grep";
     pub const TREE: &str = "/v1/tree";
     pub const CHANGES: &str = "/v1/changes";
+    pub const VERSIONS: &str = "/v1/versions";
     pub const TENANT_SETTINGS: &str = "/v1/tenant/settings";
     pub const ACL: &str = "/v1/acl";
     pub const READABLE_IDS: &str = "/v1/acl/readable-ids";
@@ -71,6 +72,17 @@ pub struct ChangesQuery<P = FsPath> {
     pub until: Option<DateTime<Utc>>,
     pub actor: Option<String>,
     pub op: Option<ChangeOp>,
+    pub cursor: Option<ChangeId>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /v1/versions`: the versions of the file now at `path`, or of the file `node_id` (a
+/// deleted one too); exactly one of the two. Continues before `cursor` (the `next_cursor` of
+/// the previous page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionsQuery<P = FsPath> {
+    pub path: Option<P>,
+    pub node_id: Option<NodeId>,
     pub cursor: Option<ChangeId>,
     pub limit: Option<usize>,
 }
@@ -180,6 +192,16 @@ mod tests {
                 }),
                 "path=%2Fa&recursive=true&since=2026-01-02T03%3A04%3A05Z\
                  &until=2026-01-02T04%3A05%3A06Z&actor=ann&op=write&cursor=7&limit=10",
+            ),
+            (
+                "versions",
+                encoded(VersionsQuery {
+                    path: Some(path("/a")),
+                    node_id: Some(NodeId::new(uuid::Uuid::nil())),
+                    cursor: Some(ChangeId::new(7)),
+                    limit: Some(10),
+                }),
+                "path=%2Fa&node_id=00000000-0000-0000-0000-000000000000&cursor=7&limit=10",
             ),
         ];
         for (name, actual, expected) in cases {

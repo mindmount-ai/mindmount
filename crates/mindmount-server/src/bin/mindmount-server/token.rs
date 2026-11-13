@@ -33,6 +33,8 @@ pub struct MintArgs {
     sub: String,
     #[arg(long, value_delimiter = ',')]
     groups: Vec<String>,
+    /// Space-separated scopes: fs:read, fs:write, fs:history (the change log and version
+    /// lists), fs:versions (old content; implies fs:history), fs:admin (implies all).
     #[arg(long, default_value = DEV_SCOPE)]
     scope: String,
     #[arg(long, value_delimiter = ',')]
