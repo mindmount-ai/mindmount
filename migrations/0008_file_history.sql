@@ -64,6 +64,9 @@ CREATE INDEX nodes_object_key ON nodes (tenant_id, object_key) WHERE object_key 
 -- below its folder.
 CREATE INDEX nodes_history_on ON nodes (tenant_id, path) WHERE history IS TRUE;
 
+-- A point-in-time read at a time: the last change made at or before it, one probe.
+CREATE INDEX changes_created ON changes (tenant_id, created_at, id);
+
 ALTER TABLE changes
     DROP CONSTRAINT changes_op_check,
     ADD CONSTRAINT changes_op_check CHECK (op IN ('create', 'write', 'edit', 'move', 'delete',

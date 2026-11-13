@@ -23,9 +23,10 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::sql_count;
 
-/// A time names the last change made at or before it.
+/// A time names the last change made at or before it: one probe of `changes_created`, so
+/// its cost does not grow with the changes made since.
 pub const CHANGE_AT_TIME_SQL: &str = "SELECT id FROM changes
-     WHERE tenant_id = $1 AND created_at <= $2 ORDER BY id DESC LIMIT 1";
+     WHERE tenant_id = $1 AND created_at <= $2 ORDER BY created_at DESC, id DESC LIMIT 1";
 
 /// The time of a moment: that of the tenant's last change at or before it.
 pub const MOMENT_TIME_SQL: &str = "SELECT created_at FROM changes

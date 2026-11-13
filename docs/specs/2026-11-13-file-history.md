@@ -180,7 +180,9 @@ Clean break, no data migration (note 4 default; no live installs). The migration
     4). The shape
     checks name `history` where they named `snapshots`, and add
     `CHECK (history IS NOT TRUE OR (history_window_days BETWEEN 1 AND 365 AND history_since IS NOT NULL))`.
-- adds `purge` to the `changes.op` check;
+- adds `purge` to the `changes.op` check, and the index `changes_created` on
+  `changes (tenant_id, created_at, id)`, so `at=<time>` finds its change in one probe
+  (section 8);
 - creates four tenant tables, hash-partitioned by `tenant_id` (32 partitions), with row-level
   security and grants like `idempotency_keys`:
 
@@ -606,8 +608,12 @@ rows; they hold no content).
 ### 8. Reading the past
 
 `at` is a change id or an RFC 3339 timestamp. A timestamp means "the last change whose
-`created_at` is at or before it"; from there, change ids order everything. The path is
-resolved through today's links, as `GET /v1/changes` does. The rule everywhere
+`created_at` is at or before it" (the latest `created_at`, then the highest id), found with
+one probe of `changes_created` (team lead, 2026-11-13, after the owner's efficiency
+question: the probe by id walked back over every change made since, so its cost grew with
+the time since the moment; the index costs one more index entry per change); from there,
+change ids order everything. The path is resolved through today's links, as `GET
+/v1/changes` does. The rule everywhere
 is **what was at this path at this moment**. A path reused by another file reads the file that
 was there at `at`; `history <path>` follows the file now at `path` through its own past.
 

@@ -17,8 +17,8 @@ use mindmount_server::expiry::{
 use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
 use mindmount_server::store::anchors::LIST_ANCHORS_SQL;
 use mindmount_server::store::at::{
-    CHAIN_ANCHORS_SQL, FILE_AT_SQL, FOLDER_AT_SQL, FOLDER_CARRIERS_SQL, LATER_START_BELOW_SQL,
-    MOMENT_TIME_SQL, PAST_FILES_SQL, PAST_FOLDERS_SQL,
+    CHAIN_ANCHORS_SQL, CHANGE_AT_TIME_SQL, FILE_AT_SQL, FOLDER_AT_SQL, FOLDER_CARRIERS_SQL,
+    LATER_START_BELOW_SQL, MOMENT_TIME_SQL, PAST_FILES_SQL, PAST_FOLDERS_SQL,
 };
 use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
@@ -964,6 +964,42 @@ fn assert_scans(label: &str, plan: &Value, table: &str, suffix: &str, bound: Opt
     }
 }
 
+const CREATED_INDEX: &str = "_tenant_id_created_at_id_idx";
+
+/// The scans of a relation under `plan`: (index name, scan direction), empty for a scan with
+/// no index.
+fn relation_scans<'a>(plan: &'a Value, found: &mut Vec<(&'a str, &'a str)>) {
+    if plan.get("Relation Name").is_some() {
+        let field = |name: &str| plan.get(name).and_then(Value::as_str).unwrap_or("");
+        found.push((field("Index Name"), field("Scan Direction")));
+    }
+    if let Some(children) = plan.get("Plans").and_then(Value::as_array) {
+        children
+            .iter()
+            .for_each(|child| relation_scans(child, found));
+    }
+}
+
+/// Asserts `plan` is one index probe: a `Limit` of one row whose every scan reads `table`'s
+/// index ending with `suffix` backward (one per partition in a generic plan), so its cost
+/// does not grow with the rows after the probe.
+fn assert_one_probe(label: &str, plan: &Value, table: &str, suffix: &str) {
+    let top = &plan[0]["Plan"];
+    assert_eq!(top["Node Type"], "Limit", "{label}:\n{plan:#}");
+    assert_eq!(top["Plan Rows"].as_f64(), Some(1.0), "{label}:\n{plan:#}");
+    let mut scans = Vec::new();
+    relation_scans(top, &mut scans);
+    let probes = scans.iter().all(|(index, direction)| {
+        index.starts_with(&format!("{table}_p"))
+            && index.ends_with(suffix)
+            && *direction == "Backward"
+    });
+    assert!(
+        !scans.is_empty() && probes,
+        "{label} does not probe {table}{suffix} backward:\n{plan:#}"
+    );
+}
+
 /// Reads of the past (spec 8) on a folder with a deep history: a file at a moment reads its
 /// path's versions (`versions_path`); a point-in-time view of `/docs` reads only its direct
 /// children, through `versions_parent` and `folder_versions_parent`, with the visibility
@@ -1078,6 +1114,14 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
             q.bind(tenant).bind(moment)
         })
         .await;
+    let at_time = planner
+        .check("change at a time", CHANGE_AT_TIME_SQL, |q| {
+            q.bind(tenant).bind(Utc::now())
+        })
+        .await;
+    for plan in &at_time {
+        assert_one_probe("change at a time", plan, "changes", CREATED_INDEX);
+    }
     planner
         .check("anchors on a chain", CHAIN_ANCHORS_SQL, |q| {
             q.bind(tenant)
