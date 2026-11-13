@@ -496,20 +496,23 @@ impl GroupCommit {
     }
 
     /// The sender stops for good (`shutdown` reported what it could not send): nothing more
-    /// is queued, and waits end at once.
+    /// is queued, and waits end at once, a save waiting for room too.
     pub fn close(&self) {
         self.shared.state.lock().unwrap().closed = true;
         self.shared.wake.notify_one();
         self.shared.sent.notify_waiters();
+        self.shared.room.notify_waiters();
     }
 
     pub fn is_closed(&self) -> bool {
         self.shared.is_closed()
     }
 
-    /// A save for `path` would add an entry to a full queue (spec "Back-pressure").
+    /// A save for `path` would add an entry to a full queue (spec "Back-pressure"). Never
+    /// once the sender is closed: nothing would make room.
     pub fn is_full_for(&self, path: &FsPath) -> bool {
-        self.shared.state.lock().unwrap().queue.is_full_for(path)
+        let state = self.shared.state.lock().unwrap();
+        !state.closed && state.queue.is_full_for(path)
     }
 
     /// Waits until a save for `path` finds room in the queue. The caller holds no mount file
@@ -1380,6 +1383,29 @@ mod tests {
         };
         let back = back.expect("put back");
         assert_eq!((back.key, back.sent, hidden), (entry.key, true, true));
+    }
+
+    /// A save blocked on back-pressure when shutdown closes the sender goes on: nothing will
+    /// make room any more, and it must not wait forever.
+    #[tokio::test]
+    async fn close_ends_a_wait_for_room() {
+        let group = Arc::new(GroupCommit::default());
+        {
+            let mut state = group.shared.state.lock().unwrap();
+            for i in 0..mindmount_proto::BATCH_MAX_ITEMS {
+                state.queue.push(delete_entry(&format!("/f{i}")));
+            }
+        }
+        assert!(group.is_full_for(&p("/new")));
+        let waiting = tokio::spawn({
+            let group = group.clone();
+            async move { group.wait_for_room(&p("/new")).await }
+        });
+        tokio::task::yield_now().await;
+        group.close();
+        assert!(!group.is_full_for(&p("/new")), "closed: nothing waits");
+        let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(ended.is_ok(), "the wait for room ended at close");
     }
 
     #[test]
