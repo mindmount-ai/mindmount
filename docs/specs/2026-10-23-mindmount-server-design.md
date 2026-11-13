@@ -639,7 +639,11 @@ full.
    - takes advisory locks on the **physical** path (see below);
    - resolves again under the locks. If the physical path changed (a link or an ancestor
      moved in between), the transaction rolls back and retries, up to 3 times, then
-     returns `unavailable`;
+     returns `unavailable`. A transaction the database ends in a deadlock or a serialization
+     failure (writers that lock node rows by id, such as restore and purge, can meet writers
+     that lock by path, such as a policy change or a move) runs again from its start the same
+     way, within the same 3 attempts, then answers `unavailable` (`database busy; retry`). A
+     batch item's deadlock ends the batch, which runs again whole;
    - locks the node row (`SELECT … FOR UPDATE`) or confirms it is absent;
    - checks `If-Match` / `If-None-Match`;
    - rejects writing a file at a path that has nodes under it (`is_a_directory`);
@@ -775,7 +779,8 @@ removed.
 - **Turn-on.** A policy change that makes files versioned (on, or `null`/removal of an `off`
   anchor under an `on` one) writes, in the same transaction, a **baseline** version for each such
   file (or resumes its ended version when nothing happened to it since), and the folder rows. Over
-  `limits.max_subtree_nodes` files the request is `too_large`: turn history on per subfolder.
+  `limits.max_subtree_nodes` entries below the anchor the request is `too_large`: turn history
+  on per subfolder.
 - **Turn-off** changes no version: versions age out under their own window and stay readable
   meanwhile.
 
@@ -817,7 +822,8 @@ or below `path`, or whose node's current path is, that started before `before`, 
 folder rows likewise. It never removes a file's newest version or an open folder row: it removes
 the past, never the present. Removal is the same as expiry's, in one transaction; over
 `limits.max_subtree_nodes` versions it refuses with `too_large`. A purge of `/` holds the path
-lock and blocks writes in the tenant while it runs (bounded by that cap). One admin-only `purge`
+lock and blocks writes in the tenant while it runs (bounded by that cap), and its candidate scan
+reads every node id of the tenant before the cap applies. One admin-only `purge`
 audit row records the count and bytes. A purge that removes only folder rows answers `versions:
 0`.
 
@@ -858,7 +864,8 @@ access, as in Google Drive: whoever may read a file now sees its history.
   history did not cover the moment, so a view is never partial. The folder is named only when
   the caller can read it. `stat?at=` of the folder whose anchor turns history on, when its parent
   is not versioned, answers `not_found` (no folder row is kept for it); `list?at=` of it works.
-  Pages are filled by scanning batches up to a cap and answering `next_cursor`, so a short page
+  `list?at=` of a folder that did not exist at that moment may answer an empty listing rather
+  than `not_found`. Pages are filled by scanning batches up to a cap and answering `next_cursor`, so a short page
   means more may follow.
 - **Restore** needs `fs:versions` and `fs:write`: read access to the source (as above) and write
   access on every touched path, checked up front. It writes new versions and never rewrites
@@ -989,7 +996,7 @@ All limits except the batch caps are configurable, and all apply per instance. D
 | `read-batch` | 32 MB per response |
 | `list` page | 1,000 |
 | `tree` | depth ≤ 10, 20 per folder, 500 total |
-| Nodes in a folder delete or move; files a policy change makes versioned; versions a purge removes | 100,000 |
+| Nodes in a folder delete or move; entries below an anchor whose policy change versions files; versions a purge removes | 100,000 |
 | Files a folder restore writes, returns and deletes (`limits.history.max_restore_files`) | 1,000 |
 | History window (per folder, days) | 1 to 365, default 30 |
 | `glob` results | 1,000 |

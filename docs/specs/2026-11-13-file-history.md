@@ -394,8 +394,8 @@ This part works in every folder, with history on or off.
     to it. An ended version the pointer named before keeps its own content.
   One statement each for the resumes, the inserts and the pointer update; one more for the
   folder rows (section 5, "Folder versions"). Over
-  `limits.max_subtree_nodes` files the request is `too_large`, and the message says to turn
-  history on per subfolder.
+  `limits.max_subtree_nodes` entries below the anchor (files, folders and links, versioned
+  or not) the request is `too_large`, and the message says to turn history on per subfolder.
 - **Changing the window** runs one `UPDATE versions SET window_days = $new, expires_at =
   <the superseding change's created_at> + $new days WHERE policy_node_id = $anchor` (an admin
   action; its size is the
@@ -708,7 +708,9 @@ order, before the source version. Otherwise a save or move of the source, which 
 row and the key lock and then updates that version, and the restore, which holds the version
 `FOR SHARE` and waits for the key lock, would deadlock; and two copies in opposite directions
 take the two rows in one order. The `restore` change's context names the source file and version
-(`source_node_id`, `source_change_id`). A restore takes no `Idempotency-Key`.
+(`source_node_id`, `source_change_id`). A reader of the destination sees these ids in the change
+log even when it cannot read the source (accepted in the final review: ids only, never the
+source's path or content). A restore takes no `Idempotency-Key`.
 
 **Folder.** One transaction, all or nothing, under an exclusive path lock on the folder and
 shared locks on its ancestors (as a folder move). The restore compares the view at `at` with
@@ -762,6 +764,10 @@ Defaults set when the folder restore was built:
   versioned now, or hidden), an entry that stays below it, or a file or link that stays
   above it inside the folder. Files the restore deletes do not count.
 - **The folder rows** start and end as of the restore's last change.
+- **A deleted restricted folder.** Anchors are never restored, so a deleted folder that had its
+  own ACL returns its files under the carrier of the folder above it (the parent's carrier).
+  The caller must already read the folder's `ended_carrier` (to be shown the view) and have
+  write access on the parent's carrier (to write the files there).
 - **Links are never touched**: a file the restore would delete that a link targets refuses
   the whole restore (`already_exists`), naming only the links the caller sees, with the hint
   to remove or retarget them first.
@@ -787,7 +793,9 @@ own content, so the others are not affected. Removal is the same `versions::rele
 expiry: delete the rows, clear pointers that named them, `release_keys` for their keys, in the
 same transaction. Over
 `limits.max_subtree_nodes` versions it refuses with `too_large`, and the message suggests a
-subfolder or `before`. One `purge` audit row on `path` (admin-only), its context with the count
+subfolder or `before`. The cap counts versions, not nodes: the candidate scan of a purge of `/`
+reads every node id of the tenant (to find the versions whose node's current path is below
+`path`) before the cap applies. One `purge` audit row on `path` (admin-only), its context with the count
 and the bytes; its `node_id` is the node at `path` if there is one, else the nearest anchor
 above it, and its carrier is the path's current carrier. `dry_run: true` answers the count and bytes without removing anything.
 
@@ -811,7 +819,9 @@ anchors and purge calls. CLI (`<rev>` is a change id or an RFC 3339 timestamp):
 ### 12. Benchmark harness
 
 `docker/mount-bench/run.sh --versioned` (new, small, early task): before the suite, the runner
-turns history on (30 days) at the folder the suite works in, and the header records it. It
+turns history on (30 days) for the tenant, at its root `/` (an anchor at the folder the suite
+works in would create that folder, and the suite refuses a folder that already exists), and
+the header records it with its window. It
 combines with `--profile`. The speed check is one `run.sh --profile cloud-like` (unversioned) and
 one `run.sh --profile cloud-like --versioned`, each under a hard timeout, at the end of the
 work. The unversioned "before" is the speed-fast run above; it is not rerun. No remote-mount run.
@@ -832,7 +842,8 @@ work. The unversioned "before" is the speed-fast run above; it is not rerun. No 
 
 ## Error handling
 
-- `too_large`: a policy change over `max_subtree_nodes` newly versioned files; a folder restore
+- `too_large`: a policy change that versions files below an anchor with over
+  `max_subtree_nodes` entries below it; a folder restore
   over its cap; a purge over `max_subtree_nodes` versions.
 - `already_exists` (409): a file restore onto a taken path without `to`/`overwrite`; a folder restore that
   needs a path a link, an anchor, a folder or an unversioned file takes (the message names the
@@ -841,10 +852,14 @@ work. The unversioned "before" is the speed-fast run above; it is not rerun. No 
 - `not_found`: nothing at that path at that moment, or the caller may not see it; a restore
   whose source version went (expired or purged) before its write transaction locked it.
 - `invalid_request`: `at` is neither a change id nor a timestamp; `window_days` out of range or
-  given without `"on"`; a folder view or folder restore at a moment before a history start
-  under it (message "history starts at <time> under <folder>").
+  given without `"on"`; a folder view or folder restore at a moment its history did not cover:
+  before a history start under it ("history starts at <time> under <folder>"), after history
+  was turned off there ("history was off from <time> under <folder>"), or where history was
+  never on ("no history is kept for <folder>").
 - `unavailable`: a write whose pending upload was already queued, or an add of a key reference
-  whose key lost its last reference or was queued first (retry).
+  whose key lost its last reference or was queued first (retry); a locked write the database
+  ended in a deadlock or a serialization failure on each of its 3 attempts (each attempt runs
+  the whole transaction again; a batch item's deadlock runs the whole batch again).
 - A failed object delete is retried with backoff and never surfaces to a client.
 
 ## Testing

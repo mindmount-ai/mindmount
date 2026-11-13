@@ -11,10 +11,11 @@ English. A new internal term is added here first.
 - **Actor**: who made a change, as recorded in the audit log. It is the principal of the
   request that made it.
 - **Admin**: a caller whose token has the `fs:admin` scope. Admins manage links, anchors,
-  ACLs and tenant settings, and are not limited by ACLs, but are still
-  limited by the token's paths.
+  ACLs, history policies, history purges and tenant settings, and are not limited by ACLs,
+  but are still limited by the token's paths.
 - **Anchor**: a stored folder row. Folders are normally implicit; an anchor exists only
-  where a folder needs to carry an ACL, or to be a link target.
+  where a folder needs to carry an ACL, a history policy or history stamps (when its history
+  started or ended), or to be a link target.
 - **Baseline**: the version a file gets when a policy change makes its folder versioned (on,
   or `inherit` or removal of an `off` anchor under an `on` one): a copy of its content as it
   is then, keyed by the file's newest change. A save never merges into it.
@@ -96,7 +97,8 @@ English. A new internal term is added here first.
   without listing the bucket.
 - **Point-in-time view**: a folder as it was at a change or a time (`list?at=`), one level:
   the files and folders directly in it then. It is refused where history did not cover that
-  moment (before a history start under it, or after history was turned off there).
+  moment (before a history start under it, after history was turned off there, or where
+  history was never on).
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.

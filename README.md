@@ -119,13 +119,12 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 | `meta set <path> <json> [--if-version <v>]` | `PATCH /v1/metadata` | Set metadata; read it with `stat`. |
 | `lookup (--id <uuid> \| --key <external key>)...` | `POST /v1/lookup` | Find entries by node id or external key. |
 
-**Search and history** (`history`, `show` and `diff` need `fs:history` or `fs:versions`, see "File history")
+**Search and history** (`history` needs `fs:history`; `show` and `diff` need `fs:versions`; `restore` needs `fs:versions` and `fs:write`; see "File history")
 
 | Command | Route | Meaning |
 |---|---|---|
 | `grep [-i] [-F] [-l] [-c] [--include <glob>] <pattern> <path>` | `POST /v1/grep` | Search file contents. |
 | `glob <pattern> <path>` | `POST /v1/glob` | Find paths by glob. |
-| `log [-r] [-n <limit>] <path>` | `GET /v1/changes` | The change log. |
 | `history [-r] [-n <limit>] <path>` | `GET /v1/versions`, or `GET /v1/changes` | The versions of the file now at the path, following renames; for a folder (or with `-r`) the change log, with a notice when it is empty. |
 | `show <path> --at <moment>` | `GET /v1/files/{path}?at=`, or `GET /v1/list?at=` | A file's content as it was (to stdout), or a folder's listing as it was. |
 | `diff <path> --at <moment> [--to <moment>]` | two reads | A unified line diff of a text file between two moments (the second defaults to now); "binary files differ" for binary. Exit 0 same, 1 differ, 2 error. |
@@ -141,7 +140,7 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 | `acl set <path> [<entry>...]` | `PUT /v1/acl` | Replace the path's entries; none means admin only. |
 | `acl clear <path>` | `DELETE /v1/acl` | The path inherits its parent's ACL again. |
 | `acl readable` | `GET /v1/acl/readable-ids` | The ACL carriers the caller can read. |
-| `anchor set <path> [--history on\|off\|inherit] [--window-days <n>]` | `PUT /v1/anchors` | Make a folder an anchor, or set its history policy (default `inherit`; `--window-days` only with `on`). |
+| `anchor set <path> --history on\|off\|inherit [--window-days <n>]` | `PUT /v1/anchors` | Make a folder an anchor, or set its history policy (`--history` is required). `inherit` takes the policy of the folder above, which also turns off an `on`. `--window-days` (1 to 365, 30 if not given) only with `on`. |
 | `anchor ls <path>` | `GET /v1/anchors` | The anchors at or below a path with their policy, window, start, versions and bytes. |
 | `anchor purge <path> [--before <moment>] [--yes]` | `POST /v1/history/purge` | Remove history below a path. Shows what would go and asks `y/N`; `--yes` skips the question; without a terminal and without `--yes` it refuses. |
 | `anchor rm <path>` | `DELETE /v1/anchors` | Remove an anchor. |
@@ -189,7 +188,8 @@ sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 ## Concepts
 
 - **Folders are implicit**: they exist while something is under them.
-- **Anchors** are explicit folder rows that carry an ACL or are link targets.
+- **Anchors** are explicit folder rows that carry an ACL, a history policy or history stamps
+  (when the folder's history started or ended), or are link targets.
 - **ACL**: the nearest carrier (anchor or file) decides; entries name a `user`, `group`, or the
   whole `tenant`. A carrier with no entries is admin-only.
 - **Links** (admin-only) point at a file or folder. Access is checked on the target. Search
@@ -213,7 +213,8 @@ Nothing else keeps history, and nothing else gets slower.
   can override its parent. The window is 1 to 365 days (30 by default): a version is kept that
   long after the state it recorded ended, and the version that was current at the window's
   start is kept too. Turning history on writes a first version for every file already there
-  (over `limits.max_subtree_nodes` files the request is refused: turn it on per subfolder).
+  (over `limits.max_subtree_nodes` entries below the folder the request is refused: turn it on
+  per subfolder).
   Turning it off removes nothing: versions age out under their own window. `anchor ls /work`
   shows each anchor's policy, start, version count and bytes in Postgres and in S3.
 - **What a version is.** Each version holds its own content: a copy of the inline bytes, or the
@@ -232,7 +233,8 @@ Nothing else keeps history, and nothing else gets slower.
   state. A folder view is refused where history did not cover the moment (before the history
   start, after it was turned off, or where it was never on), so a view is never partial.
   `stat?at=` of the folder whose anchor turns history on, when its parent is not versioned,
-  answers `404` (no folder row is kept for it); `list?at=` of it, or `show`, works.
+  answers `404` (no folder row is kept for it); `list?at=` of it, or `show`, works. `list?at=`
+  of a folder that did not exist at that moment may answer an empty listing rather than `404`.
 - **Restore.** `mindmount restore <path> --at <moment> [--to <path>]` writes the file as it was
   back, as a new version (history is never rewritten, so a restore can be undone). A file
   deleted since comes back as itself, with its history. A taken destination is `409` unless
@@ -241,19 +243,21 @@ Nothing else keeps history, and nothing else gets slower.
   files that did not exist then (recoverably); in a folder without history it only returns files
   where the path is free. A link, an anchor or a path the restore needs that something else
   holds refuses the whole restore. It writes at most `limits.history.max_restore_files` (1,000)
-  files.
+  files. Anchors are never restored, so a deleted folder that had its own ACL returns its files
+  under the ACL of the folder above it; the caller must already read the deleted folder's ACL
+  as it was when it ended, and write the folder above.
 - **Purge.** `mindmount anchor purge <path> [--before <moment>]` removes history at or below a
   path, never a file's newest version. It is an admin action, and a purge of `/` holds the path
   lock and blocks writes in the tenant while it runs (bounded by `limits.max_subtree_nodes`
-  versions). A purge that removes only folder records answers `versions: 0`.
+  versions), and its candidate scan reads every node id of the tenant before that cap applies. A purge that removes only folder records answers `versions: 0`.
 - **Anchors that carry history.** An anchor that has a history start or end stays an inherit
   anchor when `DELETE /v1/anchors` or `DELETE /v1/acl` removes its policy or ACL, so a folder
   view before or after its history is still refused; deleting it again answers `204` and
   changes nothing else.
 - **Who sees it.** A file's history follows the file's current access, as in Google Drive:
   whoever may read the file now sees all its versions, wherever they were written. For a deleted
-  file, anyone who may read the folder it was deleted from, while that folder's ACL exists; once
-  it is gone, only admins. Past folders follow the same rule. The change log (`/v1/changes`) is
+  file, anyone who may read the ACL carrier recorded on its delete (its folder's, or its own when
+  the file had its own ACL), while that carrier exists; once it is gone, only admins. Past folders follow the same rule. The change log (`/v1/changes`) is
   the audit log and keeps its own rule: a row is visible when the caller can read where it was
   recorded and where the node is now. The scopes: `fs:history` (the log and version lists:
   who, when, what, path, size, hash, no content), `fs:versions` (old content: `at` reads,

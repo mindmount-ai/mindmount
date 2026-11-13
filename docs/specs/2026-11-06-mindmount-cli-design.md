@@ -62,7 +62,6 @@ and `--json`. `--token-file` (`MINDMOUNT_TOKEN_FILE`) conflicts with `--token` /
 |---|---|
 | `grep`\* (flags unchanged) | `POST /v1/grep` |
 | `glob <pattern> <path>`\* | `POST /v1/glob` |
-| `log [-r] [-n <limit>] <path>`\* | `GET /v1/changes` |
 | `history [-r] [-n <limit>] <path>` | `GET /v1/versions`, or `GET /v1/changes` |
 | `show <path> --at <rev>` | `GET /v1/files/{path}?at=`, or `GET /v1/list?at=` |
 | `diff <path> --at <rev> [--to <rev>]` | two reads |
@@ -89,7 +88,7 @@ All of these need `fs:admin`, except `acl readable`, which needs only `fs:read`.
 | `acl set <path> [<entry>...]` | `PUT /v1/acl` | Replaces the path's entries. No entries: admin only. |
 | `acl clear <path>` | `DELETE /v1/acl` | The path inherits its parent's ACL again. |
 | `acl readable` | `GET /v1/acl/readable-ids` | The ACL carriers the caller can read. |
-| `anchor set <path> [--history on\|off\|inherit] [--window-days <n>]` | `PUT /v1/anchors` | Default `inherit`. `--window-days` (1 to 365) only with `on`. |
+| `anchor set <path> --history on\|off\|inherit [--window-days <n>]` | `PUT /v1/anchors` | `--history` is required. `inherit` takes the policy of the folder above, which also turns off an `on`. `--window-days` (1 to 365, 30 if not given) only with `on`. |
 | `anchor ls <path>` | `GET /v1/anchors` | Each anchor at or below the path: policy, window, start, versions, bytes. |
 | `anchor purge <path> [--before <rev>] [--yes]` | `POST /v1/history/purge` | Shows the `dry_run` count and asks `y/N`; `--yes` skips; a non-terminal stdin without `--yes` refuses. |
 | `anchor rm <path>` | `DELETE /v1/anchors` | |
@@ -153,13 +152,13 @@ Rules:
 - **Commands whose route returns no body** (`rm`, `acl clear`, `ln -d`, `anchor rm`)
   return a small CLI struct naming what happened, for example `{"deleted": "/a.txt"}`,
   so `--json` always prints a JSON document.
-- **Text form:** one record per line, tab-separated fields, as `ls` and `log` print
+- **Text form:** one record per line, tab-separated fields, as `ls` and `history` print
   today. Existing commands keep their current text output. Text output prints a control
   character in a name as its escape (`\n`, `\u{1b}`), so one record stays one line;
   `--json` has the exact names.
-- **Truncated results** (`grep`, `glob`, `tree`, `log`): the JSON carries the server's
+- **Truncated results** (`grep`, `glob`, `tree`, `history`): the JSON carries the server's
   `truncated_reason` / `complete` / `next_cursor` fields. The text form prints the records
-  on stdout and one note on stderr, as `grep` and `log` do today.
+  on stdout and one note on stderr, as `grep` and `history` do today.
 - **`--json` changes only the printing, never the request.** A command sends the same
   requests with and without it.
 
