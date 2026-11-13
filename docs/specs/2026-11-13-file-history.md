@@ -100,7 +100,7 @@ team lead; the issue's decisions comment lists each with its implications and re
     current ACL"; checking the recorded carrier as well keeps today's rule (`visible_snapshot`)
     and never shows content that its own ACL hid when it was written. Listed under "Needs your
     call".
-11. **Deletes wait a grace period** (proxy, Q7): the larger of 1 h and `limits.presign_ttl_secs`.
+11. **Deletes wait a grace period** (proxy, Q7): the larger of 1 h and `limits.upload.presign_ttl_secs`.
 12. **Purge removes the past, never the present version** (proxy, Q8).
 13. **History size per versioned folder is on `GET /v1/anchors?path=`** (proxy, Q8). The two
     gauges are labelled by tenant only (team lead: per-folder labels give unbounded series).
@@ -263,7 +263,7 @@ This part works in every folder, with history on or off.
   `mindmount_object_delete_failures_total`. The same job moves stale pending uploads to the
   queue.
 - **Grace.** A queued row's first `next_attempt_at` is `now()` plus the larger of 1 h
-  (`OBJECT_DELETE_GRACE`) and `limits.presign_ttl_secs`. A read that started, or a presigned URL
+  (`OBJECT_DELETE_GRACE`) and `limits.upload.presign_ttl_secs`. A read that started, or a presigned URL
   handed out, before the drop works until it ends or expires.
 - **Config.** `jobs.unreferenced_grace`, `jobs.orphan_grace` and
   `jobs.orphan_sweep_interval_secs` go; `jobs.object_delete_interval_secs` is new (it follows
@@ -320,6 +320,8 @@ This part works in every folder, with history on or off.
   window and stay readable meanwhile.
 - Each change writes one `policy` audit row as today; its context records `history` and
   `window_days`.
+- An anchor set to inherit keeps its `history_until` (and `history_since`) columns, so the
+  folder-view refusal still finds them.
 - `GET /v1/anchors?path=` (`fs:admin`, new): each anchor at or below `path` with its policy,
   window, `history_since`, and, for an anchor that made versions, its version count and
   own-content bytes in Postgres and in S3 (computed by query when asked). Paged with `cursor`
@@ -541,7 +543,8 @@ earlier kept version of the node if that one has no own content and so resolved 
 otherwise its object goes to the queue (from `DELETE ... RETURNING`, in the same transaction). Over
 `limits.max_subtree_nodes` versions it refuses with `too_large`, and the message suggests a
 subfolder or `before`. One `purge` audit row on `path` (admin-only), its context with the count
-and the bytes. `dry_run: true` answers the count and bytes without removing anything.
+and the bytes; its `node_id` is the node at `path` if there is one, else the nearest anchor
+above it, and its carrier is the path's current carrier. `dry_run: true` answers the count and bytes without removing anything.
 
 ### 11. Client and CLI
 
