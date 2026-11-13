@@ -3,6 +3,7 @@
 
 mod folders;
 pub(crate) mod invariant;
+mod moves;
 pub(crate) mod policy;
 pub(crate) mod write;
 

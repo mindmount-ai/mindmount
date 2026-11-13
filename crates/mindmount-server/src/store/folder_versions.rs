@@ -4,12 +4,14 @@
 //! under it, and a folder has rows while the effective policy of its parent is on, whatever
 //! its own policy.
 
+use std::collections::BTreeSet;
+
 use mindmount_proto::ids::ChangeId;
 use mindmount_proto::path::FsPath;
 use sqlx::PgConnection;
 
 use super::advisory_locks::{LockClass, lock_class};
-use super::history_policy::{HistoryPolicy, parent_path};
+use super::history_policy::{ChainPolicies, HistoryPolicy, parent_path, policies_above};
 use super::resolver::Resolved;
 use crate::error::{AppResult, DbContext};
 use crate::store::ids::TenantId;
@@ -26,24 +28,74 @@ pub struct FolderPolicy {
 /// paths may start or end. Empty when no folder on the way has a versioned parent; the
 /// write then runs no folder statement and takes no folder lock.
 pub fn affected_folders(resolved: &Resolved, paths: &[&FsPath]) -> Vec<FolderPolicy> {
-    let mut folders: Vec<FolderPolicy> = Vec::new();
-    for path in paths {
-        for folder in path.ancestors() {
-            let Some(parent) = folder.parent() else {
-                continue;
-            };
-            let Some(policy) = resolved.policies.at(&parent) else {
-                continue;
-            };
-            if folders.iter().all(|known| known.path != folder) {
-                folders.push(FolderPolicy {
+    let mut folders = AffectedFolders::default();
+    folders.add(&resolved.policies, paths);
+    folders.into_vec()
+}
+
+/// The folders a request may start or end, gathered from each side of it (the two paths of
+/// a move, the links a delete removes), each folder once, with the first policy given for it.
+#[derive(Debug, Default)]
+pub struct AffectedFolders {
+    seen: BTreeSet<FsPath>,
+    folders: Vec<FolderPolicy>,
+}
+
+impl AffectedFolders {
+    /// Adds the folders above `paths` whose parent `policies` versions.
+    pub fn add(&mut self, policies: &ChainPolicies, paths: &[&FsPath]) {
+        for path in paths {
+            for folder in path.ancestors() {
+                if self.seen.contains(&folder) {
+                    continue;
+                }
+                let Some(parent) = folder.parent() else {
+                    continue;
+                };
+                let Some(policy) = policies.at(&parent) else {
+                    continue;
+                };
+                self.seen.insert(folder.clone());
+                self.folders.push(FolderPolicy {
                     path: folder,
                     policy,
                 });
             }
         }
     }
-    folders
+
+    /// Adds the folders above removed links, whose chains no resolver walked: one statement
+    /// reads their policies, none when there is no link.
+    pub async fn add_removed_links(
+        &mut self,
+        conn: &mut PgConnection,
+        tenant: TenantId,
+        links: &[&FsPath],
+    ) -> AppResult<()> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        let policies = policies_above(conn, tenant, links).await?;
+        self.add(&policies, links);
+        Ok(())
+    }
+
+    pub fn into_vec(self) -> Vec<FolderPolicy> {
+        self.folders
+    }
+}
+
+/// Locks `folders`, then starts and ends their rows as of `change`: for a change that adds
+/// or removes an entry and takes no key lock (a link, an anchor). Nothing to do runs nothing.
+pub async fn lock_and_update_folders(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    change: ChangeId,
+    folders: &[FolderPolicy],
+) -> AppResult<()> {
+    let paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
+    lock_folders(conn, tenant, &paths).await?;
+    update_folders(conn, tenant, change, folders).await
 }
 
 /// Locks `folders` until the transaction ends, so two changes that each remove one of a

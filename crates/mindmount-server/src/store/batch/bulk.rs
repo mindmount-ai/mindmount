@@ -8,9 +8,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
-use mindmount_proto::ids::{CarrierId, NodeId};
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::{EntryMeta, NodeKind};
+use mindmount_proto::types::{EntryMeta, NodeKind, VersionKind};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
@@ -25,6 +25,8 @@ use crate::store::audit::{ChangeRecord, record_changes};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::LINK_AT_PATH_MESSAGE;
+use crate::store::folder_versions::{AffectedFolders, lock_folders, update_folders};
+use crate::store::history_policy::HistoryPolicy;
 use crate::store::idempotency::{
     KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, recall_keys,
     remember_keys, to_json,
@@ -35,6 +37,9 @@ use crate::store::node::{LockedFile, NodeRow, fetch_nodes};
 use crate::store::object_queue::release_keys;
 use crate::store::operation::Operation;
 use crate::store::resolver::Resolved;
+use crate::store::versions::{
+    Ending, MergeItem, NewVersion, end_newest_many, record_versions, try_merge_many,
+};
 use crate::store::write::{
     NEW_FILE_COLUMNS, NodeBelow, WriteKind, WriteSettings, nodes_below, reject_nodes_below,
 };
@@ -212,6 +217,24 @@ struct CheckedPut<'a> {
     existing: Option<NodeId>,
     /// The S3 object of the content it replaces, read under the row lock.
     replaced_key: Option<BlobKey>,
+    /// The replaced file's newest version, read under the row lock.
+    newest: Option<ChangeId>,
+}
+
+impl CheckedPut<'_> {
+    /// The policy it is versioned under: a create, or a save with new content, in a folder
+    /// versioned now.
+    fn versioned(&self) -> Option<&HistoryPolicy> {
+        let same_content = self
+            .resolved
+            .node
+            .as_ref()
+            .is_some_and(|old| old.content_sha256 == Some(self.sha));
+        self.resolved
+            .history
+            .as_ref()
+            .filter(|_| self.existing.is_none() || !same_content)
+    }
 }
 
 impl CheckedPut<'_> {
@@ -244,6 +267,8 @@ struct CheckedDelete<'a> {
     node: &'a NodeRow,
     /// The S3 object of its content, read under the row lock.
     object_key: Option<BlobKey>,
+    /// Its newest version, read under the row lock.
+    newest: Option<ChangeId>,
 }
 
 /// The rules every item is checked against.
@@ -519,6 +544,7 @@ impl ItemCheck<'_, '_, '_> {
             size,
             existing: existing.map(|(id, _)| id),
             replaced_key: existing.and_then(|(_, locked)| locked.object_key.clone()),
+            newest: existing.and_then(|(_, locked)| locked.history_change_id),
         })))
     }
 
@@ -568,6 +594,7 @@ impl ItemCheck<'_, '_, '_> {
             resolved,
             node,
             object_key: locked.object_key.clone(),
+            newest: locked.history_change_id,
         })))
     }
 
@@ -674,9 +701,10 @@ struct LinkToFile {
     target_id: NodeId,
 }
 
-/// Step 3 of the run: the deletes, the updates, the release of the S3 content they removed
-/// (one call for the batch), the inserts, then one insert each for the audit rows and the
-/// keys. Each item is its own change, as if sent alone.
+/// Step 3 of the run: the deletes, the updates, the inserts, one insert for the audit rows,
+/// the history statements (`record_batch_history`, which ends with the release of the S3
+/// content the batch removed, one call for the batch), then one insert for the keys. Each
+/// item is its own change, as if sent alone.
 async fn write_checked(
     conn: &mut PgConnection,
     bulk: &BulkWrite<'_>,
@@ -702,12 +730,6 @@ async fn write_checked(
     let (updates, inserts): (Vec<&CheckedPut>, Vec<&CheckedPut>) =
         puts.iter().partition(|put| put.existing.is_some());
     update_files(conn, tenant, &op.ctx.actor, &updates).await?;
-    let released: Vec<&BlobKey> = deletes
-        .iter()
-        .filter_map(|delete| delete.object_key.as_ref())
-        .chain(updates.iter().filter_map(|put| put.replaced_key.as_ref()))
-        .collect();
-    release_keys(conn, tenant, &released, bulk.delete_grace).await?;
     let inserted = insert_files(conn, tenant, &op.ctx.actor, &inserts).await?;
     let put_ids: Vec<NodeId> = puts
         .iter()
@@ -776,9 +798,155 @@ async fn write_checked(
             }
         }
     }
-    record_changes(conn, tenant, &op.ctx, &records).await?;
+    let changes: HashMap<NodeId, ChangeId> = record_changes(conn, tenant, &op.ctx, &records)
+        .await?
+        .into_iter()
+        .collect();
+    let history = BatchHistory {
+        puts: &puts,
+        put_ids: &put_ids,
+        deletes: &deletes,
+        links: &links,
+        changes: &changes,
+    };
+    record_batch_history(conn, bulk, &history).await?;
     remember_items(conn, op, writes, &done, bulk.cutoff).await?;
     Ok(done)
+}
+
+/// A batch as its history step needs it, once its rows are written and audited.
+struct BatchHistory<'b, 'a> {
+    puts: &'b [&'b CheckedPut<'a>],
+    /// Each put's node, in the order of `puts`.
+    put_ids: &'b [NodeId],
+    deletes: &'b [&'b CheckedDelete<'a>],
+    /// The links the deletes removed with their targets.
+    links: &'b [LinkToFile],
+    changes: &'b HashMap<NodeId, ChangeId>,
+}
+
+/// The history statements of a batch (spec 5), each item by the rules of its single request,
+/// each statement run only when an item needs it: the folder locks, one merge statement for
+/// the saves that may merge, one insert for the new versions (creates, saves that did not
+/// merge, delete versions), one statement to end the newest version of the items not
+/// versioned now, one for the folders a create or a delete starts or ends, and last one
+/// release of the keys that lost a reference. A batch's content is inline, so it adds no key
+/// reference and takes no key lock up front: the release locks its own keys.
+async fn record_batch_history(
+    conn: &mut PgConnection,
+    bulk: &BulkWrite<'_>,
+    history: &BatchHistory<'_, '_>,
+) -> AppResult<()> {
+    let op = bulk.op;
+    let tenant = op.tenant;
+    let BatchHistory {
+        puts,
+        put_ids,
+        deletes,
+        links,
+        changes,
+    } = *history;
+    let change_of = |node: NodeId| {
+        changes
+            .get(&node)
+            .copied()
+            .ok_or_else(|| AppError::internal("a batch item has no change"))
+    };
+
+    let mut folders = AffectedFolders::default();
+    for put in puts.iter().filter(|put| put.existing.is_none()) {
+        folders.add(&put.resolved.policies, &[&put.resolved.physical]);
+    }
+    for delete in deletes {
+        folders.add(&delete.resolved.policies, &[&delete.resolved.physical]);
+    }
+    let link_paths: Vec<&FsPath> = links.iter().map(|link| &link.path).collect();
+    folders.add_removed_links(conn, tenant, &link_paths).await?;
+    let folders = folders.into_vec();
+    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
+    lock_folders(conn, tenant, &folder_paths).await?;
+
+    let merges: Vec<MergeItem<'_>> = puts
+        .iter()
+        .zip(put_ids)
+        .filter(|(put, _)| put.versioned().is_some())
+        .filter_map(|(put, id)| {
+            Some(MergeItem {
+                node: *id,
+                newest: put.newest?,
+                actor: &op.ctx.actor,
+            })
+        })
+        .collect();
+    let merged = try_merge_many(conn, tenant, &merges).await?;
+
+    let mut versions = Vec::new();
+    let mut endings = Vec::new();
+    for (put, id) in puts.iter().zip(put_ids) {
+        let change_id = change_of(*id)?;
+        match put.versioned() {
+            Some(_) if merged.contains_key(id) => {}
+            Some(policy) => versions.push(NewVersion {
+                change_id,
+                node_id: *id,
+                path: &put.resolved.physical,
+                kind: match put.existing {
+                    Some(_) => VersionKind::Save,
+                    None => VersionKind::Create,
+                },
+                sha: Some(put.sha),
+                size: Some(put.size),
+                policy,
+                ends_at_start: false,
+                previous: put.newest,
+            }),
+            None if put.resolved.history.is_none() => endings.push(Ending {
+                node: *id,
+                newest: put.newest,
+                ending: change_id,
+            }),
+            None => {}
+        }
+    }
+    for delete in deletes {
+        let id = delete.node.id;
+        let change_id = change_of(id)?;
+        match &delete.resolved.history {
+            Some(policy) => versions.push(NewVersion {
+                change_id,
+                node_id: id,
+                path: &delete.resolved.physical,
+                kind: VersionKind::Delete,
+                sha: None,
+                size: None,
+                policy,
+                ends_at_start: true,
+                previous: delete.newest,
+            }),
+            None => endings.push(Ending {
+                node: id,
+                newest: delete.newest,
+                ending: change_id,
+            }),
+        }
+    }
+    record_versions(conn, tenant, &versions).await?;
+    end_newest_many(conn, tenant, &endings).await?;
+    if let Some(last) = changes.values().copied().max() {
+        update_folders(conn, tenant, last, &folders).await?;
+    }
+
+    let mut released: Vec<&BlobKey> = deletes
+        .iter()
+        .filter_map(|delete| delete.object_key.as_ref())
+        .chain(puts.iter().filter_map(|put| put.replaced_key.as_ref()))
+        .collect();
+    for key in merged.values().flatten() {
+        if !released.contains(&key) {
+            released.push(key);
+        }
+    }
+    release_keys(conn, tenant, &released, bulk.delete_grace).await
 }
 
 fn written_node<'n>(

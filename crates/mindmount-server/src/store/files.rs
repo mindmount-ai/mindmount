@@ -8,7 +8,7 @@ use sqlx::PgConnection;
 
 use super::access::{Access, Need};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
-use super::folder_versions::{affected_folders, lock_folders, update_folders};
+use super::folder_versions::{AffectedFolders, lock_folders, update_folders};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{LinkRow, LockedFile, NodeRow, delete_node, locked_file};
@@ -163,7 +163,6 @@ pub(crate) async fn delete_and_remember(
         node,
         resolved,
         locked: &locked,
-        leaves_path: true,
     };
     delete_file_locked(conn, op.tenant, &op.ctx, &deleted, settings.delete_grace).await?;
     remember(
@@ -186,32 +185,31 @@ pub struct DeletedFile<'a> {
     pub resolved: &'a Resolved,
     /// The row as the caller locked it: its S3 key and its newest version.
     pub locked: &'a LockedFile,
-    /// False when the same transaction puts another file at the path (a move that
-    /// overwrites), so no folder above it can end.
-    pub leaves_path: bool,
+}
+
+/// What `delete_file_rows` removed: the file's `delete` change, and the links that targeted
+/// it, which the foreign-key cascade removed with it.
+pub(crate) struct DeletedRows {
+    pub change_id: ChangeId,
+    pub links: Vec<LinkRow>,
+}
+
+impl DeletedRows {
+    pub fn link_paths(&self) -> Vec<&FsPath> {
+        self.links.iter().map(|link| &link.path).collect()
+    }
 }
 
 /// Deletes one file row and audits `delete`, plus `unlink` for every link that targeted it
-/// (the foreign-key cascade removes those links). In a folder versioned now a delete version
-/// is recorded, elsewhere the file's newest version is ended; the folders the file was the
-/// last entry of end. Content in S3 is released last, queued after `delete_grace` once
-/// nothing references it: the delete adds no reference, so it takes no key lock up front.
-/// The caller holds the path locks and the row lock, and has checked access and
-/// preconditions.
-pub async fn delete_file_locked(
+/// (the foreign-key cascade removes those links). No history statement: the caller runs
+/// those after its other row writes.
+pub(crate) async fn delete_file_rows(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
-    deleted: &DeletedFile<'_>,
-    delete_grace: Duration,
-) -> AppResult<()> {
-    let DeletedFile {
-        node,
-        resolved,
-        locked,
-        ..
-    } = *deleted;
-    let physical = &resolved.physical;
+    node: &NodeRow,
+    physical: &FsPath,
+) -> AppResult<DeletedRows> {
     let links: Vec<LinkRow> = sqlx::query_as(
         "SELECT id, path, acl_node_id FROM nodes WHERE tenant_id = $1 AND target_id = $2",
     )
@@ -219,7 +217,7 @@ pub async fn delete_file_locked(
     .bind(node.id)
     .fetch_all(&mut *conn)
     .await
-    .db("delete_file_locked")?;
+    .db("delete_file_rows")?;
     delete_node(conn, tenant, node.id).await?;
     let delete = ChangeRecord::delete(
         node.id,
@@ -238,38 +236,59 @@ pub async fn delete_file_locked(
         .find(|(id, _)| *id == node.id)
         .map(|(_, change)| *change)
         .ok_or_else(|| AppError::internal("the delete recorded no change for its file"))?;
-
-    record_delete_history(conn, tenant, deleted, change_id).await?;
-    let released: Vec<&BlobKey> = locked.object_key.iter().collect();
-    release_keys(conn, tenant, &released, delete_grace).await
+    Ok(DeletedRows { change_id, links })
 }
 
-/// The history statements of a file delete, after its change row: a delete version in a
-/// folder versioned now, else the end of the file's newest version; and the end of the
-/// folders the file was the last entry of, under their locks.
-async fn record_delete_history(
+/// Deletes one file (`delete_file_rows`). In a folder versioned now a delete version is
+/// recorded, elsewhere the file's newest version is ended; the folders the file or a removed
+/// link was the last entry of end. Content in S3 is released last, queued after
+/// `delete_grace` once nothing references it: the delete adds no reference, so it takes no
+/// key lock up front. The caller holds the path locks and the row lock, and has checked
+/// access and preconditions.
+pub async fn delete_file_locked(
     conn: &mut PgConnection,
     tenant: TenantId,
+    request: &RequestContext,
     deleted: &DeletedFile<'_>,
-    change_id: ChangeId,
+    delete_grace: Duration,
 ) -> AppResult<()> {
     let DeletedFile {
         node,
         resolved,
         locked,
-        leaves_path,
     } = *deleted;
-    let folders = if leaves_path {
-        affected_folders(resolved, &[&resolved.physical])
-    } else {
-        Vec::new()
-    };
+    let rows = delete_file_rows(conn, tenant, request, node, &resolved.physical).await?;
+    record_delete_history(conn, tenant, deleted, &rows).await?;
+    let released: Vec<&BlobKey> = locked.object_key.iter().collect();
+    release_keys(conn, tenant, &released, delete_grace).await
+}
+
+/// The history statements of a file delete, after its change rows: a delete version in a
+/// folder versioned now, else the end of the file's newest version; and the end of the
+/// folders the file or a removed link was the last entry of, under their locks.
+async fn record_delete_history(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    deleted: &DeletedFile<'_>,
+    rows: &DeletedRows,
+) -> AppResult<()> {
+    let DeletedFile {
+        node,
+        resolved,
+        locked,
+    } = *deleted;
+    let mut folders = AffectedFolders::default();
+    folders.add(&resolved.policies, &[&resolved.physical]);
+    folders
+        .add_removed_links(conn, tenant, &rows.link_paths())
+        .await?;
+    let folders = folders.into_vec();
     let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
     lock_folders(conn, tenant, &folder_paths).await?;
     match &resolved.history {
         Some(policy) => {
             let version = NewVersion {
-                change_id,
+                change_id: rows.change_id,
                 node_id: node.id,
                 path: &resolved.physical,
                 kind: VersionKind::Delete,
@@ -281,7 +300,7 @@ async fn record_delete_history(
             };
             record_version(conn, tenant, &version).await?;
         }
-        None => end_newest(conn, tenant, node.id, locked, change_id).await?,
+        None => end_newest(conn, tenant, node.id, locked, rows.change_id).await?,
     }
-    update_folders(conn, tenant, change_id, &folders).await
+    update_folders(conn, tenant, rows.change_id, &folders).await
 }

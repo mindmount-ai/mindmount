@@ -1,24 +1,30 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use mindmount_proto::api::MoveResponse;
-use mindmount_proto::ids::CarrierId;
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
-use mindmount_proto::types::NodeKind;
+use mindmount_proto::types::{NodeKind, VersionKind};
 use sqlx::PgConnection;
 
 use super::access::{Access, Need, Target};
 use super::acl::parent_carrier;
 use super::advisory_locks::lock_paths;
 use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_changes};
-use super::files::{DeletedFile, delete_file_locked};
+use super::files::{DeletedRows, delete_file_rows};
+use super::folder_versions::{AffectedFolders, lock_folders, update_folders};
+use super::history_policy::{HistoryPolicy, subtree_anchors};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::node::{LockedFile, NodeRow, locked_file};
+use super::object_queue::{lock_keys, release_keys, release_keys_locked};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
-use super::subtree::{SubtreeRow, in_subtree, subtree};
+use super::subtree::{SubtreeRow, WrittenRow, in_subtree, subtree};
+use super::versions::{NewVersion, end_newest, record_versions};
 use super::write::WriteSettings;
 use crate::app::AppState;
+use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
@@ -215,13 +221,14 @@ fn check_rebased_lengths(
 /// Points the moved nodes whose carrier lies outside the subtree at the destination's
 /// carrier, then moves every path under the destination. Nodes that already have the
 /// destination's carrier are left alone: a move inside one ACL area would otherwise write
-/// every row, and all its index entries, twice.
+/// every row, and all its index entries, twice. Returns each moved row's key and newest
+/// version, read under the row lock the move takes.
 async fn apply_rebase(
     conn: &mut PgConnection,
     tenant: TenantId,
     rebase: &Rebase<'_>,
     actor: &str,
-) -> AppResult<()> {
+) -> AppResult<HashMap<NodeId, WrittenRow>> {
     let (lower, upper) = rebase.source.descendant_bounds();
     sqlx::query(concat!(
         "UPDATE nodes SET acl_node_id = $5 WHERE tenant_id = $1 AND ",
@@ -237,11 +244,12 @@ async fn apply_rebase(
     .execute(&mut *conn)
     .await
     .db("apply_rebase")?;
-    sqlx::query(concat!(
+    let moved: Vec<WrittenRow> = sqlx::query_as(concat!(
         "UPDATE nodes SET path = $5 || substr(path, length($2) + 1),
                           modified_by = $6, modified_at = now()
              WHERE tenant_id = $1 AND ",
-        in_subtree!("path")
+        in_subtree!("path"),
+        " RETURNING id, object_key, history_change_id"
     ))
     .bind(tenant)
     .bind(rebase.source.as_str())
@@ -249,10 +257,10 @@ async fn apply_rebase(
     .bind(&upper)
     .bind(rebase.destination.as_str())
     .bind(actor)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await
     .db("apply_rebase")?;
-    Ok(())
+    Ok(moved.into_iter().map(|row| (row.id, row)).collect())
 }
 
 /// Rejects the moved subtree if some link in it now sits at or inside its own target. The
@@ -285,14 +293,14 @@ async fn reject_link_inside_its_target(
     Ok(())
 }
 
-/// One `move` audit row per moved node, in a single insert.
+/// One `move` audit row per moved node, in a single insert; returns each node's change.
 async fn record_moves(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
     rows: &[SubtreeRow],
     rebase: &Rebase<'_>,
-) -> AppResult<()> {
+) -> AppResult<HashMap<NodeId, ChangeId>> {
     let new_paths: Vec<FsPath> = rows
         .iter()
         .map(|row| row.path.rebase(rebase.source, rebase.destination))
@@ -312,8 +320,10 @@ async fn record_moves(
             )
         })
         .collect();
-    record_changes(conn, tenant, request, &records).await?;
-    Ok(())
+    Ok(record_changes(conn, tenant, request, &records)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 /// How a move treats an existing destination.
@@ -406,18 +416,31 @@ async fn move_locked(
     check_rebased_lengths(&rows, &source.physical, &destination.physical)
         .map_err(|error| error.at(to))?;
 
-    if let Some((file, locked)) = &replaced {
-        let deleted = DeletedFile {
-            node: file,
-            resolved: destination,
-            locked,
-            leaves_path: false,
-        };
-        delete_file_locked(conn, op.tenant, &op.ctx, &deleted, settings.delete_grace).await?;
-    }
-    apply_rebase(conn, op.tenant, &rebase, &op.ctx.actor).await?;
+    let replaced = match &replaced {
+        Some((file, locked)) => {
+            let deleted =
+                delete_file_rows(conn, op.tenant, &op.ctx, file, &destination.physical).await?;
+            Some(ReplacedFile {
+                node: file,
+                locked,
+                deleted,
+            })
+        }
+        None => None,
+    };
+    let written = apply_rebase(conn, op.tenant, &rebase, &op.ctx.actor).await?;
     reject_link_inside_its_target(conn, op.tenant, destination).await?;
-    record_moves(conn, op.tenant, &op.ctx, &rows, &rebase).await?;
+    let changes = record_moves(conn, op.tenant, &op.ctx, &rows, &rebase).await?;
+    let history = MoveHistory {
+        source,
+        destination,
+        rows: &rows,
+        rebase: &rebase,
+        written: &written,
+        changes: &changes,
+        replaced: replaced.as_ref(),
+    };
+    record_move_history(conn, op.tenant, &history, settings.delete_grace).await?;
     let response = MoveResponse {
         from: source.requested.clone(),
         to: to.clone(),
@@ -432,6 +455,176 @@ async fn move_locked(
     )
     .await?;
     Ok(response)
+}
+
+/// The file a move replaced, as it was row-locked and deleted.
+struct ReplacedFile<'a> {
+    node: &'a NodeRow,
+    locked: &'a LockedFile,
+    deleted: DeletedRows,
+}
+
+/// A move as its history step needs it, once every row is written and audited.
+struct MoveHistory<'a> {
+    source: &'a Resolved,
+    destination: &'a Resolved,
+    rows: &'a [SubtreeRow],
+    rebase: &'a Rebase<'a>,
+    /// Each moved row's key and newest version, read under its row lock.
+    written: &'a HashMap<NodeId, WrittenRow>,
+    /// Each moved node's `move` change.
+    changes: &'a HashMap<NodeId, ChangeId>,
+    replaced: Option<&'a ReplacedFile<'a>>,
+}
+
+/// A move version to record: the moved file (its index in the subtree rows), the policy it
+/// takes, and whether it ends at its start (a move out).
+struct PlannedMove {
+    row: usize,
+    policy: HistoryPolicy,
+    ends_at_start: bool,
+}
+
+/// The history statements of a move (spec 5), after its node writes and change rows, in the
+/// lock order: the folder locks, then, when a move version copies a key, one lock of every
+/// key the move adds or releases. Then one statement for the versions (a move version per
+/// moved file whose source or destination is versioned now, with a copy of its content, and
+/// a replaced file's delete version), the end of a replaced file's newest version outside
+/// history, one statement for the folders on both sides, and last the release of the
+/// replaced file's key. Each path's policy is evaluated with the anchors the move takes along.
+async fn record_move_history(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    history: &MoveHistory<'_>,
+    delete_grace: Duration,
+) -> AppResult<()> {
+    let MoveHistory {
+        source,
+        destination,
+        rows,
+        rebase,
+        written,
+        changes,
+        replaced,
+    } = *history;
+    let before = source.policies.with(subtree_anchors(rows, None));
+    let after = destination.policies.with(subtree_anchors(
+        rows,
+        Some((rebase.source, rebase.destination)),
+    ));
+    let new_paths: Vec<FsPath> = rows
+        .iter()
+        .map(|row| row.path.rebase(rebase.source, rebase.destination))
+        .collect();
+
+    let planned: Vec<PlannedMove> = rows
+        .iter()
+        .zip(&new_paths)
+        .enumerate()
+        .filter(|(_, (row, _))| row.kind == NodeKind::File)
+        .filter_map(|(index, (row, new_path))| {
+            let (policy, ends_at_start) = match (after.at(new_path), before.at(&row.path)) {
+                (Some(policy), _) => (policy, false),
+                (None, Some(policy)) => (policy, true),
+                (None, None) => return None,
+            };
+            Some(PlannedMove {
+                row: index,
+                policy,
+                ends_at_start,
+            })
+        })
+        .collect();
+    let mut versions = Vec::with_capacity(planned.len() + 1);
+    let mut added: Vec<&BlobKey> = Vec::new();
+    for plan in &planned {
+        let row = &rows[plan.row];
+        let moved = written
+            .get(&row.id)
+            .ok_or_else(|| AppError::internal("a moved file was not written"))?;
+        let change_id = *changes
+            .get(&row.id)
+            .ok_or_else(|| AppError::internal("a moved file has no change"))?;
+        added.extend(moved.object_key.as_ref());
+        versions.push(NewVersion {
+            change_id,
+            node_id: row.id,
+            path: &new_paths[plan.row],
+            kind: VersionKind::Move,
+            sha: row.content_sha256,
+            size: row.size_bytes,
+            policy: &plan.policy,
+            ends_at_start: plan.ends_at_start,
+            previous: moved.history_change_id,
+        });
+    }
+    if let (Some(replaced), Some(policy)) = (replaced, &destination.history) {
+        versions.push(NewVersion {
+            change_id: replaced.deleted.change_id,
+            node_id: replaced.node.id,
+            path: &destination.physical,
+            kind: VersionKind::Delete,
+            sha: None,
+            size: None,
+            policy,
+            ends_at_start: true,
+            previous: replaced.locked.history_change_id,
+        });
+    }
+
+    let mut folders = AffectedFolders::default();
+    let old_paths: Vec<&FsPath> = rows
+        .iter()
+        .map(|row| &row.path)
+        .chain([&source.physical])
+        .collect();
+    folders.add(&before, &old_paths);
+    let moved_paths: Vec<&FsPath> = new_paths.iter().chain([&destination.physical]).collect();
+    folders.add(&after, &moved_paths);
+    if let Some(replaced) = replaced {
+        folders
+            .add_removed_links(conn, tenant, &replaced.deleted.link_paths())
+            .await?;
+    }
+    let folders = folders.into_vec();
+    let released: Vec<&BlobKey> = replaced
+        .and_then(|replaced| replaced.locked.object_key.as_ref())
+        .into_iter()
+        .collect();
+
+    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
+    lock_folders(conn, tenant, &folder_paths).await?;
+    let adds_key = !added.is_empty();
+    if adds_key {
+        let touched: Vec<&BlobKey> = added.iter().chain(&released).copied().collect();
+        lock_keys(conn, tenant, &touched).await?;
+    }
+    record_versions(conn, tenant, &versions).await?;
+    if let Some(replaced) = replaced
+        && destination.history.is_none()
+    {
+        end_newest(
+            conn,
+            tenant,
+            replaced.node.id,
+            replaced.locked,
+            replaced.deleted.change_id,
+        )
+        .await?;
+    }
+    if let Some(last) = changes
+        .values()
+        .copied()
+        .chain(replaced.map(|replaced| replaced.deleted.change_id))
+        .max()
+    {
+        update_folders(conn, tenant, last, &folders).await?;
+    }
+    if adds_key {
+        release_keys_locked(conn, tenant, &released, delete_grace).await
+    } else {
+        release_keys(conn, tenant, &released, delete_grace).await
+    }
 }
 
 /// The file the move replaces, row-locked: only a visible file, under `overwrite`, when the
@@ -525,6 +718,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::store::node::HistoryFlag;
 
     fn row(path: FsPath) -> SubtreeRow {
         SubtreeRow {
@@ -534,6 +728,10 @@ mod tests {
             carrier_id: CarrierId::new(Uuid::nil()),
             content_sha256: None,
             size_bytes: None,
+            history: HistoryFlag::Inherit {
+                since: None,
+                until: None,
+            },
         }
     }
 

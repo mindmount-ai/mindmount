@@ -8,10 +8,15 @@ use mindmount_server::store::folder_versions::{self, FolderPolicy};
 use mindmount_server::store::history_policy::HistoryPolicy;
 use reqwest::Method;
 
+use mindmount_proto::api::{AclEntry, MoveRequest, PrincipalType, SetAclRequest};
+use mindmount_proto::wire::routes::{ACL, LINKS};
+
 use super::invariant;
 use super::policy::{folder_rows, history_off, history_on};
 use super::write::{delete, seed};
+use crate::batch::{BatchForm, delete_json, items_json, send_batch};
 use crate::common::{self, Actor, TestApp, p};
+use crate::folders::delete_folder;
 
 /// How long a test waits for a request it expects to finish.
 const REQUEST_LIMIT: Duration = Duration::from_secs(20);
@@ -251,4 +256,173 @@ async fn an_unversioned_write_touches_no_folder_rows() {
     }
     assert!(ended(&app, "/plain").await.is_empty());
     assert!(ended(&app, "/plain/deep").await.is_empty());
+}
+
+/// Sends `request` as root, asserts it succeeded, then checks the invariant.
+async fn expect_ok(app: &TestApp, request: reqwest::RequestBuilder) {
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    assert!(
+        status.is_success(),
+        "{status} {}",
+        response.text().await.unwrap()
+    );
+    invariant::check(app, None).await;
+}
+
+#[tokio::test]
+async fn a_folder_move_ends_the_old_folders_and_starts_the_new_ones() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/x/y/a.md", "a").await;
+    let request = MoveRequest {
+        from: p("/docs/x"),
+        to: p("/docs/z"),
+        overwrite: false,
+        target_if_match: None,
+    };
+    expect_ok(
+        &app,
+        app.root().request(Method::POST, "/v1/move").json(&request),
+    )
+    .await;
+    assert_eq!(ended(&app, "/docs/x").await, [true]);
+    assert_eq!(ended(&app, "/docs/x/y").await, [true]);
+    assert_eq!(ended(&app, "/docs/z").await, [false]);
+    assert_eq!(ended(&app, "/docs/z/y").await, [false]);
+}
+
+#[tokio::test]
+async fn a_link_starts_its_folder_and_its_removal_ends_it() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/plain/t.md", "t").await;
+    app.link("/docs/l/link", "/plain/t.md", false).await;
+    invariant::check(&app, None).await;
+    assert_eq!(ended(&app, "/docs/l").await, [false]);
+
+    let removal = app
+        .root()
+        .request(Method::DELETE, LINKS)
+        .query(&[("path", "/docs/l/link")]);
+    expect_ok(&app, removal).await;
+    assert_eq!(ended(&app, "/docs/l").await, [true]);
+}
+
+#[tokio::test]
+async fn links_removed_with_their_target_end_their_folders() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    for (link, target) in [
+        ("/docs/one/l", "/plain/one.md"),
+        ("/docs/batch/l", "/plain/batch.md"),
+        ("/docs/folder/l", "/plain/sub/f.md"),
+        ("/docs/moved/l", "/plain/over.md"),
+    ] {
+        seed(&app, target, "t").await;
+        app.link(link, target, false).await;
+        invariant::check(&app, None).await;
+    }
+    seed(&app, "/plain/mover.md", "m").await;
+
+    delete(&app, "/plain/one.md").await;
+    assert_eq!(ended(&app, "/docs/one").await, [true], "a single delete");
+
+    let form = BatchForm::new(items_json(vec![delete_json("/plain/batch.md")]));
+    assert_eq!(send_batch(app.root(), form).await.status(), 200);
+    invariant::check(&app, None).await;
+    assert_eq!(ended(&app, "/docs/batch").await, [true], "a batch delete");
+
+    assert_eq!(delete_folder(app.root(), "/plain/sub").await.status(), 200);
+    invariant::check(&app, None).await;
+    assert_eq!(ended(&app, "/docs/folder").await, [true], "a folder delete");
+
+    let request = MoveRequest {
+        from: p("/plain/mover.md"),
+        to: p("/plain/over.md"),
+        overwrite: true,
+        target_if_match: None,
+    };
+    expect_ok(
+        &app,
+        app.root().request(Method::POST, "/v1/move").json(&request),
+    )
+    .await;
+    assert_eq!(
+        ended(&app, "/docs/moved").await,
+        [true],
+        "a move that replaces"
+    );
+}
+
+#[tokio::test]
+async fn an_acl_anchor_starts_its_folder_and_its_removal_ends_it() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    let request = SetAclRequest {
+        path: p("/docs/a/shared"),
+        entries: vec![AclEntry {
+            principal_type: PrincipalType::User,
+            principal_id: "alice".into(),
+            can_read: true,
+            can_write: false,
+        }],
+    };
+    expect_ok(&app, app.root().request(Method::PUT, ACL).json(&request)).await;
+    assert_eq!(
+        ended(&app, "/docs/a").await,
+        [false],
+        "the new anchor is an entry"
+    );
+
+    let removal = app
+        .root()
+        .request(Method::DELETE, ACL)
+        .query(&[("path", "/docs/a/shared")]);
+    expect_ok(&app, removal).await;
+    assert_eq!(
+        ended(&app, "/docs/a").await,
+        [true],
+        "the unused anchor is gone"
+    );
+}
+
+#[tokio::test]
+async fn an_anchor_made_for_a_link_target_keeps_its_folder() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/p/t/f.md", "f").await;
+    app.link("/plain/l", "/docs/p/t", false).await;
+    invariant::check(&app, None).await;
+    delete(&app, "/docs/p/t/f.md").await;
+    assert_eq!(
+        ended(&app, "/docs/p").await,
+        [false],
+        "the anchor is still under it"
+    );
+    assert_eq!(ended(&app, "/docs/p/t").await, [true]);
+}
+
+#[tokio::test]
+async fn removing_an_acl_keeps_an_anchor_that_sets_history() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    app.restrict("/docs/x/kept", "alice").await;
+    invariant::check(&app, None).await;
+    history_off(&app, "/docs/x/kept").await;
+    let removal = app
+        .root()
+        .request(Method::DELETE, ACL)
+        .query(&[("path", "/docs/x/kept")]);
+    expect_ok(&app, removal).await;
+    assert_eq!(ended(&app, "/docs/x").await, [false], "the anchor stays");
+    let tenant = app.tenant_id().await;
+    let history: Option<bool> =
+        sqlx::query_scalar("SELECT history FROM nodes WHERE tenant_id = $1 AND path = $2")
+            .bind(tenant)
+            .bind("/docs/x/kept")
+            .fetch_one(app.owner_pool().await)
+            .await
+            .unwrap();
+    assert_eq!(history, Some(false));
 }

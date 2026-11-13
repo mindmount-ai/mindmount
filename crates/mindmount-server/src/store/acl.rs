@@ -10,6 +10,7 @@ use sqlx::PgConnection;
 use super::access::{Access, Readable, readable_carrier_ids};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{AuditFields, CarrierChange, ChangeRecord, RequestContext, record_change};
+use super::folder_versions::{affected_folders, lock_and_update_folders};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, fetch_node};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -312,7 +313,7 @@ pub async fn set_acl(
                     anchor_created,
                 } = make_carrier_locked(tx, op.tenant, resolved, &op.ctx.actor).await?;
                 if anchor_created {
-                    audit_policy(
+                    let change_id = audit_policy(
                         tx,
                         op.tenant,
                         &op.ctx,
@@ -325,6 +326,8 @@ pub async fn set_acl(
                         AnchorChange::CreatedForAcl,
                     )
                     .await?;
+                    let folders = affected_folders(resolved, &[&resolved.physical]);
+                    lock_and_update_folders(tx, op.tenant, change_id, &folders).await?;
                 }
                 replace_entries(tx, op.tenant, carrier_id, entries, &op.ctx.actor).await?;
                 record_change(
@@ -386,7 +389,7 @@ pub async fn remove_acl(state: &AppState, op: &Operation, path: &FsPath) -> AppR
                 audit_carrier_removed(tx, op.tenant, &op.ctx, node, &resolved.physical, parent)
                     .await?;
                 if remove_anchor_if_unused(tx, op.tenant, node).await? {
-                    audit_policy(
+                    let change_id = audit_policy(
                         tx,
                         op.tenant,
                         &op.ctx,
@@ -399,6 +402,8 @@ pub async fn remove_acl(state: &AppState, op: &Operation, path: &FsPath) -> AppR
                         AnchorChange::Deleted,
                     )
                     .await?;
+                    let folders = affected_folders(resolved, &[&resolved.physical]);
+                    lock_and_update_folders(tx, op.tenant, change_id, &folders).await?;
                 }
                 Ok(())
             })
@@ -434,8 +439,9 @@ pub(crate) async fn audit_carrier_removed(
     Ok(())
 }
 
-/// An anchor exists only to carry an ACL, or be a link target. Returns
-/// whether it was removed.
+/// An anchor exists only to carry an ACL, be a link target, or set a history policy (whose
+/// removal is `DELETE /v1/anchors`, which versions or ends what it governs). Returns whether
+/// it was removed.
 async fn remove_anchor_if_unused(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -445,7 +451,7 @@ async fn remove_anchor_if_unused(
         return Ok(false);
     }
     let removed = sqlx::query(
-        "DELETE FROM nodes WHERE tenant_id = $1 AND id = $2
+        "DELETE FROM nodes WHERE tenant_id = $1 AND id = $2 AND history IS NULL
            AND NOT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND target_id = $2)",
     )
     .bind(tenant)

@@ -44,7 +44,7 @@ pub(crate) async fn versions_at(app: &TestApp, path: &str) -> Vec<VersionRow> {
 }
 
 /// The newest version the file at `path` points at.
-async fn pointer(app: &TestApp, path: &str) -> Option<i64> {
+pub(crate) async fn pointer(app: &TestApp, path: &str) -> Option<i64> {
     let tenant = app.tenant_id().await;
     sqlx::query_scalar("SELECT history_change_id FROM nodes WHERE tenant_id = $1 AND path = $2")
         .bind(tenant)
@@ -70,14 +70,14 @@ pub(crate) async fn same_minute(app: &TestApp) {
     }
 }
 
-fn contents(versions: &[VersionRow]) -> Vec<Option<&[u8]>> {
+pub(crate) fn contents(versions: &[VersionRow]) -> Vec<Option<&[u8]>> {
     versions
         .iter()
         .map(|version| version.content.as_deref())
         .collect()
 }
 
-fn kinds(versions: &[VersionRow]) -> Vec<&str> {
+pub(crate) fn kinds(versions: &[VersionRow]) -> Vec<&str> {
     versions
         .iter()
         .map(|version| version.kind.as_str())
@@ -370,7 +370,7 @@ async fn remove_version(app: &TestApp, change_id: i64, key: &str) {
 }
 
 /// Changes only the file's metadata: a change with no new content.
-async fn touch_metadata(app: &TestApp, path: &str) {
+pub(crate) async fn touch_metadata(app: &TestApp, path: &str) {
     let request = SetMetadataRequest {
         path: p(path),
         metadata: json!({"touched": true}),

@@ -18,6 +18,7 @@ use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folder_versions::UPDATE_FOLDERS_SQL;
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use mindmount_server::store::history::CHANGES_SQL;
+use mindmount_server::store::history_policy::POLICIES_ABOVE_SQL;
 use mindmount_server::store::idempotency::{RECALL_KEYS_SQL, RECALL_SQL, REMEMBER_KEYS_SQL};
 use mindmount_server::store::ids::TenantId;
 use mindmount_server::store::listing::{
@@ -375,6 +376,11 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
 
     planner
         .check("resolve chain", &nodes_at_paths_sql(), |q| {
+            q.bind(tenant).bind(chain.clone())
+        })
+        .await;
+    planner
+        .check("policies above removed links", POLICIES_ABOVE_SQL, |q| {
             q.bind(tenant).bind(chain.clone())
         })
         .await;

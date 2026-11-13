@@ -7,6 +7,7 @@ use sqlx::PgConnection;
 use super::advisory_locks::lock_paths;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{AuditFields, ChangeRecord, RequestContext, record_change};
+use super::folder_versions::{AffectedFolders, affected_folders, lock_and_update_folders};
 use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
 use super::node::{delete_node, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -123,7 +124,7 @@ async fn create_link_locked(
             AppError::invalid_request("a link cannot target one of its own ancestors").at(path),
         );
     }
-    let target_id = target_node_id(conn, op.tenant, &op.ctx, goal).await?;
+    let (target_id, anchor_created) = target_node_id(conn, op.tenant, &op.ctx, goal).await?;
 
     let link_id: NodeId = sqlx::query_scalar(INSERT_LINK_SQL)
         .bind(op.tenant)
@@ -139,28 +140,34 @@ async fn create_link_locked(
         target: Some(goal.physical.clone()),
         traverse,
     })?;
-    record_change(
+    let change_id = record_change(
         conn,
         op.tenant,
         &audit,
         &ChangeRecord::link(link_id, &link.physical, link.carrier_id),
     )
     .await?;
+    let mut folders = AffectedFolders::default();
+    folders.add(&link.policies, &[&link.physical]);
+    if anchor_created {
+        folders.add(&goal.policies, &[&goal.physical]);
+    }
+    lock_and_update_folders(conn, op.tenant, change_id, &folders.into_vec()).await?;
     let node = fetch_node(conn, op.tenant, link_id).await?;
     Ok(node.to_entry_after_change(path))
 }
 
-/// The id of the node behind the link's target. An implicit folder (content below, no node)
-/// becomes an anchor, audited as created for the link; a path with nothing there is
-/// `not_found`.
+/// The id of the node behind the link's target, and whether it was created. An implicit
+/// folder (content below, no node) becomes an anchor, audited as created for the link; a
+/// path with nothing there is `not_found`.
 async fn target_node_id(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
     goal: &Resolved,
-) -> AppResult<NodeId> {
+) -> AppResult<(NodeId, bool)> {
     if let Some(node) = &goal.node {
-        return Ok(node.id);
+        return Ok((node.id, false));
     }
     if !has_descendants(conn, tenant, &goal.physical).await? {
         return Err(AppError::not_found(&goal.requested));
@@ -186,7 +193,7 @@ async fn target_node_id(
         AnchorChange::CreatedForLink,
     )
     .await?;
-    Ok(anchor_id)
+    Ok((anchor_id, true))
 }
 
 /// Removes the link at `path`; its target stays. The caller must hold `fs:admin` and have
@@ -210,14 +217,15 @@ pub async fn delete_link(state: &AppState, op: &Operation, path: &FsPath) -> App
                     None => return Err(AppError::not_found(path)),
                 };
                 delete_node(tx, op.tenant, link.id).await?;
-                record_change(
+                let change_id = record_change(
                     tx,
                     op.tenant,
                     &op.ctx,
                     &ChangeRecord::unlink(link.id, &resolved.physical, link.carrier_id),
                 )
                 .await?;
-                Ok(())
+                let folders = affected_folders(resolved, &[&resolved.physical]);
+                lock_and_update_folders(tx, op.tenant, change_id, &folders).await
             })
         },
     )

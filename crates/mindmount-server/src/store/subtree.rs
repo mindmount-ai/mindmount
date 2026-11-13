@@ -1,8 +1,10 @@
-use mindmount_proto::ids::{CarrierId, NodeId};
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
+use super::node::HistoryFlag;
+use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::sql_count;
@@ -36,6 +38,19 @@ pub struct SubtreeRow {
     pub carrier_id: CarrierId,
     pub content_sha256: Option<Sha256>,
     pub size_bytes: Option<i64>,
+    /// An anchor's own history policy: a move or delete evaluates the policy of every path
+    /// in the subtree with the anchors inside it.
+    #[sqlx(flatten)]
+    pub history: HistoryFlag,
+}
+
+/// What a move or delete of a subtree reads back from each row it writes, under the row
+/// lock that write takes: the content's S3 key and the file's newest version.
+#[derive(Debug, sqlx::FromRow)]
+pub struct WrittenRow {
+    pub id: NodeId,
+    pub object_key: Option<BlobKey>,
+    pub history_change_id: Option<ChangeId>,
 }
 
 /// The root's own node, if any, and every node under it, in path order. A subtree of more
@@ -49,7 +64,8 @@ pub async fn subtree(
 ) -> AppResult<Vec<SubtreeRow>> {
     let (lower, upper) = root.descendant_bounds();
     let rows: Vec<SubtreeRow> = sqlx::query_as(concat!(
-        "SELECT id, path, kind, acl_node_id, content_sha256, size_bytes FROM nodes
+        "SELECT id, path, kind, acl_node_id, content_sha256, size_bytes, history,
+                history_window_days, history_since, history_until FROM nodes
          WHERE tenant_id = $1 AND ",
         in_subtree!("path"),
         " ORDER BY path LIMIT $5"

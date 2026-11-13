@@ -15,6 +15,7 @@ use super::node::{HistoryFlag, NodeRow};
 use super::object_queue::lock_keys;
 use super::resolver::Resolved;
 use super::sql_count;
+use super::subtree::SubtreeRow;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
@@ -64,6 +65,16 @@ impl ChainPolicies {
         )
     }
 
+    /// These policies with `more` anchors added: anchors of other chains, or anchors that
+    /// a move takes along. Kept in path order, so an anchor comes after every anchor above it.
+    pub fn with(&self, more: impl IntoIterator<Item = PolicyAnchor>) -> Self {
+        let mut anchors = self.0.clone();
+        anchors.extend(more);
+        anchors.sort_by(|a, b| a.path.cmp(&b.path));
+        anchors.dedup_by(|a, b| a.path == b.path);
+        Self(anchors)
+    }
+
     /// The effective policy at `path`, a path on the chain: the nearest anchor at or above it
     /// that sets one, when that one is on.
     pub fn at(&self, path: &FsPath) -> Option<HistoryPolicy> {
@@ -86,6 +97,67 @@ impl ChainPolicies {
             HistoryFlag::Off { .. } | HistoryFlag::Inherit { .. } => None,
         }
     }
+}
+
+/// The anchors among `rows` (a subtree) that set a policy, at their paths moved from
+/// `rebase.0` to `rebase.1` when given.
+pub fn subtree_anchors(
+    rows: &[SubtreeRow],
+    rebase: Option<(&FsPath, &FsPath)>,
+) -> Vec<PolicyAnchor> {
+    rows.iter()
+        .filter(|row| row.kind == NodeKind::Dir && row.history.is_set())
+        .map(|row| PolicyAnchor {
+            path: match rebase {
+                Some((from, to)) => row.path.rebase(from, to),
+                None => row.path.clone(),
+            },
+            id: row.id,
+            flag: row.history,
+        })
+        .collect()
+}
+
+/// An anchor row as `POLICIES_ABOVE_SQL` reads it.
+#[derive(sqlx::FromRow)]
+struct PolicyAnchorRow {
+    id: NodeId,
+    path: FsPath,
+    #[sqlx(flatten)]
+    flag: HistoryFlag,
+}
+
+/// The anchors that set a policy among the paths `$2`.
+pub const POLICIES_ABOVE_SQL: &str = "SELECT id, path, history, history_window_days,
+            history_since, history_until
+     FROM nodes WHERE tenant_id = $1 AND path = ANY($2) AND kind = 'dir' AND history IS NOT NULL";
+
+/// The policies of the chains of `paths`, for paths no resolver walked: the links a delete
+/// removes with their target. One statement; none for no path.
+pub async fn policies_above(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    paths: &[&FsPath],
+) -> AppResult<ChainPolicies> {
+    if paths.is_empty() {
+        return Ok(ChainPolicies::default());
+    }
+    let mut chain: BTreeSet<&str> = BTreeSet::new();
+    let ancestors: Vec<FsPath> = paths.iter().flat_map(|path| path.ancestors()).collect();
+    chain.extend(ancestors.iter().map(FsPath::as_str));
+    let rows: Vec<PolicyAnchorRow> = sqlx::query_as(POLICIES_ABOVE_SQL)
+        .bind(tenant)
+        .bind(chain.into_iter().collect::<Vec<_>>())
+        .fetch_all(&mut *conn)
+        .await
+        .db("policies_above")?;
+    Ok(
+        ChainPolicies::default().with(rows.into_iter().map(|row| PolicyAnchor {
+            path: row.path,
+            id: row.id,
+            flag: row.flag,
+        })),
+    )
 }
 
 /// What `PUT /v1/anchors` asks an anchor's own policy to be.

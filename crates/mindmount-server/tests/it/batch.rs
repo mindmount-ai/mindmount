@@ -2634,3 +2634,113 @@ async fn other_etag_header(app: &TestApp) -> String {
     let entry: EntryMeta = app.root().stat("/other.md").await.json().await.unwrap();
     entry.etag.unwrap().as_str().to_owned()
 }
+
+/// A file's versions as a batch and single requests must leave them: kind, content, ended.
+async fn version_story(app: &TestApp, path: &str) -> Vec<(String, Option<Vec<u8>>, bool)> {
+    crate::history::write::versions_at(app, path)
+        .await
+        .into_iter()
+        .map(|version| {
+            (
+                version.kind,
+                version.content,
+                version.superseded_by.is_some(),
+            )
+        })
+        .collect()
+}
+
+/// The rows of every folder and the versions of every file under `root`, by path below it.
+async fn history_under(app: &TestApp, root: &str) -> Vec<String> {
+    let mut story = Vec::new();
+    for relative in ["/g", "/new.md", "/over.md", "/g/gone.md"] {
+        let path = format!("{root}{relative}");
+        let folders = crate::history::policy::folder_rows(app, &path).await;
+        let ended: Vec<bool> = folders.iter().map(|(_, ended)| *ended).collect();
+        story.push(format!(
+            "{relative}: folders {ended:?}, versions {:?}",
+            version_story(app, &path).await
+        ));
+    }
+    story
+}
+
+#[tokio::test]
+async fn batches_follow_the_single_write_rules() {
+    use crate::history::{invariant, policy::history_on, write::same_minute};
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    for root in ["/docs/b", "/docs/s"] {
+        app.root().seed_text(&format!("{root}/over.md"), "v0").await;
+        app.root()
+            .seed_text(&format!("{root}/g/gone.md"), "g")
+            .await;
+        invariant::check(&app, None).await;
+    }
+
+    same_minute(&app).await;
+    // Each pair must share a minute: the invariant is checked after it, not between.
+    let first = BatchForm::new(items_json(vec![
+        put_json("/docs/b/new.md", "n"),
+        put_json("/docs/b/over.md", "o1"),
+        delete_json("/docs/b/g/gone.md"),
+    ]))
+    .part("n", "new")
+    .part("o1", "v1");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), first).await).await,
+        [(201, None), (200, None), (204, None)]
+    );
+    let second =
+        BatchForm::new(items_json(vec![put_json("/docs/b/over.md", "o2")])).part("o2", "v2");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), second).await).await,
+        [(200, None)]
+    );
+    invariant::check(&app, None).await;
+
+    same_minute(&app).await;
+    app.root().seed_text("/docs/s/new.md", "new").await;
+    app.root().seed_text("/docs/s/over.md", "v1").await;
+    assert_eq!(
+        app.root().delete_file("/docs/s/g/gone.md").await.status(),
+        204
+    );
+    app.root().seed_text("/docs/s/over.md", "v2").await;
+    invariant::check(&app, None).await;
+
+    let batched = history_under(&app, "/docs/b").await;
+    assert_eq!(batched, history_under(&app, "/docs/s").await);
+    assert!(
+        batched[2].contains("\"save\""),
+        "the second batch merged: {batched:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_in_an_unversioned_folder_writes_no_versions() {
+    use crate::history::{invariant, policy::history_on, policy::version_count};
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    app.root().seed_text("/plain/over.md", "v0").await;
+    app.root().seed_text("/plain/g/gone.md", "g").await;
+    invariant::check(&app, None).await;
+    let form = BatchForm::new(items_json(vec![
+        put_json("/plain/new.md", "n"),
+        put_json("/plain/over.md", "o"),
+        delete_json("/plain/g/gone.md"),
+    ]))
+    .part("n", "new")
+    .part("o", "v1");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), form).await).await,
+        [(201, None), (200, None), (204, None)]
+    );
+    invariant::check(&app, None).await;
+    assert_eq!(version_count(&app).await, 0);
+    assert!(
+        crate::history::policy::folder_rows(&app, "/plain/g")
+            .await
+            .is_empty()
+    );
+}

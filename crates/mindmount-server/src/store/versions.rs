@@ -2,6 +2,8 @@
 //! bytes, or the same S3 key as the live file had (never an S3 copy). Every new version
 //! becomes the file's newest (`nodes.history_change_id`) and ends the one before it.
 
+use std::collections::HashMap;
+
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::VersionKind;
@@ -121,6 +123,91 @@ const RECORD_DELETE_VERSION_SQL: &str = "WITH previous AS (
      )
      SELECT count(*) FROM inserted";
 
+/// Records every version of `rows` in one statement, by the rules of `record_version`: each
+/// ends the version its file pointed at if still current, copies its node's content (none
+/// for a delete), and becomes the file's newest. The caller holds the locks of every key a
+/// row copies; if one of them was queued meanwhile, nothing is written and the change fails
+/// with `unavailable`. No statement for no row.
+pub async fn record_versions(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    rows: &[NewVersion<'_>],
+) -> AppResult<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let change_ids: Vec<ChangeId> = rows.iter().map(|row| row.change_id).collect();
+    let node_ids: Vec<NodeId> = rows.iter().map(|row| row.node_id).collect();
+    let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+    let parents: Vec<&str> = rows.iter().map(|row| parent_path(row.path)).collect();
+    let kinds: Vec<&str> = rows.iter().map(|row| row.kind.as_str()).collect();
+    let shas: Vec<Option<Sha256>> = rows.iter().map(|row| row.sha).collect();
+    let sizes: Vec<Option<i64>> = rows.iter().map(|row| row.size).collect();
+    let windows: Vec<i32> = rows
+        .iter()
+        .map(|row| i32::from(row.policy.window_days))
+        .collect();
+    let policies: Vec<NodeId> = rows.iter().map(|row| row.policy.anchor_id).collect();
+    let ends: Vec<bool> = rows.iter().map(|row| row.ends_at_start).collect();
+    let previous: Vec<Option<ChangeId>> = rows.iter().map(|row| row.previous).collect();
+    let inserted: i64 = sqlx::query_scalar(RECORD_VERSIONS_SQL)
+        .bind(tenant)
+        .bind(&change_ids)
+        .bind(&node_ids)
+        .bind(&paths)
+        .bind(&parents)
+        .bind(&kinds)
+        .bind(&shas)
+        .bind(&sizes)
+        .bind(&windows)
+        .bind(&policies)
+        .bind(&ends)
+        .bind(&previous)
+        .fetch_one(&mut *conn)
+        .await
+        .db("record_versions")?;
+    if usize::try_from(inserted).ok() != Some(rows.len()) {
+        return Err(content_released());
+    }
+    Ok(())
+}
+
+/// `RECORD_VERSION_SQL` over many rows; a delete row copies nothing and sets no pointer.
+const RECORD_VERSIONS_SQL: &str = "WITH r AS (
+         SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[], $5::text[], $6::text[],
+                              $7::bytea[], $8::bigint[], $9::int[], $10::uuid[], $11::bool[],
+                              $12::bigint[])
+             AS r(change_id, node_id, path, parent_path, kind, sha, size, window_days,
+                  policy_node_id, ends, previous)
+     ), previous AS (
+         UPDATE versions v SET superseded_by = r.change_id,
+                expires_at = now() + make_interval(days => v.window_days)
+         FROM r
+         WHERE v.tenant_id = $1 AND v.change_id = r.previous AND v.superseded_by IS NULL
+     ), inserted AS (
+         INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
+                               object_key, content_sha256, size_bytes, window_days,
+                               policy_node_id, updated_at, superseded_by, expires_at)
+         SELECT $1, r.change_id, r.node_id, r.path, r.parent_path, r.kind,
+                CASE WHEN n.object_key IS NULL
+                     THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
+                n.object_key, r.sha, r.size, r.window_days, r.policy_node_id, now(),
+                CASE WHEN r.ends THEN r.change_id END,
+                CASE WHEN r.ends THEN now() + make_interval(days => r.window_days) END
+         FROM r
+         LEFT JOIN nodes n ON n.tenant_id = $1 AND n.id = r.node_id AND r.kind <> 'delete'
+         WHERE r.kind = 'delete'
+            OR (n.id IS NOT NULL AND (n.object_key IS NULL OR NOT EXISTS (
+                SELECT 1 FROM object_deletes d
+                WHERE d.tenant_id = $1 AND d.object_key = n.object_key)))
+         RETURNING change_id, node_id, kind
+     ), pointer AS (
+         UPDATE nodes SET history_change_id = i.change_id
+         FROM inserted i
+         WHERE nodes.tenant_id = $1 AND nodes.id = i.node_id AND i.kind <> 'delete'
+     )
+     SELECT count(*) FROM inserted";
+
 /// What `try_merge` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeOutcome {
@@ -182,6 +269,109 @@ pub const MERGE_SQL: &str = "WITH target AS (
        AND (n.object_key IS NULL OR NOT EXISTS (
            SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = n.object_key))
      RETURNING t.old_key";
+
+/// A save that may merge into its file's newest version, for `try_merge_many`.
+#[derive(Debug, Clone, Copy)]
+pub struct MergeItem<'a> {
+    pub node: NodeId,
+    /// The file's newest version, as its row lock read it.
+    pub newest: ChangeId,
+    pub actor: &'a str,
+}
+
+/// `try_merge` for many saves in one statement: each merges by the same rule. Returns the
+/// merged files, each with the key its version held before (which lost a reference). No
+/// statement for no item.
+pub async fn try_merge_many(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    items: &[MergeItem<'_>],
+) -> AppResult<HashMap<NodeId, Option<BlobKey>>> {
+    if items.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let newest: Vec<ChangeId> = items.iter().map(|item| item.newest).collect();
+    let nodes: Vec<NodeId> = items.iter().map(|item| item.node).collect();
+    let actors: Vec<&str> = items.iter().map(|item| item.actor).collect();
+    let merged: Vec<(NodeId, Option<BlobKey>)> = sqlx::query_as(MERGE_MANY_SQL)
+        .bind(tenant)
+        .bind(&newest)
+        .bind(&nodes)
+        .bind(&actors)
+        .fetch_all(&mut *conn)
+        .await
+        .db("try_merge_many")?;
+    Ok(merged.into_iter().collect())
+}
+
+/// `MERGE_SQL` over many saves: the merge rule is the `target` condition, per item.
+pub const MERGE_MANY_SQL: &str = "WITH m AS (
+         SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[]) AS m(newest, node_id, actor)
+     ), target AS (
+         SELECT v.change_id, v.node_id, v.object_key AS old_key FROM m
+         JOIN versions v ON v.tenant_id = $1 AND v.change_id = m.newest AND v.node_id = m.node_id
+         JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
+         WHERE v.superseded_by IS NULL AND v.kind = 'save' AND c.actor = m.actor
+           AND date_trunc('minute', v.updated_at) = date_trunc('minute', now())
+         FOR UPDATE OF v
+     )
+     UPDATE versions v
+     SET content = CASE WHEN n.object_key IS NULL
+                        THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
+         object_key = n.object_key, content_sha256 = n.content_sha256,
+         size_bytes = n.size_bytes, updated_at = now()
+     FROM target t, nodes n
+     WHERE v.tenant_id = $1 AND v.change_id = t.change_id AND n.tenant_id = $1
+       AND n.id = t.node_id
+       AND (n.object_key IS NULL OR NOT EXISTS (
+           SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = n.object_key))
+     RETURNING t.node_id, t.old_key";
+
+/// A file whose newest version a change ends, for `end_newest_many`.
+#[derive(Debug, Clone, Copy)]
+pub struct Ending {
+    pub node: NodeId,
+    /// The file's newest version, as its row lock read it; `None`: nothing to end.
+    pub newest: Option<ChangeId>,
+    /// The change that ends it.
+    pub ending: ChangeId,
+}
+
+/// `end_newest` for many files in one statement; no statement when none has a pointer. A
+/// deleted file's pointer went with its row.
+pub async fn end_newest_many(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    items: &[Ending],
+) -> AppResult<()> {
+    let (newest, (endings, nodes)): (Vec<ChangeId>, (Vec<ChangeId>, Vec<NodeId>)) = items
+        .iter()
+        .filter_map(|item| Some((item.newest?, (item.ending, item.node))))
+        .unzip();
+    if newest.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH e AS (
+             SELECT * FROM unnest($2::bigint[], $3::bigint[], $4::uuid[])
+                 AS e(newest, ending, node_id)
+         ), ended AS (
+             UPDATE versions v SET superseded_by = e.ending,
+                    expires_at = now() + make_interval(days => v.window_days)
+             FROM e WHERE v.tenant_id = $1 AND v.change_id = e.newest AND v.superseded_by IS NULL
+         )
+         UPDATE nodes n SET history_change_id = NULL
+         FROM e WHERE n.tenant_id = $1 AND n.id = e.node_id",
+    )
+    .bind(tenant)
+    .bind(&newest)
+    .bind(&endings)
+    .bind(&nodes)
+    .execute(&mut *conn)
+    .await
+    .db("end_newest_many")?;
+    Ok(())
+}
 
 /// Ends the file's newest version as of the change `ending` and clears its pointer: a
 /// content change or a delete of a file whose folder is no longer versioned, so the version
@@ -248,6 +438,20 @@ mod tests {
             "date_trunc('minute', v.updated_at) = date_trunc('minute', now())",
         ] {
             assert!(MERGE_SQL.contains(condition), "{condition}");
+        }
+    }
+
+    /// The batch merge states the same rule, per item.
+    #[test]
+    fn the_batch_merge_rule_names_every_condition() {
+        for condition in [
+            "v.change_id = m.newest",
+            "v.superseded_by IS NULL",
+            "v.kind = 'save'",
+            "c.actor = m.actor",
+            "date_trunc('minute', v.updated_at) = date_trunc('minute', now())",
+        ] {
+            assert!(MERGE_MANY_SQL.contains(condition), "{condition}");
         }
     }
 }

@@ -54,6 +54,14 @@ impl HistoryFlag {
     }
 }
 
+/// Read from the four history columns of `NODE_COLUMNS`, so a query that reads only those can
+/// flatten it into its row.
+impl<'r> FromRow<'r, PgRow> for HistoryFlag {
+    fn from_row(row: &'r PgRow) -> sqlx::Result<Self> {
+        history_flag(row)
+    }
+}
+
 /// The history columns as stored. A row that breaks the `nodes_history_policy` check cannot
 /// exist, so an `on` row always has its window and start.
 fn history_flag(row: &PgRow) -> sqlx::Result<HistoryFlag> {
