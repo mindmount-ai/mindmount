@@ -1704,3 +1704,74 @@ async fn a_listing_in_a_moved_folder_keeps_its_names_while_a_file_beside_it_is_r
     }
     assert_eq!(h.core.error_log_text(), "");
 }
+
+/// `rm -r` goes back up to a folder with `..`: the kernel opens it (a fresh listing here) and
+/// `fstat`s it, and GNU `rm` stops with `fts_read failed: No such file or directory` unless it
+/// is still there. Listed while the deletes below it were queued, it still holds `lib` on the
+/// server; once they are applied it is gone there, and must stay as a folder this mount
+/// emptied until its `rmdir`.
+#[tokio::test]
+async fn a_folder_listed_while_the_deletes_below_it_are_queued_stays_until_its_rmdir() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/t/pkg/lib/b", "b").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let t = listed_child(&h, root, "t").await;
+    let pkg = listed_child(&h, t, "pkg").await;
+    let lib = listed_child(&h, pkg, "lib").await;
+    let fh = h.core.opendir(lib).await.unwrap();
+    h.core.releasedir(fh);
+    h.core.unlink(lib, "b").await.unwrap();
+    // Back up to `pkg` with `..`, while the delete of `lib/b` is still queued.
+    assert_eq!(listed_child(&h, pkg, "lib").await, lib);
+    h.settle().await;
+    assert!(
+        h.server_lacks("/t/pkg").await,
+        "the server dropped the emptied folder"
+    );
+    let again = h.core.getattr(pkg).await;
+    assert_eq!(again.map(|entry| entry.attr.ino), Ok(pkg), "fstat of ..");
+    assert_eq!(h.core.rmdir(pkg, "lib").await, Ok(()));
+    assert_eq!(h.core.getattr(t).await.map(|entry| entry.attr.ino), Ok(t));
+    assert_eq!(h.core.rmdir(t, "pkg").await, Ok(()));
+    assert_eq!(h.core.rmdir(root, "t").await, Ok(()));
+    assert_eq!(h.core.error_log_text(), "");
+}
+
+/// `rm -r` right after `cp -r`: a folder made here whose first file lands while a listing of
+/// its parent is on its way is in neither half of that listing (not on the server when it
+/// answered, no longer local once the file landed). It must be listed, or `rm -r` never
+/// removes it and fails on its parent with "Directory not empty".
+#[tokio::test]
+async fn a_new_folder_whose_first_file_lands_during_a_listing_is_listed() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/p/old", "x").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let p = listed_child(&h, root, "p").await;
+    h.core.mkdir(p, "x").await.unwrap();
+    h.write_file("/p/x/f", b"new").await.unwrap();
+    let hold = h.core.hold_answers(RequestKind::List);
+    let listing = tokio::spawn({
+        let core = h.core.clone();
+        async move {
+            let fh = core.opendir(p).await.unwrap();
+            let names: Vec<String> = core
+                .readdir(fh, 0)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.name)
+                .collect();
+            core.releasedir(fh);
+            names
+        }
+    });
+    hold.entered().await; // answered without `x`: its file is not saved yet
+    h.settle().await;
+    hold.release();
+    assert_eq!(listing.await.unwrap(), [".", "..", "old", "x"]);
+}

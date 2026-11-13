@@ -13,8 +13,8 @@ import urllib.error
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      delta, editor_save, errors_of, get, put, requests_of, sync_mount, toxiproxy,
-                      wait_until, batch_put)
+                      deadline, delta, editor_save, errors_of, get, put, requests_of, sync_mount,
+                      toxiproxy, wait_until, batch_put)
 
 MIB = 1024 * 1024
 
@@ -473,3 +473,33 @@ def test_rm_then_write_the_same_name(folder):
     assert get(f"{folder}/f") == b"x\n"
     assert open(f"{MOUNT_B}{folder}/f").read() == "x\n"
     assert f"{folder}/f" not in errors_of(MOUNT_A)
+
+
+# A package tree like an installed `node_modules`: packages nested deeper than the parent
+# folders GNU rm keeps open, so it opens `..` again on its way up and checks it.
+PACKAGES = 40
+PACKAGE_DEPTH = 6
+COPY_DEADLINE_SECONDS = 120
+
+
+def make_package_tree(root):
+    for package in range(PACKAGES):
+        folder = f"{root}/pkg-{package:03}"
+        for level in range(PACKAGE_DEPTH):
+            os.makedirs(folder)
+            for name in ("index.js", "package.json"):
+                with open(f"{folder}/{name}", "w") as f:
+                    f.write(f"{package} {level} {name}\n")
+            folder = f"{folder}/lib"
+
+
+def test_rm_rf_right_after_cp_r_removes_the_whole_copy(folder):
+    with tempfile.TemporaryDirectory() as source, deadline(COPY_DEADLINE_SECONDS):
+        make_package_tree(f"{source}/node_modules")
+        copy = f"{MOUNT_A}{folder}/node_modules"
+        os.makedirs(f"{MOUNT_A}{folder}")
+        for _ in range(2):
+            sh(f"cp -r {source}/node_modules {copy}")
+            removed = subprocess.run(["rm", "-rf", copy], capture_output=True, text=True)
+            assert (removed.returncode, removed.stderr) == (0, "")
+            assert not os.path.exists(copy)

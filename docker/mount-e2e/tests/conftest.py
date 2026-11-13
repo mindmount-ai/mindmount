@@ -1,7 +1,9 @@
 """Helpers for the real-mount suite. Runs inside the runner container only."""
+import contextlib
 import json
 import os
 import re
+import signal
 import time
 import urllib.request
 import uuid
@@ -134,6 +136,20 @@ def toxiproxy(method, route, body=None):
 def folder():
     """A fresh server folder per test, so tests never share names."""
     return f"/e2e-{uuid.uuid4().hex[:12]}"
+
+
+@contextlib.contextmanager
+def deadline(seconds):
+    """Fails the test with TimeoutError after `seconds` instead of letting a slow run hang."""
+    def expired(_signum, _frame):
+        raise TimeoutError(f"the test passed its {seconds} s deadline")
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def wait_until(check, timeout=5.0, interval=0.02):

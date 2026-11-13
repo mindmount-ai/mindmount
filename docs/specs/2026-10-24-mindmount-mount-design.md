@@ -557,15 +557,21 @@ uploads happen").
   as `mkdir` makes one. No extra request is sent. The note is dropped when the server
   reports the folder (a `stat`, its entry in a listing of its parent, or a listing of
   the folder itself that shows entries), a file lands inside it, or it is removed or
-  replaced; a folder rename carries the notes below it. A folder emptied by another
-  client or mount vanishes, unless this mount removed something from it earlier and has
-  not seen the folder on the server since; then it is kept too. A restart forgets the
-  kept folders.
+  replaced; a folder rename carries the notes below it. A listing entry with a delete of
+  this mount's queued or in flight at or below it does not count as showing entries: `rm -r`
+  lists each folder again on its way back up (the kernel opens `..`), and the server still
+  lists what it is deleting; dropping the notes then would make the folder vanish under
+  `rm` once the deletes land (`fts_read failed: No such file or directory`). A folder
+  emptied by another client or mount vanishes, unless this mount removed something from it
+  earlier and has not seen the folder on the server since; then it is kept too. A restart
+  forgets the kept folders.
 - A local folder (kept, or made by `mkdir`) that the server lists as a folder in a
   listing of its parent, because another client wrote inside it, is listed from the
   server from then on; so is a local folder (and every local folder above it) once a
   lookup finds an entry below it. Until then the folder's own listing shows only this
-  mount's entries.
+  mount's entries. A listing adds the local entries that were local when it was asked for,
+  not only those local when the server answers: a new folder whose first file lands
+  meanwhile is in neither half otherwise, and `rm -r` would skip it (`ENOTEMPTY` above it).
 - `rmdir`: a local empty folder is forgotten; a server folder with files returns
   `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API). A folder that holds
   a kept empty folder is not empty. `rmdir` of a kept folder costs one `stat` while the

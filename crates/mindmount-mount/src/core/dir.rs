@@ -9,7 +9,7 @@ use crate::inodes::Origin;
 use crate::names::STATUS_DIR_NAME;
 use crate::remote::Fresh;
 
-use super::{MountCore, RecordOnFailure, VirtualNode};
+use super::{Binding, MountCore, RecordOnFailure, VirtualNode};
 
 /// One entry of a folder listing, before `opendir` numbers it.
 struct Listed {
@@ -115,7 +115,11 @@ impl MountCore {
         if kind != Kind::Dir {
             return Err(Errno::ENOTDIR);
         }
-        self.inner.inodes.lock().end_note(ino);
+        let locals_before = {
+            let mut inodes = self.inner.inodes.lock();
+            inodes.end_note(ino);
+            inodes.local_children(&path)
+        };
         let local_only = origin == Origin::LocalFolder;
         let mut entries = if local_only {
             Vec::new()
@@ -133,7 +137,7 @@ impl MountCore {
         }
         self.keep_emptied_children(&path, &entries);
         self.adopt_local_folders_on_server(&path, &entries);
-        self.merge_local_children(&path, &mut entries);
+        self.merge_local_children(&path, &mut entries, locals_before);
         Ok(entries)
     }
 
@@ -275,11 +279,15 @@ impl MountCore {
         self.inner.meta.lock().latest(path).is_some()
     }
 
+    /// An entry stays on the server: listed with a record stored, and no delete of this
+    /// mount's queued at or below it. A folder whose files this mount is deleting may vanish
+    /// once they are applied: `rm -r` lists each folder again on its way back up (the kernel
+    /// opens `..`), and that listing must not drop the notes of the folders it is emptying.
     fn lists_anything_on_server(&self, folder: &FsPath, entries: &[Listed]) -> bool {
         entries.iter().any(|listed| {
-            folder
-                .join(&listed.name)
-                .is_ok_and(|child| self.has_record(&child))
+            folder.join(&listed.name).is_ok_and(|child| {
+                self.has_record(&child) && !self.inner.group_commit.deletes_at_or_below(&child)
+            })
         })
     }
 
@@ -302,22 +310,40 @@ impl MountCore {
         }
     }
 
-    fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<Listed>) {
-        let locals = self.inner.inodes.lock().local_children(path);
+    /// Adds the local entries the server listing lacks: those local now, and those that were
+    /// local when the listing was asked for. A new folder (or a pending create) whose first
+    /// save lands while the listing is on its way is in neither half otherwise: the server
+    /// answered without it, and it is no longer local once the save is applied.
+    fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<Listed>, before: Vec<Ino>) {
+        let mut locals = self.inner.inodes.lock().local_children(path);
+        for ino in before {
+            if !locals.contains(&ino) {
+                locals.push(ino);
+            }
+        }
         for ino in locals {
-            let Ok(child) = self.path_of(ino) else {
+            let Binding::Live { path: child, .. } = self.binding(ino) else {
                 continue;
             };
-            if entries.iter().any(|listed| listed.name == child.name()) {
+            if child.parent().as_ref() != Some(path)
+                || entries.iter().any(|listed| listed.name == child.name())
+                || self.inner.group_commit.hides(&child)
+            {
                 continue;
             }
-            if let Some(entry) = self.local_entry(&child) {
-                entries.push(Listed {
-                    name: child.name().to_owned(),
-                    attr: entry.attr,
-                    server_kind: None,
-                });
-            }
+            let attr = match self.local_entry(&child) {
+                Some(entry) => entry.attr,
+                // Landed on the server during the listing: its last known attributes.
+                None => match self.orphan_attr(ino) {
+                    Ok(attr) => attr,
+                    Err(_) => continue,
+                },
+            };
+            entries.push(Listed {
+                name: child.name().to_owned(),
+                attr,
+                server_kind: None,
+            });
         }
     }
 
