@@ -622,6 +622,7 @@ async fn an_unlink_after_a_lost_save_response_settles_it_first() {
     let root = mindmount_mount::attr::ROOT_INO;
     h.core.unlink(root, "notes.txt").await.unwrap();
     h.core.release(fh).await;
+    h.settle().await;
     assert!(h.server_lacks("/notes.txt").await);
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
@@ -1020,6 +1021,7 @@ async fn a_listing_of_a_file_at_an_emptied_folder_keeps_the_unsaved_file_below()
     let folder = h.ino("/d").await;
     h.ino("/d/old").await;
     h.core.unlink(folder, "old").await.unwrap(); // `/d` is kept as a local folder
+    h.settle().await;
     let (_, opened) = h.core.create(folder, "f", write_mode()).await.unwrap();
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"unsaved"))
@@ -1065,6 +1067,7 @@ async fn an_unsaved_file_deep_below_a_folder_replaced_by_a_file_stays_reachable(
         .unwrap();
     let (parent, name) = other.parent_and_name("/d/e/x").await;
     other.core.unlink(parent, &name).await.unwrap();
+    other.settle().await;
     h.put("/d", "another client's file").await;
     tokio::time::sleep(PAST_FRESHNESS).await;
     assert!(h.names_in(ROOT_INO).await.contains(&"d".to_owned()));

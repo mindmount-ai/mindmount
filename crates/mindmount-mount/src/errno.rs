@@ -79,7 +79,7 @@ impl Op {
             Op::Save => "save",
             Op::Append => "append",
             Op::ExclusiveCreate => "create",
-            Op::Delete => "unlink",
+            Op::Delete => "delete",
             Op::Move => "rename",
         }
     }
@@ -323,7 +323,7 @@ mod tests {
             (Op::Save, "save"),
             (Op::Append, "append"),
             (Op::ExclusiveCreate, "create"),
-            (Op::Delete, "unlink"),
+            (Op::Delete, "delete"),
             (Op::Move, "rename"),
         ];
         for (op, label) in cases {

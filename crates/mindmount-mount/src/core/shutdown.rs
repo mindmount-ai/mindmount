@@ -14,9 +14,11 @@ const DEADLINE_PASSED: &str = "the deadline passed";
 const STILL_QUEUED: &str = "still queued when the deadline passed (the batch was not answered)";
 const REFUSED: &str = "refused (its batch was refused as a whole; not sent again)";
 const SAVE_PANICKED: &str = "the save panicked";
+const DELETE_STILL_QUEUED: &str =
+    "not deleted before shutdown: still queued or unanswered when the deadline passed";
 
-/// What `shutdown` did: how many buffers it uploaded, and the files it could not save (each
-/// also logged).
+/// What `shutdown` did: how many buffers it uploaded, and the files it could not save or
+/// delete (each also logged).
 #[derive(Debug, Default)]
 pub struct ShutdownReport {
     pub saved: usize,
@@ -78,6 +80,12 @@ impl MountCore {
                     self.record_unsaved(file_of_task[&panicked.id()], SAVE_PANICKED, &mut report);
                 }
             }
+        }
+        for path in self.inner.group_commit.unsent_deletes() {
+            self.inner
+                .errors
+                .record(LoggedOp::Shutdown, &path, Errno::EIO, DELETE_STILL_QUEUED);
+            report.failed.push(path);
         }
         // The report says what is not saved: a retry landing later would make it untrue.
         self.inner.group_commit.close();

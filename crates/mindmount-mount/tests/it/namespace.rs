@@ -103,6 +103,7 @@ async fn unlinking_an_open_file_never_recreates_it() {
     );
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert!(h.server_lacks("/f.txt").await);
 }
 
@@ -132,8 +133,14 @@ async fn unlinking_a_file_changed_elsewhere_is_rejected() {
     h.put("/f.txt", "v2").await;
     tokio::time::sleep(PAST_FRESHNESS).await;
     h.ino("/f.txt").await;
-    assert_eq!(h.core.unlink(ROOT_INO, "f.txt").await, Err(Errno::ESTALE));
+    // The delete is queued at once; the server rejects it in the batch, and the file shows
+    // again (spec "Failures of one item").
+    h.core.unlink(ROOT_INO, "f.txt").await.unwrap();
+    h.settle().await;
+    let errors = h.core.error_log_text();
+    assert!(errors.contains("delete /f.txt ESTALE"), "{errors}");
     assert_eq!(h.server_bytes("/f.txt").await, b"v2");
+    assert_eq!(h.read_file("/f.txt").await.unwrap(), b"v2");
 }
 
 #[tokio::test]
@@ -402,6 +409,7 @@ async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server(
     flush.await.unwrap().unwrap();
     unlink.await.unwrap().unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert!(
         h.server_lacks("/temp.txt").await,
         "the uploaded file was deleted after all"
@@ -740,6 +748,7 @@ async fn truncating_an_unlinked_open_file_cuts_its_buffer() {
         .attr;
     assert_eq!((attr.ino, attr.size), (ino, 2));
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert!(h.server_lacks("/f.txt").await);
 }
 

@@ -3,6 +3,7 @@ mod chunk_fetches;
 mod dir;
 mod file_table;
 mod group_commit;
+mod listings;
 mod lookup;
 mod namespace;
 mod own_changes;
@@ -19,6 +20,7 @@ pub(crate) use binding::Binding;
 pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, HandleEpoch, InstalledWrite, KernelCopy};
 use group_commit::GroupCommit;
+use listings::LastListings;
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
 use rename_gate::{PathPass, RenameGate};
@@ -93,6 +95,8 @@ pub(crate) struct Inner {
     pub renames: RenameGate,
     /// Spec "Mount: group commit": saves after `close` wait here and go in batches.
     pub group_commit: GroupCommit,
+    /// Spec "The queue in the mount's view": what `rmdir` answers locally from.
+    pub listings: LastListings,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -176,6 +180,7 @@ impl MountCore {
             released_writes: ReleasedWrites::default(),
             renames: RenameGate::default(),
             group_commit: GroupCommit::default(),
+            listings: LastListings::default(),
             config,
         };
         Ok(Self {
@@ -210,6 +215,23 @@ impl MountCore {
             let pass = self.inner.renames.pass(&path).await;
             if self.path_of(ino).is_ok_and(|now| now == path) {
                 return Ok(Some(pass));
+            }
+        }
+    }
+
+    /// A pass for a change of `parent`'s child `name` (an `unlink`), taken before its mount
+    /// file lock (spec "Lock order"): no entry at or below a rename root joins the queue
+    /// while the rename runs. Taken again until it names the child's current path.
+    pub(crate) async fn pass_for_child(
+        &self,
+        parent: Ino,
+        name: &str,
+    ) -> Result<(PathPass, FsPath), Errno> {
+        loop {
+            let path = self.child_path(parent, name)?;
+            let pass = self.inner.renames.pass(&path).await;
+            if self.child_path(parent, name).is_ok_and(|now| now == path) {
+                return Ok((pass, path));
             }
         }
     }
@@ -403,21 +425,36 @@ impl MountCore {
         Binding::is_orphaned_in(&self.inner.inodes.lock(), ino)
     }
 
-    /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
-    /// An answer older than this mount's own change of the path is asked for again once.
-    /// A path the server has needs no keeping (`keep_emptied_folder`), nor do the folders
-    /// above it: server truth wins. Those folders are on the server too, so a local one among
-    /// them is listed from it and refuses `rmdir` from now on.
+    /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` for a real `404`, and
+    /// at once for a path the queue hides (spec "The queue in the mount's view": a queued
+    /// delete, or a folder a local `rmdir` removed). An answer older than this mount's own
+    /// change of the path is asked for again once. A path the server has needs no keeping
+    /// (`keep_emptied_folder`), nor do the folders above it: server truth wins. Those folders
+    /// are on the server too, so a local one among them is listed from it and refuses `rmdir`
+    /// from now on.
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
+        if self.inner.group_commit.hides(path) {
+            return Ok(None);
+        }
         let meta = self.fetch_record(path).await?;
         if meta.is_some() {
+            self.forget_emptied_unless_deleting(path);
             let mut inodes = self.inner.inodes.lock();
-            inodes.forget_emptied_up_to(path);
             for folder in path.ancestors() {
                 inodes.mark_folder_on_server(&folder);
             }
         }
         Ok(meta)
+    }
+
+    /// The server has `path`, so the folders up to it are not emptied, unless a delete below
+    /// `path` is still queued or in flight: the server lists what this mount removed until
+    /// that delete is applied, and the folder this mount emptied must stay once it is.
+    pub(crate) fn forget_emptied_unless_deleting(&self, path: &FsPath) {
+        let noted = self.inner.inodes.lock().has_emptied_up_to(path);
+        if noted && !self.inner.group_commit.deletes_at_or_below(path) {
+            self.inner.inodes.lock().forget_emptied_up_to(path);
+        }
     }
 
     /// `fetch_meta` for a path that must exist: a real `404` is `ENOENT`.

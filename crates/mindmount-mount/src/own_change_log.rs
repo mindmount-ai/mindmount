@@ -68,6 +68,22 @@ impl OwnChangeLog {
             })
     }
 
+    /// Whether this mount changed `path` itself (not merely something below it), or a
+    /// subtree above it, after `t`.
+    pub fn path_changed_since(&self, path: &FsPath, t: Instant) -> bool {
+        let itself = self
+            .noted
+            .get(path)
+            .and_then(|noted| noted.changed_at)
+            .is_some_and(|changed| changed > t);
+        itself
+            || path.ancestors().iter().any(|ancestor| {
+                self.noted
+                    .get(ancestor)
+                    .is_some_and(|noted| noted.at > t && noted.scope == Scope::Subtree)
+            })
+    }
+
     /// The paths this mount changed at or after `t`, as a subtree read sees them: it looks
     /// back one subtree window from the latest change, since a read taken before that has
     /// expired.
@@ -141,6 +157,23 @@ mod tests {
             .collect();
         paths.sort();
         paths
+    }
+
+    #[test]
+    fn a_change_below_a_folder_is_not_a_change_of_the_folder_itself() {
+        let mut log = OwnChangeLog::new(SUBTREE_WINDOW);
+        let before = Instant::now();
+        let at = before + Duration::from_millis(10);
+        log.note(&p("/d/f"), Scope::Path, at);
+        log.note_folders_above(&p("/d/f"), at);
+        assert!(log.changed_since(&p("/d"), before));
+        assert!(!log.path_changed_since(&p("/d"), before));
+        assert!(log.path_changed_since(&p("/d/f"), before));
+        log.note(&p("/e"), Scope::Subtree, at);
+        assert!(
+            log.path_changed_since(&p("/e/x"), before),
+            "a subtree above"
+        );
     }
 
     #[test]

@@ -17,12 +17,14 @@ fn is_missing(found: Lookup) -> bool {
     matches!(found, Lookup::NotFound { .. })
 }
 
-/// `/d/f` on the server, looked up by the mount, then unlinked by it.
+/// `/d/f` on the server, looked up by the mount, then unlinked by it (the queued delete
+/// applied).
 async fn emptied_by_unlink(h: &Harness) -> Ino {
     h.put("/d/f", "x").await;
     let d = h.ino("/d").await;
     h.ino("/d/f").await;
     h.core.unlink(d, "f").await.unwrap();
+    h.settle().await;
     d
 }
 
@@ -163,9 +165,10 @@ async fn keeping_an_emptied_folder_costs_no_extra_request() {
     h.ino("/d/f").await;
     let before = h.counts();
     h.core.unlink(d, "f").await.unwrap();
+    h.settle().await;
     let unlink = h.counts().since(&before);
     assert_eq!(
-        (unlink.total(), unlink[RequestKind::Delete]),
+        (unlink.total(), unlink[RequestKind::Batch]),
         (1, 1),
         "the delete only"
     );
@@ -189,6 +192,7 @@ async fn an_emptied_folder_keeps_its_parent_non_empty_and_moves_with_it() {
     let b = h.ino("/a/b").await;
     h.ino("/a/b/f").await;
     h.core.unlink(b, "f").await.unwrap();
+    h.settle().await;
     assert_eq!(h.core.rmdir(ROOT_INO, "a").await, Err(Errno::ENOTEMPTY));
     let before = h.counts();
     h.core
@@ -267,4 +271,18 @@ async fn a_listing_that_shows_a_folder_on_the_server_drops_the_notes_above_it_to
     tokio::time::sleep(PAST_FRESHNESS).await;
     assert_eq!(h.names_in(ROOT_INO).await, [".", ".."]);
     assert!(is_missing(h.core.lookup(ROOT_INO, "a").await.unwrap()));
+}
+
+/// A listing asked for while the batch deleting `f` was in flight, answered before the
+/// server applied it, does not show `f` once the delete's result is applied.
+#[tokio::test]
+async fn a_listing_answered_while_a_delete_lands_leaves_the_file_out() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/d/f", "x").await;
+    let d = h.ino("/d").await;
+    h.ino("/d/f").await;
+    h.core.unlink(d, "f").await.unwrap();
+    h.put("/d/g", "x").await;
+    assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert_eq!(h.names_in(d).await, [".", "..", "g"]);
 }

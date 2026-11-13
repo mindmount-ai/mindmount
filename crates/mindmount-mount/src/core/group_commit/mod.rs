@@ -6,4 +6,4 @@ mod queue;
 mod sender;
 
 pub(crate) use queue::{Condition, Entry, EntryKind, Queue};
-pub(crate) use sender::GroupCommit;
+pub(crate) use sender::{DeleteQueued, GroupCommit};

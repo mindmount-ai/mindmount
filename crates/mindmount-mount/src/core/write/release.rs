@@ -315,6 +315,7 @@ impl MountCore {
             first_save,
             key: Uuid::new_v4(),
             body_len: state.size(),
+            sent: false,
         })
     }
 

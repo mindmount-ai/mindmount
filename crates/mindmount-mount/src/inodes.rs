@@ -254,6 +254,15 @@ impl InodeTable {
         self.emptied_by_this_mount.remove(folder)
     }
 
+    /// A folder at or above `path` is noted as emptied by this mount.
+    pub fn has_emptied_up_to(&self, path: &FsPath) -> bool {
+        !self.emptied_by_this_mount.is_empty()
+            && path
+                .ancestors_and_self()
+                .iter()
+                .any(|candidate| self.emptied_by_this_mount.contains(candidate))
+    }
+
     /// The server has `path`, so it has every folder above it too: none needs keeping.
     pub fn forget_emptied_up_to(&mut self, path: &FsPath) {
         for candidate in path.ancestors_and_self() {

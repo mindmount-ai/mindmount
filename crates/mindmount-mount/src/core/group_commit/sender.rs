@@ -2,6 +2,7 @@
 //! sender"). It holds a file's mount file lock only to copy the buffer and to apply the
 //! result, never across the send, and it never takes a path pass.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -9,20 +10,22 @@ use std::time::Duration;
 use bytes::Bytes;
 use mindmount_client::{BatchRequest, ClientError};
 use mindmount_proto::DEFAULT_INLINE_MAX_BYTES;
-use mindmount_proto::api::{BatchItem, BatchPut};
+use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
 
+use super::queue::Pushed;
 use super::{Condition, Entry, EntryKind, Queue};
 use crate::attr::Ino;
 use crate::buffer::{GroupSend, PendingUpload, WriteState};
 use crate::core::write::{Attempt, UploadOutcome, outcome_unknown};
 use crate::core::{Binding, Inner, MountCore, log_failure_records};
-use crate::errno::{Errno, LoggedOp, Op, errno_for};
+use crate::errno::{Errno, LoggedOp, Op, errno_for, is_not_found};
 use crate::locks::InodeGuard;
+use crate::meta::Scope;
 use crate::remote::{Fresh, RemoteResult};
 
 /// `if_none_match` of a put whose path must not exist.
@@ -91,6 +94,11 @@ struct SenderState {
     /// Batches in a row whose answer was lost: the retry delay grows with them.
     lost_in_a_row: u32,
     closed: bool,
+    /// Folders `rmdir` answered for locally, hidden until the deletes below them are applied
+    /// (spec "The queue in the mount's view").
+    hidden_folders: HashSet<FsPath>,
+    /// Batches taken so far: names the batch in flight.
+    batches_taken: u64,
 }
 
 /// How a batch's request ended.
@@ -110,8 +118,26 @@ struct Refusal {
 }
 
 struct InFlight {
+    /// Which batch this is (`SenderState::batches_taken`).
+    number: u64,
     first_seq: u64,
     paths: Vec<FsPath>,
+    /// The paths it deletes: hidden until their results are applied.
+    deletes: HashSet<FsPath>,
+}
+
+/// What `GroupCommit::queue_delete` did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeleteQueued {
+    /// Queued, alone or merged into the path's queued entry.
+    Queued,
+    /// It met the unsent first save of the path: neither is sent.
+    Dropped,
+    /// Nothing of the file is on the server or queued: nothing to delete.
+    Nothing,
+    /// The batch in flight carries this path: its result decides the delete's condition, so
+    /// the caller waits for it (holding nothing) and starts again.
+    InFlight,
 }
 
 impl SenderState {
@@ -123,6 +149,56 @@ impl SenderState {
             .as_ref()
             .is_some_and(|batch| batch.first_seq < seq);
         !queued && !in_flight
+    }
+
+    /// A delete of `path` is queued or in the batch in flight.
+    fn deleting(&self, path: &FsPath) -> bool {
+        self.queue.hides(path)
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|batch| batch.deletes.contains(path))
+    }
+
+    /// A delete is queued or in flight.
+    fn deletes_anything(&self) -> bool {
+        self.queue.has_deletes()
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|batch| !batch.deletes.is_empty())
+    }
+
+    /// A delete at or below `folder` is queued or in flight.
+    fn deleting_at_or_below(&self, folder: &FsPath) -> bool {
+        if !self.deletes_anything() {
+            return false;
+        }
+        let in_flight = self.in_flight.as_ref().is_some_and(|batch| {
+            batch
+                .deletes
+                .iter()
+                .any(|path| path.is_same_or_descendant_of(folder))
+        });
+        in_flight
+            || self
+                .queue
+                .deletes()
+                .any(|path| path.is_same_or_descendant_of(folder))
+    }
+
+    /// A folder hide ends once no delete below it is queued or in flight: the server agrees.
+    fn end_finished_folder_hides(&mut self) {
+        if self.hidden_folders.is_empty() {
+            return;
+        }
+        let mut pending: HashSet<FsPath> = HashSet::new();
+        let in_flight = self.in_flight.iter().flat_map(|batch| batch.deletes.iter());
+        for path in self.queue.deletes().chain(in_flight) {
+            pending.extend(path.ancestors());
+        }
+        self.hidden_folders
+            .retain(|folder| pending.contains(folder));
     }
 
     /// The sender stopped and has no batch in flight: what is still queued is never sent.
@@ -176,15 +252,150 @@ impl GroupCommit {
         self.inline_limit.load(Ordering::Relaxed)
     }
 
-    /// Queues `entry` and wakes the sender, starting it on the first entry.
+    /// Queues `entry` and wakes the sender, starting it on the first entry. A put below a
+    /// folder `rmdir` hid makes that folder exist again: its hide ends.
     pub fn push(&self, entry: Entry, core: &MountCore) {
         {
             let mut state = self.shared.state.lock().unwrap();
+            if !state.hidden_folders.is_empty() {
+                let path = &entry.path;
+                state
+                    .hidden_folders
+                    .retain(|folder| !path.is_same_or_descendant_of(folder));
+            }
             state.queue.push(entry);
             state.window_started.get_or_insert_with(Instant::now);
         }
         self.start_sender(core);
         self.shared.wake.notify_one();
+    }
+
+    /// Spec "What enters the queue": queues a delete of `path` with `condition`, unless the
+    /// batch in flight carries the path. `on_server`: the file may be on the server (else
+    /// only a queued save of it is cancelled). From `unlink`, under the file's mount file lock
+    /// and a path pass, so no save of the path joins the queue meanwhile.
+    pub fn queue_delete(
+        &self,
+        path: &FsPath,
+        condition: Condition,
+        on_server: bool,
+        core: &MountCore,
+    ) -> DeleteQueued {
+        let pushed = {
+            let mut state = self.shared.state.lock().unwrap();
+            let in_flight = state
+                .in_flight
+                .as_ref()
+                .is_some_and(|batch| batch.paths.contains(path));
+            if in_flight {
+                return DeleteQueued::InFlight;
+            }
+            if !on_server && state.queue.entry_for(path).is_none() {
+                return DeleteQueued::Nothing;
+            }
+            let pushed = state.queue.push(Entry {
+                path: path.clone(),
+                kind: EntryKind::Delete,
+                condition,
+                first_save: false,
+                key: uuid::Uuid::new_v4(),
+                body_len: 0,
+                sent: false,
+            });
+            if state.queue.is_empty() {
+                state.window_started = None;
+            } else {
+                state.window_started.get_or_insert_with(Instant::now);
+            }
+            pushed
+        };
+        if pushed == Pushed::Dropped {
+            // The room a dropped entry leaves may be what a save waits for.
+            self.shared.room.notify_waiters();
+            return DeleteQueued::Dropped;
+        }
+        self.start_sender(core);
+        self.shared.wake.notify_one();
+        DeleteQueued::Queued
+    }
+
+    /// Spec "The queue in the mount's view": `path` is absent to every check this mount
+    /// makes, without a request: a delete of it (or of a file above it, which leaves nothing
+    /// below) is queued or in flight, or a folder above it (or itself) was removed by a local
+    /// `rmdir` whose deletes are not applied yet.
+    pub fn hides(&self, path: &FsPath) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        if state.deleting(path) {
+            return true;
+        }
+        if path.is_root() || (state.hidden_folders.is_empty() && !state.deletes_anything()) {
+            return false;
+        }
+        path.ancestors()
+            .iter()
+            .any(|above| state.hidden_folders.contains(above) || state.deleting(above))
+            || state.hidden_folders.contains(path)
+    }
+
+    /// A delete at or below `folder` is queued or in flight: the server still lists what this
+    /// mount removed there.
+    pub fn deletes_at_or_below(&self, folder: &FsPath) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .deleting_at_or_below(folder)
+    }
+
+    /// Spec "The queue in the mount's view": a folder `rmdir` answered for locally is hidden
+    /// like a queued delete until the deletes below it are applied. With none left, the server
+    /// already agrees and nothing is hidden.
+    pub fn hide_folder(&self, folder: &FsPath) {
+        let mut state = self.shared.state.lock().unwrap();
+        if state.deleting_at_or_below(folder) {
+            state.hidden_folders.insert(folder.clone());
+        }
+    }
+
+    /// A delete at `path` failed: the folders above it that a local `rmdir` hid show again,
+    /// with the file.
+    fn show_folders_above(&self, path: &FsPath) {
+        let mut state = self.shared.state.lock().unwrap();
+        state
+            .hidden_folders
+            .retain(|folder| !path.is_same_or_descendant_of(folder));
+    }
+
+    /// Waits until the batch in flight now, if any, has its results applied. Holds no lock
+    /// and no pass: the sender needs them to apply it.
+    pub async fn wait_for_in_flight(&self) {
+        let Some(number) = self.in_flight_number() else {
+            return;
+        };
+        loop {
+            let sent = self.shared.sent.notified();
+            tokio::pin!(sent);
+            sent.as_mut().enable();
+            if self.in_flight_number() != Some(number) {
+                return;
+            }
+            sent.await;
+        }
+    }
+
+    fn in_flight_number(&self) -> Option<u64> {
+        let state = self.shared.state.lock().unwrap();
+        state.in_flight.as_ref().map(|batch| batch.number)
+    }
+
+    /// The deletes still queued or in flight (shutdown: they are reported as not sent).
+    pub fn unsent_deletes(&self) -> Vec<FsPath> {
+        let state = self.shared.state.lock().unwrap();
+        let in_flight = state
+            .in_flight
+            .iter()
+            .flat_map(|batch| batch.deletes.iter());
+        state.queue.deletes().chain(in_flight).cloned().collect()
     }
 
     /// Started by the first entry, not by `MountCore::new`: that is not async and runs
@@ -199,16 +410,6 @@ impl GroupCommit {
             Arc::downgrade(&core.inner),
             window,
         ));
-    }
-
-    /// An entry for `path` is queued or in flight.
-    pub fn holds(&self, path: &FsPath) -> bool {
-        let state = self.shared.state.lock().unwrap();
-        state.queue.entry_for(path).is_some()
-            || state
-                .in_flight
-                .as_ref()
-                .is_some_and(|batch| batch.paths.contains(path))
     }
 
     /// The status file's two lines: entries queued, and items in the batch in flight.
@@ -339,9 +540,16 @@ impl GroupCommit {
             if state.queue.is_empty() {
                 state.window_started = None;
             }
+            state.batches_taken += 1;
             state.in_flight = Some(InFlight {
+                number: state.batches_taken,
                 first_seq,
                 paths: batch.iter().map(|(_, entry)| entry.path.clone()).collect(),
+                deletes: batch
+                    .iter()
+                    .filter(|(_, entry)| entry.kind == EntryKind::Delete)
+                    .map(|(_, entry)| entry.path.clone())
+                    .collect(),
             });
             batch
         };
@@ -355,6 +563,7 @@ impl GroupCommit {
         let retry = {
             let mut state = self.shared.state.lock().unwrap();
             state.in_flight = None;
+            state.end_finished_folder_hides();
             let failure = match end {
                 BatchEnd::Answered => None,
                 BatchEnd::Lost(errno) | BatchEnd::Refused(errno) => Some(errno),
@@ -389,6 +598,10 @@ impl GroupCommit {
         let mut state = self.shared.state.lock().unwrap();
         state.queue.put_back(seq, entry);
         state.window_started.get_or_insert_with(Instant::now);
+    }
+
+    fn after_delete(&self, path: &FsPath) {
+        self.shared.state.lock().unwrap().queue.after_delete(path);
     }
 
     fn rebase_put(&self, path: &FsPath, etag: mindmount_proto::ids::ETag) {
@@ -487,6 +700,23 @@ struct LeftOver {
     state: Arc<AsyncMutex<WriteState>>,
 }
 
+/// One item of the batch being sent.
+enum Item {
+    /// Boxed: a copy is far larger than a delete.
+    Put(Box<CopiedPut>),
+    /// `seq`: its order number in the queue, where a lost answer puts it back.
+    Delete { seq: u64, entry: Entry },
+}
+
+impl Item {
+    fn path(&self) -> &FsPath {
+        match self {
+            Item::Put(put) => &put.path,
+            Item::Delete { entry, .. } => &entry.path,
+        }
+    }
+}
+
 /// A put whose buffer was copied for the batch.
 struct CopiedPut {
     /// Its order number in the queue: a lost answer puts it back there.
@@ -511,22 +741,22 @@ impl MountCore {
             EntryKind::Put { ino } => Some(ino),
             EntryKind::Delete => None,
         });
-        let mut puts = Vec::with_capacity(entries.len());
+        let mut items = Vec::with_capacity(entries.len());
         let mut direct = Vec::new();
         for (seq, entry) in entries {
             match entry.kind {
                 EntryKind::Put { ino } => match self.copy_put(seq, entry, ino).await {
-                    Copied::Put(put) => puts.push(*put),
+                    Copied::Put(put) => items.push(Item::Put(put)),
                     Copied::Direct(left) => direct.push(left),
                     Copied::Nothing => {}
                 },
-                EntryKind::Delete => unreachable!("only saves are queued"),
+                EntryKind::Delete => items.push(Item::Delete { seq, entry }),
             }
         }
         for left in direct {
             self.spawn_direct_save(left.inode, left.state);
         }
-        let end = self.send_puts(puts).await;
+        let end = self.send_items(items).await;
         group.finish_batch(end)
     }
 
@@ -623,29 +853,37 @@ impl MountCore {
         files.keep_error(ino, errno, files.next_epoch());
     }
 
-    /// Sends the batch holding no lock, then applies each result under that file's mount
-    /// file lock only.
-    async fn send_puts(&self, puts: Vec<CopiedPut>) -> BatchEnd {
-        if puts.is_empty() {
+    /// Sends the batch holding no lock, then applies each result: a put's under that file's
+    /// mount file lock only, a delete's under none (it has no file left in this mount).
+    async fn send_items(&self, items: Vec<Item>) -> BatchEnd {
+        if items.is_empty() {
             return BatchEnd::Answered;
         }
         let mut request = BatchRequest {
-            items: Vec::with_capacity(puts.len()),
-            bodies: Vec::with_capacity(puts.len()),
+            items: Vec::with_capacity(items.len()),
+            bodies: Vec::with_capacity(items.len()),
         };
-        for (index, put) in puts.iter().enumerate() {
-            let part = index.to_string();
-            request.items.push(batch_put(put, part.clone()));
-            request.bodies.push((part, put.body.clone()));
+        for (index, item) in items.iter().enumerate() {
+            match item {
+                Item::Put(put) => {
+                    let part = index.to_string();
+                    request.items.push(batch_put(put, part.clone()));
+                    request.bodies.push((part, put.body.clone()));
+                }
+                Item::Delete { entry, .. } => request.items.push(batch_delete(entry)),
+            }
         }
-        let sent = puts.len();
+        let sent = items.len();
         match self.inner.remote.batch(request).await {
             Ok(answer) if answer.items.len() == sent => {
                 self.inner
                     .group_commit
                     .note_inline_limit(answer.inline_max_bytes);
-                for (put, item) in puts.into_iter().zip(answer.items) {
-                    self.apply_put(put, item).await;
+                for (item, result) in items.into_iter().zip(answer.items) {
+                    match item {
+                        Item::Put(put) => self.apply_put(*put, result).await,
+                        Item::Delete { entry, .. } => self.apply_delete(&entry.path, result),
+                    }
                 }
                 BatchEnd::Answered
             }
@@ -655,17 +893,22 @@ impl MountCore {
                     "a batch of {sent} items was answered with {} results",
                     answer.items.len()
                 );
-                self.put_back_all(puts, Errno::EIO, &detail).await
+                self.put_back_all(items, Errno::EIO, &detail).await
             }
             Err(error) => match refusal(&error) {
                 None => {
                     let errno = errno_for(&error, Op::Save);
-                    self.put_back_all(puts, errno, &error.to_string()).await
+                    self.put_back_all(items, errno, &error.to_string()).await
                 }
                 Some(refused) => {
-                    tracing::warn!(%error, items = sent, "a batch of saves was refused: {}", refused.detail);
-                    for put in puts {
-                        self.apply_refused(put, &refused).await;
+                    tracing::warn!(%error, items = sent, "a batch was refused: {}", refused.detail);
+                    for item in items {
+                        match item {
+                            Item::Put(put) => self.apply_refused(*put, &refused).await,
+                            Item::Delete { entry, .. } => {
+                                self.delete_failed(&entry.path, refused.errno, &refused.detail)
+                            }
+                        }
                     }
                     BatchEnd::Refused(refused.errno)
                 }
@@ -675,21 +918,70 @@ impl MountCore {
 
     /// Spec "Keys and lost answers": the server may or may not have applied the batch, so
     /// every item goes back to the queue with its key, ahead of what was queued since; the
-    /// next send replays it (Concurrency model rule 4, item by item).
-    async fn put_back_all(&self, puts: Vec<CopiedPut>, errno: Errno, detail: &str) -> BatchEnd {
+    /// next send replays it (Concurrency model rule 4, item by item). A put-back delete keeps
+    /// hiding its path.
+    async fn put_back_all(&self, items: Vec<Item>, errno: Errno, detail: &str) -> BatchEnd {
         let group = &self.inner.group_commit;
         let first_loss = group.first_loss();
-        for put in puts {
-            let _inode = self.lock_inode(put.ino).await;
-            let mut state = put.state.lock().await;
-            state.finish_group_send(put.send);
+        for item in items {
             if first_loss {
-                self.log_failure(Op::Save, &put.path, errno, detail);
+                let op = match item {
+                    Item::Put(_) => Op::Save,
+                    Item::Delete { .. } => Op::Delete,
+                };
+                self.log_failure(op, item.path(), errno, detail);
             }
-            state.mark_queued();
-            group.put_back(put.seq, put.entry);
+            match item {
+                Item::Put(put) => {
+                    let _inode = self.lock_inode(put.ino).await;
+                    let mut state = put.state.lock().await;
+                    state.finish_group_send(put.send);
+                    state.mark_queued();
+                    group.put_back(put.seq, put.entry);
+                }
+                Item::Delete { seq, entry } => group.put_back(seq, entry),
+            }
         }
         BatchEnd::Lost(errno)
+    }
+
+    /// Applies a delete's result (spec "The queue in the mount's view"). Done (or the file
+    /// already gone): the server agrees with what this mount showed; the records of the path
+    /// and the folders above, which may have vanished with it, go. A put queued for the path
+    /// meanwhile finds nothing there (the in-flight rule). Failed: the file shows again.
+    fn apply_delete(&self, path: &FsPath, result: RemoteResult<Option<Fresh<EntryMeta>>>) {
+        match result {
+            Ok(_) => {}
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => {
+                let errno = errno_for(&error, Op::Delete);
+                self.delete_failed(path, errno, &error.to_string());
+                return;
+            }
+        }
+        {
+            let mut meta = self.inner.meta.lock();
+            let at = std::time::Instant::now();
+            meta.own_change(path, Scope::Path, at);
+            meta.own_change_above(path, at);
+        }
+        self.inner.prefetcher.invalidate(path);
+        self.inner.group_commit.after_delete(path);
+    }
+
+    /// Spec "Failures of one item": a failed delete gets a line, and the mount never claims
+    /// it happened: the hide ends with the delete leaving the batch, the path's record goes
+    /// so the server's file shows again, and so do the folders above it that a local `rmdir`
+    /// hid, forgotten or noted as emptied.
+    fn delete_failed(&self, path: &FsPath, errno: Errno, detail: &str) {
+        self.inner
+            .errors
+            .record(LoggedOp::Request(Op::Delete), path, errno, detail);
+        self.inner.meta.lock().invalidate(path);
+        self.inner.inodes.lock().forget_emptied_up_to(path);
+        self.inner.listings.forget_above(path);
+        self.inner.group_commit.show_folders_above(path);
+        self.inner.prefetcher.invalidate(path);
     }
 
     /// Spec "A whole batch refused": the item fails, with a line naming the refusal, and is
@@ -831,6 +1123,20 @@ impl MountCore {
         }
         self.let_go_of_write(state.ino(), shared);
     }
+}
+
+/// A delete's condition: its base, or none for a file whose first save's answer was lost
+/// (its version is not known; the item asks to delete whatever that save made).
+fn batch_delete(entry: &Entry) -> BatchItem {
+    let if_match = match &entry.condition {
+        Condition::IfMatch(etag) => Some(etag.clone()),
+        Condition::None | Condition::MustNotExist => None,
+    };
+    BatchItem::Delete(BatchDelete {
+        path: entry.path.clone(),
+        if_match,
+        key: Some(entry.key),
+    })
 }
 
 fn batch_put(put: &CopiedPut, body: String) -> BatchItem {

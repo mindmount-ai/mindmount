@@ -37,6 +37,10 @@ pub(crate) struct Entry {
     pub key: Uuid,
     /// Size of the put body; 0 for a delete.
     pub body_len: u64,
+    /// An attempt for this path went out and its answer was lost (spec "Keys and lost
+    /// answers"): the server may hold what it asked for, so a first save is no longer one
+    /// that "never reached the server".
+    pub sent: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +61,8 @@ pub(crate) struct Queue {
     entries: BTreeMap<u64, Entry>,
     by_path: HashMap<FsPath, u64>,
     body_bytes: u64,
+    /// Queued deletes: lookups check for hides only while there are some.
+    delete_count: usize,
 }
 
 impl Queue {
@@ -77,7 +83,8 @@ impl Queue {
             return Pushed::Queued;
         };
         let queued = &self.entries[&seq];
-        if queued.first_save && entry.kind == EntryKind::Delete {
+        // Only a put that never went out is known not to be on the server.
+        if queued.first_save && !queued.sent && entry.kind == EntryKind::Delete {
             self.remove(seq);
             return Pushed::Dropped;
         }
@@ -86,6 +93,7 @@ impl Queue {
         let merged = Entry {
             condition: queued.condition.clone(),
             first_save: queued.first_save,
+            sent: queued.sent,
             key: if same_operation {
                 queued.key
             } else {
@@ -94,6 +102,7 @@ impl Queue {
             ..entry
         };
         self.body_bytes = self.body_bytes - queued.body_len + merged.body_len;
+        self.delete_count = self.delete_count - is_delete(queued) + is_delete(&merged);
         self.entries.insert(seq, merged);
         Pushed::Queued
     }
@@ -134,11 +143,13 @@ impl Queue {
     /// Puts an entry taken by `take_batch` back at its order number `seq`, ahead of every
     /// entry queued since (spec "Keys and lost answers": it keeps its key and its place). An
     /// entry queued for its path meanwhile merges into it as `push` merges a newer entry.
-    pub fn put_back(&mut self, seq: u64, entry: Entry) {
+    pub fn put_back(&mut self, seq: u64, mut entry: Entry) {
         debug_assert!(seq < self.next_seq, "only a taken entry goes back");
+        entry.sent = true;
         let newer = self.by_path.get(&entry.path).copied();
         let newer = newer.map(|newer| self.remove(newer));
         self.body_bytes += entry.body_len;
+        self.delete_count += is_delete(&entry);
         self.by_path.insert(entry.path.clone(), seq);
         self.entries.insert(seq, entry);
         if let Some(newer) = newer {
@@ -153,7 +164,6 @@ impl Queue {
     }
 
     /// A queued delete hides its path from lookups until its result is applied.
-    #[allow(dead_code)] // deletes join the queue next
     pub fn hides(&self, path: &FsPath) -> bool {
         self.entry_for(path)
             .is_some_and(|entry| entry.kind == EntryKind::Delete)
@@ -194,6 +204,34 @@ impl Queue {
         }
     }
 
+    /// The delete half of the in-flight rule (spec "Merging entries"): a put queued while
+    /// the path's delete was in flight, which succeeded, finds nothing there.
+    pub fn after_delete(&mut self, path: &FsPath) {
+        let Some(seq) = self.by_path.get(path) else {
+            return;
+        };
+        let entry = self
+            .entries
+            .get_mut(seq)
+            .expect("by_path names queued entries");
+        if let EntryKind::Put { .. } = entry.kind {
+            entry.condition = Condition::MustNotExist;
+            entry.first_save = true;
+        }
+    }
+
+    pub fn has_deletes(&self) -> bool {
+        self.delete_count > 0
+    }
+
+    /// The paths of the queued deletes.
+    pub fn deletes(&self) -> impl Iterator<Item = &FsPath> {
+        self.entries
+            .values()
+            .filter(|entry| entry.kind == EntryKind::Delete)
+            .map(|entry| &entry.path)
+    }
+
     /// An entry is queued at `path` or below it.
     pub fn holds_at_or_below(&self, path: &FsPath) -> bool {
         self.by_path
@@ -209,6 +247,7 @@ impl Queue {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.body_bytes += entry.body_len;
+        self.delete_count += is_delete(&entry);
         self.by_path.insert(entry.path.clone(), seq);
         self.entries.insert(seq, entry);
     }
@@ -217,8 +256,13 @@ impl Queue {
         let entry = self.entries.remove(&seq).expect("seq is queued");
         self.by_path.remove(&entry.path);
         self.body_bytes -= entry.body_len;
+        self.delete_count -= is_delete(&entry);
         entry
     }
+}
+
+fn is_delete(entry: &Entry) -> usize {
+    usize::from(entry.kind == EntryKind::Delete)
 }
 
 /// Whether `path` is at, above or below one of `taken`. Looks up each folder above `path`
@@ -266,6 +310,7 @@ mod tests {
             first_save,
             key: Uuid::new_v4(),
             body_len,
+            sent: false,
         }
     }
 
@@ -277,6 +322,7 @@ mod tests {
             first_save: false,
             key: Uuid::new_v4(),
             body_len: 0,
+            sent: false,
         }
     }
 
@@ -315,6 +361,7 @@ mod tests {
         q.push(put("/a", Condition::MustNotExist, true, 5));
         assert_eq!(q.push(delete("/a", "\"x\"")), Pushed::Dropped);
         assert_eq!(q.len(), 0);
+        assert!(!q.has_deletes());
         assert!(q.entry_for(&p("/a")).is_none());
         assert!(!q.is_full());
     }
@@ -516,6 +563,45 @@ mod tests {
         q.push(put("/c", Condition::None, false, 1));
         assert!(q.hides(&p("/a")));
         assert!(!q.hides(&p("/c")));
+        assert!(q.has_deletes());
+        q.push(put("/a", Condition::None, false, 1));
+        assert!(!q.has_deletes(), "a put merged into the delete");
         assert!(!q.hides(&p("/zzz")));
+    }
+
+    /// Review rule: "an unlink of an unsent new file sends nothing" holds only for a put that
+    /// never went out. One put back after a lost answer may have created the file.
+    #[test]
+    fn a_delete_after_a_lost_first_save_is_kept() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::MustNotExist, true, 5));
+        let (seq, entry) = q.take_batch().remove(0);
+        q.put_back(seq, entry);
+        let del = delete("/a", "\"x\"");
+        let del_key = del.key;
+        assert_eq!(q.push(del), Pushed::Queued);
+        let merged = q.entry_for(&p("/a")).unwrap();
+        assert_eq!(merged.kind, EntryKind::Delete);
+        assert_eq!(merged.key, del_key);
+        assert!(merged.sent);
+        assert!(q.hides(&p("/a")));
+    }
+
+    #[test]
+    fn a_put_queued_during_a_delete_must_not_exist_once_it_succeeded() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::IfMatch(etag("\"b\"")), false, 1));
+        q.push(delete("/b", "\"b\""));
+        q.after_delete(&p("/a"));
+        q.after_delete(&p("/b"));
+        let a = q.entry_for(&p("/a")).unwrap();
+        assert_eq!(a.condition, Condition::MustNotExist);
+        assert!(a.first_save);
+        assert_eq!(q.deletes().cloned().collect::<Vec<_>>(), [p("/b")]);
+        assert_eq!(
+            q.entry_for(&p("/b")).unwrap().condition,
+            Condition::IfMatch(etag("\"b\"")),
+            "a delete keeps its base"
+        );
     }
 }

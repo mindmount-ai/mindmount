@@ -122,6 +122,9 @@ impl MountCore {
             self.prefetch_for_walk(&path).await;
             self.list_server_folder(&path).await?
         };
+        if !local_only {
+            self.remember_listing(&path, &entries);
+        }
         if self.lists_anything_on_server(&path, &entries) {
             // The folder, and so every folder above it, holds something on the server now:
             // should another client empty them later, they vanish (spec "Folders").
@@ -131,6 +134,27 @@ impl MountCore {
         self.adopt_local_folders_on_server(&path, &entries);
         self.merge_local_children(&path, &mut entries);
         Ok(entries)
+    }
+
+    /// Spec "The queue in the mount's view": the server entries of an implicit folder's
+    /// listing, so `rmdir` answers locally once this mount removed each of them. An anchor
+    /// (or a folder whose record is not known) is not remembered.
+    fn remember_listing(&self, folder: &FsPath, entries: &[Listed]) {
+        let implicit = self
+            .inner
+            .meta
+            .lock()
+            .latest(folder)
+            .is_some_and(|meta| meta.implicit);
+        if !implicit {
+            self.inner.listings.forget(folder);
+            return;
+        }
+        let names = entries
+            .iter()
+            .filter(|listed| listed.server_kind.is_some())
+            .map(|listed| listed.name.clone());
+        self.inner.listings.record(folder, names);
     }
 
     /// Every entry of a server folder, page by page, recording metadata (READDIRPLUS).
@@ -191,6 +215,11 @@ impl MountCore {
             return Ok(());
         }
         let child = folder.join(&meta.name)?;
+        // Removed by this mount, not applied yet (spec "The queue in the mount's view"), or
+        // removed after this listing was asked for: a delete applied while it was answered.
+        if self.inner.group_commit.hides(&child) || self.removed_since(&child, sent_at) {
+            return Ok(());
+        }
         let name = meta.name.clone();
         let server_kind = Some(Kind::of(&meta));
         if let Some(local) = self.local_entry(&child)
@@ -212,6 +241,12 @@ impl MountCore {
         Ok(())
     }
 
+    /// This mount removed (or moved away) `path` after `sent_at` and holds no newer record.
+    fn removed_since(&self, path: &FsPath, sent_at: Instant) -> bool {
+        let meta = self.inner.meta.lock();
+        meta.own_changes().path_changed_since(path, sent_at) && meta.latest(path).is_none()
+    }
+
     fn is_status_folder(&self, folder: &FsPath, name: &str) -> bool {
         folder == &self.inner.config.root && name == STATUS_DIR_NAME
     }
@@ -228,7 +263,7 @@ impl MountCore {
                 continue;
             }
             if self.has_record(&child) {
-                self.inner.inodes.lock().forget_emptied_up_to(&child);
+                self.forget_emptied_unless_deleting(&child);
             }
         }
     }

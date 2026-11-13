@@ -24,6 +24,12 @@ pub(crate) enum OwnChange {
     MovedLocalFolder { to: FsPath },
 }
 
+/// What a change does to the folder listings `rmdir` answers from.
+enum ChangeKind {
+    Added(FsPath),
+    Removed,
+}
+
 impl OwnChange {
     /// Implicit folders above a created, removed or moved path may appear or vanish with it;
     /// an upload changes only the file.
@@ -59,6 +65,13 @@ impl MountCore {
             .chain(destination.clone())
             .collect();
         let may_empty_folders = change.may_empty_folders_above();
+        let change_kind = match &change {
+            OwnChange::Removed => ChangeKind::Removed,
+            OwnChange::Created { .. } | OwnChange::Wrote { .. } => ChangeKind::Added(path.clone()),
+            OwnChange::Moved { to } | OwnChange::MovedLocalFolder { to } => {
+                ChangeKind::Added(to.clone())
+            }
+        };
         let orphaned = self.apply_to_inodes(path, &change);
         self.apply_to_meta(path, change, &changed);
         if may_empty_folders {
@@ -69,6 +82,11 @@ impl MountCore {
         }
         for changed_path in &changed {
             self.inner.prefetcher.invalidate(changed_path);
+        }
+        // A folder listed before this change may hold an entry its listing never had.
+        match &change_kind {
+            ChangeKind::Added(added) => self.inner.listings.added(added),
+            ChangeKind::Removed => self.inner.listings.removed(path),
         }
         if let Some(ino) = orphaned {
             self.forget_orphaned_file(ino);

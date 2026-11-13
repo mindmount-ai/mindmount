@@ -883,3 +883,279 @@ async fn a_write_during_a_refused_batch_is_queued_again_at_close() {
     h.settle().await;
     assert_eq!(h.server_bytes("/f.txt").await, b"newer!!");
 }
+
+/// Files `unlink_sends_nothing_until_the_batch` deletes.
+const FILES_UNLINKED_TOGETHER: usize = 10;
+/// Bound on a rename that must not deadlock with the batch it waits for.
+const RENAME_DEADLINE: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn unlink_sends_nothing_until_the_batch() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        h.put(&format!("/f{i}"), "x").await;
+        h.ino(&format!("/f{i}")).await;
+    }
+    let before = h.counts();
+    let root = mindmount_mount::attr::ROOT_INO;
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        h.core.unlink(root, &format!("f{i}")).await.unwrap();
+        assert!(
+            h.try_ino(&format!("/f{i}")).await.unwrap().is_none(),
+            "a queued delete hides its name"
+        );
+    }
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Delete], used[RequestKind::Stat]), (0, 0));
+    assert!(!h.server_lacks("/f0").await, "nothing sent yet");
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!(
+        (used[RequestKind::Batch], used[RequestKind::Delete]),
+        (1, 0)
+    );
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        assert!(h.server_lacks(&format!("/f{i}")).await);
+    }
+}
+
+#[tokio::test]
+async fn unlink_of_an_unsent_new_file_sends_nothing() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/new.txt", b"never sent").await.unwrap();
+    let ino = h.ino("/new.txt").await;
+    let before = h.counts();
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "new.txt").await.unwrap();
+    h.settle().await;
+    assert_eq!(h.counts().since(&before).total(), 0);
+    assert!(h.status_text().await.contains("queued: 0\n"));
+    assert!(!h.core.tracks_file_state(ino), "its buffer is let go");
+    assert!(h.server_lacks("/new.txt").await);
+}
+
+#[tokio::test]
+async fn rm_then_create_saves_a_new_version() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f", "old").await;
+    h.ino("/f").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    h.write_file("/f", b"x").await.unwrap();
+    h.settle().await;
+    assert_eq!(h.server_bytes("/f").await, b"x");
+    let record = h.api().stat(&p("/f")).await.unwrap();
+    assert_eq!(record.version, Some(Version::new(2)), "a new version of /f");
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "{}",
+        h.core.error_log_text()
+    );
+}
+
+#[tokio::test]
+async fn rm_dir_then_mkdir_and_write_inside() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/a", "a file").await;
+    h.ino("/a").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "a").await.unwrap();
+    h.core.mkdir(root, "a").await.unwrap();
+    h.write_file("/a/x", b"\n").await.unwrap();
+    let before = h.counts();
+    h.settle().await;
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 2);
+    assert_eq!(h.server_bytes("/a/x").await, b"\n");
+    assert_eq!(h.names_at("/a").await, [".", "..", "x"]);
+}
+
+#[tokio::test]
+async fn rm_r_of_a_server_tree_answers_rmdir_locally() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    for path in ["/t/f", "/t/a/f", "/t/a/b/f", "/t/a/b/g"] {
+        h.put(path, "x").await;
+    }
+    let root = mindmount_mount::attr::ROOT_INO;
+    let t = h.ino("/t").await;
+    // `rm -r` lists each folder before it empties it, top down.
+    let a = listed_child(&h, t, "a").await;
+    let b = listed_child(&h, a, "b").await;
+    let fh = h.core.opendir(b).await.unwrap();
+    h.core.releasedir(fh);
+    let before = h.counts();
+    for name in ["f", "g"] {
+        h.core.unlink(b, name).await.unwrap();
+    }
+    assert_eq!(h.core.rmdir(a, "b").await, Ok(()));
+    h.core.unlink(a, "f").await.unwrap();
+    assert_eq!(h.core.rmdir(t, "a").await, Ok(()));
+    h.core.unlink(t, "f").await.unwrap();
+    assert_eq!(h.core.rmdir(root, "t").await, Ok(()));
+    assert_eq!(h.counts().since(&before).total(), 0, "nothing sent yet");
+    assert!(h.try_ino("/t").await.unwrap().is_none());
+    h.settle().await;
+    for path in [
+        "/t/f", "/t/a/f", "/t/a/b/f", "/t/a/b/g", "/t/a/b", "/t/a", "/t",
+    ] {
+        assert!(h.server_lacks(path).await, "{path} is gone");
+    }
+    assert!(h.try_ino("/t").await.unwrap().is_none());
+}
+
+/// Lists `folder` (an `opendir`, as `rm -r` does) and returns its child `name`.
+async fn listed_child(
+    h: &Harness,
+    folder: mindmount_mount::attr::Ino,
+    name: &str,
+) -> mindmount_mount::attr::Ino {
+    let fh = h.core.opendir(folder).await.unwrap();
+    let items = h.core.readdir(fh, 0).unwrap();
+    h.core.releasedir(fh);
+    items
+        .into_iter()
+        .find(|item| item.name == name)
+        .unwrap_or_else(|| panic!("{name} is listed"))
+        .attr
+        .ino
+}
+
+#[tokio::test]
+async fn a_failed_delete_shows_the_file_and_its_folders_again() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/d/e/f", "one").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let d = listed_child(&h, root, "d").await;
+    let e = listed_child(&h, d, "e").await;
+    let fh = h.core.opendir(e).await.unwrap();
+    h.core.releasedir(fh);
+    h.core.unlink(e, "f").await.unwrap();
+    assert_eq!(h.core.rmdir(d, "e").await, Ok(()));
+    assert_eq!(h.core.rmdir(root, "d").await, Ok(()));
+    assert!(h.try_ino("/d").await.unwrap().is_none());
+    h.put("/d/e/f", "theirs").await;
+    h.settle().await;
+    let errors = h.core.error_log_text();
+    assert!(errors.contains("delete /d/e/f ESTALE"), "{errors}");
+    assert!(
+        h.try_ino("/d").await.unwrap().is_some(),
+        "the folder shows again"
+    );
+    assert!(h.try_ino("/d/e").await.unwrap().is_some());
+    assert_eq!(h.read_file("/d/e/f").await.unwrap(), b"theirs");
+}
+
+#[tokio::test]
+async fn rmdir_with_no_listing_sends_the_queue_and_waits() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/d/x", "x").await;
+    let d = h.ino("/d").await;
+    h.ino("/d/x").await;
+    h.core.unlink(d, "x").await.unwrap();
+    let before = h.counts();
+    let root = mindmount_mount::attr::ROOT_INO;
+    assert_eq!(h.core.rmdir(root, "d").await, Ok(()));
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 1);
+    assert!(h.server_lacks("/d/x").await);
+    assert!(h.try_ino("/d").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_rename_waits_for_the_queue_and_saves_land_at_the_new_path() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/d/seed", "seed").await;
+    h.write_file("/d/a", b"a").await.unwrap();
+    h.write_file("/d/b", b"b").await.unwrap();
+    proxy.set(Mode::Hold);
+    let core = h.core.clone();
+    let sent = tokio::spawn(async move { core.send_queue_and_wait().await });
+    wait_for_status(&h, "batch in flight: 2\n").await;
+    let core = h.core.clone();
+    let root = mindmount_mount::attr::ROOT_INO;
+    let renamed = tokio::spawn(async move { core.rename(root, "d", root, "e", false).await });
+    tokio::time::sleep(PAST_FIRST_RETRY).await;
+    assert!(!renamed.is_finished(), "the rename waits for the batch");
+    proxy.set(Mode::Pass);
+    let renamed = tokio::time::timeout(RENAME_DEADLINE, renamed).await;
+    assert_eq!(renamed.expect("no deadlock").unwrap(), Ok(()));
+    sent.await.unwrap().unwrap();
+    h.settle().await;
+    assert_eq!(h.server_bytes("/e/a").await, b"a");
+    assert_eq!(h.server_bytes("/e/b").await, b"b");
+    assert!(h.server_lacks("/d/a").await && h.server_lacks("/d/b").await);
+}
+
+#[tokio::test]
+async fn an_unlinked_open_file_is_never_recreated() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f", "old").await;
+    let ino = h.ino("/f").await;
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    h.core
+        .write(opened.fh, 3, Bytes::from_static(b" more"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    assert!(h.server_lacks("/f").await);
+    assert!(h.try_ino("/f").await.unwrap().is_none());
+    assert!(h.status_text().await.contains("dirty_buffers: 0\n"));
+}
+
+#[tokio::test]
+async fn shutdown_lists_a_delete_it_could_not_send() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f", "x").await;
+    h.ino("/f").await;
+    h.core
+        .unlink(mindmount_mount::attr::ROOT_INO, "f")
+        .await
+        .unwrap();
+    proxy.set(Mode::Refuse);
+    let report = h.core.shutdown(Duration::from_millis(500)).await;
+    assert_eq!(report.failed, [p("/f")]);
+    assert!(
+        h.core
+            .error_log_text()
+            .contains("not deleted before shutdown"),
+        "{}",
+        h.core.error_log_text()
+    );
+}
