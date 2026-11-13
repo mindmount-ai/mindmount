@@ -61,7 +61,7 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
     let app = TestApp::spawn().await;
     app.root().seed_text("/d/a.md", "x").await;
     app.root().seed_text("/real/r.md", "x").await;
-    app.anchor("/d/kept", Some(true)).await;
+    app.anchor("/d/kept").await;
     app.link("/d/ref", "/real", false).await;
 
     assert_eq!(delete_folder(app.user("alice"), "/d").await.status(), 200);

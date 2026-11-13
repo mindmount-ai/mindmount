@@ -546,8 +546,6 @@ impl MetadataLimits {
 #[serde(default)]
 pub struct TenantDefaults {
     pub inline_max_bytes: usize,
-    pub snapshot_retention_days: u32,
-    pub snapshot_keep_last: u32,
     pub max_inline_setting: usize,
 }
 
@@ -555,19 +553,14 @@ impl Default for TenantDefaults {
     fn default() -> Self {
         Self {
             inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
-            snapshot_retention_days: 90,
-            snapshot_keep_last: 20,
             max_inline_setting: MIB,
         }
     }
 }
 
 impl TenantDefaults {
-    fn positive_limits(&self) -> [NamedLimit; 2] {
-        [
-            ("snapshot_keep_last", u64::from(self.snapshot_keep_last)),
-            ("max_inline_setting", widen(self.max_inline_setting)),
-        ]
+    fn positive_limits(&self) -> [NamedLimit; 1] {
+        [("max_inline_setting", widen(self.max_inline_setting))]
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -847,7 +840,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 37] = [
+        const KEYS: [&str; 35] = [
             "max_file_bytes",
             "inline_max_bytes",
             "edit_blob_max_bytes",
@@ -860,8 +853,6 @@ mod tests {
             "metadata_header_max_bytes",
             "context_header_max_bytes",
             "presign_ttl_secs",
-            "snapshot_retention_days",
-            "snapshot_keep_last",
             "max_inline_setting",
             "metadata_max_bytes",
             "batch_max_paths",
@@ -906,31 +897,29 @@ mod tests {
             assert_eq!(limits.metadata.metadata_header_max_bytes, 110);
             assert_eq!(limits.metadata.context_header_max_bytes, 111);
             assert_eq!(limits.upload.presign_ttl, Duration::from_secs(112));
-            assert_eq!(limits.tenant_defaults.snapshot_retention_days, 113);
-            assert_eq!(limits.tenant_defaults.snapshot_keep_last, 114);
-            assert_eq!(limits.tenant_defaults.max_inline_setting, 115);
-            assert_eq!(limits.metadata.metadata_max_bytes, 116);
-            assert_eq!(limits.batch.batch_max_paths, 117);
-            assert_eq!(limits.search.search_link_depth, 118);
-            assert_eq!(limits.search.search_max_scopes, 119);
-            assert_eq!(limits.search.glob_max, 120);
-            assert_eq!(limits.search.glob_default, 121);
-            assert_eq!(limits.search.search_time_budget, Duration::from_millis(122));
-            assert_eq!(limits.search.grep_max, 123);
-            assert_eq!(limits.search.grep_default, 124);
-            assert_eq!(limits.search.grep_max_scan_bytes, 125);
-            assert_eq!(limits.search.grep_max_context, 126);
-            assert_eq!(limits.search.regex_size_limit, 127);
-            assert_eq!(limits.listing.tree_default_depth, 128);
-            assert_eq!(limits.listing.tree_max_depth, 129);
-            assert_eq!(limits.listing.tree_per_dir, 130);
-            assert_eq!(limits.listing.tree_max_entries, 131);
-            assert_eq!(limits.database.db_max_connections, 132);
-            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(133));
-            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(134));
-            assert_eq!(limits.batch.buffered_body_concurrency, 135);
-            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(136));
-            assert_eq!(limits.listing.max_subtree_nodes, 137);
+            assert_eq!(limits.tenant_defaults.max_inline_setting, 113);
+            assert_eq!(limits.metadata.metadata_max_bytes, 114);
+            assert_eq!(limits.batch.batch_max_paths, 115);
+            assert_eq!(limits.search.search_link_depth, 116);
+            assert_eq!(limits.search.search_max_scopes, 117);
+            assert_eq!(limits.search.glob_max, 118);
+            assert_eq!(limits.search.glob_default, 119);
+            assert_eq!(limits.search.search_time_budget, Duration::from_millis(120));
+            assert_eq!(limits.search.grep_max, 121);
+            assert_eq!(limits.search.grep_default, 122);
+            assert_eq!(limits.search.grep_max_scan_bytes, 123);
+            assert_eq!(limits.search.grep_max_context, 124);
+            assert_eq!(limits.search.regex_size_limit, 125);
+            assert_eq!(limits.listing.tree_default_depth, 126);
+            assert_eq!(limits.listing.tree_max_depth, 127);
+            assert_eq!(limits.listing.tree_per_dir, 128);
+            assert_eq!(limits.listing.tree_max_entries, 129);
+            assert_eq!(limits.database.db_max_connections, 130);
+            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(131));
+            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(132));
+            assert_eq!(limits.batch.buffered_body_concurrency, 133);
+            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(134));
+            assert_eq!(limits.listing.max_subtree_nodes, 135);
             Ok(())
         });
     }
@@ -958,7 +947,7 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 24] = [
+        const POSITIVE: [&str; 23] = [
             "max_file_bytes",
             "upload_part_bytes",
             "upload_parts_in_flight",
@@ -980,7 +969,6 @@ mod tests {
             "regex_size_limit",
             "grep_max_scan_bytes",
             "metadata_max_bytes",
-            "snapshot_keep_last",
             "max_inline_setting",
             "db_max_connections",
         ];

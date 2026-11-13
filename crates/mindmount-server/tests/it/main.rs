@@ -39,5 +39,6 @@ mod schema;
 mod scopes;
 mod search;
 mod settings;
+mod statement_counts;
 mod tenancy;
 mod tree;

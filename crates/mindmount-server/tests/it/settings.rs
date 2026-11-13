@@ -12,8 +12,6 @@ const OVER_MAX_INLINE_SETTING: usize = 10 * 1024 * 1024;
 fn inline_limit(bytes: usize) -> TenantSettings {
     TenantSettings {
         inline_max_bytes: Some(bytes),
-        snapshot_retention_days: None,
-        snapshot_keep_last: None,
     }
 }
 
@@ -88,23 +86,14 @@ async fn the_inline_limit_is_named_inline_max_bytes_and_capped_at_the_ceiling() 
 async fn settings_need_valid_values() {
     let app = TestApp::spawn().await;
 
-    let invalid_values = [
-        inline_limit(OVER_MAX_INLINE_SETTING),
-        TenantSettings {
-            snapshot_keep_last: Some(0),
-            ..TenantSettings::default()
-        },
-    ];
-    for invalid in invalid_values {
-        let response = app
-            .root()
-            .request(Method::PUT, "/v1/tenant/settings")
-            .json(&invalid)
-            .send()
-            .await
-            .unwrap();
-        common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-    }
+    let response = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&inline_limit(OVER_MAX_INLINE_SETTING))
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
 
     let typo = app
         .root()
@@ -123,12 +112,7 @@ async fn unset_settings_read_back_as_null_and_a_put_replaces_them() {
     let app = TestApp::spawn().await;
     assert_eq!(stored_settings(&app).await, TenantSettings::default());
 
-    let full = TenantSettings {
-        inline_max_bytes: Some(10),
-        snapshot_retention_days: Some(7),
-        snapshot_keep_last: Some(3),
-    };
-    for settings in [full, TenantSettings::default()] {
+    for settings in [inline_limit(10), TenantSettings::default()] {
         let echoed: TenantSettings = app
             .root()
             .request(Method::PUT, "/v1/tenant/settings")
@@ -178,11 +162,7 @@ async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
 #[tokio::test]
 async fn a_settings_change_is_logged() {
     let app = TestApp::spawn().await;
-    let change = TenantSettings {
-        inline_max_bytes: None,
-        snapshot_retention_days: None,
-        snapshot_keep_last: Some(3),
-    };
+    let change = inline_limit(3);
     let (_guard, logs) = common::logs::capture();
     assert_eq!(put_settings(&app, &change).await.status(), 200);
     let log = logs.text();
@@ -190,7 +170,7 @@ async fn a_settings_change_is_logged() {
         .lines()
         .find(|line| line.contains("tenant settings changed"));
     let line = line.unwrap_or_else(|| panic!("{log}"));
-    assert!(line.contains("snapshot_keep_last: Some(3)"), "{line}");
+    assert!(line.contains("inline_max_bytes: Some(3)"), "{line}");
     assert!(line.contains("actor=\"root\""), "{line}");
 }
 

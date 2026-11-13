@@ -1395,7 +1395,7 @@ async fn update_tenant_settings_reapplies_its_change_after_a_conflict() {
             match (method, earlier_of_this_method) {
                 (Method::GET, 0) => ([("etag", "\"settings-1\"")], "{}").into_response(),
                 (Method::GET, _) => {
-                    ([("etag", "\"settings-2\"")], r#"{"snapshot_keep_last":7}"#).into_response()
+                    ([("etag", "\"settings-2\"")], r#"{"inline_max_bytes":7}"#).into_response()
                 }
                 (Method::PUT, 0) => (
                     StatusCode::PRECONDITION_FAILED,
@@ -1418,17 +1418,18 @@ async fn update_tenant_settings_reapplies_its_change_after_a_conflict() {
     });
     let fs = Client::with_config(serve(app).await, open_auth(), fast_config(1)).unwrap();
 
+    // The change is applied again to what the second read returned.
     let settings = fs
-        .update_tenant_settings(|settings| settings.snapshot_retention_days = Some(30))
+        .update_tenant_settings(|settings| {
+            settings.inline_max_bytes = Some(settings.inline_max_bytes.unwrap_or(0) + 1);
+        })
         .await
         .unwrap();
 
     assert_eq!(
         settings,
         mindmount_proto::api::TenantSettings {
-            inline_max_bytes: None,
-            snapshot_retention_days: Some(30),
-            snapshot_keep_last: Some(7),
+            inline_max_bytes: Some(8),
         }
     );
     let methods: Vec<Method> = seen
@@ -1471,7 +1472,7 @@ async fn update_tenant_settings_gives_up_after_its_attempts() {
     let fs = Client::with_config(serve(app).await, open_auth(), fast_config(1)).unwrap();
 
     let error = fs
-        .update_tenant_settings(|settings| settings.snapshot_retention_days = Some(30))
+        .update_tenant_settings(|settings| settings.inline_max_bytes = Some(30))
         .await
         .unwrap_err();
 

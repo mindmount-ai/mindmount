@@ -556,24 +556,6 @@ pub async fn wait_until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>
     }
 }
 
-/// Waits until a statement that starts with `statement_prefix` waits on a lock. The probe
-/// connects as the app role, which sees the query text of the server's sessions.
-pub async fn wait_for_lock_waiter(app: &TestApp, statement_prefix: &str) {
-    let what = format!("a `{statement_prefix}` statement waiting on a lock");
-    wait_until(&what, async || {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock' AND starts_with(ltrim(query), $1)",
-        )
-        .bind(statement_prefix)
-        .fetch_one(app.state.db.pool())
-        .await
-        .unwrap();
-        (waiting > 0).then_some(())
-    })
-    .await;
-}
-
 /// Waits until some backend waits on a lock held by `blocker_pid`, the test's own blocking
 /// transaction. Unlike a statement-text probe, this cannot see a waiter of another test that
 /// runs at the same time (`pg_stat_activity` lists every session of the role).

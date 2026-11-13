@@ -1,5 +1,5 @@
-//! Background maintenance: snapshot retention and the two blob sweeps (spec "Blob lifecycle",
-//! "Background jobs"). Each job runs on one instance at a time, behind its job lock, and its
+//! Background maintenance: the two blob sweeps and the idempotency-key prune (spec
+//! "Blob lifecycle", "Background jobs"). Each job runs on one instance at a time, behind its job lock, and its
 //! schedule is the `job_runs` table, shared by every instance.
 
 use std::collections::HashSet;
@@ -23,12 +23,10 @@ use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::config::JobsConfig;
 use crate::error::{AppResult, DbContext, error_chain};
 use crate::store::ids::{Sha256, TenantId};
-use crate::store::settings;
 use crate::store::sql_count;
 
 const SWEEP_BATCH: usize = 1_000;
 const ORPHAN_CHECK_CHUNK: usize = 1_000;
-const SECS_PER_DAY: u64 = 86_400;
 /// How often each instance asks whether a job is due. With the schedule shared, a longer
 /// check would let a job's period drift by up to one check; a check that loses the lock costs
 /// one round trip.
@@ -48,8 +46,8 @@ const JOB_RECENTLY_FINISHED_SQL: &str =
 const RECORD_FINISH_SQL: &str = "INSERT INTO job_runs (job, last_finished_at) VALUES ($1, now())
      ON CONFLICT (job) DO UPDATE SET last_finished_at = EXCLUDED.last_finished_at";
 
-/// Locks candidates without waiting: a row a writer is claiming (`claim_blob`) or restore is
-/// touching (`touch_snapshot_blob`) is skipped, not collected.
+/// Locks candidates without waiting: a row a writer is claiming (`claim_blob`) is skipped,
+/// not collected.
 pub const LOCK_UNREFERENCED_SQL: &str = "SELECT b.sha256 FROM blobs b
      WHERE b.tenant_id = $1 AND b.last_used_at < $2
        AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
@@ -64,15 +62,6 @@ pub const DELETE_LOCKED_SQL: &str = "DELETE FROM blobs b
        AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
        AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.blob_sha256 = b.sha256)
      RETURNING b.object_key";
-
-/// Keeps the newest `$3` snapshots of every file; older ones go once created before `$2`.
-/// The change log is the audit trail and is never pruned.
-pub const PRUNE_SNAPSHOTS_SQL: &str = "DELETE FROM snapshots s
-     USING (SELECT change_id,
-                   row_number() OVER (PARTITION BY node_id ORDER BY change_id DESC) AS newest_first
-            FROM snapshots WHERE tenant_id = $1) ranked
-     WHERE s.tenant_id = $1 AND s.change_id = ranked.change_id
-       AND ranked.newest_first > $3 AND s.created_at < $2";
 
 pub const PRUNE_IDEMPOTENCY_SQL: &str =
     "DELETE FROM idempotency_keys WHERE tenant_id = $1 AND created_at < $2";
@@ -232,25 +221,6 @@ async fn sweep_orphan_chunk(
     Ok(deleted)
 }
 
-/// `snapshot_retention_days = 0` keeps only the last `snapshot_keep_last` per file.
-pub async fn prune_snapshots(state: &AppState, tenant: TenantId) -> AppResult<u64> {
-    let mut tx = state.db.tenant_tx(tenant).await?;
-    let settings =
-        settings::effective(&mut tx, tenant, &state.config.limits.tenant_defaults).await?;
-    let retention = Duration::from_secs(u64::from(settings.snapshot_retention_days) * SECS_PER_DAY);
-    let cutoff = database_cutoff(&mut tx, retention).await?;
-    let pruned = sqlx::query(PRUNE_SNAPSHOTS_SQL)
-        .bind(tenant)
-        .bind(cutoff)
-        .bind(i64::from(settings.snapshot_keep_last))
-        .execute(&mut *tx)
-        .await
-        .db("prune_snapshots")?
-        .rows_affected();
-    tx.commit().await?;
-    Ok(pruned)
-}
-
 /// Deletes idempotency results older than `retention`; returns how many.
 pub async fn prune_idempotency_keys(
     state: &AppState,
@@ -383,7 +353,7 @@ async fn attempt(state: &AppState, job: &Job) -> AppResult<JobOutcome> {
     Ok(JobOutcome::Finished)
 }
 
-/// Every tenant: snapshot retention, unreferenced-blob sweep, idempotency-key prune. One
+/// Every tenant: unreferenced-blob sweep, idempotency-key prune. One
 /// tenant's failure is logged and does not stop the others.
 pub async fn run_maintenance(state: &AppState) -> AppResult<()> {
     for tenant in list_tenants(state).await? {
@@ -413,15 +383,13 @@ async fn list_tenants(state: &AppState) -> AppResult<Vec<TenantId>> {
     Ok(tenants)
 }
 
-/// Pruning runs first, so blobs it frees are collected once their grace period has passed.
 #[tracing::instrument(skip_all, fields(%tenant))]
 pub async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
     let jobs = &state.config.jobs;
-    let pruned = prune_snapshots(state, tenant).await?;
     let swept = sweep_unreferenced_blobs(state, tenant, jobs.unreferenced_grace).await?;
     let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
-    if pruned > 0 || swept > 0 || keys > 0 {
-        tracing::info!(pruned, swept, keys, "background jobs");
+    if swept > 0 || keys > 0 {
+        tracing::info!(swept, keys, "background jobs");
     }
     Ok(())
 }

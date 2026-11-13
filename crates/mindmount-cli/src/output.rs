@@ -225,7 +225,7 @@ impl Text for Done {
     }
 }
 
-/// A write's resulting entry (`put`, `edit`, `meta set`, `restore`): the full entry in
+/// A write's resulting entry (`put`, `edit`, `meta set`): the full entry in
 /// JSON, `<path> (version N)` in text.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
@@ -429,7 +429,7 @@ pub(crate) mod tests {
         assert_eq!(
             printed_json(&Written(entry)),
             entry_wire(),
-            "put, edit, meta set and restore print the whole entry"
+            "put, edit and meta set print the whole entry"
         );
     }
 

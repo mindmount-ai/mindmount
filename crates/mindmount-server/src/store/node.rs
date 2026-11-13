@@ -13,39 +13,10 @@ use crate::store::ids::{Sha256, TenantId};
 /// Content is fetched only when a file body is actually read.
 pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
      t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
-     n.version, n.snapshots, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
+     n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
 
 pub const NODE_FROM: &str =
     "nodes n LEFT JOIN nodes t ON t.tenant_id = n.tenant_id AND t.id = n.target_id";
-
-/// Whether files below an anchor keep snapshots of their versions. The nearest anchor that
-/// sets it decides; stored in `nodes.snapshots` as `NULL` (inherit), `true` or `false`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnapshotPolicy {
-    Inherit,
-    On,
-    Off,
-}
-
-impl From<Option<bool>> for SnapshotPolicy {
-    fn from(stored: Option<bool>) -> Self {
-        match stored {
-            None => Self::Inherit,
-            Some(true) => Self::On,
-            Some(false) => Self::Off,
-        }
-    }
-}
-
-impl From<SnapshotPolicy> for Option<bool> {
-    fn from(policy: SnapshotPolicy) -> Self {
-        match policy {
-            SnapshotPolicy::Inherit => None,
-            SnapshotPolicy::On => Some(true),
-            SnapshotPolicy::Off => Some(false),
-        }
-    }
-}
 
 /// The node a link points at, as much of it as deciding whether the link may be shown needs.
 #[derive(Debug, Clone)]
@@ -82,8 +53,6 @@ pub struct NodeRow {
     /// Starts at 1 and grows by one on every content or metadata write; with `id` it makes
     /// the ETag.
     pub version: Version,
-    /// For an anchor, its snapshot policy; `Inherit` on every other node.
-    pub snapshots: SnapshotPolicy,
     /// The caller's JSON object for the node.
     pub metadata: serde_json::Value,
     pub created_by: String,
@@ -108,7 +77,6 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             size_bytes: row.try_get("size_bytes")?,
             media_type: row.try_get("media_type")?,
             version: row.try_get("version")?,
-            snapshots: row.try_get::<Option<bool>, _>("snapshots")?.into(),
             metadata: row.try_get("metadata")?,
             created_by: row.try_get("created_by")?,
             modified_by: row.try_get("modified_by")?,

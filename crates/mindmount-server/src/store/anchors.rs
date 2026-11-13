@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
 use super::audit::{AuditFields, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{SnapshotPolicy, delete_node, fetch_node};
+use super::node::{delete_node, fetch_node};
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
@@ -15,23 +15,21 @@ use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
 /// Creates a folder node at `physical` that inherits from `carrier_id`. Anchors exist to
-/// hold a snapshot policy, an ACL, or to be a link target.
+/// hold an ACL, or to be a link target.
 pub async fn insert_anchor(
     conn: &mut PgConnection,
     tenant: TenantId,
     physical: &FsPath,
     carrier_id: CarrierId,
-    snapshots: SnapshotPolicy,
     actor: &str,
 ) -> AppResult<NodeId> {
     sqlx::query_scalar(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, snapshots, created_by, modified_by)
-         VALUES ($1, $2, 'dir', $3, $4, $5, $5) RETURNING id",
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
+         VALUES ($1, $2, 'dir', $3, $4, $4) RETURNING id",
     )
     .bind(tenant)
     .bind(physical.as_str())
     .bind(carrier_id)
-    .bind(Option::<bool>::from(snapshots))
     .bind(actor)
     .fetch_one(&mut *conn)
     .await
@@ -41,8 +39,8 @@ pub async fn insert_anchor(
 /// What happened to an anchor, recorded in its `policy` audit row's context.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AnchorChange {
-    /// Created or updated by `PUT /v1/anchors`.
-    Set { snapshots: SnapshotPolicy },
+    /// Created, or confirmed, by `PUT /v1/anchors`.
+    Set,
     /// Created to be the target of a new link.
     CreatedForLink,
     /// Created by `PUT /v1/acl` on a path with no node.
@@ -54,14 +52,13 @@ pub(crate) enum AnchorChange {
 impl AnchorChange {
     /// The audit fields that say what happened to the anchor.
     fn fields(self) -> AnchorAuditFields {
-        let (snapshots, created_for_link, created_for_acl, deleted) = match self {
-            Self::Set { snapshots } => (Option::<bool>::from(snapshots), false, false, false),
-            Self::CreatedForLink => (None, true, false, false),
-            Self::CreatedForAcl => (None, false, true, false),
-            Self::Deleted => (None, false, false, true),
+        let (created_for_link, created_for_acl, deleted) = match self {
+            Self::Set => (false, false, false),
+            Self::CreatedForLink => (true, false, false),
+            Self::CreatedForAcl => (false, true, false),
+            Self::Deleted => (false, false, true),
         };
         AnchorAuditFields {
-            snapshots,
             created_for_link,
             created_for_acl,
             deleted,
@@ -73,7 +70,6 @@ impl AnchorChange {
 /// when false.
 #[derive(Serialize)]
 struct AnchorAuditFields {
-    snapshots: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     created_for_link: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -117,14 +113,9 @@ pub(crate) async fn audit_policy(
     Ok(())
 }
 
-/// Creates the anchor at `path`, or sets its snapshot policy. The caller must hold
+/// Creates the anchor at `path`; an existing anchor stays as it is. The caller must hold
 /// `fs:admin` and have passed `check_requested_path`.
-pub async fn put_anchor(
-    state: &AppState,
-    op: &Operation,
-    path: &FsPath,
-    snapshots: SnapshotPolicy,
-) -> AppResult<EntryMeta> {
+pub async fn put_anchor(state: &AppState, op: &Operation, path: &FsPath) -> AppResult<EntryMeta> {
     let target = LockPath {
         path,
         follow: FollowFinal::Yes,
@@ -141,27 +132,13 @@ pub async fn put_anchor(
                     Some(node) if node.kind != NodeKind::Dir => {
                         return Err(AppError::invalid_request("path is not a folder").at(path));
                     }
-                    Some(node) => {
-                        sqlx::query(
-                            "UPDATE nodes SET snapshots = $3, modified_by = $4, modified_at = now()
-                     WHERE tenant_id = $1 AND id = $2",
-                        )
-                        .bind(op.tenant)
-                        .bind(node.id)
-                        .bind(Option::<bool>::from(snapshots))
-                        .bind(&op.ctx.actor)
-                        .execute(&mut *tx)
-                        .await
-                        .db("put_anchor")?;
-                        node.id
-                    }
+                    Some(node) => node.id,
                     None => {
                         insert_anchor(
                             tx,
                             op.tenant,
                             &resolved.physical,
                             resolved.carrier_id,
-                            snapshots,
                             &op.ctx.actor,
                         )
                         .await?
@@ -178,7 +155,7 @@ pub async fn put_anchor(
                         carrier_id: anchor.carrier_id,
                         old_carrier_id: None,
                     },
-                    AnchorChange::Set { snapshots },
+                    AnchorChange::Set,
                 )
                 .await?;
                 Ok(anchor.to_entry_after_change(path))

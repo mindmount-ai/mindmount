@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
-use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, Version};
+use mindmount_proto::ids::{CarrierId, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use sqlx::{Connection, PgConnection};
@@ -19,7 +19,7 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::Stored;
 use crate::jobs::database_cutoff;
 use crate::store::access::{Access, Need, Readable, check_requested_path};
-use crate::store::audit::{ChangeRecord, SnapshotRecord, record_changes, record_snapshots};
+use crate::store::audit::{ChangeRecord, record_changes};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::LINK_AT_PATH_MESSAGE;
@@ -190,7 +190,6 @@ struct CheckedPut<'a> {
     item: &'a BatchItem,
     put: &'a BatchPut,
     resolved: &'a Resolved,
-    body: &'a Bytes,
     /// Text or bytes, by the upload rule (`Stored::inline`).
     stored: Stored,
     sha: Sha256,
@@ -479,7 +478,6 @@ impl ItemCheck<'_, '_, '_> {
             item,
             put,
             resolved,
-            body,
             stored: Stored::inline(body.to_vec()),
             sha: Sha256::of(body),
             size,
@@ -649,7 +647,7 @@ struct LinkToFile {
 }
 
 /// Step 3 of the run: the deletes, the updates, the inserts, then one insert each for the
-/// audit rows, the snapshots and the keys. Each item is its own change, as if sent alone.
+/// audit rows and the keys. Each item is its own change, as if sent alone.
 async fn write_checked(
     conn: &mut PgConnection,
     op: &Operation,
@@ -743,11 +741,7 @@ async fn write_checked(
             }
         }
     }
-    let change_ids: HashMap<NodeId, ChangeId> = record_changes(conn, tenant, &op.ctx, &records)
-        .await?
-        .into_iter()
-        .collect();
-    record_put_snapshots(conn, tenant, &puts, &written, &change_ids).await?;
+    record_changes(conn, tenant, &op.ctx, &records).await?;
     remember_items(conn, op, writes, &done, cutoff).await?;
     Ok(done)
 }
@@ -880,33 +874,6 @@ async fn insert_files(
     .await
     .db("insert_files")?;
     Ok(rows.into_iter().collect())
-}
-
-/// One insert for the snapshots of the puts under a snapshot setting.
-async fn record_put_snapshots(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    puts: &[&CheckedPut<'_>],
-    written: &HashMap<&str, (NodeId, &NodeRow)>,
-    change_ids: &HashMap<NodeId, ChangeId>,
-) -> AppResult<()> {
-    let mut snapshots = Vec::new();
-    for put in puts.iter().filter(|put| put.resolved.keeps_snapshots) {
-        let (id, node) = written_node(written, put)?;
-        let change_id = *change_ids
-            .get(&id)
-            .ok_or_else(|| AppError::internal("a batch change has no id"))?;
-        snapshots.push(SnapshotRecord {
-            change_id,
-            node_id: id,
-            carrier_id: node.carrier_id,
-            content: Some(put.body),
-            blob_sha256: None,
-            content_sha256: put.sha,
-            size_bytes: put.size,
-        });
-    }
-    record_snapshots(conn, tenant, &snapshots).await
 }
 
 /// One insert for the answers of the keyed items, as `remember` records each.

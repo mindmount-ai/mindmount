@@ -11,10 +11,10 @@ English. A new internal term is added here first.
 - **Actor**: who made a change, as recorded in the audit log. It is the principal of the
   request that made it.
 - **Admin**: a caller whose token has the `fs:admin` scope. Admins manage links, anchors,
-  ACLs, snapshot settings and tenant settings, and are not limited by ACLs, but are still
+  ACLs and tenant settings, and are not limited by ACLs, but are still
   limited by the token's paths.
 - **Anchor**: a stored folder row. Folders are normally implicit; an anchor exists only
-  where a folder needs to carry an ACL or a snapshot setting, or to be a link target.
+  where a folder needs to carry an ACL, or to be a link target.
 - **Batch**: one `POST /v1/batch` request: an ordered list of puts and deletes of small files,
   run in one transaction, with one result per item. A rejected item is rolled back alone; the
   others are written.
@@ -24,11 +24,10 @@ English. A new internal term is added here first.
   profile with a real bucket in place of the S3 container and its 20 ms delay.
 - **Blob**: file content stored in S3 storage instead of in Postgres. A blob is named by the
   SHA-256 of its bytes, so files with the same content in one tenant share one blob. A blob
-  no file or snapshot uses is removed by a sweep.
+  no file uses is removed by a sweep.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
-- **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`. Its
-  number (the change id) also names the snapshot taken with it.
+- **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
 - **Content cache**: the mount's copy of file content on local disk, kept under
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.
@@ -77,10 +76,7 @@ English. A new internal term is added here first.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
-- **Restore**: making an old snapshot of a file its current content again, as a new
-  version. It needs read access to the snapshot and write access at the destination.
-- **Retention**: how long snapshots are kept, a tenant setting: keep snapshots for N days,
-  and always keep the last M of each file. A background job removes the rest.
+- **Restore**: bringing back a file's earlier content as a new version.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
   released. It may wait in the group commit queue for a few milliseconds after `close` returns.
@@ -90,21 +86,17 @@ English. A new internal term is added here first.
   be text extracted from a binary document (a docx turned into markdown). By the read rule
   it is served as the file's content only when the file has neither `content_bytes` nor a
   blob.
-- **Snapshot**: a stored copy of a file's content at one change. Snapshots are taken only
-  under anchors whose snapshot setting is on, and they are what `/v1/versions` lists and
-  `restore` uses.
 - **Status folder**: the read-only virtual folder `/.mindmount/` at the mount root. Its
   `status` file reports the mount's health and its `errors` file lists recent problems,
   such as saves that failed.
 - **Sweep**: a background job that removes stored data nothing uses any more. The
-  unreferenced-blob sweep removes blobs no file or snapshot uses; the orphan-object sweep
+  unreferenced-blob sweep removes blobs no file uses; the orphan-object sweep
   removes S3 objects left by uploads that never finished saving.
 - **Tenant settings**: per-tenant options set by an admin through `/v1/tenant/settings`,
-  such as the inline limit and snapshot retention.
+  such as the inline limit.
 - **Upload rule**: where a written body is stored. A body that ends within the tenant's
   inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
-  `content_bytes`. A larger body goes to S3 as a blob. Restore applies it again to a
-  snapshot's bytes.
+  `content_bytes`. A larger body goes to S3 as a blob.
 - **Version**: a file's state after one change. The version number goes up on every write,
   edit or metadata change of the file, and the ETag names it. Example: a conditional save
   with `If-Match` on version 3 fails if someone already wrote version 4.

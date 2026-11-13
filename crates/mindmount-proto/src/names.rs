@@ -115,6 +115,7 @@ mod tests {
             ChangeOp::Policy,
             ChangeOp::Restore,
             ChangeOp::Metadata,
+            ChangeOp::Purge,
         ]);
     }
 

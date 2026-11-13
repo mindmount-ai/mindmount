@@ -14,20 +14,12 @@ pub const SYSTEM_ACTOR: &str = "system";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveSettings {
     pub inline_max_bytes: usize,
-    pub snapshot_retention_days: u32,
-    pub snapshot_keep_last: u32,
 }
 
 impl EffectiveSettings {
     pub fn from_stored(stored: &TenantSettings, defaults: &TenantDefaults) -> Self {
         Self {
             inline_max_bytes: stored.inline_max_bytes.unwrap_or(defaults.inline_max_bytes),
-            snapshot_retention_days: stored
-                .snapshot_retention_days
-                .unwrap_or(defaults.snapshot_retention_days),
-            snapshot_keep_last: stored
-                .snapshot_keep_last
-                .unwrap_or(defaults.snapshot_keep_last),
         }
     }
 }

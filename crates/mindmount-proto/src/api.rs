@@ -18,8 +18,6 @@ use crate::types::{ChangeOp, EntryMeta, NodeKind};
 #[serde(deny_unknown_fields)]
 pub struct TenantSettings {
     pub inline_max_bytes: Option<usize>,
-    pub snapshot_retention_days: Option<u32>,
-    pub snapshot_keep_last: Option<u32>,
 }
 
 /// Request bodies are strict so that a misspelled optional field (a concurrency guard) is
@@ -29,8 +27,6 @@ pub struct TenantSettings {
 #[serde(deny_unknown_fields)]
 pub struct PutAnchorRequest {
     pub path: FsPath,
-    /// `Some(true|false)` sets the subtree policy; `None` inherits.
-    pub snapshots: Option<bool>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -562,7 +558,6 @@ pub struct ChangeEntry {
     pub actor: String,
     pub context: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
-    pub has_snapshot: bool,
 }
 
 /// Newest first. `next_cursor` is passed back as `cursor` for the next page. A page may be
@@ -574,48 +569,6 @@ pub struct ChangesResponse {
     pub changes: Vec<ChangeEntry>,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
     pub next_cursor: Option<ChangeId>,
-}
-
-/// One snapshot of a file, from `GET /v1/versions`.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VersionEntry {
-    #[cfg_attr(feature = "openapi", schema(value_type = i64))]
-    pub change_id: ChangeId,
-    pub op: ChangeOp,
-    pub created_at: DateTime<Utc>,
-    pub actor: String,
-    pub size_bytes: i64,
-    pub content_sha256: String,
-}
-
-/// A file's snapshots, newest first. Read one with `GET /v1/files/{path}?at_change={change_id}`.
-/// `next_cursor` is passed back as `cursor` for the next page. A page may be empty while
-/// `next_cursor` is set (its rows were all hidden): keep paging while a cursor is returned.
-/// It defaults to `None` so that a client still reads a server that does not page.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VersionsResponse {
-    #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
-    pub node_id: NodeId,
-    pub versions: Vec<VersionEntry>,
-    #[serde(default)]
-    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
-    pub next_cursor: Option<ChangeId>,
-}
-
-/// `POST /v1/restore`: writes snapshot `change_id` to `path`, which defaults to the file's
-/// current path and is required once the file is deleted. With `if_version`, the destination
-/// must exist at exactly that version.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RestoreRequest {
-    #[cfg_attr(feature = "openapi", schema(value_type = i64))]
-    pub change_id: ChangeId,
-    pub path: Option<FsPath>,
-    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
-    pub if_version: Option<Version>,
 }
 
 #[cfg(test)]
@@ -695,10 +648,6 @@ mod tests {
             (
                 "GrepRequest",
                 misspelled_field_error::<GrepRequest>(json!({"path": "/a", "pattern": "x"})),
-            ),
-            (
-                "RestoreRequest",
-                misspelled_field_error::<RestoreRequest>(json!({"change_id": 1})),
             ),
         ];
         for (name, error) in errors {

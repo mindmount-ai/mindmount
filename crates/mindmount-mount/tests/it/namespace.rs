@@ -193,7 +193,7 @@ async fn rmdir_follows_the_folder_rules() {
     h.core.unlink(full, "a").await.unwrap();
     h.core.rmdir(ROOT_INO, "full").await.unwrap();
     // An empty anchor is managed through the API.
-    h.server.anchor("/anchor", None).await;
+    h.server.anchor("/anchor").await;
     h.ino("/anchor").await;
     assert_eq!(h.core.rmdir(ROOT_INO, "anchor").await, Err(Errno::EPERM));
 }

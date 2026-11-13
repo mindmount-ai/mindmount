@@ -5,14 +5,12 @@ use mindmount_proto::ids::{CarrierId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_server::auth::Caller;
 use mindmount_server::blobs::BlobKey;
-use mindmount_server::store::audit::{
-    ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
-};
+use mindmount_server::store::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use mindmount_server::store::blob_rows::claim_blob;
 use mindmount_server::store::ids::Sha256;
 
 #[tokio::test]
-async fn records_changes_and_snapshots() {
+async fn records_changes() {
     let app = TestApp::spawn().await;
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
@@ -37,21 +35,6 @@ async fn records_changes_and_snapshots() {
     )
     .await
     .unwrap();
-    record_snapshot(
-        &mut tx,
-        tenant,
-        &SnapshotRecord {
-            change_id,
-            node_id: node,
-            carrier_id,
-            content: Some(b"abc"),
-            blob_sha256: None,
-            content_sha256: Sha256::of(b"abc"),
-            size_bytes: 3,
-        },
-    )
-    .await
-    .unwrap();
 
     let (op, actor, context): (String, String, serde_json::Value) =
         sqlx::query_as("SELECT op, actor, context FROM changes WHERE id = $1")
@@ -61,12 +44,6 @@ async fn records_changes_and_snapshots() {
             .unwrap();
     assert_eq!((op.as_str(), actor.as_str()), ("create", "root"));
     assert_eq!(context["k"], "v");
-    let snapshots: i64 = sqlx::query_scalar("SELECT count(*) FROM snapshots WHERE change_id = $1")
-        .bind(change_id)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-    assert_eq!(snapshots, 1);
 }
 
 #[tokio::test]

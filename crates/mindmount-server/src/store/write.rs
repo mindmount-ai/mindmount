@@ -7,9 +7,7 @@ use mindmount_proto::types::{EntryMeta, NodeKind};
 use sqlx::PgConnection;
 
 use super::access::{Readable, readable_carrier_ids};
-use super::audit::{
-    ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
-};
+use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::blob_rows::claim_blob;
 use super::external_key::{ensure_external_key_free, external_key_violation};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
@@ -53,8 +51,6 @@ pub enum WriteKind {
     Append,
     /// A text edit of the file.
     Edit,
-    /// A snapshot written back over the file, or to a new path.
-    Restore,
 }
 
 impl WriteKind {
@@ -64,7 +60,6 @@ impl WriteKind {
             Self::Replace | Self::Append if created => ChangeOp::Create,
             Self::Replace | Self::Append => ChangeOp::Write,
             Self::Edit => ChangeOp::Edit,
-            Self::Restore => ChangeOp::Restore,
         }
     }
 
@@ -72,7 +67,7 @@ impl WriteKind {
     fn keyed_operation(self, requested: &FsPath) -> KeyedOperation<'_> {
         match self {
             Self::Append => KeyedOperation::Append(requested),
-            Self::Replace | Self::Edit | Self::Restore => KeyedOperation::Put(requested),
+            Self::Replace | Self::Edit => KeyedOperation::Put(requested),
         }
     }
 }
@@ -226,7 +221,7 @@ async fn remember_write(
 }
 
 /// Writes `write` in one locked transaction: the route and write checks, the precondition,
-/// the content, its audit row and snapshot, and the answer under the request's idempotency
+/// the content, its audit row, and the answer under the request's idempotency
 /// key. The caller must hold `fs:write`.
 pub async fn commit_write(
     state: &AppState,
@@ -364,13 +359,6 @@ struct StoredContent<'a> {
     orphaned_upload: Option<BlobKey>,
 }
 
-impl StoredContent<'_> {
-    /// The bytes kept in Postgres, text or binary, as a snapshot stores them.
-    fn inline_bytes(&self) -> Option<&[u8]> {
-        self.text.map(str::as_bytes).or(self.binary)
-    }
-}
-
 /// Claims the blob of blob content (an identical existing blob wins); inline content needs
 /// nothing stored yet.
 async fn store_content<'a>(
@@ -504,7 +492,7 @@ pub(crate) async fn write_locked(
     .await?;
 
     let node = fetch_node(conn, op.tenant, node_id).await?;
-    let change_id = record_change(
+    record_change(
         conn,
         op.tenant,
         &op.ctx,
@@ -518,22 +506,6 @@ pub(crate) async fn write_locked(
         ),
     )
     .await?;
-    if resolved.keeps_snapshots {
-        record_snapshot(
-            conn,
-            op.tenant,
-            &SnapshotRecord {
-                change_id,
-                node_id,
-                carrier_id: node.carrier_id,
-                content: content.inline_bytes(),
-                blob_sha256: content.blob_sha,
-                content_sha256: content.sha,
-                size_bytes: content.size,
-            },
-        )
-        .await?;
-    }
     Ok(WriteOutcome {
         node,
         created: existing.is_none(),

@@ -44,12 +44,14 @@ pub enum ChangeOp {
     Policy,
     Restore,
     Metadata,
+    /// An admin removed past versions; its row is for admins only.
+    Purge,
 }
 
 crate::names::wire_names!(ChangeOp, "change op", {
     Create => "create", Write => "write", Edit => "edit", Move => "move", Delete => "delete",
     Link => "link", Unlink => "unlink", Acl => "acl", Policy => "policy",
-    Restore => "restore", Metadata => "metadata",
+    Restore => "restore", Metadata => "metadata", Purge => "purge",
 });
 
 /// Metadata for one entry: returned by `stat`, `list`, and every write.
@@ -150,6 +152,7 @@ mod tests {
             (ChangeOp::Policy, "policy"),
             (ChangeOp::Restore, "restore"),
             (ChangeOp::Metadata, "metadata"),
+            (ChangeOp::Purge, "purge"),
         ] {
             assert_eq!(serde_json::to_value(op).unwrap(), serde_json::json!(wire));
             assert_eq!(

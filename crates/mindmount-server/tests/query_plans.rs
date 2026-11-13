@@ -10,15 +10,13 @@ mod common;
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
 use mindmount_proto::path::FsPath;
-use mindmount_server::jobs::{
-    DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL, PRUNE_SNAPSHOTS_SQL,
-};
+use mindmount_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL};
 use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
-use mindmount_server::store::history::{CHANGES_SQL, SNAPSHOT_SQL, VERSIONS_SQL};
+use mindmount_server::store::history::CHANGES_SQL;
 use mindmount_server::store::idempotency::{RECALL_KEYS_SQL, RECALL_SQL, REMEMBER_KEYS_SQL};
 use mindmount_server::store::ids::TenantId;
 use mindmount_server::store::listing::{
@@ -136,7 +134,6 @@ struct Seeded {
     tenant: TenantId,
     root: Uuid,
     doc: Uuid,
-    snapshot: i64,
 }
 
 async fn seeded() -> Seeded {
@@ -155,10 +152,9 @@ async fn seeded() -> Seeded {
     .await;
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let (root, doc, snapshot): (Uuid, Uuid, i64) = sqlx::query_as(
+    let (root, doc): (Uuid, Uuid) = sqlx::query_as(
         "SELECT (SELECT id FROM nodes WHERE path = '/'),
-                (SELECT id FROM nodes WHERE path = '/kb/f7/doc1507.md'),
-                (SELECT max(change_id) FROM snapshots)",
+                (SELECT id FROM nodes WHERE path = '/kb/f7/doc1507.md')",
     )
     .fetch_one(&mut *tx)
     .await
@@ -169,7 +165,6 @@ async fn seeded() -> Seeded {
         tenant,
         root,
         doc,
-        snapshot,
     }
 }
 
@@ -216,9 +211,9 @@ impl Guard {
             && !self.partial_indexes.iter().any(|partial| partial == index)
     }
 
-    /// Full scans of a guarded partition, and, unless the query reads the whole tenant by
-    /// design, index scans that only narrow to the tenant (they read all of its rows).
-    fn violations(&self, plan: &Value, tenant_wide: bool, found: &mut Vec<String>) {
+    /// Full scans of a guarded partition, and index scans that only narrow to the tenant (they
+    /// read all of its rows).
+    fn violations(&self, plan: &Value, found: &mut Vec<String>) {
         match plan {
             Value::Object(node) => {
                 let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
@@ -228,18 +223,13 @@ impl Guard {
                 if node_type == "Seq Scan" && self.partitions.iter().any(|p| p == relation) {
                     found.push(format!("Seq Scan on {relation}"));
                 }
-                if !tenant_wide
-                    && self.is_guarded_index(index)
-                    && only_narrows_tenant(field("Index Cond"))
-                {
+                if self.is_guarded_index(index) && only_narrows_tenant(field("Index Cond")) {
                     found.push(format!("{node_type} of all the tenant's rows in {index}"));
                 }
                 node.values()
-                    .for_each(|value| self.violations(value, tenant_wide, found));
+                    .for_each(|value| self.violations(value, found));
             }
-            Value::Array(items) => items
-                .iter()
-                .for_each(|value| self.violations(value, tenant_wide, found)),
+            Value::Array(items) => items.iter().for_each(|value| self.violations(value, found)),
             _ => {}
         }
     }
@@ -312,17 +302,7 @@ impl Planner {
         sql: &str,
         bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>,
     ) -> [Value; 2] {
-        self.plan_both(label, sql, bind, false).await
-    }
-
-    /// A background job that reads all of the tenant's rows: by index, never a full scan.
-    async fn check_tenant_wide(
-        &mut self,
-        label: &str,
-        sql: &str,
-        bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>,
-    ) {
-        self.plan_both(label, sql, bind, true).await;
+        self.plan_both(label, sql, bind).await
     }
 
     /// Plans `sql` with its values bound, then as a generic plan: sqlx prepares statements,
@@ -332,14 +312,13 @@ impl Planner {
         label: &str,
         sql: &str,
         bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>,
-        tenant_wide: bool,
     ) -> [Value; 2] {
         let explain = format!("EXPLAIN (FORMAT JSON) {sql}");
         let custom: Value = bind(sqlx::query_scalar(sqlx::AssertSqlSafe(explain)))
             .fetch_one(&mut *self.tx)
             .await
             .unwrap_or_else(|error| panic!("{label}: {error}"));
-        self.record(&format!("{label} (custom plan)"), &custom, tenant_wide);
+        self.record(&format!("{label} (custom plan)"), &custom);
 
         let explain = format!("EXPLAIN (GENERIC_PLAN, FORMAT JSON) {sql}");
         let row = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
@@ -347,13 +326,13 @@ impl Planner {
             .await
             .unwrap_or_else(|error| panic!("{label} (generic plan): {error}"));
         let generic: Value = row.try_get(0).unwrap();
-        self.record(&format!("{label} (generic plan)"), &generic, tenant_wide);
+        self.record(&format!("{label} (generic plan)"), &generic);
         [custom, generic]
     }
 
-    fn record(&mut self, label: &str, plan: &Value, tenant_wide: bool) {
+    fn record(&mut self, label: &str, plan: &Value) {
         let mut found = Vec::new();
-        self.guard.violations(plan, tenant_wide, &mut found);
+        self.guard.violations(plan, &mut found);
         if !found.is_empty() {
             self.failures
                 .push(format!("{label} plans {found:?}:\n{plan:#}"));
@@ -373,7 +352,7 @@ impl Planner {
 #[tokio::test]
 async fn hot_queries_use_indexes_as_the_rls_role() {
     let seeded = seeded().await;
-    let (tenant, doc, snapshot) = (seeded.tenant, seeded.doc, seeded.snapshot);
+    let (tenant, doc) = (seeded.tenant, seeded.doc);
     let mut planner = Planner::open(&seeded).await;
     let folder = FsPath::parse("/kb/f7").unwrap();
     let (lo, hi) = folder.descendant_bounds();
@@ -483,18 +462,6 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             );
         }
     }
-    planner
-        .check("snapshot", SNAPSHOT_SQL, |q| q.bind(tenant).bind(snapshot))
-        .await;
-    planner
-        .check("versions", VERSIONS_SQL, |q| {
-            q.bind(tenant)
-                .bind(doc)
-                .bind(readable.clone())
-                .bind(None::<i64>)
-                .bind(PAGE)
-        })
-        .await;
 
     let kb = FsPath::parse("/kb").unwrap();
     let (kb_lo, kb_hi) = kb.descendant_bounds();
@@ -561,11 +528,6 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     planner
         .check("delete locked blobs", DELETE_LOCKED_SQL, |q| {
             q.bind(tenant).bind(vec![vec![0_u8; 32]]).bind(long_ago)
-        })
-        .await;
-    planner
-        .check_tenant_wide("prune snapshots", PRUNE_SNAPSHOTS_SQL, |q| {
-            q.bind(tenant).bind(long_ago).bind(10_i64)
         })
         .await;
     planner

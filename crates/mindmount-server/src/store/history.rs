@@ -1,41 +1,29 @@
-use mindmount_proto::api::{
-    ChangeEntry, ChangesResponse, RestoreRequest, VersionEntry, VersionsResponse,
-};
-use mindmount_proto::error::ErrorCode;
-use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId, Version};
+use mindmount_proto::api::{ChangeEntry, ChangesResponse};
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::EntryMeta;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::PgConnection;
 
-use super::access::{Access, Need, Readable, check_requested_path, paths_allow};
+use super::access::{Access, Readable, check_requested_path, paths_allow};
 use super::audit::{AuditContext, ChangeOp};
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use super::links::LinkAuditFields;
-use super::media::guess_media_type;
-use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
-use super::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::blobs::BlobKey;
-use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::{Ingested, Stored};
+use crate::error::{AppError, AppResult};
 use crate::store::ids::{Sha256, TenantId};
-use crate::store::operation::Operation;
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
 /// visible when its recorded carrier is readable AND the node's current carrier is readable
 /// when the node still exists. The old side of a move is visible when its recorded carrier
 /// is readable. A row is returned when either side is visible; Rust redacts the other side
-/// and applies the token's `paths`. `acl` and `policy` rows are for admins only.
+/// and applies the token's `paths`. `acl`, `policy` and `purge` rows are for admins only.
 pub const CHANGES_SQL: &str = r#"
 SELECT c.id, c.operation_id, c.node_id, c.op, c.path, c.old_path, c.acl_node_id, c.old_acl_node_id,
        n.acl_node_id AS current_acl,
-       c.content_sha256, c.size_bytes, c.actor, c.context, c.created_at,
-       EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.change_id = c.id) AS has_snapshot
+       c.content_sha256, c.size_bytes, c.actor, c.context, c.created_at
 FROM changes c
 LEFT JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
 WHERE c.tenant_id = $1
@@ -47,7 +35,7 @@ WHERE c.tenant_id = $1
   AND ($9::text IS NULL OR c.op = $9)
   AND ($10::bigint IS NULL OR c.id < $10)
   AND ($11::uuid[] IS NULL OR (
-        c.op NOT IN ('acl', 'policy')
+        c.op NOT IN ('acl', 'policy', 'purge')
         AND ((c.acl_node_id = ANY($11) AND (n.id IS NULL OR n.acl_node_id = ANY($11)))
              OR (c.op = 'move' AND c.old_acl_node_id = ANY($11)))))
 ORDER BY c.id DESC
@@ -83,7 +71,6 @@ struct ChangeRow {
     actor: String,
     context: Option<Value>,
     created_at: DateTime<Utc>,
-    has_snapshot: bool,
 }
 
 /// The audit rows at `filter.path` (and below it when `recursive`), newest first. History
@@ -228,7 +215,6 @@ fn visible_entry(
         actor: row.actor,
         context,
         created_at: row.created_at,
-        has_snapshot: row.has_snapshot,
     }))
 }
 
@@ -255,346 +241,6 @@ fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResul
             .map_err(|error| AppError::internal_from("writing a link row's context", error))?,
     );
     Ok(())
-}
-
-/// A file's content as one change left it, with where and under which carrier it was taken.
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct SnapshotRow {
-    pub change_id: ChangeId,
-    pub node_id: NodeId,
-    /// The node's carrier when the snapshot was taken.
-    #[sqlx(rename = "acl_node_id")]
-    pub carrier_id: CarrierId,
-    pub recorded_path: FsPath,
-    /// The original bytes, text or binary, for content kept in Postgres.
-    pub content: Option<Vec<u8>>,
-    pub blob_sha256: Option<Sha256>,
-    pub content_sha256: Sha256,
-    pub size_bytes: i64,
-    /// The node's carrier now; `None` once the node is deleted.
-    pub current_acl: Option<CarrierId>,
-}
-
-impl SnapshotRow {
-    /// The size the snapshot recorded; never negative (see `NodeRow::size`).
-    pub fn size(&self) -> u64 {
-        u64::try_from(self.size_bytes).unwrap_or(0)
-    }
-}
-
-pub const SNAPSHOT_SQL: &str = "
-SELECT s.change_id, s.node_id, s.acl_node_id, c.path AS recorded_path, s.content,
-       s.blob_sha256, s.content_sha256, s.size_bytes,
-       n.acl_node_id AS current_acl
-FROM snapshots s
-JOIN changes c ON c.tenant_id = s.tenant_id AND c.id = s.change_id
-LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
-WHERE s.tenant_id = $1 AND s.change_id = $2";
-
-/// `$3` is the caller's readable carriers (`NULL` = admin). Visibility follows the history
-/// rule of `CHANGES_SQL`: the recorded carrier, and the current one while the node exists.
-/// `$4` is the cursor (versions older than that change) and `$5` the page size.
-pub const VERSIONS_SQL: &str = "
-SELECT s.change_id, c.op, c.path AS recorded_path, s.created_at, c.actor, s.size_bytes,
-       s.content_sha256
-FROM snapshots s
-JOIN changes c ON c.tenant_id = s.tenant_id AND c.id = s.change_id
-LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
-WHERE s.tenant_id = $1 AND s.node_id = $2
-  AND ($3::uuid[] IS NULL OR (s.acl_node_id = ANY($3) AND (n.id IS NULL OR n.acl_node_id = ANY($3))))
-  AND ($4::bigint IS NULL OR s.change_id < $4)
-ORDER BY s.change_id DESC
-LIMIT $5";
-
-/// Names no path: a change id says nothing about where the caller looked.
-fn change_not_found() -> AppError {
-    AppError::new(ErrorCode::NotFound, "change not found")
-}
-
-/// Whether the token's `paths` cover where the snapshot was taken. Applies to `fs:admin`
-/// too: admin bypasses the ACL, never `paths`.
-fn recorded_path_allowed(caller: &Caller, recorded_path: &FsPath) -> bool {
-    paths_allow(caller, &[recorded_path])
-}
-
-/// Snapshot `change_id`, or `None` when it does not exist or the caller may not see it: its
-/// recorded path lies outside the token's `paths`, or its recorded carrier, or the node's
-/// current carrier, is unreadable. A recorded carrier that no longer exists is readable to
-/// `fs:admin` only.
-pub(crate) async fn visible_snapshot(
-    conn: &mut PgConnection,
-    access: &mut Access<'_>,
-    change_id: ChangeId,
-) -> AppResult<Option<SnapshotRow>> {
-    let snapshot: Option<SnapshotRow> = sqlx::query_as(SNAPSHOT_SQL)
-        .bind(access.tenant)
-        .bind(change_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .db("visible_snapshot")?;
-    let Some(snapshot) = snapshot else {
-        return Ok(None);
-    };
-    if !recorded_path_allowed(access.caller, &snapshot.recorded_path) {
-        return Ok(None);
-    }
-    if !access.can_read(conn, snapshot.carrier_id).await? {
-        return Ok(None);
-    }
-    if let Some(current) = snapshot.current_acl
-        && !access.can_read(conn, current).await?
-    {
-        return Ok(None);
-    }
-    Ok(Some(snapshot))
-}
-
-/// `visible_snapshot`, answering `not_found` when there is none to show.
-async fn load_snapshot(
-    conn: &mut PgConnection,
-    access: &mut Access<'_>,
-    change_id: ChangeId,
-) -> AppResult<SnapshotRow> {
-    visible_snapshot(conn, access, change_id)
-        .await?
-        .ok_or_else(change_not_found)
-}
-
-#[derive(sqlx::FromRow)]
-struct VersionRow {
-    change_id: ChangeId,
-    op: ChangeOp,
-    recorded_path: FsPath,
-    created_at: DateTime<Utc>,
-    actor: String,
-    size_bytes: i64,
-    content_sha256: Sha256,
-}
-
-/// One page of `GET /v1/versions`: versions older than `cursor`, at most `limit` of them.
-pub struct VersionsPage {
-    pub cursor: Option<ChangeId>,
-    pub limit: usize,
-}
-
-/// The snapshots of the file at `path`, or of the node `node_id` (which also reaches deleted
-/// files), newest first, one `page` at a time. Snapshots the caller may not see are left out.
-pub async fn list_versions(
-    state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    path: Option<&FsPath>,
-    node_id: Option<NodeId>,
-    page: &VersionsPage,
-) -> AppResult<VersionsResponse> {
-    if let Some(path) = path {
-        check_requested_path(caller, path)?;
-    }
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let mut access = Access::new(tenant, caller);
-    let node_id = match (path, node_id) {
-        (Some(path), None) => {
-            let resolved = resolve(
-                &mut tx,
-                tenant,
-                path,
-                FollowFinal::Yes,
-                state.config.limits.links.max_link_hops,
-            )
-            .await?;
-            let (file, _) = access
-                .check_existing_file(&mut tx, &resolved, Need::Read)
-                .await?;
-            file.id
-        }
-        (None, Some(id)) => id,
-        _ => {
-            return Err(AppError::invalid_request(
-                "set exactly one of path or node_id",
-            ));
-        }
-    };
-    let readable = access.readable(&mut tx).await?;
-    // By node id, a node whose snapshots are all hidden must answer like an unknown one. So
-    // every page looks past snapshots hidden by the token's `paths` until one is visible: an
-    // empty page, or a cursor over hidden rows, would confirm that the node exists. When none
-    // is visible, an unknown node answers 404 without a cursor and an empty last page with
-    // one, and so does this node.
-    let conceal_node = path.is_none();
-    let mut cursor = page.cursor;
-    let response = loop {
-        let mut rows: Vec<VersionRow> = sqlx::query_as(VERSIONS_SQL)
-            .bind(tenant)
-            .bind(node_id)
-            .bind(readable.sql_filter())
-            .bind(cursor)
-            .bind(
-                i64::try_from(page.limit)
-                    .unwrap_or(i64::MAX)
-                    .saturating_add(1),
-            )
-            .fetch_all(&mut *tx)
-            .await
-            .db("list_versions")?;
-
-        // The cursor follows the rows scanned, not the rows shown, as in `list_changes`.
-        let has_more = rows.len() > page.limit;
-        rows.truncate(page.limit);
-        let next_cursor = rows.last().filter(|_| has_more).map(|row| row.change_id);
-        let versions: Vec<VersionEntry> = rows
-            .into_iter()
-            .filter(|row| recorded_path_allowed(caller, &row.recorded_path))
-            .map(VersionEntry::from)
-            .collect();
-        if versions.is_empty() && conceal_node {
-            match next_cursor {
-                Some(next) => {
-                    cursor = Some(next);
-                    continue;
-                }
-                None if page.cursor.is_none() => {
-                    break Err(AppError::new(ErrorCode::NotFound, "file not found"));
-                }
-                None => {}
-            }
-        }
-        break Ok(VersionsResponse {
-            node_id,
-            versions,
-            next_cursor,
-        });
-    };
-    tx.rollback().await?;
-    response
-}
-
-impl From<VersionRow> for VersionEntry {
-    fn from(row: VersionRow) -> Self {
-        VersionEntry {
-            change_id: row.change_id,
-            op: row.op,
-            created_at: row.created_at,
-            actor: row.actor,
-            size_bytes: row.size_bytes,
-            content_sha256: row.content_sha256.to_hex(),
-        }
-    }
-}
-
-/// Writes snapshot `body.change_id` to `body.path`, or over the file's current path, through
-/// the locked write path (`commit_write`), which checks write access at the destination.
-pub async fn restore(
-    state: &AppState,
-    op: &Operation,
-    body: &RestoreRequest,
-) -> AppResult<EntryMeta> {
-    if let Some(path) = &body.path {
-        check_requested_path(&op.caller, path)?;
-    }
-    let mut tx = state.db.tenant_tx(op.tenant).await?;
-    let mut snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
-    // In place, the write is bound to the node read here: a file that takes the path before
-    // the write commits is never overwritten (version conflict instead).
-    let (destination, precondition) = match &body.path {
-        Some(path) => (path.clone(), Precondition::if_version(body.if_version)),
-        None => {
-            let (path, version) =
-                current_location(&mut tx, op.tenant, &op.caller, snapshot.node_id).await?;
-            let precondition = Precondition::IfMatch {
-                node_id: snapshot.node_id,
-                version: body.if_version.unwrap_or(version),
-            };
-            (path, precondition)
-        }
-    };
-    // A snapshot keeps only the bytes: the upload rule decides again whether they are text.
-    let stored = match (snapshot.content.take(), &snapshot.blob_sha256) {
-        (Some(bytes), _) => Stored::inline(bytes),
-        (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, op.tenant, sha).await?),
-        (None, None) => return Err(AppError::internal("snapshot has no content")),
-    };
-    tx.commit().await?;
-
-    let size = u64::try_from(snapshot.size_bytes)
-        .map_err(|error| AppError::internal_from("reading a snapshot size", error))?;
-    let content = Ingested {
-        stored,
-        sha256: snapshot.content_sha256,
-        size,
-    };
-    let write = WriteRequest {
-        path: &destination,
-        content: &content,
-        // Snapshots keep no media type: an explicit destination gets the one its name
-        // suggests, and a restore in place keeps the file's own.
-        media_type: body.path.as_ref().and_then(guess_media_type),
-        metadata: None,
-        external_key: None,
-        precondition,
-        kind: WriteKind::Restore,
-    };
-    let outcome = commit_write(state, op, &write).await?;
-    if let Some(orphan) = outcome.orphaned_upload {
-        delete_orphaned_upload(state.blobs.clone(), orphan);
-    }
-    Ok(outcome.node.to_entry_after_change(&destination))
-}
-
-/// A node's current path and version.
-#[derive(sqlx::FromRow)]
-struct CurrentLocation {
-    path: FsPath,
-    version: Version,
-}
-
-/// The default restore destination: where the snapshot's node lives now, at the version read
-/// here. A deleted file needs an explicit destination, and so does a file moved outside the
-/// token's `paths`: the caller cannot tell the two apart, since the snapshot itself is
-/// visible to them either way.
-async fn current_location(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    caller: &Caller,
-    node_id: NodeId,
-) -> AppResult<(FsPath, Version)> {
-    let current: Option<CurrentLocation> =
-        sqlx::query_as("SELECT path, version FROM nodes WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant)
-            .bind(node_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .db("current_location")?;
-    let no_current_path = || AppError::invalid_request("the file has no current path; set path");
-    let CurrentLocation { path, version } = current.ok_or_else(no_current_path)?;
-    if !paths_allow(caller, &[&path]) {
-        return Err(no_current_path());
-    }
-    Ok((path, version))
-}
-
-/// Restore reads the snapshot and writes the destination in separate transactions. Between
-/// them, retention may prune the snapshot and leave its blob unreferenced. Bumping
-/// `last_used_at` here puts the blob inside the unreferenced sweep's grace period, so it
-/// survives until `commit_write` references it again.
-///
-/// A row the sweep deleted after this transaction read the snapshot (retention pruned the
-/// snapshot in between) is gone with the snapshot: the answer is `not_found`.
-pub async fn touch_snapshot_blob(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    sha256: &Sha256,
-) -> AppResult<BlobKey> {
-    let key: String = sqlx::query_scalar(
-        "UPDATE blobs SET last_used_at = now() WHERE tenant_id = $1 AND sha256 = $2
-         RETURNING object_key",
-    )
-    .bind(tenant)
-    .bind(sha256)
-    .fetch_optional(&mut *conn)
-    .await
-    .db("touch_snapshot_blob")?
-    .ok_or_else(change_not_found)?;
-    Ok(BlobKey::from_stored(key))
 }
 
 #[cfg(test)]
@@ -634,7 +280,6 @@ mod tests {
             actor: "w".into(),
             context: Some(json!({"note": "from /team"})),
             created_at: Utc::now(),
-            has_snapshot: false,
         }
     }
 

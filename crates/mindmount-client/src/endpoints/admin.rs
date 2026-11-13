@@ -54,7 +54,7 @@ impl Client {
         self.delete_by_path(routes::ACL, path).await
     }
 
-    /// Makes `request.path` an anchor with its snapshot policy. Sent once.
+    /// Makes `request.path` an anchor. Sent once.
     pub async fn put_anchor(&self, request: &PutAnchorRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::PUT, routes::ANCHORS).json(request);
         self.json(builder, Call::metadata(Retry::No)).await

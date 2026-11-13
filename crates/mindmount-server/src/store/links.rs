@@ -8,7 +8,7 @@ use super::advisory_locks::lock_paths;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{AuditFields, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
-use super::node::{SnapshotPolicy, delete_node, fetch_node, has_descendants};
+use super::node::{delete_node, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
@@ -170,7 +170,6 @@ async fn target_node_id(
         tenant,
         &goal.physical,
         goal.carrier_id,
-        SnapshotPolicy::Inherit,
         &request.actor,
     )
     .await?;

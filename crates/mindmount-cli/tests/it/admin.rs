@@ -129,17 +129,9 @@ async fn anchor_rm_names_the_removed_anchor() {
 }
 
 #[tokio::test]
-async fn settings_set_keeps_the_keys_it_was_not_given() {
+async fn settings_set_changes_a_key_and_default_clears_it() {
     let fs = Fs::open().await;
-    fs.run(&[
-        "settings",
-        "set",
-        "snapshot_retention_days=365",
-        "snapshot_keep_last=50",
-    ])
-    .await
-    .assert_success();
-    fs.run(&["settings", "set", "snapshot_keep_last=10"])
+    fs.run(&["settings", "set", "inline_max_bytes=4096"])
         .await
         .assert_success();
     let settings = fs
@@ -147,17 +139,12 @@ async fn settings_set_keeps_the_keys_it_was_not_given() {
         .await
         .assert_success()
         .json();
-    assert_eq!(settings["snapshot_retention_days"], 365);
-    assert_eq!(settings["snapshot_keep_last"], 10);
+    assert_eq!(settings["inline_max_bytes"], 4096);
 
-    fs.run(&["settings", "set", "snapshot_retention_days=default"])
+    fs.run(&["settings", "set", "inline_max_bytes=default"])
         .await
         .assert_success();
     let text = fs.run(&["settings", "get"]).await.assert_success().stdout;
-    assert!(
-        text.contains("snapshot_retention_days\tdefault\n"),
-        "{text}"
-    );
-    assert!(text.contains("snapshot_keep_last\t10\n"), "{text}");
+    assert_eq!(text, "inline_max_bytes\tdefault\n");
     assert_eq!(fs.run(&["settings", "set", "nope=1"]).await.code, 2);
 }

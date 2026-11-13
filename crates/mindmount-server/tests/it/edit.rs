@@ -98,11 +98,10 @@ async fn new_text_may_not_contain_nul() {
 }
 
 #[tokio::test]
-async fn edits_blob_stored_text_and_audits_with_snapshot() {
+async fn edits_blob_stored_text_and_audits() {
     let app = TestApp::spawn().await;
     let settings = TenantSettings {
         inline_max_bytes: Some(8),
-        ..Default::default()
     };
     app.root()
         .request(Method::PUT, "/v1/tenant/settings")
@@ -110,7 +109,6 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
         .send()
         .await
         .unwrap();
-    app.anchor("/kept", Some(true)).await;
     app.root()
         .seed_text("/kept/long.md", "a fairly long line of text")
         .await;
@@ -137,7 +135,6 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
         count(&app, "SELECT count(*) FROM changes WHERE op = 'edit'").await,
         1
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 2);
 }
 
 async fn put_bytes(app: &TestApp, path: &str, body: Vec<u8>) {

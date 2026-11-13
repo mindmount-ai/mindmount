@@ -11,22 +11,14 @@ pub const DEFAULT_VALUE: &str = "default";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKey {
     InlineMaxBytes,
-    SnapshotRetentionDays,
-    SnapshotKeepLast,
 }
 
 impl SettingKey {
-    pub const ALL: [Self; 3] = [
-        Self::InlineMaxBytes,
-        Self::SnapshotRetentionDays,
-        Self::SnapshotKeepLast,
-    ];
+    pub const ALL: [Self; 1] = [Self::InlineMaxBytes];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InlineMaxBytes => "inline_max_bytes",
-            Self::SnapshotRetentionDays => "snapshot_retention_days",
-            Self::SnapshotKeepLast => "snapshot_keep_last",
         }
     }
 
@@ -38,8 +30,6 @@ impl SettingKey {
     pub fn read(self, settings: &TenantSettings) -> Option<String> {
         match self {
             Self::InlineMaxBytes => settings.inline_max_bytes.map(|v| v.to_string()),
-            Self::SnapshotRetentionDays => settings.snapshot_retention_days.map(|v| v.to_string()),
-            Self::SnapshotKeepLast => settings.snapshot_keep_last.map(|v| v.to_string()),
         }
     }
 }
@@ -48,16 +38,12 @@ impl SettingKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingAssignment {
     InlineMaxBytes(Option<usize>),
-    SnapshotRetentionDays(Option<u32>),
-    SnapshotKeepLast(Option<u32>),
 }
 
 impl SettingAssignment {
     pub fn apply(&self, settings: &mut TenantSettings) {
         match *self {
             Self::InlineMaxBytes(value) => settings.inline_max_bytes = value,
-            Self::SnapshotRetentionDays(value) => settings.snapshot_retention_days = value,
-            Self::SnapshotKeepLast(value) => settings.snapshot_keep_last = value,
         }
     }
 }
@@ -84,10 +70,6 @@ impl FromStr for SettingAssignment {
         })?;
         match setting {
             SettingKey::InlineMaxBytes => Ok(Self::InlineMaxBytes(value(key, raw_value)?)),
-            SettingKey::SnapshotRetentionDays => {
-                Ok(Self::SnapshotRetentionDays(value(key, raw_value)?))
-            }
-            SettingKey::SnapshotKeepLast => Ok(Self::SnapshotKeepLast(value(key, raw_value)?)),
         }
     }
 }
@@ -97,48 +79,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_set_changes_only_its_key() {
-        let mut settings = TenantSettings {
-            inline_max_bytes: None,
-            snapshot_retention_days: Some(365),
-            snapshot_keep_last: Some(50),
-        };
-        "snapshot_keep_last=10"
+    fn a_set_changes_its_key() {
+        let mut settings = TenantSettings::default();
+        "inline_max_bytes=10"
             .parse::<SettingAssignment>()
             .unwrap()
             .apply(&mut settings);
-        assert_eq!(settings.snapshot_keep_last, Some(10));
-        assert_eq!(settings.snapshot_retention_days, Some(365));
+        assert_eq!(settings.inline_max_bytes, Some(10));
     }
 
     #[test]
     fn default_clears_an_override() {
         let mut settings = TenantSettings {
-            snapshot_retention_days: Some(365),
-            ..TenantSettings::default()
+            inline_max_bytes: Some(1024),
         };
-        "snapshot_retention_days=default"
+        "inline_max_bytes=default"
             .parse::<SettingAssignment>()
             .unwrap()
             .apply(&mut settings);
-        assert_eq!(settings.snapshot_retention_days, None);
+        assert_eq!(settings.inline_max_bytes, None);
     }
 
     #[test]
     fn unknown_keys_and_bad_values_are_rejected() {
         let cases = [
             (
-                "snapshot_keep=1",
-                "unknown setting \"snapshot_keep\"; known: inline_max_bytes, \
-                 snapshot_retention_days, snapshot_keep_last",
+                "inline_max=1",
+                "unknown setting \"inline_max\"; known: inline_max_bytes",
             ),
             (
-                "snapshot_keep_last=-1",
-                "snapshot_keep_last: expected a non-negative number or default, got \"-1\"",
+                "inline_max_bytes=-1",
+                "inline_max_bytes: expected a non-negative number or default, got \"-1\"",
             ),
             (
-                "snapshot_keep_last",
-                "expected key=value, got \"snapshot_keep_last\"",
+                "inline_max_bytes",
+                "expected key=value, got \"inline_max_bytes\"",
             ),
             (
                 "inline_max_bytes=lots",

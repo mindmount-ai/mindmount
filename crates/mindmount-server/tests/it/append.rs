@@ -104,7 +104,6 @@ async fn appending_to_a_small_binary_file_moves_it_to_s3_past_the_limit() {
     let app = TestApp::spawn().await;
     let settings = TenantSettings {
         inline_max_bytes: Some(8),
-        ..Default::default()
     };
     let saved = app
         .root()

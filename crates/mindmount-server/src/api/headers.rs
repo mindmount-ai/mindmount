@@ -62,8 +62,8 @@ impl IfMatch {
         }
     }
 
-    /// A write is conditional on exactly one live version, so `*`, a list, or a snapshot's
-    /// tag is malformed.
+    /// A write is conditional on exactly one live version, so `*`, a list, or a tag that names
+    /// no version is malformed.
     fn as_precondition(&self) -> AppResult<Precondition> {
         let malformed = || AppError::invalid_request("malformed If-Match");
         let Self::Tags(tags) = self else {
@@ -240,7 +240,7 @@ pub fn byte_range(headers: &HeaderMap, size: u64) -> Option<ByteRange> {
 mod tests {
     use axum::http::HeaderValue;
     use mindmount_proto::error::ErrorCode;
-    use mindmount_proto::ids::{ChangeId, NodeId, Version};
+    use mindmount_proto::ids::{NodeId, Version};
 
     use super::*;
 
@@ -272,7 +272,7 @@ mod tests {
         for malformed in [
             "*".to_owned(),
             format!("{live}, {live}"),
-            ETag::snapshot(node_id, ChangeId::new(9)).to_string(),
+            "\"not-a-version\"".to_owned(),
         ] {
             let error = precondition(&with_if_match(&malformed)).unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidRequest, "{malformed}");

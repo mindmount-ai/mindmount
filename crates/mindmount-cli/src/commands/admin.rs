@@ -3,7 +3,7 @@
 
 use std::io::{self, Write};
 
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
 use mindmount_client::Client;
 use mindmount_proto::api::{
     AclResponse, CreateLinkRequest, PutAnchorRequest, ReadableIdsResponse, SetAclRequest,
@@ -35,7 +35,7 @@ pub enum AdminCommand {
         #[command(subcommand)]
         command: AclCommand,
     },
-    /// Make a folder an anchor (for snapshots), or remove one.
+    /// Make a folder an anchor, or remove one.
     Anchor {
         #[command(subcommand)]
         command: AnchorCommand,
@@ -64,12 +64,8 @@ pub enum AclCommand {
 
 #[derive(Subcommand)]
 pub enum AnchorCommand {
-    /// Create or update an anchor.
-    Set {
-        path: FsPath,
-        #[arg(long, value_enum, default_value_t = Snapshots::Inherit)]
-        snapshots: Snapshots,
-    },
+    /// Create an anchor.
+    Set { path: FsPath },
     /// Remove an anchor.
     Rm { path: FsPath },
 }
@@ -83,24 +79,6 @@ pub enum SettingsCommand {
         #[arg(required = true)]
         assignments: Vec<SettingAssignment>,
     },
-}
-
-/// An anchor's snapshot policy for its subtree.
-#[derive(Clone, Copy, ValueEnum)]
-pub enum Snapshots {
-    On,
-    Off,
-    Inherit,
-}
-
-impl Snapshots {
-    fn policy(self) -> Option<bool> {
-        match self {
-            Self::On => Some(true),
-            Self::Off => Some(false),
-            Self::Inherit => None,
-        }
-    }
 }
 
 /// What `ln` was asked to do, once its positional paths are checked against `-d`.
@@ -173,12 +151,8 @@ impl Respond for AdminCommand {
                 AclCommand::Readable => printer.print(&client.readable_ids().await?),
             },
             Self::Anchor { command } => match command {
-                AnchorCommand::Set { path, snapshots } => {
-                    let request = PutAnchorRequest {
-                        path,
-                        snapshots: snapshots.policy(),
-                    };
-                    printer.print(&client.put_anchor(&request).await?)
+                AnchorCommand::Set { path } => {
+                    printer.print(&client.put_anchor(&PutAnchorRequest { path }).await?)
                 }
                 AnchorCommand::Rm { path } => {
                     client.delete_anchor(&path).await?;
@@ -189,8 +163,7 @@ impl Respond for AdminCommand {
                 SettingsCommand::Get => printer.print(&client.tenant_settings().await?),
                 SettingsCommand::Set { assignments } => {
                     // A PUT replaces every setting, so start from the current ones: sending
-                    // only the named keys would reset the rest, and a reset retention can
-                    // let the next pruning delete snapshots. The write is conditional on the
+                    // only the named keys would reset the rest. The write is conditional on the
                     // settings read, so another admin's change in between is re-read, not lost.
                     let settings = client
                         .update_tenant_settings(|settings| {
@@ -310,15 +283,17 @@ mod tests {
     }
 
     #[test]
-    fn settings_get_lists_the_three_keys_in_order() {
-        let settings = TenantSettings {
+    fn settings_get_lists_each_key() {
+        let set = TenantSettings {
             inline_max_bytes: Some(1024),
-            snapshot_retention_days: None,
-            snapshot_keep_last: Some(5),
         };
         assert_eq!(
-            crate::output::tests::printed(false, &settings),
-            "inline_max_bytes\t1024\nsnapshot_retention_days\tdefault\nsnapshot_keep_last\t5\n"
+            crate::output::tests::printed(false, &set),
+            "inline_max_bytes\t1024\n"
+        );
+        assert_eq!(
+            crate::output::tests::printed(false, &TenantSettings::default()),
+            "inline_max_bytes\tdefault\n"
         );
     }
 
@@ -346,11 +321,7 @@ mod tests {
         );
         assert_json_round_trip::<TenantSettings>(
             "settings get, settings set",
-            json!({
-                "inline_max_bytes": 1024,
-                "snapshot_retention_days": 30,
-                "snapshot_keep_last": 5
-            }),
+            json!({ "inline_max_bytes": 1024 }),
         );
     }
 }

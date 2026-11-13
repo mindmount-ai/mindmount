@@ -22,13 +22,10 @@ use crate::output::{Done, Escaped, Printer, Text, Written, truncated_notice};
 pub enum FileCommand {
     /// List a folder.
     Ls { path: FsPath },
-    /// Print files to stdout, one after the other ("--at" reads a snapshot of one file).
+    /// Print files to stdout, one after the other.
     Cat {
         #[arg(required = true)]
         paths: Vec<FsPath>,
-        /// A change id from `versions`: print the snapshot that change took.
-        #[arg(long)]
-        at: Option<i64>,
     },
     /// Upload a local file ("-" for stdin).
     Put { local: PathBuf, remote: FsPath },
@@ -125,7 +122,7 @@ impl Respond for FileCommand {
                     next_cursor: None,
                 })
             }
-            Self::Cat { paths, at } => super::cat::cat(client, printer, paths, at).await,
+            Self::Cat { paths } => super::cat::cat(client, printer, paths).await,
             Self::Put { local, remote } => {
                 if local.as_os_str() == STDIN_MARKER {
                     let body = Body::wrap_stream(ReaderStream::new(tokio::io::stdin()));
@@ -220,18 +217,6 @@ impl Respond for FileCommand {
                 };
                 printer.print(&client.lookup(&request).await?)
             }
-        }
-    }
-}
-
-impl FileCommand {
-    /// Rules clap cannot express. A violation is a usage error (exit 2).
-    pub fn check_usage(&self) -> Result<(), String> {
-        match self {
-            Self::Cat { paths, at: Some(_) } if paths.len() > 1 => {
-                Err("--at takes one path: a change id names a version of one file".into())
-            }
-            _ => Ok(()),
         }
     }
 }

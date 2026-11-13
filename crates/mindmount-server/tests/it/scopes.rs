@@ -100,7 +100,6 @@ fn write_cases() -> Vec<ScopeCase> {
         ScopeCase::file(Method::POST, READ_ONLY)
             .url(format!("{}?append", Actor::file_url(FILE_PATH)))
             .header("if-match", if_match),
-        ScopeCase::new(Method::POST, "/v1/restore", READ_ONLY).json(json!({"change_id": 1})),
         ScopeCase::new(Method::POST, "/v1/edit", READ_ONLY)
             .json(json!({"path": FILE_PATH, "old": "a", "new": "b"})),
         ScopeCase::new(Method::PATCH, "/v1/metadata", READ_ONLY)
@@ -120,7 +119,6 @@ fn read_cases() -> Vec<ScopeCase> {
         ScopeCase::new(Method::GET, "/v1/list", WRITE_ONLY).query(PATH_QUERY),
         ScopeCase::new(Method::GET, "/v1/tree", WRITE_ONLY).query(PATH_QUERY),
         ScopeCase::new(Method::GET, "/v1/changes", WRITE_ONLY).query(PATH_QUERY),
-        ScopeCase::new(Method::GET, "/v1/versions", WRITE_ONLY).query(FILE_QUERY),
         ScopeCase::new(Method::POST, "/v1/glob", WRITE_ONLY)
             .json(json!({"path": "/a", "pattern": "*"})),
         ScopeCase::new(Method::POST, "/v1/grep", WRITE_ONLY)

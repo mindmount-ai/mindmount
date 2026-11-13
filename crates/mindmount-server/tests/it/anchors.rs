@@ -7,17 +7,16 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use reqwest::Method;
 
-fn anchor_body(path: &str, snapshots: Option<bool>) -> PutAnchorRequest {
+fn anchor_body(path: &str) -> PutAnchorRequest {
     PutAnchorRequest {
         path: FsPath::parse(path).unwrap(),
-        snapshots,
     }
 }
 
-async fn put_anchor(app: &TestApp, path: &str, snapshots: Option<bool>) -> reqwest::Response {
+async fn put_anchor(app: &TestApp, path: &str) -> reqwest::Response {
     app.root()
         .request(Method::PUT, "/v1/anchors")
-        .json(&anchor_body(path, snapshots))
+        .json(&anchor_body(path))
         .send()
         .await
         .unwrap()
@@ -32,22 +31,28 @@ async fn delete_anchor(app: &TestApp, path: &str) -> reqwest::Response {
         .unwrap()
 }
 
-async fn snapshot_count(app: &TestApp) -> i64 {
-    count(app, "SELECT count(*) FROM snapshots").await
+/// Anchors at `path`, with the policy rows written there.
+async fn anchor_rows(app: &TestApp, path: &str) -> (i64, i64) {
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM nodes WHERE path = $1 AND kind = 'dir'),
+                (SELECT count(*) FROM changes WHERE op = 'policy' AND path = $1)",
+    )
+    .bind(path)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
-async fn snapshot_policy_is_inherited_and_overridable() {
+async fn a_put_anchor_makes_an_explicit_folder_once() {
     let app = TestApp::spawn().await;
-    let created = put_anchor(&app, "/notes", Some(true)).await;
+    let created = put_anchor(&app, "/notes").await;
     assert_eq!(created.status(), 200);
     assert!(!created.json::<EntryMeta>().await.unwrap().implicit);
-    put_anchor(&app, "/notes/raw", Some(false)).await;
-
-    app.root().seed_text("/notes/a.md", "x").await;
-    app.root().seed_text("/notes/raw/b.md", "x").await;
-    app.root().seed_text("/elsewhere.md", "x").await;
-    assert_eq!(snapshot_count(&app).await, 1);
+    assert_eq!(put_anchor(&app, "/notes").await.status(), 200);
+    assert_eq!(anchor_rows(&app, "/notes").await, (1, 2));
     assert_carrier_invariant(&app).await;
 }
 
@@ -98,7 +103,7 @@ async fn deleting_a_carrier_anchor_restores_inheritance() {
             &app,
             "SELECT count(*) FROM changes
              WHERE op = 'policy' AND path = '/team'
-               AND context = '{\"snapshots\": null, \"deleted\": true, \"caller_context\": null}'::jsonb"
+               AND context = '{\"deleted\": true, \"caller_context\": null}'::jsonb"
         )
         .await,
         1
@@ -108,8 +113,8 @@ async fn deleting_a_carrier_anchor_restores_inheritance() {
 #[tokio::test]
 async fn anchor_changes_write_policy_audit_rows() {
     let app = TestApp::spawn().await;
-    assert_eq!(put_anchor(&app, "/notes", Some(true)).await.status(), 200);
-    assert_eq!(put_anchor(&app, "/notes", Some(false)).await.status(), 200);
+    assert_eq!(put_anchor(&app, "/notes").await.status(), 200);
+    assert_eq!(put_anchor(&app, "/notes").await.status(), 200);
     assert_eq!(delete_anchor(&app, "/notes").await.status(), 204);
 
     assert_eq!(
@@ -120,21 +125,20 @@ async fn anchor_changes_write_policy_audit_rows() {
         .await,
         3
     );
-    for (sql, what) in [
+    for (sql, expected, what) in [
         (
-            "SELECT count(*) FROM changes WHERE op = 'policy' AND context->>'snapshots' = 'true'",
-            "create",
-        ),
-        (
-            "SELECT count(*) FROM changes WHERE op = 'policy' AND context->>'snapshots' = 'false'",
-            "update",
+            "SELECT count(*) FROM changes
+             WHERE op = 'policy' AND context = '{\"caller_context\": null}'::jsonb",
+            2,
+            "set",
         ),
         (
             "SELECT count(*) FROM changes WHERE op = 'policy' AND context->>'deleted' = 'true'",
+            1,
             "delete",
         ),
     ] {
-        assert_eq!(count(&app, sql).await, 1, "{what}");
+        assert_eq!(count(&app, sql).await, expected, "{what}");
     }
     assert_eq!(
         count(&app, "SELECT count(*) FROM changes WHERE op = 'acl'").await,
@@ -148,7 +152,7 @@ async fn invalid_anchor_operations() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/f.md", "x").await;
     common::assert_refused(
-        put_anchor(&app, "/f.md", None).await,
+        put_anchor(&app, "/f.md").await,
         400,
         ErrorCode::InvalidRequest,
     )
@@ -202,43 +206,24 @@ async fn anchor_changes_through_a_link_apply_to_the_target() {
     let denied = app
         .user("alice")
         .request(Method::PUT, "/v1/anchors")
-        .json(&anchor_body("/hidden/l", Some(true)))
+        .json(&anchor_body("/hidden/l"))
         .send()
         .await
         .unwrap();
     common::assert_refused(denied, 403, ErrorCode::Forbidden).await;
-    assert_eq!(
-        count(
-            &app,
-            "SELECT count(*) FROM nodes WHERE path = '/team' AND snapshots IS NOT NULL"
-        )
-        .await,
-        0,
-        "nothing changed"
-    );
+    assert_eq!(anchor_rows(&app, "/team").await, (1, 0), "nothing changed");
 
-    assert_eq!(
-        put_anchor(&app, "/hidden/l", Some(true)).await.status(),
-        200
-    );
-    assert_eq!(
-        count(
-            &app,
-            "SELECT count(*) FROM nodes WHERE path = '/team' AND snapshots"
-        )
-        .await,
-        1
-    );
-    app.root().seed_text("/team/y.md", "y").await;
-    assert_eq!(snapshot_count(&app).await, 1);
+    assert_eq!(put_anchor(&app, "/hidden/l").await.status(), 200);
+    assert_eq!(anchor_rows(&app, "/team").await, (1, 1));
+    assert_eq!(anchor_rows(&app, "/hidden/l").await, (0, 0));
     assert_carrier_invariant(&app).await;
 }
 
-/// `method` on `/v1/anchors` for `path` as `actor`; a PUT turns snapshots off.
+/// `method` on `/v1/anchors` for `path` as `actor`.
 async fn anchor_request(actor: &Actor<'_>, method: Method, path: &str) -> reqwest::Response {
     let builder = actor.request(method.clone(), "/v1/anchors");
     let builder = if method == Method::PUT {
-        builder.json(&anchor_body(path, Some(false)))
+        builder.json(&anchor_body(path))
     } else {
         builder.query(&[("path", path)])
     };
@@ -250,8 +235,6 @@ async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
     let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     app.db_insert_anchor("/secret").await;
-    app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/secret'")
-        .await;
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     app.with_token(&unrestricted)
         .seed_text("/secret/f.md", "x")
@@ -270,12 +253,8 @@ async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
         }
     }
     assert_eq!(
-        count(
-            &app,
-            "SELECT count(*) FROM nodes WHERE path = '/secret' AND snapshots"
-        )
-        .await,
-        1,
+        anchor_rows(&app, "/secret").await,
+        (1, 0),
         "nothing outside the paths changed"
     );
     assert_eq!(

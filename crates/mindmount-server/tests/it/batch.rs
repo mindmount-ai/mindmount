@@ -192,58 +192,8 @@ async fn a_batch_stores_the_same_rows_as_a_put() {
     }
 }
 
-/// The snapshots under `folder`: each file's name below it, its content and sizes, and
-/// whether the row points at the file's node, carrier and audit row.
-async fn snapshotted(app: &TestApp, folder: &str) -> serde_json::Value {
-    let tenant = app.tenant_id().await;
-    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    sqlx::query_scalar(
-        "SELECT jsonb_agg(jsonb_build_array(
-                    substr(c.path, length($1) + 1), convert_from(s.content, 'UTF8'),
-                    s.blob_sha256 IS NULL,
-                    encode(s.content_sha256, 'hex'), s.size_bytes,
-                    s.node_id = c.node_id, s.acl_node_id = n.acl_node_id)
-                ORDER BY c.path)
-         FROM snapshots s
-         JOIN changes c ON c.id = s.change_id
-         JOIN nodes n ON n.id = s.node_id
-         WHERE c.path LIKE $1 || '%'",
-    )
-    .bind(folder)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap()
-}
-
-/// A batch writes its snapshots in one statement; each row must still be the one a `PUT`
-/// stores, and only for the items whose anchor keeps snapshots.
 #[tokio::test]
-async fn a_batch_stores_the_same_snapshots_as_puts() {
-    let app = TestApp::spawn().await;
-    app.anchor("/put", Some(true)).await;
-    app.anchor("/batch", Some(true)).await;
-    app.root().seed_text("/put/a.md", "alpha").await;
-    app.root().seed_text("/put/b.md", "beta").await;
-    let form = BatchForm::new(items_json(vec![
-        put_json("/batch/a.md", "a"),
-        put_json("/plain.md", "plain"),
-        put_json("/batch/b.md", "b"),
-    ]))
-    .part("a", "alpha")
-    .part("plain", "no snapshot")
-    .part("b", "beta");
-    assert_eq!(
-        item_statuses(send_batch(app.root(), form).await).await,
-        [201, 201, 201]
-    );
-    let batched = snapshotted(&app, "/batch/").await;
-    assert_eq!(batched.as_array().map(Vec::len), Some(2), "{batched}");
-    assert_eq!(snapshotted(&app, "/put/").await, batched);
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 4);
-}
-
-#[tokio::test]
-async fn acl_links_and_snapshots_apply_per_item() {
+async fn acl_and_links_apply_per_item() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/projects/p-1").await;
     app.root().seed_text("/projects/p-1/t.md", "x").await;
@@ -260,14 +210,13 @@ async fn acl_links_and_snapshots_apply_per_item() {
         .await
         .unwrap();
     assert!(created.status().is_success());
-    app.anchor("/kept", Some(true)).await;
 
     let form = BatchForm::new(items_json(vec![
         put_json("/team-root/p-1/new.md", "link"),
-        put_json("/kept/s.md", "snap"),
+        put_json("/plain/s.md", "plain"),
     ]))
     .part("link", "via link")
-    .part("snap", "snap");
+    .part("plain", "plain");
     let answer = batch_answer(send_batch(app.root(), form).await).await;
     let shown = answer.items[0].entry.as_ref().expect("a put has its entry");
     assert_eq!(shown.path, FsPath::parse("/team-root/p-1/new.md").unwrap());
@@ -279,7 +228,7 @@ async fn acl_links_and_snapshots_apply_per_item() {
         .await,
         1
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 1);
+    assert_eq!(answer.items[1].status, 201);
 }
 
 #[tokio::test]
@@ -1823,7 +1772,6 @@ async fn item_statuses(response: reqwest::Response) -> Vec<u16> {
 async fn set_inline_limit(app: &TestApp, bytes: usize) {
     let settings = TenantSettings {
         inline_max_bytes: Some(bytes),
-        ..Default::default()
     };
     let saved = app
         .root()
@@ -2279,12 +2227,10 @@ async fn a_clash_found_late_falls_back_per_item() {
 #[tokio::test]
 async fn each_item_is_its_own_change() {
     let app = TestApp::spawn().await;
-    app.anchor("/kept", Some(true)).await;
     app.root().seed_text("/kept/w.md", "w1").await;
     app.root().seed_text("/d.md", "d").await;
     app.db_insert_link("/to-d", "/d.md", false).await;
     let changes_before = count(&app, "SELECT count(*) FROM changes").await;
-    let snapshots_before = count(&app, "SELECT count(*) FROM snapshots").await;
     let form = BatchForm::new(items_json(vec![
         put_json("/kept/c.md", "c"),
         put_json("/kept/w.md", "w"),
@@ -2316,16 +2262,6 @@ async fn each_item_is_its_own_change() {
             ("/to-d", "unlink"),
             ("/plain.md", "create"),
         ]
-    );
-    drop(tx);
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM snapshots").await - snapshots_before,
-        2,
-        "one snapshot for each put under the snapshot anchor"
-    );
-    assert_eq!(
-        snapshotted(&app, "/kept/").await.as_array().map(Vec::len),
-        Some(3)
     );
 }
 

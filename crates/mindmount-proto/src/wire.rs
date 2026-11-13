@@ -9,7 +9,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ChangeId, NodeId};
+use crate::ids::ChangeId;
 use crate::path::FsPath;
 use crate::types::ChangeOp;
 
@@ -36,8 +36,6 @@ pub mod routes {
     pub const GREP: &str = "/v1/grep";
     pub const TREE: &str = "/v1/tree";
     pub const CHANGES: &str = "/v1/changes";
-    pub const VERSIONS: &str = "/v1/versions";
-    pub const RESTORE: &str = "/v1/restore";
     pub const TENANT_SETTINGS: &str = "/v1/tenant/settings";
     pub const ACL: &str = "/v1/acl";
     pub const READABLE_IDS: &str = "/v1/acl/readable-ids";
@@ -89,16 +87,6 @@ pub struct TreeQuery<P = FsPath> {
     pub path: P,
     pub depth: Option<u32>,
     pub per_dir: Option<usize>,
-    pub limit: Option<usize>,
-}
-
-/// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
-/// `cursor` is a previous page's `next_cursor`: versions older than that change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VersionsQuery<P = FsPath> {
-    pub path: Option<P>,
-    pub node_id: Option<NodeId>,
-    pub cursor: Option<ChangeId>,
     pub limit: Option<usize>,
 }
 
@@ -159,36 +147,6 @@ mod tests {
                     limit: Some(4),
                 }),
                 "path=%2Fa&depth=2&per_dir=3&limit=4",
-            ),
-            (
-                "versions by path",
-                encoded(VersionsQuery {
-                    path: Some(path("/a")),
-                    node_id: None,
-                    cursor: None,
-                    limit: None,
-                }),
-                "path=%2Fa",
-            ),
-            (
-                "versions with cursor and limit",
-                encoded(VersionsQuery {
-                    path: Some(path("/a")),
-                    node_id: None,
-                    cursor: Some(ChangeId::new(7)),
-                    limit: Some(5),
-                }),
-                "path=%2Fa&cursor=7&limit=5",
-            ),
-            (
-                "versions by node id",
-                encoded(VersionsQuery::<FsPath> {
-                    path: None,
-                    node_id: Some(NodeId::new(uuid::Uuid::from_u128(1))),
-                    cursor: None,
-                    limit: None,
-                }),
-                "node_id=00000000-0000-0000-0000-000000000001",
             ),
             (
                 "changes",

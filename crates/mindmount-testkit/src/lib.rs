@@ -432,12 +432,9 @@ impl TestServer {
             .unwrap_or_else(|error| panic!("link {path} -> {target}: {error}"));
     }
 
-    /// Anchors `path` as root; `snapshots` as in `PutAnchorRequest` (`None` inherits).
-    pub async fn anchor(&self, path: &str, snapshots: Option<bool>) {
-        let request = PutAnchorRequest {
-            path: p(path),
-            snapshots,
-        };
+    /// Anchors `path` as root.
+    pub async fn anchor(&self, path: &str) {
+        let request = PutAnchorRequest { path: p(path) };
         self.client()
             .put_anchor(&request)
             .await

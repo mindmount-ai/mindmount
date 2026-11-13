@@ -9,16 +9,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp, count};
 use futures::{FutureExt, StreamExt, stream};
-use mindmount_proto::api::TenantSettings;
 use mindmount_server::blobs::{
     BlobError, BlobKey, BlobKeyStream, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
 };
 use mindmount_server::jobs::{
-    JOBS_STOP_GRACE, Job, JobOutcome, prune_idempotency_keys, prune_snapshots, run_for_tenant,
-    run_if_due, spawn_jobs, sweep_orphan_objects, sweep_unreferenced_blobs,
+    JOBS_STOP_GRACE, Job, JobOutcome, prune_idempotency_keys, run_for_tenant, run_if_due,
+    spawn_jobs, sweep_orphan_objects, sweep_unreferenced_blobs,
 };
 use mindmount_server::store::blob_rows::claim_blob;
-use mindmount_server::store::history::touch_snapshot_blob;
 use mindmount_server::store::ids::Sha256;
 use reqwest::Method;
 use std::sync::atomic::Ordering;
@@ -147,115 +145,6 @@ async fn orphan_objects_without_rows_are_deleted() {
     );
     assert!(app.state.blobs.head(&orphan).await.unwrap().is_none());
     assert_eq!(app.root().get_file("/kept.bin").await.status(), 200);
-}
-
-#[tokio::test]
-async fn retention_keeps_the_last_n_snapshots() {
-    let app = TestApp::spawn().await;
-    app.anchor("/kept", Some(true)).await;
-    let settings = TenantSettings {
-        inline_max_bytes: None,
-        snapshot_retention_days: Some(0),
-        snapshot_keep_last: Some(2),
-    };
-    app.root()
-        .request(Method::PUT, "/v1/tenant/settings")
-        .json(&settings)
-        .send()
-        .await
-        .unwrap();
-    for i in 0..5 {
-        app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
-    }
-    let changes_before = count(&app, "SELECT count(*) FROM changes").await;
-    let tenant = app.tenant_id().await;
-
-    assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 3);
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 2);
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM changes").await,
-        changes_before,
-        "the change log is never pruned"
-    );
-}
-
-#[tokio::test]
-async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
-    let app = TestApp::spawn().await;
-    app.anchor("/kept", Some(true)).await;
-    let settings = TenantSettings {
-        inline_max_bytes: None,
-        snapshot_retention_days: Some(1),
-        snapshot_keep_last: Some(1),
-    };
-    app.root()
-        .request(Method::PUT, "/v1/tenant/settings")
-        .json(&settings)
-        .send()
-        .await
-        .unwrap();
-    for i in 0..3 {
-        app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
-    }
-    let tenant = app.tenant_id().await;
-    assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 0);
-
-    app.owner_sql(
-        "UPDATE snapshots SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
-    )
-    .await;
-    assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 2);
-}
-
-/// Restore's window: its first transaction touched the snapshot's blob, then retention
-/// pruned the snapshot before `commit_write` ran. The sweep must keep the blob.
-#[tokio::test]
-async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
-    let app = TestApp::spawn().await;
-    app.anchor("/kept", Some(true)).await;
-    put_blob(&app, "/kept/r.bin", 5).await;
-    put_blob(&app, "/kept/r.bin", 6).await;
-    let tenant = app.tenant_id().await;
-    let (sha, key): (Sha256, String) = {
-        let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-        sqlx::query_as(
-            "SELECT b.sha256, b.object_key FROM blobs b
-             WHERE NOT EXISTS (SELECT 1 FROM nodes n
-                               WHERE n.tenant_id = b.tenant_id AND n.blob_sha256 = b.sha256)",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap()
-    };
-    let age_blobs =
-        "UPDATE blobs SET last_used_at = now() - interval '2 hours' WHERE tenant_id = $1";
-    let grace = app.state.config.jobs.unreferenced_grace;
-
-    app.owner_sql(age_blobs).await;
-    let mut restoring = app.state.db.tenant_tx(tenant).await.unwrap();
-    touch_snapshot_blob(&mut restoring, tenant, &sha)
-        .await
-        .unwrap();
-    restoring.commit().await.unwrap();
-    app.owner_sql("DELETE FROM snapshots WHERE tenant_id = $1")
-        .await;
-    assert_eq!(
-        sweep_unreferenced_blobs(&app.state, tenant, grace)
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(object_exists(&app, &key).await);
-
-    app.owner_sql(age_blobs).await;
-    assert_eq!(
-        sweep_unreferenced_blobs(&app.state, tenant, grace)
-            .await
-            .unwrap(),
-        1,
-        "control: an untouched blob is swept"
-    );
-    assert!(!object_exists(&app, &key).await);
 }
 
 /// Fails `delete` for one key and passes everything else to the real store.

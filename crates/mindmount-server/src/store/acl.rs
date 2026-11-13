@@ -11,7 +11,7 @@ use super::access::{Access, Readable, readable_carrier_ids};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{AuditFields, CarrierChange, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{NodeRow, SnapshotPolicy, fetch_node};
+use super::node::{NodeRow, fetch_node};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -434,14 +434,14 @@ pub(crate) async fn audit_carrier_removed(
     Ok(())
 }
 
-/// An anchor exists only to carry an ACL, a snapshot policy, or be a link target. Returns
+/// An anchor exists only to carry an ACL, or be a link target. Returns
 /// whether it was removed.
 async fn remove_anchor_if_unused(
     conn: &mut PgConnection,
     tenant: TenantId,
     node: &NodeRow,
 ) -> AppResult<bool> {
-    if node.kind != NodeKind::Dir || node.snapshots != SnapshotPolicy::Inherit {
+    if node.kind != NodeKind::Dir {
         return Ok(false);
     }
     let removed = sqlx::query(

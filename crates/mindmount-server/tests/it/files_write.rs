@@ -293,7 +293,6 @@ async fn the_storage_column_follows_each_write() {
     let app = TestApp::spawn().await;
     let settings = TenantSettings {
         inline_max_bytes: Some(INLINE_LIMIT),
-        ..Default::default()
     };
     let saved = app
         .root()
@@ -345,18 +344,6 @@ async fn the_storage_column_follows_each_write() {
         };
         assert_eq!(grep_root(&app, "needle").await, expected, "{column:?}");
     }
-}
-
-#[tokio::test]
-async fn snapshots_only_where_enabled() {
-    let app = TestApp::spawn().await;
-    app.db_make_carrier("/kept", &[("tenant", "*", true, true)])
-        .await;
-    app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/kept'")
-        .await;
-    app.root().seed_text("/kept/a.md", "x").await;
-    app.root().seed_text("/other/b.md", "x").await;
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 1);
 }
 
 #[tokio::test]
@@ -744,7 +731,6 @@ async fn a_small_put_over_a_lowered_tenant_limit_lands_in_s3() {
     let app = TestApp::spawn().await;
     let settings = TenantSettings {
         inline_max_bytes: Some(INLINE_LIMIT),
-        ..Default::default()
     };
     let saved = app
         .root()

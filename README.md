@@ -7,7 +7,7 @@
 
 A multi-tenant file service for AI agents. Files, folders, and links live in Postgres and
 S3-compatible storage behind one HTTP API that enforces per-path permissions, keeps an audit
-log of every change, and snapshots content where you ask it to.
+log of every change.
 
 ## Quickstart
 
@@ -111,7 +111,6 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 | `stat <path>` | `GET /v1/stat` | An entry's metadata, including its `metadata` JSON. |
 | `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | Walk a folder breadth-first. |
 | `cat <path>...` | `GET /v1/files/{path}` | Print files to stdout, in order. |
-| `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A snapshot of one file. |
 | `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. `put` of a local file sends its length, so the upload has a deadline (10 s plus 1 s per MiB); a file that grows while it is sent is uploaded up to its length at open, as with `curl -T`. `put -` (stdin), and a file that reports no length (a FIFO, a `/proc` file), must be answered within 60 s of the end of its input. |
 | `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replace text once, or everywhere with `--all`. |
 | `mv [--overwrite] <from> <to>` | `POST /v1/move` | Move or rename. |
@@ -127,8 +126,6 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 | `grep [-i] [-F] [-l] [-c] [--include <glob>] <pattern> <path>` | `POST /v1/grep` | Search file contents. |
 | `glob <pattern> <path>` | `POST /v1/glob` | Find paths by glob. |
 | `log [-r] [-n <limit>] <path>` | `GET /v1/changes` | The change log. |
-| `versions <path> [-n N]` | `GET /v1/versions` | A file's snapshots, newest first, at most N (50). |
-| `restore <change_id> [--to <path>] [--if-version <v>]` | `POST /v1/restore` | Write a snapshot back. |
 
 **Administration** (needs `fs:admin`, except `acl readable`, which needs `fs:read`)
 
@@ -140,7 +137,7 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 | `acl set <path> [<entry>...]` | `PUT /v1/acl` | Replace the path's entries; none means admin only. |
 | `acl clear <path>` | `DELETE /v1/acl` | The path inherits its parent's ACL again. |
 | `acl readable` | `GET /v1/acl/readable-ids` | The ACL carriers the caller can read. |
-| `anchor set <path> [--snapshots on\|off\|inherit]` | `PUT /v1/anchors` | Make a folder an anchor (default `inherit`). |
+| `anchor set <path>` | `PUT /v1/anchors` | Make a folder an anchor. |
 | `anchor rm <path>` | `DELETE /v1/anchors` | Remove an anchor. |
 | `settings get` | `GET /v1/tenant/settings` | Tenant settings. |
 | `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` with `If-Match` | Change only the named keys; `key=default` clears one. |
@@ -156,8 +153,6 @@ The tenant settings:
 - `inline_max_bytes`: files whose body ends within this many bytes are stored in Postgres.
   Default 256 KiB, at most the server's `max_inline_setting` (1 MiB). A change applies to new
   writes only.
-- `snapshot_retention_days`: how many days snapshots are kept.
-- `snapshot_keep_last`: how many of the latest snapshots are kept per file.
 
 An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id>` or
 `tenant:*`, the access is `r` or `rw`. For example `user:bob=rw`, `group:eng=r`,
@@ -188,16 +183,15 @@ sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 ## Concepts
 
 - **Folders are implicit**: they exist while something is under them.
-- **Anchors** are explicit folder rows that carry an ACL, a snapshot policy, or are link targets.
+- **Anchors** are explicit folder rows that carry an ACL or are link targets.
 - **ACL**: the nearest carrier (anchor or file) decides; entries name a `user`, `group`, or the
   whole `tenant`. A carrier with no entries is admin-only.
 - **Links** (admin-only) point at a file or folder. Access is checked on the target. Search
   follows a link only when it was created with `traverse: true`.
-- **History**: every change is in the audit log (`/v1/changes`); content snapshots are kept
-  under anchors with `snapshots: true` and pruned by tenant retention settings. A
-  `/v1/changes` query runs under the search time budget (`limits.search_time_budget_ms`,
-  10 s): a recursive query over a huge tree that runs out answers 503 with `Retry-After`;
-  narrow it with `since`, `until`, `actor`, `op` or a smaller `path`.
+- **History**: every change is in the audit log (`/v1/changes`). A `/v1/changes` query
+  runs under the search time budget (`limits.search_time_budget_ms`, 10 s): a recursive query
+  over a huge tree that runs out answers 503 with `Retry-After`; narrow it with `since`,
+  `until`, `actor`, `op` or a smaller `path`.
 
 ## API
 
@@ -208,7 +202,7 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 - structure: `/v1/move`, `/v1/delete-folder`, `/v1/metadata`, `/v1/links`, `/v1/anchors`;
 - permissions and settings: `/v1/acl`, `/v1/acl/readable-ids`, `/v1/tenant/settings`;
 - search: `/v1/glob`, `/v1/grep`, `/v1/tree`;
-- history: `/v1/changes`, `/v1/versions`, `/v1/restore`.
+- history: `/v1/changes`.
 
 Conditional and retried requests:
 
@@ -246,8 +240,6 @@ Conditional and retried requests:
   `content`; binary files, in Postgres or S3, return metadata only. A prefix read stops at
   the search time budget (`limits.search_time_budget_ms`) with `complete: false`, or answers
   `503` if it found nothing to return yet.
-- `GET /v1/versions` pages with `limit` (100, at most 1000) and `cursor`; keep following
-  `next_cursor` while it is set, since a page can be empty.
 - An entry whose path through a link would be over 4096 bytes is left out of `list` and
   read-batch, as in `tree`, `glob` and `grep`. So a `list` or read-batch page can be empty
   while `next_cursor` is set: keep following it until it is null.
@@ -335,15 +327,13 @@ compresses full-page images in the write-ahead log.
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
    `mindmount-server migrate --database-url … --s3-lifecycle --config mindmount.toml`.
 
-4. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`. There are two:
-   `maintenance` (snapshot retention, unreferenced-blob sweep, idempotency-key prune, every
+4. **Background jobs** (blob sweeps) run inside `serve`. There are two:
+   `maintenance` (unreferenced-blob sweep, idempotency-key prune, every
    `jobs.maintenance_interval_secs`, 5 min) and `orphan_sweep` (every
    `jobs.orphan_sweep_interval_secs`, 6 h). Each instance checks every 30 s whether a job is
    due; the last finish of each job is a row in the `job_runs` table, so the schedule is shared
    and survives restarts. A job runs on one instance at a time: the instance that runs it holds
-   that job's Job lock, a Postgres transaction-scoped advisory lock, for the whole run. The
-   snapshot retention pass ranks all of a tenant's snapshots on every run, so its cost grows
-   with the snapshot count. The orphan-object sweep lists the bucket a page at a time.
+   that job's Job lock, a Postgres transaction-scoped advisory lock, for the whole run. The orphan-object sweep lists the bucket a page at a time.
    `jobs.enabled = false` keeps one instance from running jobs; the others still do.
 
    The Job lock's transaction can end before the run does (the connection breaks, or a

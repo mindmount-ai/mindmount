@@ -44,8 +44,7 @@ impl ApiCommand {
     pub fn check_usage(&self) -> Result<(), String> {
         match self {
             Self::Admin(command) => command.check_usage(),
-            Self::File(command) => command.check_usage(),
-            Self::Search(_) | Self::History(_) => Ok(()),
+            Self::File(_) | Self::Search(_) | Self::History(_) => Ok(()),
         }
     }
 }

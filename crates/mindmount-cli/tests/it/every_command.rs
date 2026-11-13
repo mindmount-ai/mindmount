@@ -40,9 +40,7 @@ fn with_stdin(args: &[&str], stdin: &'static [u8]) -> Case {
 #[tokio::test]
 async fn every_command_runs_in_text_and_json() {
     let fs = Fs::open().await;
-    fs.run(&["anchor", "set", "/w", "--snapshots", "on"])
-        .await
-        .assert_success();
+    fs.run(&["anchor", "set", "/w"]).await.assert_success();
     fs.run_stdin(&["put", "-", "/w/a.md"], b"needle one\n")
         .await
         .assert_success();
@@ -52,12 +50,6 @@ async fn every_command_runs_in_text_and_json() {
         .assert_success()
         .json();
     let node_id = put["node_id"].as_str().unwrap().to_owned();
-    let versions = fs
-        .run(&["--json", "versions", "/w/a.md"])
-        .await
-        .assert_success()
-        .json();
-    let oldest = versions["versions"].as_array().unwrap().last().unwrap()["change_id"].to_string();
 
     use TextOut::{Empty, Records};
     let cases = [
@@ -75,8 +67,6 @@ async fn every_command_runs_in_text_and_json() {
         case(&["grep", "needle", "/w"], Records),
         case(&["glob", "**/*.md", "/w"], Records),
         case(&["log", "-r", "/w"], Records),
-        case(&["versions", "/w/a.md"], Records),
-        case(&["restore", &oldest, "--to", "/w/restored-{m}.md"], Records),
         case(&["mv", "/w/{m}.md", "/w/{m}-moved.md"], Records),
         case(&["rm", "/w/{m}-moved.md"], Empty),
         with_stdin(&["put", "-", "/rr-{m}/a.md"], b"x"),
@@ -88,12 +78,8 @@ async fn every_command_runs_in_text_and_json() {
         case(&["acl", "clear", "/w/acl-{m}"], Empty),
         case(&["acl", "readable"], Records),
         case(&["anchor", "set", "/w/inherit-{m}"], Records),
-        case(
-            &["anchor", "set", "/w/off-{m}", "--snapshots", "off"],
-            Records,
-        ),
         case(&["anchor", "rm", "/w/inherit-{m}"], Empty),
-        case(&["settings", "set", "snapshot_keep_last=5"], Records),
+        case(&["settings", "set", "inline_max_bytes=4096"], Records),
         case(&["settings", "get"], Records),
     ];
     for case in &cases {
@@ -121,37 +107,6 @@ async fn every_command_runs_in_text_and_json() {
             }
         }
     }
-
-    let restored = fs
-        .run(&["cat", "/w/restored-text.md"])
-        .await
-        .assert_success();
-    assert_eq!(
-        restored.stdout, "needle one\n",
-        "restore --to wrote the snapshot"
-    );
-    fs.run(&["anchor", "set", "/w/kept"]).await.assert_success();
-    assert!(
-        snapshot_count(&fs, "/w/kept/f.md").await > 0,
-        "an anchor without --snapshots inherits /w's \"on\""
-    );
-    assert_eq!(snapshot_count(&fs, "/w/off-text/f.md").await, 0);
-}
-
-/// Writes `path` twice and counts its snapshots.
-async fn snapshot_count(fs: &Fs, path: &str) -> usize {
-    fs.run_stdin(&["put", "-", path], b"1")
-        .await
-        .assert_success();
-    fs.run_stdin(&["put", "-", path], b"2")
-        .await
-        .assert_success();
-    let versions = fs
-        .run(&["--json", "versions", path])
-        .await
-        .assert_success()
-        .json();
-    versions["versions"].as_array().unwrap().len()
 }
 
 #[tokio::test]
