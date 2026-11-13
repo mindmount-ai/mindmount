@@ -698,7 +698,7 @@ impl MountCore {
         let _inode = self.lock_inode(put.ino).await;
         let mut state = put.state.lock().await;
         state.finish_group_send(put.send);
-        state.mark_refused();
+        state.mark_refused(put.send);
         self.inner.errors.record(
             LoggedOp::Request(Op::Save),
             &put.path,

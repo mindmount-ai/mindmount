@@ -857,3 +857,29 @@ async fn a_too_large_save_that_fails_is_the_fsyncs_error_and_sent_once() {
     proxy.set(Mode::Pass);
     h.core.release(opened.fh).await;
 }
+
+/// A write made while a batch is on the wire is not what the batch carried: when the batch
+/// is refused, that newer content is still saved at the next close.
+#[tokio::test]
+async fn a_write_during_a_refused_batch_is_queued_again_at_close() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let fh = open_writer(&h, b"refused").await;
+    proxy.set(Mode::Hold);
+    let core = h.core.clone();
+    let sending = tokio::spawn(async move { core.send_queue_and_wait().await });
+    wait_for_status(&h, "batch in flight: 1\n").await;
+    h.core
+        .write(fh, 0, Bytes::from_static(b"newer!!"))
+        .await
+        .unwrap();
+    proxy.set(Mode::Answer(StatusCode::PAYLOAD_TOO_LARGE));
+    assert_eq!(sending.await.unwrap(), Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    assert_eq!(h.core.flush(fh).await, Err(Errno::EIO), "the refusal, kept");
+    h.core.release(fh).await;
+    h.settle().await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"newer!!");
+}

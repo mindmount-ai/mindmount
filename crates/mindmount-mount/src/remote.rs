@@ -275,7 +275,9 @@ impl Hold {
         let Some(hold) = hold.filter(|hold| hold.point == HoldPoint::LoseAnswer) else {
             return false;
         };
-        hold.entered.notify_one();
+        // Wakes only a test waiting now: a stored permit would let a later `entered` return
+        // before any request reached the hold again.
+        hold.entered.notify_waiters();
         !*hold.open.borrow()
     }
 

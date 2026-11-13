@@ -689,9 +689,10 @@ impl WriteState {
         }
     }
 
-    /// A batch carrying this buffer was refused as a whole.
-    pub fn mark_refused(&mut self) {
-        self.refused_at = Some(self.facts.changes());
+    /// A batch carrying the copy `send` was refused as a whole. A change made after the
+    /// copy was not refused: it stays unsaved, for its handle's next save.
+    pub fn mark_refused(&mut self, send: GroupSend) {
+        self.refused_at = Some(send.changes);
     }
 
     /// The buffer is what a refused batch carried, unchanged since: nothing to save until a
