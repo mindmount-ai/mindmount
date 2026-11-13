@@ -41,6 +41,7 @@ const REQUIRED_HEADER_VARIABLES = [
   "HEADER_STARTED_UTC",
   "HEADER_SMOKE",
   "HEADER_VERSIONED",
+  "HEADER_HISTORY_WINDOW_DAYS",
   "HEADER_PROFILES",
   "HEADER_INSTANCE_TYPE",
   "HEADER_OS",
@@ -70,6 +71,7 @@ export function buildHeader(env, osInfo = os) {
     started_utc: env.HEADER_STARTED_UTC,
     smoke: env.HEADER_SMOKE === "true",
     versioned: env.HEADER_VERSIONED === "true",
+    history_window_days: Number(env.HEADER_HISTORY_WINDOW_DAYS),
     profiles_measured: env.HEADER_PROFILES.split(",").filter((name) => name !== ""),
     machine: {
       instance_type: env.HEADER_INSTANCE_TYPE,
@@ -210,11 +212,9 @@ const routeTotals = (routes) =>
 
 const NOT_SETTLED_MARK = " (not settled)";
 
-// The history line of the report header; compare prints it for both runs. A run before the switch
-// existed has no field and was not versioned.
-export const HISTORY_WINDOW_DAYS = 30;
+// The history line of the report header, with the window the run set; compare prints it for both runs.
 export const historyLine = (header) =>
-  `- History: ${header.versioned ? `on (${HISTORY_WINDOW_DAYS} days) in the measured folder` : "off"}`;
+  `- History: ${header.versioned ? `on (${header.history_window_days} days) for the tenant` : "off"}`;
 
 function headerList(header) {
   const machine = header.machine;

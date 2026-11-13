@@ -7,7 +7,7 @@
 #   docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR   two run folders, side by side
 # --smoke: the small fixtures. --profile NAME: after the local-disk passes, measure only that
 # benchmark profile (one of `node suite/steps.mjs --profiles`, or real-s3, which needs BENCH_S3_BUCKET).
-# --versioned: turns history on (30 days) in the measured folder, to time the suite with file history.
+# --versioned: turns history on (30 days) for the tenant, at its root, to time the suite with file history.
 # Exit 0 when every expected step ran and succeeded; 1 when a step
 # failed, was skipped or is missing (the report is still written), or the set-up failed; 2: usage.
 # Output: target/bench/<UTC time>/ (steps.jsonl, header.json, results.json, report.md, the logs).
@@ -46,7 +46,9 @@ READY_URL=http://mindmount:7070/ready
 READY_LIMIT_SECONDS=120
 READY_BACKOFF_CAP_MS=2000
 REQUEST_POLL_SECONDS=1
-# --versioned: the anchor route of the measured folder, open mode (no headers: root), from the runner.
+# --versioned: the anchor route, open mode (no headers: root), from the runner. History goes on at the
+# tenant root, never on the measured folder: an anchor there would create the folder, and the
+# suite stops when BENCH_ROOT already exists.
 ANCHORS_URL=http://mindmount:7070/v1/anchors
 HISTORY_WINDOW_DAYS=30
 LOCAL_PASSES=3
@@ -253,11 +255,10 @@ wait_until_ready() {
     }' "$READY_URL" "$READY_LIMIT_SECONDS" "$READY_BACKOFF_CAP_MS"
 }
 
-# turn_history_on PROFILE: history on, with the window, for the profile's folder; the set-up fails
-# on any answer but 2xx.
+# turn_history_on: history on, with the window, for the tenant (its root); the set-up fails on any
+# answer but 2xx.
 turn_history_on() {
-  local profile=$1
-  echo "== history on ($HISTORY_WINDOW_DAYS days) in /$profile"
+  echo "== history on ($HISTORY_WINDOW_DAYS days) for the tenant"
   # shellcheck disable=SC2016  # JavaScript template strings
   runner node --input-type=module -e '
     const [url, path, windowDays] = process.argv.slice(1);
@@ -269,7 +270,7 @@ turn_history_on() {
     if (!response.ok) {
       console.error(`PUT ${url} for ${path} answered ${response.status}: ${await response.text()}`);
       process.exit(1);
-    }' "$ANCHORS_URL" "/$profile" "$HISTORY_WINDOW_DAYS" || fail "cannot turn history on in /$profile"
+    }' "$ANCHORS_URL" / "$HISTORY_WINDOW_DAYS" || fail "cannot turn history on for the tenant"
 }
 
 # recreate_mount REASON: a fresh mount container, empty kernel caches and content cache.
@@ -351,7 +352,7 @@ measure_profile() {
   echo "== benchmark profile: $profile"
   current_profile=$profile
   reset_database
-  ! $versioned || turn_history_on "$profile"
+  ! $versioned || turn_history_on
   toxics=$(runner node "$SUITE/toxics.mjs" "$TOXICS_URL" "$profile")
   toxics_json+="${toxics_json:+,}\"$profile\":$toxics"
   recreate_mount "from the start"
@@ -395,6 +396,7 @@ write_header() {
     HEADER_STARTED_UTC="$started_utc" \
     HEADER_SMOKE="$smoke" \
     HEADER_VERSIONED="$versioned" \
+    HEADER_HISTORY_WINDOW_DAYS="$HISTORY_WINDOW_DAYS" \
     HEADER_PROFILES="$measured_profiles" \
     HEADER_INSTANCE_TYPE="${instance_type:-unknown}" \
     HEADER_CPU_MODEL="$cpu_model" \
