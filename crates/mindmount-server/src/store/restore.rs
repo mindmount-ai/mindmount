@@ -15,6 +15,7 @@ use super::at::{self, VersionRow, no_history};
 use super::audit::AuditFields;
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::media::guess_media_type;
+use super::node::locked_file;
 use super::operation::Operation;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
@@ -132,8 +133,8 @@ pub async fn restore_file(
                 if occupant.is_some_and(|id| id != source.node_id) && !req.overwrite {
                     return Err(AppError::already_exists(&resolved.requested));
                 }
-                let undelete =
-                    occupant.is_none() && !node_exists(tx, op.tenant, source.node_id).await?;
+                let source_live = lock_node_rows(tx, op.tenant, occupant, source.node_id).await?;
+                let undelete = occupant.is_none() && !source_live;
                 let write = WriteRequest {
                     path: destination,
                     content: WriteContent::FromVersion(source.change_id),
@@ -167,17 +168,54 @@ pub async fn restore_file(
     })
 }
 
-/// Whether the file `node` exists now.
-async fn node_exists(conn: &mut PgConnection, tenant: TenantId, node: NodeId) -> AppResult<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND id = $2)")
-        .bind(tenant)
-        .bind(node)
-        .fetch_one(&mut *conn)
-        .await
-        .db("restore_node_exists")
+/// The node-row step of a restore, before its source version is locked (the lock order).
+/// When the source file is live and is not the destination file, its row is locked
+/// `FOR SHARE` too: a save or a move of the source holds its row and the key lock and then
+/// updates the version, while a restore holding that version `FOR SHARE` would wait for the
+/// key lock (a deadlock). The destination's row (`FOR UPDATE`, as the write takes it again)
+/// and the source's are taken in node-id order, so two copies in opposite directions cannot
+/// deadlock either. Returns whether the source file is live.
+async fn lock_node_rows(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    destination: Option<NodeId>,
+    source: NodeId,
+) -> AppResult<bool> {
+    if destination == Some(source) {
+        // The write locks it `FOR UPDATE` before the version.
+        return Ok(true);
+    }
+    let mut ids: Vec<NodeId> = destination.into_iter().chain([source]).collect();
+    ids.sort();
+    let mut source_live = false;
+    for id in ids {
+        if id == source {
+            source_live = lock_source_node(conn, tenant, source).await?;
+        } else {
+            locked_file(conn, tenant, id).await?;
+        }
+    }
+    Ok(source_live)
 }
 
-/// Whether any change at `path` came after `since` (`changes_path`).
+/// Locks the source file's row `FOR SHARE`; `false` when the file is gone.
+async fn lock_source_node(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+) -> AppResult<bool> {
+    let row: Option<NodeId> =
+        sqlx::query_scalar("SELECT id FROM nodes WHERE tenant_id = $1 AND id = $2 FOR SHARE")
+            .bind(tenant)
+            .bind(node)
+            .fetch_optional(&mut *conn)
+            .await
+            .db("restore_lock_source_node")?;
+    Ok(row.is_some())
+}
+
+/// Whether any change at `path`, or away from it (a move out), came after `since`
+/// (`changes_path`, `changes_old_path`).
 async fn changed_since(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -185,7 +223,9 @@ async fn changed_since(
     since: ChangeId,
 ) -> AppResult<bool> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM changes WHERE tenant_id = $1 AND path = $2 AND id > $3)",
+        "SELECT EXISTS (SELECT 1 FROM changes WHERE tenant_id = $1 AND path = $2 AND id > $3)
+             OR EXISTS (SELECT 1 FROM changes
+                        WHERE tenant_id = $1 AND old_path = $2 AND id > $3)",
     )
     .bind(tenant)
     .bind(path.as_str())

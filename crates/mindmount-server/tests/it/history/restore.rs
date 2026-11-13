@@ -7,7 +7,9 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use mindmount_proto::api::{ChangesResponse, RestoreRequest, RestoreResponse, VersionsResponse};
+use mindmount_proto::api::{
+    ChangesResponse, MoveRequest, RestoreRequest, RestoreResponse, VersionsResponse,
+};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::types::{ChangeOp, EntryMeta};
@@ -45,6 +47,7 @@ async fn latest(app: &TestApp) -> i64 {
 /// Two saves a test means as two versions: the next save starts a new minute.
 async fn next_minute(app: &TestApp) {
     clock::age(app, 2).await;
+    invariant::check(app, None).await;
 }
 
 fn request(path: &str, at: i64) -> RestoreRequest {
@@ -220,6 +223,7 @@ async fn a_restored_inline_version_stays_inline_after_the_limit_shrinks() {
         .await
         .unwrap();
     assert!(response.status().is_success());
+    invariant::check(&app, None).await;
     let first = latest(&app).await;
     next_minute(&app).await;
     seed(&app, "/docs/a.md", "x").await;
@@ -351,6 +355,7 @@ async fn if_match_guards_the_destination() {
         .await
         .etag
         .unwrap();
+    invariant::check(&app, None).await;
     let first = latest(&app).await;
     next_minute(&app).await;
     let current = app
@@ -385,6 +390,10 @@ async fn if_match_guards_the_destination() {
     guarded.if_match = Some(current);
     restore(&app, &guarded).await;
     assert_eq!(body(&app, "/docs/a.md").await, b"one");
+
+    let mut unchanged = request("/docs/a.md", first);
+    unchanged.if_unchanged_since = Some(ChangeId::new(latest(&app).await));
+    restore(&app, &unchanged).await;
 }
 
 #[tokio::test]
@@ -435,6 +444,10 @@ async fn a_restore_to_another_path_shares_the_key_between_two_files() {
         assert_eq!(object_key(&app, to).await, key);
     }
     delete(&app, "/plain/c.bin").await;
+    assert!(
+        queued(&app).await.is_empty(),
+        "a.bin's versions still use it"
+    );
     delete(&app, "/docs/b.bin").await;
     assert!(
         queued(&app).await.is_empty(),
@@ -658,5 +671,150 @@ async fn nothing_at_that_moment_is_not_found() {
     );
     let never = post(&app.root(), &request("/docs/never.md", latest(&app).await)).await;
     assert_refused(never, 404, ErrorCode::NotFound).await;
+    invariant::check(&app, None).await;
+}
+
+#[tokio::test]
+async fn if_unchanged_since_sees_a_move_away_from_the_destination() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let first = latest(&app).await;
+    let moved = app
+        .root()
+        .move_path(&MoveRequest {
+            from: p("/docs/a.md"),
+            to: p("/docs/z.md"),
+            overwrite: false,
+            target_if_match: None,
+        })
+        .await;
+    assert_eq!(moved.status(), 200);
+    invariant::check(&app, None).await;
+
+    let mut since = request("/docs/a.md", first);
+    since.if_unchanged_since = Some(ChangeId::new(first));
+    let refused = post(&app.root(), &since).await;
+    assert_refused(refused, 412, ErrorCode::VersionConflict).await;
+    invariant::check(&app, None).await;
+}
+
+/// How many statements wait on a lock `blocker_pid` holds.
+async fn blocked_by(app: &TestApp, blocker_pid: i32) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+    )
+    .bind(blocker_pid)
+    .fetch_one(app.state.db.pool())
+    .await
+    .unwrap()
+}
+
+/// A save of the live source holds its node row and the key lock, then updates the version a
+/// copy restores. The restore locks the source's row first, so it waits rather than holding
+/// the version and waiting for the key (a deadlock).
+#[tokio::test]
+async fn a_copy_restore_waits_for_a_save_of_its_live_source() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    history_on(&app, "/docs", 30).await;
+    large(&app, "/docs/a.bin", 1).await;
+    let key = BlobKey::from_stored(object_key(&app, "/docs/a.bin").await);
+    let first = latest(&app).await;
+    let source = version_of_kind(&app, "/docs/a.bin", "create").await;
+    let node = node_id(&app, "/docs/a.bin").await;
+
+    let mut saver = app.state.db.tenant_tx(tenant).await.unwrap();
+    let saver_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *saver)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM nodes WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant)
+        .bind(node)
+        .execute(&mut *saver)
+        .await
+        .unwrap();
+    object_queue::lock_keys(&mut saver, tenant, &[&key])
+        .await
+        .unwrap();
+    let mut copy = request("/docs/a.bin", first);
+    copy.to = Some(p("/docs/b.bin"));
+    let waiting = tokio::spawn(app.root().request(Method::POST, RESTORE).json(&copy).send());
+    common::wait_until_blocked_by(&app, saver_pid).await;
+    let updated = tokio::time::timeout(
+        FINISH_LIMIT,
+        sqlx::query(
+            "UPDATE versions SET updated_at = now() WHERE tenant_id = $1 AND change_id = $2",
+        )
+        .bind(tenant)
+        .bind(source)
+        .execute(&mut *saver),
+    )
+    .await
+    .expect("the save's version update does not wait for the restore");
+    updated.expect("no deadlock");
+    saver.commit().await.unwrap();
+
+    let response = tokio::time::timeout(FINISH_LIMIT, waiting)
+        .await
+        .expect("the restore finishes once the save commits")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    invariant::check(&app, None).await;
+    assert_eq!(object_key(&app, "/docs/b.bin").await, key.as_str());
+}
+
+/// Two restores bring one deleted file back at two paths at once: one returns it, the other
+/// finds its id taken and answers `already_exists`.
+#[tokio::test]
+async fn two_concurrent_undeletes_of_one_file_return_it_once() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    history_on(&app, "/docs", 30).await;
+    large(&app, "/docs/a.bin", 1).await;
+    let key = BlobKey::from_stored(object_key(&app, "/docs/a.bin").await);
+    let first = latest(&app).await;
+    delete(&app, "/docs/a.bin").await;
+
+    // Both decide on an undelete, then wait for the key lock the holder has.
+    let mut holder = app.state.db.tenant_tx(tenant).await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    object_queue::lock_keys(&mut holder, tenant, &[&key])
+        .await
+        .unwrap();
+    let send = |to: &str| {
+        let mut body = request("/docs/a.bin", first);
+        body.to = Some(p(to));
+        tokio::spawn(app.root().request(Method::POST, RESTORE).json(&body).send())
+    };
+    let x = send("/docs/x.bin");
+    let y = send("/docs/y.bin");
+    common::wait_until("both restores waiting", async || {
+        (blocked_by(&app, holder_pid).await >= 2).then_some(())
+    })
+    .await;
+    holder.rollback().await.unwrap();
+
+    let mut statuses = Vec::new();
+    for task in [x, y] {
+        let response = tokio::time::timeout(FINISH_LIMIT, task)
+            .await
+            .expect("each restore finishes")
+            .unwrap()
+            .unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        if status == 409 {
+            assert!(text.contains("already_exists"), "{text}");
+        }
+        statuses.push(status);
+    }
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
     invariant::check(&app, None).await;
 }

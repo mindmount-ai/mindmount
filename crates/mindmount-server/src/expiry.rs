@@ -102,9 +102,13 @@ pub async fn run_expiry_pass(state: &AppState, tenant: TenantId) -> AppResult<Ex
 
 /// One batch: reads the oldest expired versions, locks their live files, then the versions
 /// (both `SKIP LOCKED`), and releases the versions it holds (the key locks come last, in
-/// `release`). A version of a file that is still gone when its row is locked needs no node
-/// lock; one whose file came back meanwhile is left to the next pass (`LOCK_VERSIONS_SQL`).
-/// Returns what it removed and how many candidates it read.
+/// `release`). A version of a deleted file needs no node lock. A file read as gone that has
+/// come back (an undelete committed before the version lock) is left to the next pass, which
+/// locks its node first (`LOCK_VERSIONS_SQL`). An undelete still uncommitted then is not seen,
+/// and that is safe: it holds its source version `FOR SHARE` (skipped here), it adds a new
+/// version rather than changing the old ones, its pointer names only that new version, and its
+/// key references are under the key locks `release` takes. Returns what it removed and how
+/// many candidates it read.
 async fn expire_versions_batch(state: &AppState, tenant: TenantId) -> AppResult<(Released, usize)> {
     let mut tx = state.db.tenant_tx(tenant).await?;
     let candidates: Vec<Candidate> = sqlx::query_as(EXPIRED_VERSIONS_SQL)

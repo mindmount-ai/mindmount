@@ -538,14 +538,12 @@ pub async fn lock_source(
         .fetch_optional(&mut *conn)
         .await
         .db("lock_source_version")?;
-    source
-        .filter(|version| version.content_sha256.is_some() && version.size_bytes.is_some())
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                "the version to restore is gone (its window passed or it was purged)",
-            )
-        })
+    source.ok_or_else(|| {
+        AppError::new(
+            ErrorCode::NotFound,
+            "the version to restore is gone (its window passed or it was purged)",
+        )
+    })
 }
 
 /// A version's own inline bytes, by its start change.

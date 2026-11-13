@@ -669,7 +669,7 @@ path are checked up front.
 inserted again with its old id, so its versions continue and `history` follows it through the
 undelete. Its own ACL entries are not revived (they went with the row); it inherits its folder's
 carrier. A restore to `to` while the source file is live is a copy and gets a new node, whose
-`restore` change's context names its source. A taken path is a `conflict` unless `to` names another path or `overwrite` is set. `if_match`
+`restore` change's context names its source. A taken path is `already_exists` (409) unless `to` names another path or `overwrite` is set. `if_match`
 makes it conditional on the live file at the destination. The restored file reuses the
 version's content: its S3 key (a new reference to the same object, no copy and no pending
 upload) or its inline bytes, copied in the write transaction. Restored inline content stays
@@ -681,7 +681,13 @@ source file is the taken path; the source file itself is written in place. An un
 version number restarts above every one it had (one more than its newest change id, which
 bounds them), so an `ETag` from before its delete never names it. For a file,
 `if_unchanged_since` refuses with `version_conflict` when any change at the destination path
-has a larger id. The `restore` change's context names the source file and version
+(to it, or away from it: a move out) has a larger id. A restore whose source file is live and
+is not the destination file (a copy, or an overwrite of another file) also locks the source's
+node row `FOR SHARE`, in the node-row step: the destination's and the source's rows in node-id
+order, before the source version. Otherwise a save or move of the source, which holds its node
+row and the key lock and then updates that version, and the restore, which holds the version
+`FOR SHARE` and waits for the key lock, would deadlock; and two copies in opposite directions
+take the two rows in one order. The `restore` change's context names the source file and version
 (`source_node_id`, `source_change_id`). A restore takes no `Idempotency-Key`.
 
 **Folder.** One transaction, all or nothing, under an exclusive path lock on the folder and
@@ -694,7 +700,7 @@ the folder now:
 - In a folder not versioned now: a file returns only where the path is free; no file is deleted
   or overwritten.
 - Anywhere: if a link, an anchor, a folder (nodes below the path), or, in a folder not versioned
-  now, a file takes a path the view needs, the whole restore refuses as a `conflict` naming the
+  now, a file takes a path the view needs, the whole restore refuses as `already_exists` (409) naming the
   paths (only those the caller may see), and suggests `restore <file> --at … --to <path>` or a
   restore per subfolder. There is no `overwrite`.
 - Links and anchors are never touched. A view refused for "history starts at" refuses the
@@ -775,7 +781,7 @@ work. The unversioned "before" is the speed-fast run above; it is not rerun. No 
 
 - `too_large`: a policy change over `max_subtree_nodes` newly versioned files; a folder restore
   over its cap; a purge over `max_subtree_nodes` versions.
-- `conflict`: a file restore onto a taken path without `to`/`overwrite`; a folder restore that
+- `already_exists` (409): a file restore onto a taken path without `to`/`overwrite`; a folder restore that
   needs a path a link, an anchor, a folder or an unversioned file takes (the message names the
   visible paths).
 - `version_conflict` (412): `if_match` or `if_unchanged_since` fails.

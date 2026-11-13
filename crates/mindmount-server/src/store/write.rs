@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind, VersionKind};
@@ -8,7 +9,7 @@ use sqlx::PgConnection;
 
 use super::access::{Readable, readable_carrier_ids};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
-use super::external_key::{ensure_external_key_free, external_key_violation};
+use super::external_key::{UNIQUE_VIOLATION, ensure_external_key_free, external_key_violation};
 use super::folder_versions::{affected_folders, lock_folders, update_folders};
 use super::history_policy::HistoryPolicy;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
@@ -525,15 +526,20 @@ fn reused_key_queued() -> AppError {
     AppError::unavailable("the restored content was released meanwhile; retry")
 }
 
-/// A deleted file brought back at two paths at once: the second insert of its id.
+/// A deleted file brought back at two paths at once: the second insert of its id. `nodes` is
+/// partitioned, so the key's name is the partition's (`nodes_p<N>_pkey`).
 fn already_restored(error: sqlx::Error) -> AppError {
-    match &error {
-        sqlx::Error::Database(db) if db.constraint() == Some("nodes_pkey") => AppError::new(
-            mindmount_proto::error::ErrorCode::AlreadyExists,
+    let id_taken = error.as_database_error().is_some_and(|db| {
+        db.code().as_deref() == Some(UNIQUE_VIOLATION)
+            && db.constraint().is_some_and(|name| name.ends_with("_pkey"))
+    });
+    if id_taken {
+        return AppError::new(
+            ErrorCode::AlreadyExists,
             "the deleted file was restored meanwhile",
-        ),
-        _ => AppError::from_db("insert_restored_file", error),
+        );
     }
+    AppError::from_db("insert_restored_file", error)
 }
 
 /// Updates the file `existing`, or inserts a new one at the physical path, with the write's
