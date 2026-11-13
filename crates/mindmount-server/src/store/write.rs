@@ -12,15 +12,15 @@ use super::external_key::{ensure_external_key_free, external_key_violation};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, fetch_node, locked_file};
-use super::object_queue::{delete_grace, release_keys};
+use super::object_queue::{adopt_upload, delete_grace, release_keys};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use super::settings;
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::blobs::{BlobKey, BlobStore};
+use crate::blobs::BlobKey;
 use crate::config::Config;
-use crate::error::{AppError, AppResult, DbContext, error_chain};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::operation::Operation;
@@ -469,7 +469,8 @@ async fn upsert_node(
     })
 }
 
-/// Writes the file under the locks the caller holds. Content it replaces that is in S3 is
+/// Writes the file under the locks the caller holds. New content in S3 is this request's own
+/// pending upload, adopted before the node write. Content it replaces that is in S3 is
 /// released in the same transaction, queued after `delete_grace` once nothing references it.
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
@@ -496,6 +497,9 @@ pub(crate) async fn write_locked(
     }
 
     let content = stored_content(write.content)?;
+    if let Some(key) = content.object_key {
+        adopt_upload(conn, op.tenant, key).await?;
+    }
     let node_id = upsert_node(
         conn,
         op.tenant,
@@ -532,18 +536,4 @@ pub(crate) async fn write_locked(
         node,
         created: existing.is_none(),
     })
-}
-
-/// Deletes the upload of a refused write, which rolled back, so no row references it. The key
-/// is this request's own (`for_new_blob`), so no other write can point at it.
-pub(crate) fn delete_orphaned_upload(blobs: std::sync::Arc<dyn BlobStore>, upload: BlobKey) {
-    tokio::spawn(async move {
-        if let Err(error) = blobs.delete(&upload).await {
-            tracing::warn!(
-                error = %error_chain(&error),
-                key = upload.as_str(),
-                "failed to delete the upload of a refused write; the object stays in storage"
-            );
-        }
-    });
 }

@@ -11,10 +11,10 @@ use super::object_queue::delete_grace;
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use super::settings;
-use super::write::{WriteKind, WriteRequest, write_locked};
+use super::write::{WriteKind, WriteOutcome, WriteRequest, commit_write, write_locked};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::{IngestLimits, ingest};
+use crate::ingest::{IngestLimits, Ingested, ingest};
 use crate::store::operation::Operation;
 
 const SET_METADATA_SQL: &str =
@@ -58,8 +58,25 @@ fn validate_edit(edit: &EditRequest) -> AppResult<()> {
     Ok(())
 }
 
-/// Edits the file at the requested path (following links like a write). The blob I/O stays
-/// inside the write transaction, which is acceptable at the 5 MB edit cap.
+/// What the locked transaction of an edit did.
+enum EditStep {
+    /// Boxed: a written outcome is large, the other answer is a string and two numbers.
+    Written(Box<WriteOutcome>),
+    /// The result is over the tenant's inline limit, so it goes to S3: nothing was written,
+    /// and the result is uploaded once the transaction has ended, then committed if the file
+    /// is still at the version read.
+    OverInlineLimit {
+        edited: String,
+        inline_max_bytes: usize,
+        precondition: Precondition,
+    },
+}
+
+/// Edits the file at the requested path (following links like a write). The current text is
+/// read under the path locks (a file in S3 too, within the edit cap). A result within the
+/// inline limit is written in that transaction; a larger one is uploaded with no transaction
+/// open and committed with the version read first as an `If-Match`, so no edit holds a
+/// connection or a lock while it uploads, and a write in between answers `version_conflict`.
 pub async fn edit_file(
     state: &AppState,
     op: &Operation,
@@ -72,7 +89,7 @@ pub async fn edit_file(
         path: &edit.path,
         follow: FollowFinal::Yes,
     };
-    let outcome = with_locked_retry(
+    let step = with_locked_retry(
         state,
         op.tenant,
         target,
@@ -96,37 +113,82 @@ pub async fn edit_file(
                 )
                 .await?;
                 let edited = apply_edit(&text, edit, limits.upload.edit_blob_max_bytes)?;
-                let ingest_limits = IngestLimits::new(&state.config, settings.inline_max_bytes);
-                let body =
-                    futures::stream::once(async move { Ok::<_, AppError>(Bytes::from(edited)) });
-                let ingested = ingest(
-                    Box::pin(body),
-                    state.blobs.as_ref(),
-                    op.tenant,
-                    &ingest_limits,
-                    None,
-                    &state.upload_slots,
-                )
-                .await?;
-
-                let write = WriteRequest {
-                    path: &edit.path,
-                    content: &ingested,
-                    media_type: None,
-                    metadata: None,
-                    external_key: None,
-                    precondition: Precondition::IfMatch {
-                        node_id: node.id,
-                        version,
-                    },
-                    kind: WriteKind::Edit,
+                let precondition = Precondition::IfMatch {
+                    node_id: node.id,
+                    version,
                 };
-                write_locked(tx, op, &write, resolved, delete_grace).await
+                if edited.len() > settings.inline_max_bytes {
+                    // Nothing is written: the commit that follows ends the transaction as a
+                    // rollback would, and releases the locks.
+                    return Ok(EditStep::OverInlineLimit {
+                        edited,
+                        inline_max_bytes: settings.inline_max_bytes,
+                        precondition,
+                    });
+                }
+                let ingested = ingest_edited(state, op, edited, settings.inline_max_bytes).await?;
+                let write = edited_write(edit, &ingested, precondition);
+                write_locked(tx, op, &write, resolved, delete_grace)
+                    .await
+                    .map(|outcome| EditStep::Written(Box::new(outcome)))
             })
         },
     )
     .await?;
+    let outcome = match step {
+        EditStep::Written(outcome) => *outcome,
+        EditStep::OverInlineLimit {
+            edited,
+            inline_max_bytes,
+            precondition,
+        } => {
+            let mut ingested = ingest_edited(state, op, edited, inline_max_bytes).await?;
+            let outcome =
+                commit_write(state, op, &edited_write(edit, &ingested, precondition)).await?;
+            ingested.adopted();
+            outcome
+        }
+    };
     Ok(outcome.node.to_entry_after_change(&edit.path))
+}
+
+/// Stores the edited text as `PUT` stores a body: inline within `inline_max_bytes`, else as
+/// a registered upload to S3.
+async fn ingest_edited(
+    state: &AppState,
+    op: &Operation,
+    edited: String,
+    inline_max_bytes: usize,
+) -> AppResult<Ingested> {
+    let ingest_limits = IngestLimits::new(&state.config, inline_max_bytes);
+    let body = futures::stream::once(async move { Ok::<_, AppError>(Bytes::from(edited)) });
+    ingest(
+        Box::pin(body),
+        &state.db,
+        state.blobs.as_ref(),
+        op.tenant,
+        &ingest_limits,
+        None,
+        &state.upload_slots,
+    )
+    .await
+}
+
+/// The write of an edit's result, which keeps every attribute but the content.
+fn edited_write<'a>(
+    edit: &'a EditRequest,
+    content: &'a Ingested,
+    precondition: Precondition,
+) -> WriteRequest<'a> {
+    WriteRequest {
+        path: &edit.path,
+        content,
+        media_type: None,
+        metadata: None,
+        external_key: None,
+        precondition,
+        kind: WriteKind::Edit,
+    }
 }
 
 pub(crate) fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) -> AppResult<()> {

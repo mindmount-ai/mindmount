@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use object_store::signer::Signer;
@@ -11,6 +12,12 @@ use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, WriteMulti
 
 use super::{BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream};
 use crate::config::{BlobConfig, UploadLimits};
+use crate::error::error_chain;
+
+/// The store named in an error built here.
+const STORE_NAME: &str = "S3";
+/// The error of a key that no answer of a bulk delete named.
+const UNANSWERED_DELETE: &str = "the delete request did not answer for this key";
 
 pub struct S3BlobStore {
     store: Arc<AmazonS3>,
@@ -113,6 +120,51 @@ impl BlobStore for S3BlobStore {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(other) => Err(map_error(other)),
         }
+    }
+
+    /// A failure of a whole request names no key, and a key's own error may not either, so
+    /// each key the answers did not confirm gets every error seen.
+    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<(), BlobError>)> {
+        let locations: Vec<object_store::Result<Path>> = keys
+            .iter()
+            .map(|key| Ok(Path::from(key.as_str())))
+            .collect();
+        let answers: Vec<object_store::Result<Path>> = self
+            .store
+            .delete_stream(stream::iter(locations).boxed())
+            .collect()
+            .await;
+        let mut deleted: HashSet<String> = HashSet::new();
+        let mut errors: Vec<String> = Vec::new();
+        for answer in answers {
+            match answer {
+                Ok(path) => {
+                    deleted.insert(path.to_string());
+                }
+                Err(object_store::Error::NotFound { path, .. }) => {
+                    deleted.insert(path);
+                }
+                Err(other) => errors.push(error_chain(&other)),
+            }
+        }
+        let failure = if errors.is_empty() {
+            UNANSWERED_DELETE.to_owned()
+        } else {
+            errors.join("; ")
+        };
+        keys.iter()
+            .map(|key| {
+                let result = if deleted.contains(key.as_str()) {
+                    Ok(())
+                } else {
+                    Err(BlobError::Storage(object_store::Error::Generic {
+                        store: STORE_NAME,
+                        source: failure.clone().into(),
+                    }))
+                };
+                (key.clone(), result)
+            })
+            .collect()
     }
 
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {

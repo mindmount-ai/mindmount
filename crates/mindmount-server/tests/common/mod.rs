@@ -15,6 +15,7 @@ use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use mindmount_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
+use mindmount_server::app::AppState;
 use mindmount_server::config::Config;
 use mindmount_server::store::ids::TenantId;
 use reqwest::Method;
@@ -58,6 +59,11 @@ impl TestApp {
 
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
         Self::from_server(TestServer::spawn_with(customize).await)
+    }
+
+    /// A server whose state `customize` changes before it serves (a wrapped blob store).
+    pub async fn spawn_with_state(customize: impl FnOnce(&mut AppState)) -> Self {
+        Self::from_server(TestServer::spawn_with_state(customize).await)
     }
 
     /// A second instance on the same database and tenant, as a scaled-out deployment has.

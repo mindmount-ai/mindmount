@@ -24,7 +24,9 @@ use mindmount_server::store::listing::{
 };
 use mindmount_server::store::moves::LINKS_IN_SUBTREE_SQL;
 use mindmount_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
-use mindmount_server::store::object_queue::RELEASE_KEYS_SQL;
+use mindmount_server::store::object_queue::{
+    CLAIM_DUE_DELETES_SQL, DELETE_BATCH, RELEASE_KEYS_SQL, TAKE_STALE_UPLOADS_SQL,
+};
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
@@ -624,4 +626,82 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     }
 
     planner.assert_indexed();
+}
+
+/// Queued deletes and pending uploads per tenant: one in a hundred due or stale.
+const QUEUE_ROWS: i64 = 20_000;
+const DUE_EVERY: i64 = 100;
+/// The partition index of the due index is named after its columns.
+const DUE_INDEX: &str = "tenant_id_next_attempt_at_idx";
+const STALE_INDEX: &str = "tenant_id_heartbeat_at_idx";
+
+/// The delete worker claims due rows and takes stale uploads through their indexes, not by
+/// reading the tenant's whole queue, which may hold many rows still in their grace.
+#[tokio::test]
+async fn delete_worker_claim_uses_the_due_index() {
+    let app = TestApp::spawn().await;
+    app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
+    let tenants = format!("(SELECT $1::uuid AS t UNION ALL SELECT t FROM {NEIGHBOUR_TENANTS} n)");
+    app.owner_sql(&format!(
+        "INSERT INTO object_deletes (tenant_id, object_key, next_attempt_at)
+         SELECT st.t, 'k' || i,
+                now() + CASE WHEN i % {DUE_EVERY} = 0 THEN -interval '1 hour' ELSE interval '1 hour' END
+         FROM {tenants} st CROSS JOIN generate_series(1, {QUEUE_ROWS}) i"
+    ))
+    .await;
+    app.owner_sql(&format!(
+        "INSERT INTO object_uploads (tenant_id, object_key, heartbeat_at)
+         SELECT st.t, 'k' || i,
+                now() - CASE WHEN i % {DUE_EVERY} = 0 THEN interval '1 hour' ELSE interval '0' END
+         FROM {tenants} st CROSS JOIN generate_series(1, {QUEUE_ROWS}) i"
+    ))
+    .await;
+    app.owner_raw("ANALYZE object_deletes; ANALYZE object_uploads;")
+        .await;
+    let tenant = app.tenant_id().await;
+    let seeded = Seeded {
+        app,
+        tenant,
+        root: Uuid::nil(),
+        doc: Uuid::nil(),
+    };
+    let mut planner = Planner::open(&seeded).await;
+    let batch = i64::try_from(DELETE_BATCH).unwrap();
+    let claims = planner
+        .check("claim due deletes", CLAIM_DUE_DELETES_SQL, |q| {
+            q.bind(tenant).bind(300.0_f64).bind(batch)
+        })
+        .await;
+    let stale = planner
+        .check("take stale uploads", TAKE_STALE_UPLOADS_SQL, |q| {
+            q.bind(tenant).bind(900.0_f64).bind(batch)
+        })
+        .await;
+    let checks = [
+        ("claim", &claims, DUE_INDEX, "next_attempt_at"),
+        ("stale", &stale, STALE_INDEX, "heartbeat_at"),
+    ];
+    for (label, plans, index, column) in checks {
+        for plan in plans {
+            assert!(
+                narrows_by(plan, index, column),
+                "{label} does not narrow {index} by {column}:\n{plan:#}"
+            );
+        }
+    }
+    planner.assert_indexed();
+}
+
+/// Whether some node of `plan` scans an index whose name contains `index` with a condition
+/// on `column`, so it reads only the rows that match, not all of the tenant's.
+fn narrows_by(plan: &Value, index: &str, column: &str) -> bool {
+    match plan {
+        Value::Object(node) => {
+            let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
+            (field("Index Name").contains(index) && field("Index Cond").contains(column))
+                || node.values().any(|value| narrows_by(value, index, column))
+        }
+        Value::Array(items) => items.iter().any(|value| narrows_by(value, index, column)),
+        _ => false,
+    }
 }

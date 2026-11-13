@@ -18,8 +18,8 @@ pub enum ConfigError {
     #[error("limits.{0} must be at least 1")]
     NotPositive(&'static str),
     /// A zero period makes the job due at every check, so it would run back to back.
-    #[error("jobs.maintenance_interval_secs must be at least 1")]
-    ZeroJobInterval,
+    #[error("jobs.{0} must be at least 1")]
+    ZeroJobInterval(&'static str),
     /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
     /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
     /// and every `PUT` body read into memory.
@@ -614,12 +614,19 @@ pub struct JobsConfig {
         deserialize_with = "duration_from_secs"
     )]
     pub idempotency_retention: Duration,
+    /// The least time between two runs of the delete worker (`object_deletes`).
+    #[serde(
+        rename = "object_delete_interval_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub object_delete_interval: Duration,
 }
 
-/// Each of the two jobs holds one connection for its whole run (its job lock), and they can run
-/// at the same time; a run needs one more for its queries.
+/// Each of the two jobs (maintenance and object deletes) holds one connection for its whole
+/// run (its job lock), and they can run at the same time; a run needs one more for its queries.
 const MIN_DB_CONNECTIONS_WITH_JOBS: u32 = 3;
 const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(86_400);
+const OBJECT_DELETE_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Default for JobsConfig {
     fn default() -> Self {
@@ -627,6 +634,7 @@ impl Default for JobsConfig {
             enabled: true,
             maintenance_interval: Duration::from_secs(300),
             idempotency_retention: IDEMPOTENCY_RETENTION,
+            object_delete_interval: OBJECT_DELETE_INTERVAL,
         }
     }
 }
@@ -634,8 +642,14 @@ impl Default for JobsConfig {
 impl JobsConfig {
     /// A zero period would make a job due at every check.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.maintenance_interval.is_zero() {
-            return Err(ConfigError::ZeroJobInterval);
+        let intervals = [
+            ("maintenance_interval_secs", self.maintenance_interval),
+            ("object_delete_interval_secs", self.object_delete_interval),
+        ];
+        for (name, interval) in intervals {
+            if interval.is_zero() {
+                return Err(ConfigError::ZeroJobInterval(name));
+            }
         }
         Ok(())
     }
@@ -1023,18 +1037,20 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_maintenance_interval_is_rejected() {
-        Jail::expect_with(|jail| {
-            jail.create_file("mindmount.toml", MINIMAL)?;
-            jail.set_env("MINDMOUNT_JOBS__MAINTENANCE_INTERVAL_SECS", "0");
-            let error = Config::load(Some(Path::new("mindmount.toml")))
-                .expect_err("a zero interval is rejected");
-            assert!(
-                error.to_string().contains("jobs.maintenance_interval_secs"),
-                "{error}"
-            );
-            Ok(())
-        });
+    fn a_zero_job_interval_is_rejected() {
+        for key in ["maintenance_interval_secs", "object_delete_interval_secs"] {
+            Jail::expect_with(|jail| {
+                jail.create_file("mindmount.toml", MINIMAL)?;
+                jail.set_env(format!("MINDMOUNT_JOBS__{}", key.to_uppercase()), "0");
+                let error = Config::load(Some(Path::new("mindmount.toml")))
+                    .expect_err("a zero interval is rejected");
+                assert!(
+                    error.to_string().contains(&format!("jobs.{key}")),
+                    "{error}"
+                );
+                Ok(())
+            });
+        }
         assert!(JobsConfig::default().validate().is_ok());
     }
 
@@ -1110,6 +1126,7 @@ mod tests {
                     enabled = false
                     maintenance_interval_secs = 7
                     idempotency_retention_secs = 10
+                    object_delete_interval_secs = 20
                     "#
                 ),
             )?;
@@ -1118,6 +1135,7 @@ mod tests {
             assert!(!config.jobs.enabled);
             assert_eq!(config.jobs.maintenance_interval, Duration::from_secs(7));
             assert_eq!(config.jobs.idempotency_retention, Duration::from_secs(10));
+            assert_eq!(config.jobs.object_delete_interval, Duration::from_secs(20));
             assert!(matches!(
                 config.auth.issuers[0].keys,
                 IssuerKeys::PublicKeyFile(_)

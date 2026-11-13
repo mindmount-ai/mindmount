@@ -1,6 +1,6 @@
-//! Background maintenance: the idempotency-key prune (spec "Background jobs"). Each job runs
-//! on one instance at a time, behind its job lock, and its schedule is the `job_runs` table,
-//! shared by every instance.
+//! Background jobs: the idempotency-key prune (spec "Background jobs") and the delete worker
+//! (`object_queue::run_delete_pass`). Each job runs on one instance at a time, behind its job
+//! lock, and its schedule is the `job_runs` table, shared by every instance.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,7 @@ use crate::app::AppState;
 use crate::config::JobsConfig;
 use crate::error::{AppResult, DbContext, error_chain};
 use crate::store::ids::TenantId;
+use crate::store::object_queue::run_delete_pass;
 
 /// How often each instance asks whether a job is due. With the schedule shared, a longer
 /// check would let a job's period drift by up to one check; a check that loses the lock costs
@@ -27,6 +28,8 @@ pub const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// A run in progress gets this long to finish when the server shuts down.
 pub const JOBS_STOP_GRACE: Duration = Duration::from_secs(20);
 const MAINTENANCE_JOB: &str = "maintenance";
+/// Empties the delete queue and queues stale pending uploads (`object_queue`).
+const OBJECT_DELETES_JOB: &str = "object_deletes";
 
 /// Transaction-scoped, so it goes with the lock transaction's commit or rollback, and works
 /// behind a pooler in transaction mode.
@@ -100,11 +103,18 @@ pub enum JobOutcome {
 
 /// The jobs `serve` schedules.
 pub fn default_jobs(config: &JobsConfig) -> Vec<Job> {
-    vec![Job {
-        name: MAINTENANCE_JOB.to_owned(),
-        interval: config.maintenance_interval,
-        run: Arc::new(|state| async move { run_maintenance(&state).await }.boxed()),
-    }]
+    vec![
+        Job {
+            name: MAINTENANCE_JOB.to_owned(),
+            interval: config.maintenance_interval,
+            run: Arc::new(|state| async move { run_maintenance(&state).await }.boxed()),
+        },
+        Job {
+            name: OBJECT_DELETES_JOB.to_owned(),
+            interval: config.object_delete_interval,
+            run: Arc::new(|state| async move { run_delete_pass(&state).await.map(|_| ()) }.boxed()),
+        },
+    ]
 }
 
 /// Runs `job` if this instance wins its lock and the job is due. The lock is held by a
@@ -191,7 +201,7 @@ pub async fn run_maintenance(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
-async fn list_tenants(state: &AppState) -> AppResult<Vec<TenantId>> {
+pub(crate) async fn list_tenants(state: &AppState) -> AppResult<Vec<TenantId>> {
     let tenants = sqlx::query_scalar("SELECT id FROM tenants")
         .fetch_all(state.db.pool())
         .await

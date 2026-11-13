@@ -334,6 +334,7 @@ fn inline_content(body: &Bytes) -> Ingested {
         stored: Stored::inline(body.to_vec()),
         sha256: Sha256::of(body),
         size: body.len() as u64,
+        upload: None,
     }
 }
 

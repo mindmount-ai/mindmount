@@ -8,8 +8,10 @@ use tokio::sync::Semaphore;
 
 use crate::blobs::{BlobKey, BlobStore, BlobUpload};
 use crate::config::Config;
+use crate::db::Db;
 use crate::error::{AppError, AppResult, error_chain};
 use crate::store::ids::{Sha256, TenantId};
+use crate::store::object_queue::{UploadGuard, register_upload};
 
 #[derive(Debug)]
 pub enum Stored {
@@ -42,6 +44,18 @@ pub struct Ingested {
     pub stored: Stored,
     pub sha256: Sha256,
     pub size: u64,
+    /// The pending upload of `Stored::Blob` content: its heartbeat runs until the request's
+    /// write ends, lock waits and commit included, and a write that does not commit queues it.
+    pub upload: Option<UploadGuard>,
+}
+
+impl Ingested {
+    /// The write that stores this content committed: its upload is adopted.
+    pub fn adopted(&mut self) {
+        if let Some(upload) = self.upload.take() {
+            upload.adopted();
+        }
+    }
 }
 
 pub struct IngestLimits {
@@ -108,12 +122,14 @@ fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
 
 /// Buffers at most `inline_max` bytes. A body that ends within that is stored in Postgres,
 /// whatever its content, as text or bytes by the upload rule (`Stored::inline`). Otherwise
-/// the buffered prefix and the rest of the stream go to object storage, hashed chunk by chunk.
-/// On an error while uploading, the multipart upload is aborted. A failed `finish`, a failed
-/// abort, or a cancelled request leaves it to the bucket's abort-incomplete-uploads lifecycle
-/// rule (`migrate --s3-lifecycle`).
+/// the buffered prefix and the rest of the stream go to object storage, hashed chunk by chunk,
+/// under a new key registered as a pending upload (`register_upload`) before the first byte.
+/// On an error while uploading, the multipart upload is aborted and the key queued. A failed
+/// `finish`, a failed abort, or a cancelled request leaves the parts to the bucket's
+/// abort-incomplete-uploads lifecycle rule (`migrate --s3-lifecycle`).
 pub async fn ingest<S>(
     mut body: S,
+    db: &Db,
     blobs: &dyn BlobStore,
     tenant: TenantId,
     limits: &IngestLimits,
@@ -148,6 +164,7 @@ where
             stored: Stored::inline(head),
             sha256,
             size: progress.size,
+            upload: None,
         });
     }
 
@@ -156,6 +173,7 @@ where
         .map_err(|_| AppError::unavailable("all upload slots are busy"))?
         .map_err(|_| AppError::unavailable("server shutting down"))?;
     let key = BlobKey::for_new_blob(&limits.key_prefix, tenant);
+    let pending = register_upload(db, tenant, &key).await?;
     let mut upload = blobs.start_upload(&key).await?;
     let pumped = pump(
         upload.as_mut(),
@@ -178,6 +196,7 @@ where
         stored: Stored::Blob(key),
         sha256,
         size: progress.size,
+        upload: Some(pending),
     })
 }
 

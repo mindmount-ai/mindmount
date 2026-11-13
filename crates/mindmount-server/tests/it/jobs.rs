@@ -7,9 +7,10 @@ use std::time::Duration;
 use crate::instances::{finish_recorded, job, job_lock_holder, test_job_name};
 use common::{Actor, TestApp, count};
 use futures::FutureExt;
+use mindmount_server::config::JobsConfig;
 use mindmount_server::jobs::{
-    JOBS_STOP_GRACE, Job, JobOutcome, prune_idempotency_keys, run_for_tenant, run_if_due,
-    spawn_jobs,
+    JOBS_STOP_GRACE, Job, JobOutcome, default_jobs, prune_idempotency_keys, run_for_tenant,
+    run_if_due, spawn_jobs,
 };
 use reqwest::Method;
 use std::sync::atomic::Ordering;
@@ -126,4 +127,18 @@ async fn stopping_ends_a_long_run_without_recording_it() {
 async fn disabled_jobs_start_nothing() {
     let app = TestApp::spawn().await;
     assert!(mindmount_server::jobs::spawn(app.state.clone()).is_none());
+}
+
+#[test]
+fn the_delete_worker_is_scheduled_and_no_sweep_is() {
+    let config = JobsConfig::default();
+    let jobs = default_jobs(&config);
+    let names: Vec<&str> = jobs.iter().map(|job| job.name.as_str()).collect();
+    assert_eq!(names, ["maintenance", "object_deletes"]);
+    let deletes = jobs
+        .iter()
+        .find(|job| job.name == "object_deletes")
+        .unwrap();
+    assert_eq!(deletes.interval, config.object_delete_interval);
+    assert_eq!(config.object_delete_interval, Duration::from_secs(60));
 }

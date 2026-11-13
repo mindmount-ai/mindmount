@@ -41,7 +41,6 @@ use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::settings;
 use crate::store::write::{
     BufferedCommit, WriteKind, WriteOutcome, WriteRequest, commit_buffered_write, commit_write,
-    delete_orphaned_upload,
 };
 use crate::tenancy::EffectiveSettings;
 
@@ -170,6 +169,7 @@ impl WriteFields {
 }
 
 /// Stores `content` as the file's new content, commits the write and answers with the entry.
+/// An upload whose write does not commit is queued for deletion by its guard.
 async fn ingest_and_commit<S>(
     state: &AppState,
     op: &Operation,
@@ -181,8 +181,9 @@ async fn ingest_and_commit<S>(
 where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
-    let ingested = ingest(
+    let mut ingested = ingest(
         content,
+        &state.db,
         state.blobs.as_ref(),
         op.tenant,
         &ingest_limits(state, inline_max),
@@ -190,11 +191,9 @@ where
         &state.upload_slots,
     )
     .await?;
-    let write = fields.into_request(path, &ingested);
-    match commit_write(state, op, &write).await {
-        Ok(outcome) => Ok(written_response(path, outcome)),
-        Err(error) => Err(delete_refused_upload(state, error, &ingested)),
-    }
+    let outcome = commit_write(state, op, &fields.into_request(path, &ingested)).await?;
+    ingested.adopted();
+    Ok(written_response(path, outcome))
 }
 
 /// A `PUT` whose declared length is within the inline-limit ceiling (`max_inline_setting`)
@@ -213,8 +212,9 @@ where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
     let ceiling = state.config.limits.tenant_defaults.max_inline_setting;
-    let buffered = ingest(
+    let mut buffered = ingest(
         content,
+        &state.db,
         state.blobs.as_ref(),
         op.tenant,
         &ingest_limits(state, ceiling),
@@ -223,10 +223,12 @@ where
     )
     .await?;
     let write = fields.into_request(path, &buffered);
-    let inline_max_bytes = match commit_buffered_write(state, op, &write).await {
-        Ok(BufferedCommit::Written(outcome)) => return Ok(written_response(path, *outcome)),
-        Ok(BufferedCommit::OverInlineLimit { inline_max_bytes }) => inline_max_bytes,
-        Err(error) => return Err(delete_refused_upload(state, error, &buffered)),
+    let inline_max_bytes = match commit_buffered_write(state, op, &write).await? {
+        BufferedCommit::Written(outcome) => {
+            buffered.adopted();
+            return Ok(written_response(path, *outcome));
+        }
+        BufferedCommit::OverInlineLimit { inline_max_bytes } => inline_max_bytes,
     };
     let fields = WriteFields::from_request(write);
     let bytes = match buffered.stored {
@@ -245,17 +247,6 @@ where
 /// The answer to a committed write.
 fn written_response(path: &FsPath, outcome: WriteOutcome) -> Response {
     entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path))
-}
-
-/// Deletes this request's upload after a refusal (4xx), which rolled the transaction back, so
-/// no row references it. After a 5xx the commit may have succeeded, so the object stays.
-fn delete_refused_upload(state: &AppState, error: AppError, content: &Ingested) -> AppError {
-    if !error.is_system_failure()
-        && let Stored::Blob(key) = &content.stored
-    {
-        delete_orphaned_upload(state.blobs.clone(), key.clone());
-    }
-    error
 }
 
 #[utoipa::path(

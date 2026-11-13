@@ -34,6 +34,7 @@ mod jobs;
 mod links;
 mod locks;
 mod moves;
+mod object_queue;
 mod resolver;
 mod schema;
 mod scopes;

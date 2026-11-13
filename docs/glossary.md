@@ -33,6 +33,8 @@ English. A new internal term is added here first.
 - **Content cache**: the mount's copy of file content on local disk, kept under
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.
+- **Delete queue**: S3 keys that no file and no version references any more (the
+  `object_deletes` table), deleted by a background job after a grace period.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
   yet. Example: after `write()` and before `close()`. After `close()` its save may still wait
   in the group commit queue.
@@ -75,6 +77,9 @@ English. A new internal term is added here first.
   runs as root (an admin that ACLs do not limit).
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
+- **Pending upload**: an S3 upload in progress, registered (the `object_uploads` table)
+  before its first byte, so an upload whose write never commits is found and deleted
+  without listing the bucket.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.

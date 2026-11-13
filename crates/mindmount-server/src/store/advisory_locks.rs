@@ -62,33 +62,35 @@ pub enum LockClass {
     Folder = 2,
 }
 
-/// `LOCK_IN_ORDER_SQL` for one class of exclusive locks: `unnest … WITH ORDINALITY` takes
-/// them in array order, which `lock_class` sorts.
-const LOCK_CLASS_IN_ORDER_SQL: &str =
-    "SELECT count(pg_advisory_xact_lock($1, hashtext($2 || ':' || t.name)))
-     FROM unnest($3::text[]) WITH ORDINALITY AS t(name, ord)";
+/// Takes one class of exclusive locks in the order of the integers locked: the subquery
+/// hashes each name, drops repeated hashes and sorts them, and the aggregate takes each lock
+/// as its row arrives. A subquery with `DISTINCT` and `ORDER BY` is never merged into the
+/// outer query, so the sort runs before any lock (unlike an `ORDER BY` beside the lock call,
+/// see `LOCK_IN_ORDER_SQL`).
+const LOCK_CLASS_IN_ORDER_SQL: &str = "SELECT count(pg_advisory_xact_lock($1, h.hash))
+     FROM (SELECT DISTINCT hashtext($2 || ':' || t.name) AS hash
+           FROM unnest($3::text[]) AS t(name)
+           ORDER BY hash) h";
 
 /// Takes a transaction-scoped exclusive advisory lock on each of `names` in `class`, in one
-/// statement. The names are sorted and deduplicated here, so every transaction that locks
-/// several takes them in one global order and cannot deadlock on them. The two-integer form
-/// `pg_advisory_xact_lock(class, hash)` is a key space that does not overlap the single-bigint
-/// path locks of `lock_paths`. Nothing to lock runs no statement.
+/// statement. The locks are taken in the order of the integer each is taken on (the class and
+/// the name's hash), with each integer once, so every transaction that locks several takes
+/// them in one global order and cannot deadlock on them, even when two names share a hash.
+/// The two-integer form `pg_advisory_xact_lock(class, hash)` is a key space that does not
+/// overlap the single-bigint path locks of `lock_paths`. Nothing to lock runs no statement.
 pub async fn lock_class(
     conn: &mut PgConnection,
     class: LockClass,
     tenant: TenantId,
     names: &[&str],
 ) -> AppResult<()> {
-    let mut sorted: Vec<&str> = names.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    if sorted.is_empty() {
+    if names.is_empty() {
         return Ok(());
     }
     sqlx::query(LOCK_CLASS_IN_ORDER_SQL)
         .bind(class as i32)
         .bind(tenant.to_string())
-        .bind(&sorted)
+        .bind(names)
         .execute(&mut *conn)
         .await
         .db("lock_class")?;

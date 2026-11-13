@@ -267,7 +267,7 @@ with `MINDMOUNT_*` env vars, `__` separating nested keys:
 | `MINDMOUNT_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `MINDMOUNT_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
 | `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. All are per instance, `db_max_connections` (32) included. |
-| `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `MAINTENANCE_INTERVAL_SECS` (300), `ORPHAN_SWEEP_INTERVAL_SECS` (21600), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
+| `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `MAINTENANCE_INTERVAL_SECS` (300), `OBJECT_DELETE_INTERVAL_SECS` (60), `IDEMPOTENCY_RETENTION_SECS` (86400). |
 | `MINDMOUNT_SHUTDOWN_DRAIN_SECS` | `shutdown_drain_secs` | Default 5, may be 0. After SIGTERM the instance keeps serving this long with `/ready` at 503, then stops. |
 | `MINDMOUNT_MIGRATE_DATABASE_URL` | — | Owner role for `mindmount-server migrate`. |
 | `MINDMOUNT_LOG_FORMAT` | — | `json` for JSON logs. |

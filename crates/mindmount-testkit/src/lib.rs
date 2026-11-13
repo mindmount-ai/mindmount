@@ -345,6 +345,14 @@ impl TestServer {
         Self::start(config, format!("t-{}", Uuid::new_v4())).await
     }
 
+    /// A server whose state `customize` changes before it serves, so a test can wrap a part
+    /// of it, such as the blob store.
+    pub async fn spawn_with_state(customize: impl FnOnce(&mut AppState)) -> Self {
+        let mut state = build_state(test_config()).await.expect("state");
+        customize(&mut state);
+        Self::serve_state(state, format!("t-{}", Uuid::new_v4())).await
+    }
+
     /// Another instance of this server: its own state, pool and listeners over the same
     /// database and tenant. Not for a server from `spawn_jwt`: its public-key file is gone
     /// once `spawn_jwt` returns.
@@ -354,6 +362,10 @@ impl TestServer {
 
     async fn start(config: Config, tenant: String) -> Self {
         let state = build_state(config).await.expect("state");
+        Self::serve_state(state, tenant).await
+    }
+
+    async fn serve_state(state: AppState, tenant: String) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let shutdown = CancellationToken::new();

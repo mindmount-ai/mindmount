@@ -15,6 +15,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 const REQUESTS_TOTAL: &str = "mindmount_http_requests_total";
 const REQUEST_DURATION: &str = "mindmount_http_request_duration_seconds";
+const OBJECT_DELETE_FAILURES: &str = "mindmount_object_delete_failures_total";
 const DURATION_BUCKETS: [f64; 11] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0,
 ];
@@ -70,6 +71,13 @@ fn method_label(method: &Method) -> &'static str {
         Method::PATCH => "PATCH",
         Method::DELETE => "DELETE",
         _ => OTHER_METHOD,
+    }
+}
+
+/// Counts S3 deletes of the delete worker that failed and will be tried again.
+pub fn count_object_delete_failures(failures: usize) {
+    if failures > 0 {
+        metrics::counter!(OBJECT_DELETE_FAILURES).increment(failures as u64);
     }
 }
 

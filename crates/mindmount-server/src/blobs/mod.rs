@@ -85,6 +85,9 @@ pub trait BlobStore: Send + Sync {
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError>;
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError>;
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
+    /// Deletes every key (S3 `DeleteObjects`, up to 1,000 keys a call) and answers for each
+    /// one. A key already gone counts as deleted.
+    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<(), BlobError>)>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError>;
 }
 
