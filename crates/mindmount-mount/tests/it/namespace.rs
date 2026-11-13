@@ -210,7 +210,7 @@ async fn renaming_onto_a_rejected_name_is_eperm() {
         Err(Errno::EPERM)
     );
     assert_eq!(
-        h.core.mkdir(ROOT_INO, "node_modules").await.unwrap_err(),
+        h.core.mkdir(ROOT_INO, "__pycache__").await.unwrap_err(),
         Errno::EPERM
     );
 }

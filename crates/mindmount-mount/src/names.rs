@@ -1,15 +1,11 @@
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use mindmount_proto::path::FsPath;
 
-/// Dependency/build folders and editor scratch files. Matched against each name of a new
+/// Cache folders, `.git` and editor scratch files. Matched against each name of a new
 /// path below the mount root (spec "Rejected names").
 pub const DEFAULT_REJECTED_NAMES: &[&str] = &[
-    "node_modules",
-    ".venv",
-    "venv",
     "__pycache__",
     ".git",
-    "target",
     ".tox",
     ".mypy_cache",
     ".pytest_cache",
@@ -130,13 +126,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dependency_folders_and_anything_below_them() {
-        assert_eq!(check("/", "/tools", "node_modules"), NameCheck::Rejected);
+    fn rejects_cache_folders_and_anything_below_them() {
+        assert_eq!(check("/", "/tools", "__pycache__"), NameCheck::Rejected);
         assert_eq!(
-            check("/", "/tools/node_modules/x", "index.js"),
+            check("/", "/tools/__pycache__/x", "index.pyc"),
             NameCheck::Rejected
         );
-        assert_eq!(check("/", "/a", "__pycache__"), NameCheck::Rejected);
+        assert_eq!(check("/", "/a", ".git"), NameCheck::Rejected);
+    }
+
+    #[test]
+    fn dependency_folders_are_allowed_by_default() {
+        for name in ["node_modules", ".venv", "venv", "target"] {
+            assert_eq!(check("/", "/a", name), NameCheck::Allowed, "{name}");
+        }
+        for name in [".git", "__pycache__", "x.swp"] {
+            assert_eq!(check("/", "/a", name), NameCheck::Rejected, "{name}");
+        }
     }
 
     #[test]

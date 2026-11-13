@@ -74,7 +74,6 @@ def test_cat_into_a_new_file_costs_one_upload(folder):
 
 
 def test_mkstemp_fchmod_replace(folder):
-    # Not "target": that name is on the rejected-names list (Rust build folders).
     put(f"{folder}/report.txt", "old")
     directory = f"{MOUNT_A}{folder}"
     fd, temp = tempfile.mkstemp(dir=directory)
@@ -214,10 +213,10 @@ def test_folder_move_rm_r_and_mkdir_p(folder):
     assert get(f"{folder}/p/q/z") == b"z\n"
 
 
-def test_dependency_folders_are_rejected(folder):
+def test_cache_folders_are_rejected(folder):
     os.makedirs(f"{MOUNT_A}{folder}")
     with pytest.raises(PermissionError) as raised:
-        os.mkdir(f"{MOUNT_A}{folder}/node_modules")
+        os.mkdir(f"{MOUNT_A}{folder}/__pycache__")
     assert raised.value.errno == errno.EPERM
 
 
