@@ -161,7 +161,9 @@ impl Stamp {
 /// The history start (`since`) and end (`until`) the changed anchor gets, from the effective
 /// policy of its paths before and after the change (spec 4). History starts now when it
 /// was not on; an override of a policy that was already on copies the start it inherited;
-/// history ends now when it was on and is not any more. `until` is cleared at the next start.
+/// history ends now when it was on and is not any more. `until` is cleared at the next start,
+/// and whenever the anchor itself is set on: an end left from an earlier off period of its
+/// own would otherwise refuse views of a folder whose history is on.
 pub(crate) fn anchor_stamps(
     before: Option<&HistoryPolicy>,
     after_on: bool,
@@ -171,7 +173,7 @@ pub(crate) fn anchor_stamps(
         (None, true) => (Stamp::Now, Stamp::Set(None)),
         (Some(_), false) => (Stamp::Keep, Stamp::Now),
         (Some(before), true) if matches!(setting, PolicySetting::On { .. }) => {
-            (Stamp::Set(Some(before.since)), Stamp::Keep)
+            (Stamp::Set(Some(before.since)), Stamp::Set(None))
         }
         (Some(_), true) | (None, false) => (Stamp::Keep, Stamp::Keep),
     }
@@ -729,8 +731,8 @@ mod tests {
         );
         assert_eq!(
             anchor_stamps(Some(&policy(3)), true, set_on),
-            (Stamp::Set(Some(at(3))), Stamp::Keep),
-            "an override under an on folder copies the start it inherited"
+            (Stamp::Set(Some(at(3))), Stamp::Set(None)),
+            "an override under an on folder copies the start it inherited and clears an old end"
         );
         assert_eq!(
             anchor_stamps(Some(&policy(3)), false, PolicySetting::Off),
@@ -756,6 +758,15 @@ mod tests {
             (Stamp::Keep, Stamp::Keep),
             "still on through the parent: nothing to stamp"
         );
+    }
+
+    #[test]
+    fn setting_on_clears_an_old_end_even_under_an_on_folder() {
+        let set_on = PolicySetting::On { window_days: 7 };
+        for before in [None, Some(policy(3))] {
+            let (_, until) = anchor_stamps(before.as_ref(), true, set_on);
+            assert_eq!(until, Stamp::Set(None), "before: {before:?}");
+        }
     }
 
     #[test]
