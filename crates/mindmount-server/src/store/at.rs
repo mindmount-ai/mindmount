@@ -265,8 +265,10 @@ macro_rules! ended_carrier_sql {
 pub const FOLDERS_CARRIERS_SQL: &str = concat!(
     "
 SELECT f.path,
-       EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.path > f.lo AND n.path < f.hi)
-           AS live,
+       EXISTS (SELECT 1 FROM (SELECT n.path FROM nodes n
+                              WHERE n.tenant_id = $1 AND n.path > f.lo
+                              ORDER BY n.path LIMIT 1) first
+               WHERE first.path < f.hi) AS live,
        ",
     ended_carrier_sql!("f.parent", "f.path"),
     " AS ended_carrier
@@ -369,9 +371,17 @@ async fn hidden_gone_folders(
 /// For a folder of `$2` at `$3` (`$4`, `$5`: its descendant bounds): whether it has live
 /// entries now, and the folder's own carrier recorded when its newest folder row ended
 /// (`ended_carrier`), when that carrier's node still exists.
+///
+/// "Has live entries" reads the first node path after the lower bound in `nodes_path` order
+/// and compares it with the upper bound. A plain range test with `LIMIT 1` let the planner
+/// pick a scan of the whole table on some `ANALYZE` samples, betting it would stop early.
+/// `FOLDERS_CARRIERS_SQL` and `PAST_FOLDERS_SQL` test descendants the same way.
 pub const FOLDER_CARRIERS_SQL: &str = concat!(
     "
-SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $4 AND path < $5) AS live,
+SELECT EXISTS (SELECT 1 FROM (SELECT n.path FROM nodes n
+                              WHERE n.tenant_id = $1 AND n.path > $4
+                              ORDER BY n.path LIMIT 1) first
+               WHERE first.path < $5) AS live,
        ",
     ended_carrier_sql!("$2", "$3"),
     " AS ended_carrier
@@ -478,8 +488,10 @@ CROSS JOIN LATERAL (
     SELECT coalesce(
         (SELECT x.acl_node_id FROM nodes x
          WHERE x.tenant_id = $1 AND x.path = s.path LIMIT 1),
-        (SELECT $7::uuid FROM nodes y
-         WHERE y.tenant_id = $1 AND y.path > s.path || '/' AND y.path < s.path || '0' LIMIT 1)
+        (SELECT $7::uuid FROM (SELECT y.path FROM nodes y
+                               WHERE y.tenant_id = $1 AND y.path > s.path || '/'
+                               ORDER BY y.path LIMIT 1) first
+         WHERE first.path < s.path || '0')
     ) AS carrier
 ) live
 LEFT JOIN LATERAL (
