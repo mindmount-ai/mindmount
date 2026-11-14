@@ -274,7 +274,7 @@ Spec section 6.
     below it behaves as today).
 - [ ] **Step 2:** Run; the new ones fail.
 - [ ] **Step 3:** Implement: `own_change_above` marks each ancestor's record attributes-only
-  (with the change time) instead of removing it; `fresh`, `latest` and `is_outdated`'s newer-
+  (keeping the time its request was sent, so it answers for at most 1 s) instead of removing it; `fresh`, `latest` and `is_outdated`'s newer-
   record test ignore such records; a new `fresh_folder_attrs(path)` gives a folder record
   (kind folder only) still younger than the window. `getattr`: after `local_entry`, when there
   is no fresh record and `fresh_folder_attrs` has one, answer `attr_of` from it with no request.
