@@ -519,3 +519,48 @@ def test_probing_absent_names_lists_the_folder_once(folder):
     used = delta(before, requests_of(MOUNT_A))
     # The first miss stats, the second lists the folder, the rest answer from the listing.
     assert used["list"] == 1 and used["stat"] <= 1, used
+
+
+DELETED_FILES = 200
+DELETE_WALK_MAX_STATS = 10
+
+
+def test_rm_r_of_a_big_folder_stats_a_few_times(folder):
+    batch_put([(f"{folder}/tree/f{i}", "x") for i in range(DELETED_FILES)])
+    wait_until_visible(f"{folder}/tree/f{DELETED_FILES - 1}", mounts=(MOUNT_A,))
+    before = requests_of(MOUNT_A)
+    run_bounded(60, ["rm", "-r", f"{MOUNT_A}{folder}/tree"])
+    used = delta(before, requests_of(MOUNT_A))
+    # A folder's record answers getattr through this mount's deletes below it, so the
+    # kernel's per-entry getattr storm sends about one stat per folder per second.
+    assert used["stat"] <= DELETE_WALK_MAX_STATS, used
+
+
+MISSING_NAMES = 50
+MISSING_NAMES_MAX_REQUESTS = 3
+
+
+def test_missing_names_in_a_folder_made_here_send_few_requests(folder):
+    made = f"{MOUNT_A}{folder}/made"
+    os.makedirs(made)
+    time.sleep(PAST_FRESHNESS_SECONDS)  # past the new folder's own "not found" answers
+    before = requests_of(MOUNT_A)
+    probes = "; ".join(f"test -e {made}/absent-{i} || true" for i in range(MISSING_NAMES))
+    run_bounded(10, ["sh", "-c", probes])
+    used = delta(before, requests_of(MOUNT_A))
+    # The first miss lists the folder, which answers every name in it not found for 1 s.
+    assert used["total"] <= MISSING_NAMES_MAX_REQUESTS, used
+
+
+NEW_FOLDERS = 20
+
+
+def test_mkdir_of_new_names_in_a_listed_folder_sends_no_stat(folder):
+    put(f"{folder}/existing", "x")
+    os.listdir(f"{MOUNT_A}{folder}")
+    before = requests_of(MOUNT_A)
+    for i in range(NEW_FOLDERS):
+        os.mkdir(f"{MOUNT_A}{folder}/new-{i}")
+    used = delta(before, requests_of(MOUNT_A))
+    # The listing's answer makes each name free for the kernel's lookup and for mkdir's own check.
+    assert used["stat"] == 0, used
