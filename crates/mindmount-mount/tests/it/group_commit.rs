@@ -9,6 +9,7 @@ use bytes::Bytes;
 use common::proxy::Mode;
 use common::{Harness, append_mode, exclusive_mode, p, write_mode};
 use mindmount_client::reqwest::StatusCode;
+use mindmount_mount::attr::Kind;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{OpenMode, SetAttr};
@@ -1182,6 +1183,88 @@ async fn unlink_with_an_aged_folder_record_stats_and_is_eisdir() {
     assert_eq!(h.core.unlink(root, "d").await, Err(Errno::EISDIR));
     assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
     assert!(!h.server_lacks("/d/x").await);
+}
+
+/// Lists `/d` holding `count` files, so the mount holds a record of the folder.
+async fn listed_folder_of_files(h: &Harness, count: usize) -> mindmount_mount::attr::Ino {
+    for i in 0..count {
+        h.put(&format!("/d/f{i}"), "x").await;
+    }
+    let d = h.ino("/d").await;
+    let fh = h.core.opendir(d).await.unwrap();
+    h.core.releasedir(fh);
+    d
+}
+
+/// Spec "A folder's attributes survive this mount's changes below it": `rm -r` under
+/// `default_permissions` asks the folder's attributes before each removal.
+#[tokio::test]
+async fn getattr_of_a_folder_after_an_unlink_inside_sends_no_stat() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let d = listed_folder_of_files(&h, 3).await;
+    for name in ["f0", "f1"] {
+        h.core.unlink(d, name).await.unwrap();
+        h.settle().await;
+        let before = h.counts();
+        let attr = h.core.getattr(d).await.unwrap().attr;
+        assert_eq!((attr.ino, attr.kind), (d, Kind::Dir));
+        assert_eq!(
+            h.counts().since(&before)[RequestKind::Stat],
+            0,
+            "after {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn getattr_after_the_window_asks_again() {
+    let h = Harness::with_config(aged_records).await;
+    let d = listed_folder_of_files(&h, 3).await;
+    h.core.unlink(d, "f0").await.unwrap();
+    h.settle().await;
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let before = h.counts();
+    assert_eq!(h.core.getattr(d).await.unwrap().attr.kind, Kind::Dir);
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+}
+
+/// Spec "Folders": a folder this mount emptied is kept, whether its attributes come from
+/// the record kept for them or, once that is old, from the server's `404`.
+#[tokio::test]
+async fn a_folder_this_mount_emptied_still_answers_as_a_folder() {
+    let h = Harness::with_config(aged_records).await;
+    let d = listed_folder_of_files(&h, 2).await;
+    for name in ["f0", "f1"] {
+        h.core.unlink(d, name).await.unwrap();
+    }
+    h.settle().await;
+    assert!(h.server_lacks("/d").await);
+    let attr = h.core.getattr(d).await.unwrap().attr;
+    assert_eq!((attr.ino, attr.kind), (d, Kind::Dir));
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let attr = h.core.getattr(d).await.unwrap().attr;
+    assert_eq!((attr.ino, attr.kind), (d, Kind::Dir));
+    assert_eq!(h.names_at("/d").await, [".", ".."]);
+}
+
+/// The record kept for attributes answers only `getattr`: a lookup of the folder's name
+/// asks the server, since the folder may have vanished with the change.
+#[tokio::test]
+async fn lookup_of_the_folder_still_asks() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let d = listed_folder_of_files(&h, 3).await;
+    h.core.unlink(d, "f0").await.unwrap();
+    h.settle().await;
+    let before = h.counts();
+    assert_eq!(h.ino("/d").await, d);
+    let used = h.counts().since(&before);
+    assert_eq!(used[RequestKind::Stat] + used[RequestKind::List], 1);
 }
 
 #[tokio::test]

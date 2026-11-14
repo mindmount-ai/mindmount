@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::EntryMeta;
+use mindmount_proto::types::{EntryMeta, NodeKind};
 
 use crate::own_change_log::{ANSWER_WINDOW, OwnChangeLog};
 use crate::prune_schedule::PruneSchedule;
@@ -20,6 +20,12 @@ use crate::remote::Fresh;
 /// 1 s"): a lookup, `mkdir`'s free-name check or `rename`'s target check right after it
 /// asks nothing. `fresh` and `latest` never return one: their callers want what the server
 /// has.
+///
+/// A folder's record is kept for its attributes only through this mount's changes below it
+/// (spec "A folder's attributes survive this mount's changes below it"): only `getattr`
+/// reads it (`fresh_folder_attrs`), since this mount's own changes never make a folder stop
+/// being one in its view. Every other reader sees no record, as the folder may have vanished
+/// or appeared on the server.
 pub struct MetaCache {
     records: HashMap<FsPath, Record>,
     own_changes: OwnChangeLog,
@@ -35,23 +41,29 @@ struct Record {
 }
 
 /// What the server answered about a path.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "almost every record is found: boxing it would add an allocation to each"
-)]
 enum Answer {
     Found(EntryMeta),
     /// `404`: the server has nothing at the path.
     Absent,
+    /// A folder's record from before this mount changed something below it: its attributes
+    /// still hold, whether it is still on the server does not.
+    FolderAttributes(EntryMeta),
 }
 
 impl Record {
-    /// The entry this record shows to `fresh` and `latest`; `None` for an absence.
+    /// The entry this record shows to `fresh` and `latest`; `None` for an absence or a
+    /// record kept for attributes only.
     fn found(&self) -> Option<&EntryMeta> {
         match &self.answer {
             Answer::Found(meta) => Some(meta),
-            Answer::Absent => None,
+            Answer::Absent | Answer::FolderAttributes(_) => None,
         }
+    }
+
+    /// Whether this is an answer about the path's existence; a record kept for attributes
+    /// only is not, and gives way to any answer sent after the change that made it.
+    fn is_answer(&self) -> bool {
+        !matches!(self.answer, Answer::FolderAttributes(_))
     }
 }
 
@@ -150,10 +162,23 @@ impl MetaCache {
     }
 
     /// Implicit folders above `path` may vanish or appear with its change at `at`: their
-    /// records go, and answers about them sent before `at` are dropped.
+    /// records stop answering whether they exist (a folder's is kept for its attributes
+    /// only, with its own time), and answers about them sent before `at` are dropped.
     pub fn own_change_above(&mut self, path: &FsPath, at: Instant) {
         for ancestor in path.ancestors() {
-            self.records.remove(&ancestor);
+            let Some(record) = self.records.remove(&ancestor) else {
+                continue;
+            };
+            let kept = match record.answer {
+                Answer::Found(meta) if meta.kind == NodeKind::Dir => meta,
+                Answer::FolderAttributes(meta) => meta,
+                Answer::Found(_) | Answer::Absent => continue,
+            };
+            let attributes_only = Record {
+                answer: Answer::FolderAttributes(kept),
+                asked_at: record.asked_at,
+            };
+            self.records.insert(ancestor, attributes_only);
         }
         self.own_changes.note_folders_above(path, at);
     }
@@ -205,6 +230,15 @@ impl MetaCache {
             .filter(|record| record.asked_at.elapsed() < self.freshness)
     }
 
+    /// A folder record kept for attributes only (`own_change_above`), younger than the
+    /// freshness window: what `getattr` answers when there is no fresh record.
+    pub fn fresh_folder_attrs(&self, path: &FsPath) -> Option<&EntryMeta> {
+        match &self.fresh_record(path)?.answer {
+            Answer::FolderAttributes(meta) => Some(meta),
+            Answer::Found(_) | Answer::Absent => None,
+        }
+    }
+
     /// The last record, however old (`readlink`, log details).
     pub fn latest(&self, path: &FsPath) -> Option<&EntryMeta> {
         self.records.get(path).and_then(Record::found)
@@ -219,7 +253,7 @@ impl MetaCache {
         let newer_record = self
             .records
             .get(path)
-            .is_some_and(|record| record.asked_at > sent_at);
+            .is_some_and(|record| record.is_answer() && record.asked_at > sent_at);
         newer_record || self.own_changes.changed_since(path, sent_at)
     }
 }
@@ -452,5 +486,104 @@ mod tests {
             later + Duration::from_millis(5),
         );
         assert!(!cache.fresh_absent(&p("/a/b")));
+    }
+
+    fn file(version: Version) -> Fresh<EntryMeta> {
+        let mut meta = EntryMeta::implicit_dir(p("/f"), true);
+        meta.kind = NodeKind::File;
+        meta.implicit = false;
+        meta.version = Some(version);
+        Fresh::assumed(meta)
+    }
+
+    #[test]
+    fn own_change_above_keeps_folder_records_for_attributes_only() {
+        let freshness = Duration::from_millis(50);
+        let mut cache = MetaCache::new(freshness, FsPath::root());
+        cache.put_at(p("/a"), record(Version::new(1)), Instant::now());
+        cache.put_at(p("/a/b"), record(Version::new(2)), Instant::now());
+        cache.put_at(p("/a/b/f"), file(Version::new(3)), Instant::now());
+        cache.own_change_above(&p("/a/b/f"), Instant::now());
+        for path in [p("/a"), p("/a/b")] {
+            assert!(cache.fresh(&path).is_none(), "{path:?}");
+            assert!(cache.latest(&path).is_none(), "{path:?}");
+            assert!(!cache.fresh_absent(&path), "{path:?}");
+        }
+        assert_eq!(
+            version(cache.fresh_folder_attrs(&p("/a/b")).cloned()),
+            Some(Version::new(2))
+        );
+        assert!(cache.fresh_folder_attrs(&p("/a")).is_some());
+        assert!(
+            cache.fresh_folder_attrs(&p("/a/b/f")).is_none(),
+            "not above the change"
+        );
+        std::thread::sleep(freshness + Duration::from_millis(10));
+        assert!(cache.fresh_folder_attrs(&p("/a/b")).is_none());
+    }
+
+    #[test]
+    fn only_a_folder_record_is_kept_for_attributes() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        cache.put_at(p("/a"), file(Version::new(1)), Instant::now());
+        cache.own_change_above(&p("/a/f"), Instant::now());
+        assert!(cache.fresh_folder_attrs(&p("/a")).is_none());
+        assert!(cache.latest(&p("/a")).is_none());
+    }
+
+    #[test]
+    fn a_fresh_record_is_not_one_kept_for_attributes() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        cache.put_at(p("/a"), record(Version::new(1)), Instant::now());
+        assert!(cache.fresh_folder_attrs(&p("/a")).is_none());
+    }
+
+    #[test]
+    fn a_change_of_the_folder_itself_drops_it() {
+        for scope in [Scope::Path, Scope::Subtree] {
+            let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+            cache.put_at(p("/a"), record(Version::new(1)), Instant::now());
+            cache.own_change_above(&p("/a/f"), Instant::now());
+            cache.own_change(&p("/a"), scope, Instant::now());
+            assert!(cache.fresh_folder_attrs(&p("/a")).is_none(), "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_newer_answer_replaces_an_attributes_only_record() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        let before = Instant::now();
+        cache.put_at(p("/a"), record(Version::new(1)), before);
+        let change = before + Duration::from_millis(10);
+        cache.own_change_above(&p("/a/f"), change);
+        assert_eq!(
+            cache.put_at(
+                p("/a"),
+                record(Version::new(2)),
+                before + Duration::from_millis(5)
+            ),
+            None,
+            "sent before the change: outdated"
+        );
+        assert!(cache.fresh_folder_attrs(&p("/a")).is_some());
+        assert_eq!(
+            version(cache.put_at(
+                p("/a"),
+                record(Version::new(3)),
+                change + Duration::from_millis(5)
+            )),
+            Some(Version::new(3))
+        );
+        assert!(cache.fresh_folder_attrs(&p("/a")).is_none());
+        assert_eq!(
+            version(cache.fresh(&p("/a")).cloned()),
+            Some(Version::new(3))
+        );
+        cache.own_change_above(&p("/a/g"), change + Duration::from_millis(20));
+        assert!(
+            cache.absent_at(&p("/a"), change + Duration::from_millis(25)),
+            "a 404 sent after the change stands"
+        );
+        assert!(cache.fresh_folder_attrs(&p("/a")).is_none());
     }
 }

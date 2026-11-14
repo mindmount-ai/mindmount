@@ -195,11 +195,25 @@ impl MountCore {
         if let Some(entry) = self.local_entry(&path) {
             return Ok(self.entry(self.own_attr(ino, entry.attr)?));
         }
+        if let Some(attr) = self.kept_folder_attr(&path) {
+            return Ok(self.entry(self.own_attr(ino, attr)?));
+        }
         let attr = match self.fetch_meta(&path).await? {
             Some(meta) => self.attr_of(&path, &meta),
             None => self.keep_emptied_folder(&path).ok_or(Errno::ENOENT)?.attr,
         };
         Ok(self.entry(self.own_attr(ino, attr)?))
+    }
+
+    /// Spec "A folder's attributes survive this mount's changes below it": a folder's record
+    /// kept for attributes only answers, with no request, while it is fresh and no fresher
+    /// record exists. A folder the queue hides is not answered from it.
+    fn kept_folder_attr(&self, path: &FsPath) -> Option<Attr> {
+        if self.inner.group_commit.hides(path) {
+            return None;
+        }
+        let meta = self.inner.meta.lock().fresh_folder_attrs(path).cloned()?;
+        Some(self.attr_of(path, &meta))
     }
 
     /// The root is always a folder, and the kernel refreshes its attributes on every path
