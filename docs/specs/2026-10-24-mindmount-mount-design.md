@@ -176,8 +176,10 @@ removes its own folder.
   "Folder prefetch"). Timeouts and transport errors return an error and are never cached as
   absence. The mount keeps a stat's `404` as an absence for `metadata_freshness` (1 s) from
   its request, so the checks right after a lookup (`mkdir`'s free-name check, `rename`'s
-  target) send no second `stat`. A found entry stored for a path drops the older absences of
-  the folders above it; this mount's own changes drop absences as they drop records.
+  target) send no second `stat`. A lookup answered from a kept absence is cached by the
+  kernel only for the time the absence has left (at most `negative_ttl`). A found entry stored
+  for a path drops the older absences of the folders above it; this mount's own changes drop
+  absences as they drop records.
 - **New folders answer "not found" themselves.** `mkdir` notes the folder's creation time.
   For `negative_ttl` from then, a lookup of a name inside it that the mount does not know
   answers not found without a request, cached by the kernel only for the rest of that time;

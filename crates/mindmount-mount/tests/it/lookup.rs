@@ -355,3 +355,32 @@ async fn an_absence_ends_after_the_window() {
         "asked again after the window"
     );
 }
+
+#[tokio::test]
+async fn a_kept_absence_is_cached_by_the_kernel_only_for_the_time_it_has_left() {
+    let h = Harness::new().await;
+    let negative_ttl = Duration::from_secs(1);
+    assert_eq!(
+        h.core.lookup(ROOT_INO, "x").await.unwrap(),
+        Lookup::NotFound {
+            cache_for: negative_ttl
+        },
+        "a 404 answered just now keeps the whole negative_ttl"
+    );
+    let aged = Duration::from_millis(300);
+    tokio::time::sleep(aged).await;
+    let before = h.counts();
+    let Lookup::NotFound { cache_for } = h.core.lookup(ROOT_INO, "x").await.unwrap() else {
+        panic!("the kept absence must answer not found");
+    };
+    assert_eq!(
+        h.counts().since(&before).total(),
+        0,
+        "answered from the kept 404"
+    );
+    assert!(!cache_for.is_zero());
+    assert!(
+        cache_for <= negative_ttl.saturating_sub(aged),
+        "{cache_for:?} must not outlive the kept absence"
+    );
+}

@@ -143,7 +143,9 @@ A run with every request tagged by the kernel operation that caused it
 - A stat that answers `404` is kept as an absence for `metadata_freshness` (1 s) from when its
   request was sent, as a found record is. While it is fresh, `fetch_meta` answers "not found"
   with no request: `mkdir`'s free-name check right after the kernel's lookup, `rename`'s target
-  check, a lookup the kernel repeats.
+  check, a lookup the kernel repeats. A lookup answered from it is cached by the kernel only
+  for the time it has left (at most `negative_ttl`), so a name created elsewhere still shows
+  within 1 s.
 - Kept and dropped by the same rules as records: newest answer wins; this mount's change of
   the path, a folder rename above it, or a change below it that can make it appear
   (`own_change_above`) drops it; `latest` and `fresh` never return it.

@@ -19,7 +19,8 @@ use crate::remote::Fresh;
 /// A `404` is kept as an absence by the same rules (spec "A not found answer is kept for
 /// 1 s"): a lookup, `mkdir`'s free-name check or `rename`'s target check right after it
 /// asks nothing. `fresh` and `latest` never return one: their callers want what the server
-/// has.
+/// has. A found entry stored for a path drops older kept absences of the folders above it,
+/// as the server had them when it had the entry.
 ///
 /// A folder's record is kept for its attributes only through this mount's changes below it
 /// (spec "A folder's attributes survive this mount's changes below it"): only `getattr`
@@ -218,10 +219,12 @@ impl MetaCache {
         self.fresh_record(path).and_then(Record::found)
     }
 
-    /// The server answered `404` for `path` within the freshness window.
-    pub fn fresh_absent(&self, path: &FsPath) -> bool {
+    /// The server answered `404` for `path` within the freshness window: the time that
+    /// absence has left, so a kernel cache of it never outlives it.
+    pub fn fresh_absent(&self, path: &FsPath) -> Option<Duration> {
         self.fresh_record(path)
-            .is_some_and(|record| matches!(record.answer, Answer::Absent))
+            .filter(|record| matches!(record.answer, Answer::Absent))
+            .map(|record| self.freshness.saturating_sub(record.asked_at.elapsed()))
     }
 
     fn fresh_record(&self, path: &FsPath) -> Option<&Record> {
@@ -366,10 +369,10 @@ mod tests {
         let freshness = Duration::from_millis(50);
         let mut cache = MetaCache::new(freshness, FsPath::root());
         assert!(cache.absent_at(&p("/f"), Instant::now()));
-        assert!(cache.fresh_absent(&p("/f")));
-        assert!(!cache.fresh_absent(&p("/g")));
+        assert!(cache.fresh_absent(&p("/f")).is_some());
+        assert!(cache.fresh_absent(&p("/g")).is_none());
         std::thread::sleep(freshness + Duration::from_millis(10));
-        assert!(!cache.fresh_absent(&p("/f")));
+        assert!(cache.fresh_absent(&p("/f")).is_none());
     }
 
     #[test]
@@ -391,7 +394,7 @@ mod tests {
             cache.put_at(p("/f"), record(Version::new(1)), earlier),
             None
         );
-        assert!(cache.fresh_absent(&p("/f")));
+        assert!(cache.fresh_absent(&p("/f")).is_some());
     }
 
     #[test]
@@ -401,7 +404,7 @@ mod tests {
         let later = earlier + Duration::from_millis(10);
         cache.put_at(p("/f"), record(Version::new(1)), later);
         assert!(!cache.absent_at(&p("/f"), earlier));
-        assert!(!cache.fresh_absent(&p("/f")));
+        assert!(cache.fresh_absent(&p("/f")).is_none());
         assert_eq!(
             version(cache.latest(&p("/f")).cloned()),
             Some(Version::new(1))
@@ -413,7 +416,7 @@ mod tests {
         let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
         cache.absent_at(&p("/f"), Instant::now());
         cache.own_change(&p("/f"), Scope::Path, Instant::now());
-        assert!(!cache.fresh_absent(&p("/f")));
+        assert!(cache.fresh_absent(&p("/f")).is_none());
     }
 
     #[test]
@@ -424,9 +427,12 @@ mod tests {
         cache.absent_at(&p("/a/b"), sent);
         cache.absent_at(&p("/a/c"), sent);
         cache.own_change_above(&p("/a/b/f"), Instant::now());
-        assert!(!cache.fresh_absent(&p("/a")));
-        assert!(!cache.fresh_absent(&p("/a/b")));
-        assert!(cache.fresh_absent(&p("/a/c")), "not above the change");
+        assert!(cache.fresh_absent(&p("/a")).is_none());
+        assert!(cache.fresh_absent(&p("/a/b")).is_none());
+        assert!(
+            cache.fresh_absent(&p("/a/c")).is_some(),
+            "not above the change"
+        );
     }
 
     #[test]
@@ -436,8 +442,8 @@ mod tests {
         cache.absent_at(&p("/d/x"), sent);
         cache.absent_at(&p("/e/x"), sent);
         cache.own_change(&p("/d"), Scope::Subtree, Instant::now());
-        assert!(!cache.fresh_absent(&p("/d/x")));
-        assert!(cache.fresh_absent(&p("/e/x")));
+        assert!(cache.fresh_absent(&p("/d/x")).is_none());
+        assert!(cache.fresh_absent(&p("/e/x")).is_some());
     }
 
     #[test]
@@ -445,7 +451,7 @@ mod tests {
         let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
         cache.absent_at(&p("/f"), Instant::now());
         cache.invalidate(&p("/f"));
-        assert!(!cache.fresh_absent(&p("/f")));
+        assert!(cache.fresh_absent(&p("/f")).is_none());
     }
 
     #[test]
@@ -453,7 +459,7 @@ mod tests {
         let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
         cache.absent_at(&p("/f"), Instant::now());
         cache.put_own(p("/f"), record(Version::new(2)), Instant::now());
-        assert!(!cache.fresh_absent(&p("/f")));
+        assert!(cache.fresh_absent(&p("/f")).is_none());
         assert_eq!(
             version(cache.fresh(&p("/f")).cloned()),
             Some(Version::new(2))
@@ -473,11 +479,11 @@ mod tests {
             later - Duration::from_millis(5),
         );
         assert!(
-            !cache.fresh_absent(&p("/a")),
+            cache.fresh_absent(&p("/a")).is_none(),
             "asked before the entry below"
         );
         assert!(
-            cache.fresh_absent(&p("/a/b")),
+            cache.fresh_absent(&p("/a/b")).is_some(),
             "asked after: it vanished since"
         );
         cache.put_own(
@@ -485,7 +491,7 @@ mod tests {
             record(Version::new(1)),
             later + Duration::from_millis(5),
         );
-        assert!(!cache.fresh_absent(&p("/a/b")));
+        assert!(cache.fresh_absent(&p("/a/b")).is_none());
     }
 
     fn file(version: Version) -> Fresh<EntryMeta> {
@@ -507,7 +513,7 @@ mod tests {
         for path in [p("/a"), p("/a/b")] {
             assert!(cache.fresh(&path).is_none(), "{path:?}");
             assert!(cache.latest(&path).is_none(), "{path:?}");
-            assert!(!cache.fresh_absent(&path), "{path:?}");
+            assert!(cache.fresh_absent(&path).is_none(), "{path:?}");
         }
         assert_eq!(
             version(cache.fresh_folder_attrs(&p("/a/b")).cloned()),

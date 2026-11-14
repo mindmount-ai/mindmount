@@ -108,17 +108,20 @@ impl MountCore {
 
     /// A path the queue hides or one with a fresh record or absence answers through
     /// `fetch_meta` without a request; a name a recent listing lacks is absent. `None`: it
-    /// takes a request.
+    /// takes a request. A kept absence is cached by the kernel only for the time it has left,
+    /// at most `negative_ttl`, as a recent listing's is: a name created elsewhere shows within
+    /// the freshness window.
     async fn known_without_asking(&self, path: &FsPath) -> Result<Option<LookupMeta>, Errno> {
-        let answered_here = self.inner.group_commit.hides(path) || {
+        let negative_ttl = self.inner.config.negative_ttl;
+        let (found, absence_left) = {
             let meta = self.inner.meta.lock();
-            meta.fresh(path).is_some() || meta.fresh_absent(path)
+            (meta.fresh(path).is_some(), meta.fresh_absent(path))
         };
-        if answered_here {
+        if found || absence_left.is_some() || self.inner.group_commit.hides(path) {
             return Ok(Some(match self.fetch_meta(path).await? {
                 Some(meta) => LookupMeta::Found(meta),
                 None => LookupMeta::Absent {
-                    cache_for: self.inner.config.negative_ttl,
+                    cache_for: absence_left.map_or(negative_ttl, |left| left.min(negative_ttl)),
                 },
             }));
         }

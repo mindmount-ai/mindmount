@@ -529,7 +529,7 @@ impl MountCore {
             if let Some(found) = meta.fresh(path) {
                 return Ok(Some(found.clone()));
             }
-            if meta.fresh_absent(path) {
+            if meta.fresh_absent(path).is_some() {
                 return Ok(None);
             }
         }

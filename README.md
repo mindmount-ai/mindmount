@@ -490,7 +490,7 @@ How it behaves:
   walk is in progress.
 - A listing that answers `404` (nothing visible at or below the folder) answers every name in it "not found" for 1 s.
 - The first miss in a folder this mount made lists it at once, and `mkdir` takes a name a recent listing lacks as free, with no `stat`.
-- A `404` from `stat` is kept for 1 s like a found record, so the checks right after a lookup send no second `stat`.
+- A `404` from `stat` is kept for 1 s like a found record, so the checks right after a lookup send no second `stat`; a lookup it answers is cached by the kernel only for the time it has left.
 - During `rm -r`, a folder's attributes come from its record (less than 1 s old) through this mount's deletes below it: about one `stat` per folder per second.
 - A recursive read does not start while this mount has a delete queued or in flight at or below its root.
 - Saves are grouped. Written data is queued on `close`, and `close()` of a queued save returns
