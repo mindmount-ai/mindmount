@@ -197,7 +197,12 @@ async fn the_note_ends_after_negative_ttl() {
         h.core.lookup(dir, "x").await.unwrap(),
         Lookup::NotFound { .. }
     ));
-    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (0, 1),
+        "the server is asked: a miss in a folder this mount made lists it"
+    );
 }
 
 #[tokio::test]
@@ -208,7 +213,12 @@ async fn a_listing_ends_the_note() {
     h.core.releasedir(fh);
     let before = h.counts();
     h.core.lookup(dir, "x").await.unwrap();
-    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (0, 1),
+        "the server is asked: a miss in a folder this mount made lists it"
+    );
 }
 
 #[tokio::test]

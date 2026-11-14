@@ -6,6 +6,7 @@ use mindmount_proto::types::EntryMeta;
 
 use crate::attr::{Attr, BLOCK_SIZE, Entry, Ino, Kind, Lookup, ROOT_INO, StatFs};
 use crate::errno::Errno;
+use crate::inodes::Origin;
 use crate::names::MAX_NAME_BYTES_U32;
 
 use super::recent_listings::{Answer, Miss};
@@ -64,20 +65,27 @@ impl MountCore {
     /// Spec "Folder prefetch": what the server has at `path`, from a fresh record, the queue,
     /// or a recent listing of its folder when they answer. Otherwise it is a miss: the first in
     /// the folder stats, the second within a window lists the folder (or waits for the listing
-    /// in flight) and asks the answers again. Whatever they still leave unknown, a listing
-    /// failed by an HTTP error included, is stat'ed. A listing that got no answer fails the
-    /// lookup, and every lookup that waited on it, with its error. Nothing is held while the
-    /// listing is awaited.
+    /// in flight) and asks the answers again. In a folder this mount made the first miss lists
+    /// (spec "A missing folder answers not found"). A listing answered `404` answers every
+    /// name not found. Whatever the answers still leave unknown, a listing failed by another
+    /// HTTP error included, is stat'ed. A listing that got no answer fails the lookup, and
+    /// every lookup that waited on it, with its error. Nothing is held while the listing is
+    /// awaited.
     async fn server_meta_for_lookup(&self, path: &FsPath) -> Result<LookupMeta, Errno> {
         if let Some(known) = self.known_without_asking(path).await? {
             return Ok(known);
         }
         if let Some(folder) = path.parent() {
-            match self
-                .inner
-                .recent_listings
-                .note_miss(&folder, Instant::now())
-            {
+            // Bound alone, so the inodes lock is released before the listings lock.
+            let made_here = self.is_local_folder(&folder);
+            let recent = &self.inner.recent_listings;
+            let now = Instant::now();
+            let miss = if made_here {
+                recent.note_miss_in_local_folder(&folder, now)
+            } else {
+                recent.note_miss(&folder, now)
+            };
+            match miss {
                 Miss::Stat => {}
                 Miss::List(ticket) => self.prefetch_folder(&folder, ticket).await?,
                 Miss::Wait(wait) => {
@@ -116,11 +124,20 @@ impl MountCore {
             .map(|cache_for| LookupMeta::Absent { cache_for }))
     }
 
+    /// The folder's inode is one this mount made: the server did not have it at its `mkdir`.
+    fn is_local_folder(&self, folder: &FsPath) -> bool {
+        let inodes = self.inner.inodes.lock();
+        inodes
+            .find(folder)
+            .and_then(|ino| inodes.get(ino))
+            .is_some_and(|inode| inode.origin == Origin::LocalFolder)
+    }
+
     /// Spec "This mount's own changes win": a recent listing lacks `path` and this mount has
     /// done nothing there that the listing could have missed: no inode at the path, no queue
     /// entry at or below it, no change of it since the listing's request was sent. The time
     /// left is how long the kernel may remember the answer, at most `negative_ttl`.
-    fn not_listed_here(&self, path: &FsPath) -> Option<Duration> {
+    pub(crate) fn not_listed_here(&self, path: &FsPath) -> Option<Duration> {
         let Answer::NotListed { left, sent_at } =
             self.inner.recent_listings.answer(path, Instant::now())
         else {

@@ -149,6 +149,17 @@ impl RecentListings {
     /// A miss while the folder holds a fresh answer is a name past what that answer covers:
     /// listing the same first page again could never answer it, so it is stat'ed.
     pub fn note_miss(&self, folder: &FsPath, now: Instant) -> Miss {
+        self.miss(folder, now, false)
+    }
+
+    /// Spec "A missing folder answers not found": a miss in a folder this mount made lists it
+    /// at once. The server most likely lacks the folder, and its listing's `404` answers every
+    /// name for a window at the cost of the one stat it replaces. Otherwise as `note_miss`.
+    pub fn note_miss_in_local_folder(&self, folder: &FsPath, now: Instant) -> Miss {
+        self.miss(folder, now, true)
+    }
+
+    fn miss(&self, folder: &FsPath, now: Instant, list_at_once: bool) -> Miss {
         let mut state = self.state.lock().unwrap();
         let id = state.next_ticket;
         let window = self.window;
@@ -166,7 +177,7 @@ impl RecentListings {
         let counted = entry
             .last_miss
             .is_some_and(|at| now.saturating_duration_since(at) < window);
-        if !counted {
+        if !counted && !list_at_once {
             entry.last_miss = Some(now);
             return Miss::Stat;
         }
@@ -576,6 +587,20 @@ mod tests {
             recent.answer(&newest, t0),
             Answer::NotListed { .. }
         ));
+    }
+
+    #[test]
+    fn a_miss_in_a_local_folder_lists_at_once_and_others_wait() {
+        let recent = RecentListings::new(WINDOW);
+        let t0 = Instant::now();
+        let Miss::List(_ticket) = recent.note_miss_in_local_folder(&p("/d"), t0) else {
+            panic!("the first miss in a local folder lists");
+        };
+        assert!(matches!(
+            recent.note_miss_in_local_folder(&p("/d"), t0),
+            Miss::Wait(_)
+        ));
+        assert!(matches!(recent.note_miss(&p("/d"), t0), Miss::Wait(_)));
     }
 
     #[test]

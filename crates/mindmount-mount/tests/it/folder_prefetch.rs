@@ -26,6 +26,8 @@ const MARGIN: Duration = Duration::from_millis(200);
 const MORE_THAN_A_PAGE: usize = 1_100;
 /// An HTTP error answer: the server was reached and refused the listing.
 const SERVER_ERROR: u16 = 503;
+/// The server refuses the caller: not a sign the folder is missing.
+const FORBIDDEN: u16 = 403;
 /// Lookups that wait on one listing.
 const WAITERS: usize = 5;
 
@@ -482,5 +484,124 @@ async fn a_recursive_read_snapshot_answers_absent_names() {
         "the folder is listed from the snapshot"
     );
     assert!(is_missing(&lookup(&h, walked, "absent").await));
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+}
+
+/// Spec "A missing folder answers not found": `/d`, known to this mount as a server folder,
+/// whose last file was deleted elsewhere: the server has nothing at or below it, and this
+/// mount's record of it is stale.
+async fn folder_gone_from_the_server(h: &Harness) -> Ino {
+    h.put("/d/f", "x").await;
+    let d = h.ino("/d").await;
+    h.api().delete(&p("/d/f")).await.unwrap();
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+    d
+}
+
+#[tokio::test]
+async fn a_prefetch_listing_that_answers_404_answers_every_name_absent() {
+    let h = Harness::new().await;
+    let d = folder_gone_from_the_server(&h).await;
+    let before = h.counts();
+    prefetch(&h, d).await;
+    // The listing was sent before the prefetch returned.
+    let listed_by = Instant::now();
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (1, 1),
+        "the first miss stats; the listing's 404 answers the second"
+    );
+
+    let within = h.counts();
+    assert!(is_missing(&lookup(&h, d, "absent-3").await));
+    assert!(listed_by.elapsed() < WINDOW, "the box was too slow to tell");
+    assert_eq!(
+        h.counts().since(&within).total(),
+        0,
+        "every name answers not found"
+    );
+
+    tokio::time::sleep(WINDOW + MARGIN).await;
+    let after = h.counts();
+    assert!(is_missing(&lookup(&h, d, "absent-4").await));
+    assert!(
+        h.counts().since(&after).total() > 0,
+        "the answer ends one window after the listing was sent"
+    );
+}
+
+#[tokio::test]
+async fn an_opendir_of_a_missing_folder_answers_names_absent() {
+    let h = Harness::new().await;
+    let d = folder_gone_from_the_server(&h).await;
+    assert_eq!(h.names_in(d).await, [".", ".."]);
+    let before = h.counts();
+    assert!(is_missing(&lookup(&h, d, "absent").await));
+    assert_eq!(h.counts().since(&before).total(), 0);
+}
+
+#[tokio::test]
+async fn a_404_listing_never_hides_this_mounts_own_entries() {
+    let h = Harness::new().await;
+    let d = folder_gone_from_the_server(&h).await;
+    let (hold, second) = prefetch_held_at(&h, d).await;
+    create_and_close(&h, d, "saved").await;
+    h.settle().await;
+    create_and_close(&h, d, "queued").await;
+    hold.release();
+    assert!(is_missing(&second.await.unwrap()));
+    for name in ["saved", "queued"] {
+        let answer = lookup(&h, d, name).await;
+        assert!(is_found(&answer), "{name}: {answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_403_listing_is_not_not_found() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    let refuse = h.core.answer_status(RequestKind::List, FORBIDDEN);
+    let before = h.counts();
+    for i in 0..3 {
+        assert!(is_found(&lookup(&h, d, &file_name(i)).await));
+        assert!(is_missing(&lookup(&h, d, &format!("missing-{i}")).await));
+    }
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (6, 3),
+        "every lookup stats"
+    );
+    refuse.release();
+}
+
+#[tokio::test]
+async fn the_first_miss_in_a_folder_this_mount_made_lists() {
+    let h = Harness::new().await;
+    let d = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    // Past `negative_ttl`: the new folder no longer answers names absent on its own.
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+    let before = h.counts();
+    assert!(is_missing(&lookup(&h, d, "x").await));
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (0, 1),
+        "one listing, answered 404, instead of a stat"
+    );
+    let within = h.counts();
+    assert!(is_missing(&lookup(&h, d, "y").await));
+    assert_eq!(h.counts().since(&within).total(), 0);
+}
+
+#[tokio::test]
+async fn mkdir_of_a_name_a_recent_listing_lacks_sends_no_stat() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    assert_eq!(h.names_in(d).await.len(), 5);
+    let before = h.counts();
+    let made = h.core.mkdir(d, "new").await.unwrap();
+    assert_eq!(made.attr.kind, Kind::Dir);
     assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
 }

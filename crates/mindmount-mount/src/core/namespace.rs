@@ -29,9 +29,12 @@ impl MountCore {
         if self.local_entry(&path).is_some() {
             return Err(Errno::EEXIST);
         }
-        // Inside a new folder the name is known to be free: no `stat`. Free of queued saves
-        // too: `absent_in_new_folder` also checks the queue for an entry at or below it.
-        if self.absent_in_new_folder(&path).is_none()
+        // Inside a new folder, or one a recent listing lacks the name in, the name is known to
+        // be free: no `stat`. Free of queued saves too: both check the queue for an entry at
+        // or below it.
+        let known_free =
+            self.absent_in_new_folder(&path).is_some() || self.not_listed_here(&path).is_some();
+        if !known_free
             && (self.fetch_meta(&path).await?.is_some()
                 || self.keep_emptied_folder(&path).is_some())
         {
