@@ -461,7 +461,8 @@ impl MountCore {
         Binding::is_orphaned_in(&self.inner.inodes.lock(), ino)
     }
 
-    /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` for a real `404`, and
+    /// A fresh record or absence, or `stat` (whose answer is stored). `Ok(None)` for a real
+    /// `404` (kept for the freshness window, spec "A not found answer is kept for 1 s"), and
     /// at once for a path the queue hides (spec "The queue in the mount's view": a queued
     /// delete, or a folder a local `rmdir` removed). An answer older than this mount's own
     /// change of the path is asked for again once. A path the server has needs no keeping
@@ -523,8 +524,14 @@ impl MountCore {
     }
 
     async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
-        if let Some(meta) = self.inner.meta.lock().fresh(path).cloned() {
-            return Ok(Some(meta));
+        {
+            let meta = self.inner.meta.lock();
+            if let Some(found) = meta.fresh(path) {
+                return Ok(Some(found.clone()));
+            }
+            if meta.fresh_absent(path) {
+                return Ok(None);
+            }
         }
         for attempt in 1..=STAT_ATTEMPTS {
             let sent_at = Instant::now();

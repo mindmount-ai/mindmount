@@ -3,7 +3,9 @@ use crate::common;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{Harness, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mode};
+use common::{
+    Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mode,
+};
 use mindmount_mount::MountCore;
 use mindmount_mount::attr::{Fh, Ino, ROOT_INO};
 use mindmount_mount::errno::Errno;
@@ -164,6 +166,8 @@ async fn mkdir_is_local_until_a_file_lands_inside() {
     ));
     h.write_file("/out/a.txt", b"x").await.unwrap();
     h.settle().await;
+    // The other mount keeps its 404 for one window, as it keeps a record.
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
     assert!(matches!(
         other.core.lookup(ROOT_INO, "out").await.unwrap(),
         Lookup::Found(_)

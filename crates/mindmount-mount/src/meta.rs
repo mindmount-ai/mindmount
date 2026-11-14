@@ -15,6 +15,11 @@ use crate::remote::Fresh;
 /// later, or when this mount changed the path (or a folder renamed above it) after the
 /// request was sent. Otherwise an answer generated before this mount's own save could roll
 /// the record back to the older version.
+///
+/// A `404` is kept as an absence by the same rules (spec "A not found answer is kept for
+/// 1 s"): a lookup, `mkdir`'s free-name check or `rename`'s target check right after it
+/// asks nothing. `fresh` and `latest` never return one: their callers want what the server
+/// has.
 pub struct MetaCache {
     records: HashMap<FsPath, Record>,
     own_changes: OwnChangeLog,
@@ -23,10 +28,31 @@ pub struct MetaCache {
     prune_schedule: PruneSchedule,
 }
 
-/// A server record and when its request was *sent*: the time an answer is compared by.
+/// A server answer and when its request was *sent*: the time an answer is compared by.
 struct Record {
-    meta: EntryMeta,
+    answer: Answer,
     asked_at: Instant,
+}
+
+/// What the server answered about a path.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "almost every record is found: boxing it would add an allocation to each"
+)]
+enum Answer {
+    Found(EntryMeta),
+    /// `404`: the server has nothing at the path.
+    Absent,
+}
+
+impl Record {
+    /// The entry this record shows to `fresh` and `latest`; `None` for an absence.
+    fn found(&self) -> Option<&EntryMeta> {
+        match &self.answer {
+            Answer::Found(meta) => Some(meta),
+            Answer::Absent => None,
+        }
+    }
 }
 
 /// How far one of this mount's own changes reaches.
@@ -84,22 +110,28 @@ impl MetaCache {
             self.records.insert(
                 path.clone(),
                 Record {
-                    meta: meta.into_inner(),
+                    answer: Answer::Found(meta.into_inner()),
                     asked_at: sent_at,
                 },
             );
+            self.drop_absences_above(&path, sent_at);
             self.prune(sent_at);
         }
         self.latest(&path).cloned()
     }
 
-    /// A `404` answered to a request sent at `sent_at`: drops the record unless this mount
+    /// A `404` answered to a request sent at `sent_at`: kept as an absence unless this mount
     /// knows something newer. Returns whether the absence stands.
     pub fn absent_at(&mut self, path: &FsPath, sent_at: Instant) -> bool {
         if self.is_outdated(path, sent_at) {
             return false;
         }
-        self.records.remove(path);
+        let absence = Record {
+            answer: Answer::Absent,
+            asked_at: sent_at,
+        };
+        self.records.insert(path.clone(), absence);
+        self.prune(sent_at);
         true
     }
 
@@ -130,11 +162,26 @@ impl MetaCache {
     pub fn put_own(&mut self, path: FsPath, meta: Fresh<EntryMeta>, at: Instant) {
         self.own_change(&path, Scope::Path, at);
         let record = Record {
-            meta: meta.into_inner(),
+            answer: Answer::Found(meta.into_inner()),
             asked_at: at,
         };
+        self.drop_absences_above(&path, at);
         self.records.insert(path, record);
         self.prune(at);
+    }
+
+    /// The server had `path` at `found_at`, so it had every folder above it: an absence of
+    /// one asked for before then is wrong (`mkdir`'s free-name check, then a file saved or
+    /// found inside). One asked for later stands: the folder vanished since.
+    fn drop_absences_above(&mut self, path: &FsPath, found_at: Instant) {
+        for folder in path.ancestors() {
+            let older_absence = self.records.get(&folder).is_some_and(|record| {
+                matches!(record.answer, Answer::Absent) && record.asked_at <= found_at
+            });
+            if older_absence {
+                self.records.remove(&folder);
+            }
+        }
     }
 
     pub(crate) fn own_changes(&self) -> &OwnChangeLog {
@@ -143,15 +190,24 @@ impl MetaCache {
 
     /// A record younger than the freshness window.
     pub fn fresh(&self, path: &FsPath) -> Option<&EntryMeta> {
+        self.fresh_record(path).and_then(Record::found)
+    }
+
+    /// The server answered `404` for `path` within the freshness window.
+    pub fn fresh_absent(&self, path: &FsPath) -> bool {
+        self.fresh_record(path)
+            .is_some_and(|record| matches!(record.answer, Answer::Absent))
+    }
+
+    fn fresh_record(&self, path: &FsPath) -> Option<&Record> {
         self.records
             .get(path)
             .filter(|record| record.asked_at.elapsed() < self.freshness)
-            .map(|record| &record.meta)
     }
 
     /// The last record, however old (`readlink`, log details).
     pub fn latest(&self, path: &FsPath) -> Option<&EntryMeta> {
-        self.records.get(path).map(|record| &record.meta)
+        self.records.get(path).and_then(Record::found)
     }
 
     /// The record is wrong (the server said so): it goes, and the next use asks again.
@@ -260,6 +316,7 @@ mod tests {
         for i in 0..PRUNE_AT {
             cache.put_at(p(&format!("/old{i}")), record(Version::new(1)), outside);
         }
+        cache.absent_at(&p("/old-absent"), outside);
         cache.put_at(p("/recent"), record(Version::new(1)), inside);
         cache.put_at(p("/new"), record(Version::new(1)), now);
         assert_eq!(
@@ -268,5 +325,132 @@ mod tests {
             "the root, the recent one and the new one"
         );
         assert!(cache.latest(&p("/r")).is_some());
+    }
+
+    #[test]
+    fn an_absence_is_fresh_for_the_window() {
+        let freshness = Duration::from_millis(50);
+        let mut cache = MetaCache::new(freshness, FsPath::root());
+        assert!(cache.absent_at(&p("/f"), Instant::now()));
+        assert!(cache.fresh_absent(&p("/f")));
+        assert!(!cache.fresh_absent(&p("/g")));
+        std::thread::sleep(freshness + Duration::from_millis(10));
+        assert!(!cache.fresh_absent(&p("/f")));
+    }
+
+    #[test]
+    fn an_absence_is_never_fresh_or_latest() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        cache.put_at(p("/f"), record(Version::new(1)), Instant::now());
+        cache.absent_at(&p("/f"), Instant::now());
+        assert!(cache.fresh(&p("/f")).is_none());
+        assert!(cache.latest(&p("/f")).is_none());
+    }
+
+    #[test]
+    fn an_older_answer_never_replaces_a_newer_absence() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_millis(10);
+        assert!(cache.absent_at(&p("/f"), later));
+        assert_eq!(
+            cache.put_at(p("/f"), record(Version::new(1)), earlier),
+            None
+        );
+        assert!(cache.fresh_absent(&p("/f")));
+    }
+
+    #[test]
+    fn an_older_absence_never_replaces_a_newer_answer() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_millis(10);
+        cache.put_at(p("/f"), record(Version::new(1)), later);
+        assert!(!cache.absent_at(&p("/f"), earlier));
+        assert!(!cache.fresh_absent(&p("/f")));
+        assert_eq!(
+            version(cache.latest(&p("/f")).cloned()),
+            Some(Version::new(1))
+        );
+    }
+
+    #[test]
+    fn own_change_drops_an_absence() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        cache.absent_at(&p("/f"), Instant::now());
+        cache.own_change(&p("/f"), Scope::Path, Instant::now());
+        assert!(!cache.fresh_absent(&p("/f")));
+    }
+
+    #[test]
+    fn own_change_above_drops_absences_of_the_folders_above() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        let sent = Instant::now();
+        cache.absent_at(&p("/a"), sent);
+        cache.absent_at(&p("/a/b"), sent);
+        cache.absent_at(&p("/a/c"), sent);
+        cache.own_change_above(&p("/a/b/f"), Instant::now());
+        assert!(!cache.fresh_absent(&p("/a")));
+        assert!(!cache.fresh_absent(&p("/a/b")));
+        assert!(cache.fresh_absent(&p("/a/c")), "not above the change");
+    }
+
+    #[test]
+    fn a_subtree_change_drops_absences_below() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        let sent = Instant::now();
+        cache.absent_at(&p("/d/x"), sent);
+        cache.absent_at(&p("/e/x"), sent);
+        cache.own_change(&p("/d"), Scope::Subtree, Instant::now());
+        assert!(!cache.fresh_absent(&p("/d/x")));
+        assert!(cache.fresh_absent(&p("/e/x")));
+    }
+
+    #[test]
+    fn invalidate_drops_an_absence() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        cache.absent_at(&p("/f"), Instant::now());
+        cache.invalidate(&p("/f"));
+        assert!(!cache.fresh_absent(&p("/f")));
+    }
+
+    #[test]
+    fn put_own_replaces_an_absence() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        cache.absent_at(&p("/f"), Instant::now());
+        cache.put_own(p("/f"), record(Version::new(2)), Instant::now());
+        assert!(!cache.fresh_absent(&p("/f")));
+        assert_eq!(
+            version(cache.fresh(&p("/f")).cloned()),
+            Some(Version::new(2))
+        );
+    }
+
+    #[test]
+    fn a_found_entry_drops_older_absences_of_the_folders_above() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_millis(10);
+        cache.absent_at(&p("/a"), earlier);
+        cache.absent_at(&p("/a/b"), later);
+        cache.put_at(
+            p("/a/b/f"),
+            record(Version::new(1)),
+            later - Duration::from_millis(5),
+        );
+        assert!(
+            !cache.fresh_absent(&p("/a")),
+            "asked before the entry below"
+        );
+        assert!(
+            cache.fresh_absent(&p("/a/b")),
+            "asked after: it vanished since"
+        );
+        cache.put_own(
+            p("/a/b/g"),
+            record(Version::new(1)),
+            later + Duration::from_millis(5),
+        );
+        assert!(!cache.fresh_absent(&p("/a/b")));
     }
 }

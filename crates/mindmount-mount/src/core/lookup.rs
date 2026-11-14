@@ -106,11 +106,14 @@ impl MountCore {
         })
     }
 
-    /// A path the queue hides or one with a fresh record answers through `fetch_meta`
-    /// without a request; a name a recent listing lacks is absent. `None`: it takes a request.
+    /// A path the queue hides or one with a fresh record or absence answers through
+    /// `fetch_meta` without a request; a name a recent listing lacks is absent. `None`: it
+    /// takes a request.
     async fn known_without_asking(&self, path: &FsPath) -> Result<Option<LookupMeta>, Errno> {
-        let answered_here =
-            self.inner.group_commit.hides(path) || self.inner.meta.lock().fresh(path).is_some();
+        let answered_here = self.inner.group_commit.hides(path) || {
+            let meta = self.inner.meta.lock();
+            meta.fresh(path).is_some() || meta.fresh_absent(path)
+        };
         if answered_here {
             return Ok(Some(match self.fetch_meta(path).await? {
                 Some(meta) => LookupMeta::Found(meta),
