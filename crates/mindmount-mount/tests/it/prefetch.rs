@@ -210,6 +210,32 @@ async fn an_unlink_during_a_subtree_read_stays_unlisted() {
 }
 
 #[tokio::test]
+async fn a_walk_without_deletes_still_reads_the_subtree() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    start_walk(&h).await;
+}
+
+#[tokio::test]
+async fn a_walk_that_deletes_starts_no_subtree_read() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    let folder = h.ino(DEEP_FOLDER).await;
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    h.core.unlink(folder, "f1.txt").await.unwrap();
+    let before = h.counts();
+    for folder in ["/tree", "/tree/d0", "/tree/d0/d0"] {
+        let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
+        h.core.releasedir(fh);
+    }
+    let used = h.counts().since(&before);
+    assert_eq!(used[RequestKind::ReadBatch], 0, "{used:?}");
+    assert!(used[RequestKind::List] >= 1, "{used:?}");
+    hold.release();
+    h.settle().await;
+}
+
+#[tokio::test]
 async fn an_exclusive_create_inside_a_walk_shows_in_the_next_listing() {
     let h = Harness::new().await;
     seed_tree(&h).await;

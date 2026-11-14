@@ -210,13 +210,19 @@ impl SubtreePrefetcher {
 
 impl MountCore {
     /// `opendir` of `path` just happened: when it completes a recursive walk, reads the
-    /// walk's root in one go (unless that read is already fresh or recently failed).
+    /// walk's root in one go (unless that read is already fresh or recently failed). It reads
+    /// nothing while this mount has a delete queued or in flight at or below the root: a delete
+    /// walk (`rm -r`) never uses the content, and its folders are gone a moment later, so each
+    /// opendir would start the whole read again and wait for it. A read already running goes on.
     pub(crate) async fn prefetch_for_walk(&self, path: &FsPath) {
         let prefetcher = &self.inner.prefetcher;
         let Some(root) = prefetcher.observe_opendir(path) else {
             return;
         };
         if prefetcher.fresh_snapshot(path).is_some() || prefetcher.recently_abandoned(&root) {
+            return;
+        }
+        if self.inner.group_commit.deletes_at_or_below(&root) {
             return;
         }
         let Some(_reading) = prefetcher.start_reading(&root) else {
