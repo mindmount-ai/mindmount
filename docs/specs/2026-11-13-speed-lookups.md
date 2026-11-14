@@ -98,11 +98,78 @@ How many stats each folder took could not be counted: the server log has no path
   from zero. A listing that gets no HTTP answer (a timeout or a transport error) fails the
   lookup, and every lookup waiting on it, with the error a stat would get (`ETIMEDOUT`, `EIO`),
   without a stat: against a hung server a stat would only wait for the same timeout again. After
-  an HTTP error answer (`5xx`, `404`, any other status) the lookups stat.
+  an HTTP error answer (`5xx`, any other status but `404`) the lookups stat. A `404` is not a
+  failure: see 4.
 - **Complete listings answer too:** an opendir listing (every page) and a fresh recursive-read
   snapshot of the folder give the same answers for the same time, covering every name.
 - **Freshness across mounts stays at 1 s:** a name another mount creates shows within 1 s.
 - No new setting.
+
+### Measured after 1–3 (trace of the cloud-like run, 2026-11-14)
+
+A run with every request tagged by the kernel operation that caused it
+(`.superpowers/sdd/2026-11-13-speed-lookups/trace-findings.md`, not committed):
+
+- `rm -rf node_modules`: 12,054 of 12,340 stats are a `getattr` of the folder that holds the
+  entry being removed, about one per removed entry. The mount runs with `default_permissions`;
+  after each unlink or rmdir the kernel drops the folder's attributes and asks for them before
+  the next one. The mount has dropped that folder's record at its own change
+  (`MetaCache::own_change_above`), so each getattr stats. Each unlink waits for that stat, so
+  only about 3 deletes go in each batch. 511 of 579 read-batch pages re-read the whole
+  `node_modules` subtree: each opendir after the last read's 1 s starts it again, and the
+  opendir waits for it.
+- `npm ci`: 951 prefetch listings answered `404` (folders npm made that the server does not
+  have yet), each followed by a stat that also answered `404`. `mkdir`'s free-name check sent
+  790 stats, all `404`, most right after the kernel's lookup of the same name had stat'ed it.
+  About 3,300 stats answered `404` in folders this mount made more than 1 s before.
+- `git clone`: the same patterns, smaller.
+
+### 4. A missing folder answers "not found" (mount)
+
+- **A listing that answers `404`** (prefetch or opendir, first page) records the folder as
+  empty: every name in it is not found for 1 s from when the request was sent, the same answer
+  and time as a listing with no names. The server answers `404` for a listing only when the
+  caller can see nothing at or below the folder (`folder_visibility`; an implicit folder is
+  visible exactly when something below it is readable), so no name below it can stat as found.
+  This mount's own changes win as in 3.
+- **A miss in a folder this mount made** (its inode is a local folder: it was not on the server
+  at its `mkdir`) lists the folder at once instead of on the second miss: the listing costs one
+  request like the stat, and most likely answers `404`, which answers every name in it for 1 s.
+- **`mkdir`'s free-name check** uses the same answers a lookup uses: a name a recent listing
+  does not have (`not_listed_here`) is free, with no stat.
+
+### 5. A "not found" answer is kept for 1 s (mount)
+
+- A stat that answers `404` is kept as an absence for `metadata_freshness` (1 s) from when its
+  request was sent, as a found record is. While it is fresh, `fetch_meta` answers "not found"
+  with no request: `mkdir`'s free-name check right after the kernel's lookup, `rename`'s target
+  check, a lookup the kernel repeats.
+- Kept and dropped by the same rules as records: newest answer wins; this mount's change of
+  the path, a folder rename above it, or a change below it that can make it appear
+  (`own_change_above`) drops it; `latest` and `fresh` never return it.
+
+### 6. A folder's attributes survive this mount's changes below it (mount)
+
+- When this mount changes a path, the records of the folders above it are not dropped but kept
+  for attributes only: `getattr` of such a folder answers from that record while it is less
+  than `metadata_freshness` (1 s) old, with no stat. Every other use (`fresh`, `latest`,
+  lookups, `rmdir`'s check, listings' implicit-folder check) sees no record, as today, so a
+  folder that may have vanished or appeared is still asked about.
+- Why it is safe: within this mount's view, its own changes below a folder never make the
+  folder stop being a folder (a folder it empties is kept, spec "Folders"), and its times may
+  lag by at most the 1 s of the record, which the 1 s rule allows. A change of the folder itself
+  (rename, rmdir) drops its record as today.
+- Effect: during `rm -r`, at most one stat per folder per second instead of one per removed
+  entry.
+
+### 7. No subtree read while this mount deletes below it (mount)
+
+- A recursive walk's subtree read (spec "Recursive reads") is not started while this mount has
+  a delete queued or in flight at or below the walk's root (`deletes_at_or_below`). The walk
+  lists folder by folder, as it does when a read is abandoned. A read that is running goes on.
+- Why: a delete walk (`rm -r`) never reads the content it would prefetch, and its folders are
+  gone a moment later; today each opendir after a read's 1 s starts the whole read again and
+  waits for it.
 
 ## What does not change
 
@@ -130,3 +197,8 @@ gates as PR #48. Never the remote-mount profile (the owner runs it at the very e
 ## Out of scope
 
 A change feed, a server folder delete, the remote-mount benchmark.
+
+Seen in the trace and left for later: lookups in server folders that npm comes back to after
+more than 1 s (about 6,200 stats in `npm ci`: the 1 s rule itself; a change feed is the way to
+keep answers longer); `rename` sending the queue first for each lock-file rename of `git` (12
+batches of one item in `git clone`).

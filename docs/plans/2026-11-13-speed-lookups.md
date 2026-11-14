@@ -161,3 +161,166 @@ A record from the listing makes step 1 answer, so `getattr` and `unlink` gain wi
 - [ ] **Step 2:** Alone on the box: `docker/mount-bench/run.sh --profile cloud-like` (background run; wait for its notice). Expected: exit 0 and `target/bench/<UTC time>/report.md`.
 - [ ] **Step 3:** `docker/mount-bench/run.sh compare /home/ubuntu/projects/agent-fs/.worktrees/speed-fast/target/bench/20261113T082225Z target/bench/<after>`. For the PR, a before/after table per step: mount time, ratio, gate (≤ 5× or ≤ 10×, as PR #48), `GET /v1/stat` count and server time, `GET /v1/list` count, `POST /v1/batch` count. No remote-mount run, no local-profile run.
 - [ ] **Step 4:** If a fix follows from the run, re-run only what it touches and say so. Nothing else to commit (`target/` is ignored).
+
+---
+
+## Follow-up (2026-11-14): spec sections 4–7
+
+Owner: "do both" (a missing folder answers not found; old records stop costing a stat per
+entry), shaped by the trace in the spec's "Measured after 1–3". Same Global Constraints, with
+these additions:
+
+- **Baseline benchmark:** `target/bench/20261113T170727Z` (this branch at d9d0f88).
+- **Folder record kept for attributes only** (Task 9) must be invisible to every caller but
+  `getattr`. Review focus: no `fresh`/`latest` caller changes behaviour.
+- **Absences** (Task 8) are never returned by `fresh` or `latest`; every rule that drops a
+  record drops an absence too.
+- No new term in the glossary unless a name is needed; then it goes there first.
+
+### Task 7: A missing folder answers "not found" (mount)
+
+Spec section 4.
+
+**Files:** `crates/mindmount-mount/src/core/dir.rs` (`prefetch_folder`, `list_server_folder`),
+`core/recent_listings.rs` (`note_miss`), `core/lookup.rs` (`server_meta_for_lookup`),
+`core/namespace.rs` (`mkdir`), tests in `crates/mindmount-mount/tests/it/folder_prefetch.rs`
+and the unit tests of `recent_listings.rs`.
+
+- [ ] **Step 1: Failing tests** (core, request counts through the test seam the existing
+  `folder_prefetch.rs` tests use):
+  - `a_prefetch_listing_that_answers_404_answers_every_name_absent`: a server folder path with
+    nothing on the server, two misses in it → one `List` (404), no `Stat` after it; a third
+    name within 1 s → no request; after 1 s → asks again.
+  - `an_opendir_of_a_missing_folder_answers_names_absent`: opendir of a folder whose listing
+    answers 404 (first page) → a lookup in it within 1 s sends nothing.
+  - `a_404_listing_never_hides_this_mounts_own_entries`: a file created (queued) in that folder
+    after the listing was sent is found; a name with an inode is found.
+  - `a_403_listing_is_not_not_found`: a listing answering 403 (a path outside the token's
+    paths) falls back to a stat as today (guard: passes before and after).
+  - `the_first_miss_in_a_folder_this_mount_made_lists`: `mkdir d`, wait past `negative_ttl`,
+    one lookup `d/x` → one `List`, no `Stat`; `d/y` within 1 s → no request.
+  - `mkdir_of_a_name_a_recent_listing_lacks_sends_no_stat`: a listing of `/p` (with
+    other names), then `mkdir /p/new` → no `Stat`.
+  - Unit (recent_listings): `note_miss` with "list at once" gives `Miss::List` on the first
+    miss; single flight still holds (a second caller waits).
+- [ ] **Step 2:** Run (`cargo test -p mindmount-mount --test it folder_prefetch::`,
+  `cargo test -p mindmount-mount --lib recent_listings`); the new ones fail.
+- [ ] **Step 3:** Implement:
+  - `prefetch_folder`: `Err(error) if is_not_found(&error)` → `ticket.listed(sent_at,
+    Vec::new(), Covers::All)`, then `Ok(())`. Keep "no answer" and other HTTP errors as they are.
+  - `list_server_folder`: a `404` on the first page (`cursor` is `None`) records
+    `(path, first_sent_at, [], Covers::All)` before returning the empty listing; a `404` on a
+    later page records nothing.
+  - `note_miss` takes whether to list at once (a parameter or a second method; your choice,
+    keep it small). `server_meta_for_lookup` asks it to when the folder's inode is
+    `Origin::LocalFolder`. Bind the inode lookup alone (no inodes lock held across other locks).
+  - `mkdir`: before `fetch_meta`, a name `not_listed_here` answers absent is free.
+  - Update the doc comments of `prefetch_folder` and `server_meta_for_lookup` (they say a `404`
+    is a failure).
+- [ ] **Step 4:** Tests pass; whole mount `it`; `cargo test -p mindmount-mount --lib`; update
+  counts in existing tests per Global Constraints (a `Stat` that disappears after a 404 listing).
+- [ ] **Step 5: Commit** `perf(mount): a folder the server does not have answers every name not found for 1 s`.
+
+### Task 8: A "not found" answer is kept for 1 s (mount)
+
+Spec section 5.
+
+**Files:** `crates/mindmount-mount/src/meta.rs` (`MetaCache`), `core/mod.rs` (`fetch_record`),
+`core/lookup.rs` (`known_without_asking`), unit tests in `meta.rs`, core tests in
+`crates/mindmount-mount/tests/it/` (the module that covers `mkdir` and `rename` request counts;
+find it with `grep -ln "fn mkdir\|rename" crates/mindmount-mount/tests/it/*.rs`).
+
+- [ ] **Step 1: Failing tests:**
+  - Unit (`meta.rs`): `an_absence_is_fresh_for_the_window`; `an_absence_is_never_fresh_or_latest`
+    (`fresh`/`latest` give `None`); `an_older_answer_never_replaces_a_newer_absence` and the
+    reverse; `own_change_drops_an_absence`; `own_change_above_drops_absences_of_the_folders_above`;
+    `a_subtree_change_drops_absences_below`; `invalidate_drops_an_absence`; `put_own_replaces_an_absence`.
+  - Core: `mkdir_right_after_a_lookup_that_missed_sends_no_second_stat` (lookup `x` → one
+    `Stat` 404; `mkdir x` → no request); `rename_onto_a_name_just_looked_up_sends_no_stat_for_the_target`;
+    `a_name_created_here_after_a_404_is_found` (lookup 404, create, lookup → found);
+    `an_absence_ends_after_the_window` (`with_short_freshness`: asks again).
+- [ ] **Step 2:** Run; the new ones fail.
+- [ ] **Step 3:** Implement: `Record` holds a found entry or an absence (an enum or an
+  `Option<EntryMeta>`; your choice). `absent_at` stores the absence (unless outdated) instead of
+  only removing. `fresh_absent(path) -> bool`. `fresh` and `latest` skip absences. Every
+  removal rule (`own_change`, `own_change_above`, `invalidate`, `prune`) covers absences.
+  `fetch_record`: a fresh absence → `Ok(None)` with no request. `known_without_asking`: a fresh
+  absence answers like a fresh record.
+- [ ] **Step 4:** Tests pass; `cargo test -p mindmount-mount --lib`; whole mount `it`;
+  `cargo test -p mindmount-mount --test write_memory`; update counts in existing tests per
+  Global Constraints.
+- [ ] **Step 5: Commit** `perf(mount): a not-found answer is kept for one second like a record`.
+
+### Task 9: A folder's attributes survive this mount's changes below it (mount)
+
+Spec section 6.
+
+**Files:** `crates/mindmount-mount/src/meta.rs` (`own_change_above`, a new reader for
+`getattr`), `core/lookup.rs` (`getattr`), unit tests in `meta.rs`, a core test module in
+`crates/mindmount-mount/tests/it/` (the one that covers `getattr` request counts, or
+`group_commit.rs` beside the unlink tests).
+
+- [ ] **Step 1: Failing tests:**
+  - Unit: `own_change_above_keeps_folder_records_for_attributes_only` (after it, `fresh` and
+    `latest` give `None` for the folder; the attributes reader gives the record while it is
+    younger than the window, then `None`); `a_change_of_the_folder_itself_drops_it`
+    (`own_change` Path and Subtree); `a_newer_answer_replaces_an_attributes_only_record`.
+  - Core: `getattr_of_a_folder_after_an_unlink_inside_sends_no_stat` (list a folder with three
+    files, unlink one, `getattr` the folder → no `Stat`; unlink a second, `getattr` → no `Stat`);
+    `getattr_after_the_window_asks_again` (`with_short_freshness`);
+    `a_folder_this_mount_emptied_still_answers_as_a_folder` (unlink every file of an implicit
+    folder, `getattr` → a folder, as today, before and after the window);
+    `lookup_of_the_folder_still_asks` (guard: a lookup of the folder's name after a change
+    below it behaves as today).
+- [ ] **Step 2:** Run; the new ones fail.
+- [ ] **Step 3:** Implement: `own_change_above` marks each ancestor's record attributes-only
+  (with the change time) instead of removing it; `fresh`, `latest` and `is_outdated`'s newer-
+  record test ignore such records; a new `fresh_folder_attrs(path)` gives a folder record
+  (kind folder only) still younger than the window. `getattr`: after `local_entry`, when there
+  is no fresh record and `fresh_folder_attrs` has one, answer `attr_of` from it with no request.
+  Do not call `keep_emptied_folder` on that path.
+- [ ] **Step 4:** Tests pass; `cargo test -p mindmount-mount --lib`; whole mount `it`; update
+  counts per Global Constraints.
+- [ ] **Step 5: Commit** `perf(mount): getattr of a folder answers from its record through this mount's changes below it`.
+
+### Task 10: No subtree read while this mount deletes below it (mount)
+
+Spec section 7.
+
+**Files:** `crates/mindmount-mount/src/core/prefetcher.rs` (`prefetch_for_walk`), core tests
+beside the existing recursive-read tests (`grep -ln "read_subtree\|ReadBatch\|read-batch" crates/mindmount-mount/tests/it/*.rs`).
+
+- [ ] **Step 1: Failing test:** `a_walk_that_deletes_starts_no_subtree_read`: a walk that would
+  start a subtree read (copy the setup of the existing test that proves a read starts), with a
+  delete of this mount queued below the root → no read-batch request; the opendir lists the
+  folder. Guard: `a_walk_without_deletes_still_reads_the_subtree` (passes before and after).
+- [ ] **Step 2:** Run; the new one fails.
+- [ ] **Step 3:** Implement: in `prefetch_for_walk`, return before `start_reading` when
+  `group_commit.deletes_at_or_below(&root)`.
+- [ ] **Step 4:** Tests pass; whole mount `it`.
+- [ ] **Step 5: Commit** `perf(mount): a walk that deletes below its root starts no subtree read`.
+
+### Task 11: Docs and mount-e2e tests
+
+**Files:** `docs/specs/2026-10-24-mindmount-mount-design.md` ("Read path and caching",
+"Folder prefetch", "Recursive reads"), README "Mount", `docker/mount-e2e/tests/` (the module
+with the folder-prefetch tests), `docker/mount-e2e/tests/bench.py` budgets if they move.
+
+- [ ] **Step 1: e2e tests** (kernel path, request counts from the mount's status file as the
+  existing prefetch e2e tests read them):
+  - `rm -r` of a folder of 200 files on the server sends at most 10 stats (today about 200).
+  - In a folder made on the mount more than 1 s ago, looking up 50 missing names sends at most
+    3 requests.
+  - `mkdir` of 20 new names in a listed folder sends no stat beyond the lookups' own.
+- [ ] **Step 2:** Docs: the four rules (spec 4–7) in the mount spec, one line each in the README.
+- [ ] **Step 3:** Run the new e2e tests alone first (`docker/mount-e2e/run.sh -k "<names>"`).
+- [ ] **Step 4: Commit** docs and tests as two commits, docs first.
+
+### Task 12: Whole checks and the cloud-like benchmark
+
+- [ ] **Step 1:** As Task 6 Step 1, one at a time, including `docker/mount-e2e/run.sh --bench`
+  (budgets may only go down; a budget that goes up needs a stated reason).
+- [ ] **Step 2:** Alone on the box: `docker/mount-bench/run.sh --profile cloud-like`.
+- [ ] **Step 3:** `docker/mount-bench/run.sh compare target/bench/20261113T170727Z target/bench/<after>`,
+  plus the PR #48 baseline `/home/ubuntu/projects/agent-fs/.worktrees/speed-fast/target/bench/20261113T082225Z`.
+  A table per step: mount time, ratio, gate, stat / list / batch / read-batch counts.
