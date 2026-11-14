@@ -29,15 +29,14 @@ impl MountCore {
         if self.local_entry(&path).is_some() {
             return Err(Errno::EEXIST);
         }
-        // Inside a new folder, or one a recent listing lacks the name in, the name is known to
-        // be free: no `stat`. Free of queued saves too: both check the queue for an entry at
-        // or below it.
-        let known_free =
+        // Inside a new folder, or one a recent listing lacks the name in, the server is known
+        // not to have the name: no `stat`. Free of queued saves too: both check the queue for
+        // an entry at or below it. A folder this mount emptied and keeps still takes the name,
+        // as it does for `lookup`.
+        let known_absent =
             self.absent_in_new_folder(&path).is_some() || self.not_listed_here(&path).is_some();
-        if !known_free
-            && (self.fetch_meta(&path).await?.is_some()
-                || self.keep_emptied_folder(&path).is_some())
-        {
+        let on_server = !known_absent && self.fetch_meta(&path).await?.is_some();
+        if on_server || self.keep_emptied_folder(&path).is_some() {
             return Err(Errno::EEXIST);
         }
         let ino = {
