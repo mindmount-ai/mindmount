@@ -147,19 +147,23 @@ A run with every request tagged by the kernel operation that caused it
 - Kept and dropped by the same rules as records: newest answer wins; this mount's change of
   the path, a folder rename above it, or a change below it that can make it appear
   (`own_change_above`) drops it; `latest` and `fresh` never return it.
+- A found entry stored for a path drops the older kept absences of the folders above it: an
+  implicit folder exists once something below it is found. An absence asked later stands.
 
 ### 6. A folder's attributes survive this mount's changes below it (mount)
 
 - When this mount changes a path, the records of the folders above it are not dropped but kept
   for attributes only: `getattr` of such a folder answers from that record while it is less
-  than `metadata_freshness` (1 s) old, with no stat. Every other use (`fresh`, `latest`,
+  than `metadata_freshness` (1 s) old, counted from when its request was sent (not from the
+  change), with no stat. Every other use (`fresh`, `latest`,
   lookups, `rmdir`'s check, listings' implicit-folder check) sees no record, as today, so a
   folder that may have vanished or appeared is still asked about.
 - Why it is safe: within this mount's view, its own changes below a folder never make the
   folder stop being a folder (a folder it empties is kept, spec "Folders"), and its times may
   lag by at most the 1 s of the record, which the 1 s rule allows. A change of the folder itself
   (rename, rmdir) drops its record as today.
-- Effect: during `rm -r`, at most one stat per folder per second instead of one per removed
+- Effect: during `rm -r`, at most one stat per folder per second (the record answers only
+  while its request is less than 1 s old) instead of one per removed
   entry.
 
 ### 7. No subtree read while this mount deletes below it (mount)

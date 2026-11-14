@@ -165,12 +165,19 @@ removes its own folder.
 
 ### Metadata
 
+- When this mount changes a path, the records of the folders above it are kept for `getattr`
+  only, while their request is less than 1 s old: `rm -r` sends at most one `stat` per folder
+  per second. Every other use sees no record, so a folder that may have vanished is still asked
+  about.
 - The kernel caches attributes and names for 1 s. `READDIRPLUS` returns attributes
   with each listed name, so `ls -l` costs one list call per 1,000 entries.
 - "Not found" is cached by the kernel for 1 s only after a real `404`, a local answer in a
   new folder (next point), or a folder prefetch's answer, for the time it has left (see
   "Folder prefetch"). Timeouts and transport errors return an error and are never cached as
-  absence.
+  absence. The mount keeps a stat's `404` as an absence for `metadata_freshness` (1 s) from
+  its request, so the checks right after a lookup (`mkdir`'s free-name check, `rename`'s
+  target) send no second `stat`. A found entry stored for a path drops the older absences of
+  the folders above it; this mount's own changes drop absences as they drop records.
 - **New folders answer "not found" themselves.** `mkdir` notes the folder's creation time.
   For `negative_ttl` from then, a lookup of a name inside it that the mount does not know
   answers not found without a request, cached by the kernel only for the rest of that time;
@@ -221,7 +228,8 @@ removes its own folder.
 - **Folder prefetch.** The second lookup miss in one folder within `metadata_freshness` (1 s)
   of the first lists the folder once. A miss is a lookup that would send a `stat`: no fresh
   record and no local answer (the status folder, a local entry, a new-folder note). The first
-  miss stats as before. The listing is one `list` page (at most 1,000 names), stored as an
+  miss stats as before, except in a folder this mount made, where the first miss lists at
+  once. The listing is one `list` page (at most 1,000 names), stored as an
   `opendir` listing is (records, hides, own changes, local kinds win); lookups that miss in
   that folder while it is in flight wait for it instead of sending their own `stat`.
   - For 1 s from when the listing request was sent, a name in it answers from its record (so
@@ -236,11 +244,15 @@ removes its own folder.
     found" from a listing while this mount has an inode at that path, a queue entry at or below
     it, or changed the path after the listing request was sent. A folder this mount emptied and
     keeps is still found.
+  - A listing that answers `404` (first page) means the caller can see nothing at or below the
+    folder, so it answers every name in it not found for the same 1 s, like a listing with no
+    names. `mkdir`'s free-name check uses these answers too: a name a recent listing does not
+    have is free, with no `stat`.
   - A listing that fails never means "not found", and the folder's misses count from zero.
     One that gets no HTTP answer (a timeout or a transport error) fails the lookup, and every
     lookup waiting on it, with the error a stat would get, without a stat: against a hung
-    server a stat would only wait for the same timeout again. After an error status (`404`
-    included) the lookups stat. A rename of the folder or its `rmdir` forgets its listing.
+    server a stat would only wait for the same timeout again. After any other error
+    status the lookups stat. A rename of the folder or its `rmdir` forgets its listing.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
 
@@ -286,7 +298,10 @@ When the access pattern looks recursive (several `opendir` calls under one subtr
 within a short window), the mount reads that subtree with the resumable `read-batch`
 prefix mode (see "Server and client changes"): metadata for everything below, plus
 inline content for small text files. `find` and the first `grep -r` then cost a few
-calls instead of one per folder and one per file. A plain `ls` never prefetches.
+calls instead of one per folder and one per file. A plain `ls` never prefetches. The read is
+not started while this mount has a delete queued or in flight at or below its root: a delete
+walk (`rm -r`) never reads the content, and the walk lists folder by folder instead. A read
+that is running goes on.
 A later read of the same subtree (or a folder inside it) leaves content out
 (metadata-only pages) while the content cache has evicted nothing since the read with
 content: unchanged files open from the cache, changed ones are fetched at open.
