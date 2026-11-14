@@ -376,6 +376,10 @@ async fn hidden_gone_folders(
 /// and compares it with the upper bound. A plain range test with `LIMIT 1` let the planner
 /// pick a scan of the whole table on some `ANALYZE` samples, betting it would stop early.
 /// `FOLDERS_CARRIERS_SQL` and `PAST_FOLDERS_SQL` test descendants the same way.
+/// Under row-level security only a leakproof condition may go into an index lookup, and
+/// text `||` is not leakproof: a bound must reach the comparison already built (a
+/// parameter, or a column of a `MATERIALIZED` CTE, as `scanned` in `PAST_FOLDERS_SQL`),
+/// never as `path || '/'` in place: a merged subquery would put the `||` back.
 pub const FOLDER_CARRIERS_SQL: &str = concat!(
     "
 SELECT EXISTS (SELECT 1 FROM (SELECT n.path FROM nodes n
@@ -473,8 +477,9 @@ ORDER BY s.path
 /// newest row ended, while that carrier's node exists. `$6` is the caller's
 /// readable carriers, `NULL` for every carrier. One row per scanned path, as for files.
 pub const PAST_FOLDERS_SQL: &str = r#"
-WITH scanned AS (
-    SELECT DISTINCT f.path FROM folder_versions f
+WITH scanned AS MATERIALIZED (
+    SELECT DISTINCT f.path, (f.path || '/') COLLATE "C" AS lo, (f.path || '0') COLLATE "C" AS hi
+    FROM folder_versions f
     WHERE f.tenant_id = $1 AND f.parent_path = $2 AND f.path > $4 AND f.change_id <= $3
       AND (f.superseded_by IS NULL OR f.superseded_by > $3)
     ORDER BY f.path
@@ -489,9 +494,9 @@ CROSS JOIN LATERAL (
         (SELECT x.acl_node_id FROM nodes x
          WHERE x.tenant_id = $1 AND x.path = s.path LIMIT 1),
         (SELECT $7::uuid FROM (SELECT y.path FROM nodes y
-                               WHERE y.tenant_id = $1 AND y.path > s.path || '/'
+                               WHERE y.tenant_id = $1 AND y.path > s.lo
                                ORDER BY y.path LIMIT 1) first
-         WHERE first.path < s.path || '0')
+         WHERE first.path < s.hi)
     ) AS carrier
 ) live
 LEFT JOIN LATERAL (

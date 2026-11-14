@@ -1011,6 +1011,59 @@ fn assert_scans(label: &str, plan: &Value, table: &str, suffix: &str, bound: Opt
     }
 }
 
+/// Asserts that `plan` searches `table` by a lower bound on `column` (`column > …` in an
+/// index condition) and never tests a range of `column` as a filter of a `table` scan. Under
+/// row-level security only a leakproof condition goes into an index lookup; a bound built in
+/// place (`path > f.path || '/'`, and text `||` is not leakproof) stays a filter, and the
+/// scan reads all of the tenant's rows. The plan guard misses that when the planner reaches
+/// the rows by another route, so the probe's own index condition is asserted.
+fn assert_bound_in_index(label: &str, plan: &Value, table: &str, column: &str) {
+    let mut conditions = Vec::new();
+    let mut filters = Vec::new();
+    table_conditions(plan, table, &mut conditions, &mut filters);
+    let lower = format!("{column} > ");
+    assert!(
+        conditions
+            .iter()
+            .any(|condition| condition.contains(&lower)),
+        "{label}: no scan of {table} has `{lower}…` in its index condition:\n{plan:#}"
+    );
+    let ranges = [format!("({column} > "), format!("({column} < ")];
+    assert!(
+        !filters
+            .iter()
+            .any(|filter| ranges.iter().any(|range| filter.contains(range.as_str()))),
+        "{label}: a scan of {table} filters a range of {column}: {filters:?}:\n{plan:#}"
+    );
+}
+
+/// The index conditions and filters of the scans of `table`'s partitions under `plan`.
+fn table_conditions(
+    plan: &Value,
+    table: &str,
+    conditions: &mut Vec<String>,
+    filters: &mut Vec<String>,
+) {
+    match plan {
+        Value::Object(node) => {
+            let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
+            let of_table = field("Relation Name")
+                .strip_prefix(table)
+                .is_some_and(|rest| rest.starts_with("_p"));
+            if of_table {
+                conditions.push(field("Index Cond").to_owned());
+                filters.push(field("Filter").to_owned());
+            }
+            node.values()
+                .for_each(|value| table_conditions(value, table, conditions, filters));
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|value| table_conditions(value, table, conditions, filters)),
+        _ => {}
+    }
+}
+
 const CREATED_INDEX: &str = "_tenant_id_created_at_id_idx";
 
 /// The scans of a relation under `plan`: (index name, scan direction), empty for a scan with
@@ -1141,13 +1194,14 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
             PARENT_INDEX,
             bound,
         );
+        assert_bound_in_index("view: folders", plan, "nodes", "path");
     }
     planner
         .check("folder at a moment", FOLDER_AT_SQL, |q| {
             q.bind(tenant).bind("/docs").bind("/docs/sub").bind(moment)
         })
         .await;
-    planner
+    let folder_carriers = planner
         .check("folder carriers", FOLDER_CARRIERS_SQL, |q| {
             q.bind(tenant)
                 .bind("/docs")
@@ -1156,6 +1210,9 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
                 .bind("/docs/sub0")
         })
         .await;
+    for plan in &folder_carriers {
+        assert_bound_in_index("folder carriers", plan, "nodes", "path");
+    }
     // A folder restore's whole view reads the subtree's versions (one of the deep folders
     // here) by path, and each node's newest version by node.
     let deep = FsPath::parse("/docs/sub/d1").unwrap();
@@ -1196,7 +1253,7 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
         "_pkey",
         None,
     );
-    planner
+    let folders_carriers = planner
         .check("carriers of folders", FOLDERS_CARRIERS_SQL, |q| {
             q.bind(tenant)
                 .bind(vec!["/docs/sub".to_owned()])
@@ -1205,6 +1262,9 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
                 .bind(vec!["/docs/sub0".to_owned()])
         })
         .await;
+    for plan in &folders_carriers {
+        assert_bound_in_index("carriers of folders", plan, "nodes", "path");
+    }
     planner
         .check("moment time", MOMENT_TIME_SQL, |q| {
             q.bind(tenant).bind(moment)
