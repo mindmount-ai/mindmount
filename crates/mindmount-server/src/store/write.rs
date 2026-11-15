@@ -431,6 +431,14 @@ pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, e
      content_text, content_bytes, blob_sha256, content_sha256, size_bytes, media_type, metadata, \
      created_by, modified_by";
 
+/// The columns an existing file's row is updated in, in the order of the values each update
+/// gives (`SET ({REPLACED_FILE_COLUMNS}) = (...)`). The single-file and the batch update both
+/// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
+/// the two agree on the values too.
+pub(crate) const REPLACED_FILE_COLUMNS: &str = "content_text, content_bytes, blob_sha256, \
+     content_sha256, size_bytes, media_type, metadata, external_key, version, modified_by, \
+     modified_at";
+
 /// Updates the file `existing`, or inserts a new one at the physical path, with the write's
 /// content and attributes. Returns the node's id.
 async fn upsert_node(
@@ -444,14 +452,12 @@ async fn upsert_node(
 ) -> AppResult<NodeId> {
     let written: Result<NodeId, sqlx::Error> = match existing {
         Some(id) => {
-            sqlx::query_scalar(
-                "UPDATE nodes SET content_text = $3, content_bytes = $4, blob_sha256 = $5,
-                        content_sha256 = $6, size_bytes = $7,
-                        media_type = coalesce($8, media_type), metadata = coalesce($9, metadata),
-                        external_key = coalesce($10, external_key),
-                        version = version + 1, modified_by = $11, modified_at = now()
-                 WHERE tenant_id = $1 AND id = $2 RETURNING id",
-            )
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "UPDATE nodes SET ({REPLACED_FILE_COLUMNS})
+                     = ($3, $4, $5, $6, $7, coalesce($8, media_type), coalesce($9, metadata),
+                        coalesce($10, external_key), version + 1, $11, now())
+                 WHERE tenant_id = $1 AND id = $2 RETURNING id"
+            )))
             .bind(tenant)
             .bind(id)
             .bind(content.text)

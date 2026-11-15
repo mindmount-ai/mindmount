@@ -33,7 +33,9 @@ use crate::store::media::guess_media_type;
 use crate::store::node::{FILE_RETURNING, NodeRow};
 use crate::store::operation::Operation;
 use crate::store::resolver::Resolved;
-use crate::store::write::{NEW_FILE_COLUMNS, NodeBelow, WriteKind, reject_nodes_below};
+use crate::store::write::{
+    NEW_FILE_COLUMNS, NodeBelow, REPLACED_FILE_COLUMNS, WriteKind, reject_nodes_below,
+};
 
 /// The node holding each of the external keys in `$2`.
 pub const KEY_HOLDERS_SQL: &str =
@@ -42,19 +44,24 @@ pub const KEY_HOLDERS_SQL: &str =
 pub const DELETE_NODES_SQL: &str = "DELETE FROM nodes WHERE tenant_id = $1 AND id = ANY($2)";
 
 /// The replaced files, as `upsert_node` updates one: inline content by the upload rule,
-/// `None` attributes kept.
-pub const UPDATE_FILES_SQL: &str = "UPDATE nodes n
- SET content_text = u.text, content_bytes = u.bytes, blob_sha256 = NULL,
-     content_sha256 = u.sha, size_bytes = u.size, media_type = coalesce(u.media, n.media_type),
-     metadata = coalesce(u.meta, n.metadata), external_key = coalesce(u.ekey, n.external_key),
-     version = n.version + 1, modified_by = $10, modified_at = now()
- FROM unnest($2::uuid[], $3::text[], $4::bytea[], $5::bytea[], $6::bigint[], $7::text[],
-             $8::jsonb[], $9::text[]) AS u(id, text, bytes, sha, size, media, meta, ekey)
- WHERE n.tenant_id = $1 AND n.id = u.id";
+/// `None` attributes kept. A statement, not a literal, for the columns it shares with
+/// `upsert_node` (`REPLACED_FILE_COLUMNS`).
+pub fn update_files_sql() -> String {
+    format!(
+        "UPDATE nodes n
+         SET ({REPLACED_FILE_COLUMNS})
+             = (u.text, u.bytes, NULL, u.sha, u.size, coalesce(u.media, n.media_type),
+                coalesce(u.meta, n.metadata), coalesce(u.ekey, n.external_key),
+                n.version + 1, $10, now())
+         FROM unnest($2::uuid[], $3::text[], $4::bytea[], $5::bytea[], $6::bigint[], $7::text[],
+                     $8::jsonb[], $9::text[]) AS u(id, text, bytes, sha, size, media, meta, ekey)
+         WHERE n.tenant_id = $1 AND n.id = u.id"
+    )
+}
 
-/// `UPDATE_FILES_SQL` returning the rows as written, the statement `update_files` runs.
+/// `update_files_sql` returning the rows as written, the statement `update_files` runs.
 pub fn update_files_returning_sql() -> String {
-    format!("{UPDATE_FILES_SQL} RETURNING {FILE_RETURNING}")
+    format!("{} RETURNING {FILE_RETURNING}", update_files_sql())
 }
 
 /// The new files, returning the rows as written: the statement `insert_files` runs.
