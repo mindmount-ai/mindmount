@@ -202,6 +202,7 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
     const PART_BYTES: u64 = 8 * MIB;
+    const GIB_FOR_OFFSETS: u64 = 1024 * MIB;
 
     fn plan(segments: &[Segment]) -> Vec<PlannedPart> {
         let mut planner = PartPlanner::new(PART_BYTES);
@@ -398,6 +399,4 @@ mod tests {
             assert_legal(&segments, &parts);
         }
     }
-
-    const GIB_FOR_OFFSETS: u64 = 1024 * MIB;
 }

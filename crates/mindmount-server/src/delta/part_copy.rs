@@ -17,7 +17,7 @@ use super::apply::{BaseSource, DeltaReader, Span, base_read_error};
 use super::plan::{PartPlanner, Piece, PlannedPart, Segment};
 use super::rehash::Rehasher;
 use crate::app::AppState;
-use crate::blobs::{BlobError, BlobKey, ByteRange, ComposedUpload};
+use crate::blobs::{BlobError, BlobKey, ByteRange, ComposedUpload, S3_MAX_PARTS};
 use crate::error::{AppError, AppResult, error_chain};
 use crate::ingest::{
     ExpectedContent, IngestLimits, Ingested, InlineHead, Progress, Stored, StoredObject,
@@ -138,7 +138,8 @@ impl HeadSource<'_> {
                 None => return Ok(None),
                 Some(Span::Literal(bytes)) => return Ok(Some(self.give(bytes))),
                 Some(Span::Copy(range)) => {
-                    let take = (range.end - range.start).min(self.wanted - self.given);
+                    let take =
+                        (range.end - range.start).min(self.wanted.saturating_sub(self.given));
                     let split = range.start + take;
                     if split < range.end {
                         self.leftover = Some(split..range.end);
@@ -221,10 +222,14 @@ impl Composer<'_> {
     }
 
     async fn send(&mut self, part: PlannedPart) -> AppResult<()> {
-        self.parts = self
-            .parts
-            .checked_add(1)
-            .ok_or_else(|| AppError::internal("a part-copy plan passed 65,535 parts"))?;
+        let number = u64::from(self.parts) + 1;
+        if number > S3_MAX_PARTS {
+            return Err(AppError::internal(format!(
+                "a part-copy plan passed S3's {S3_MAX_PARTS} parts"
+            )));
+        }
+        self.parts = u16::try_from(number)
+            .map_err(|_| AppError::internal("a part number does not fit u16"))?;
         let len = part.len();
         match part {
             PlannedPart::Copy { offset, len } => {

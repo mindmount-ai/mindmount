@@ -580,6 +580,7 @@ struct Counts {
     uploaded: AtomicU64,
     copied: AtomicU64,
     ranged_reads: AtomicU64,
+    ranged_gets: AtomicUsize,
     parts: Mutex<BTreeMap<u16, u64>>,
     composed: AtomicUsize,
     completed: AtomicUsize,
@@ -663,6 +664,7 @@ impl BlobStore for CountingStore {
         if let Some(range) = range {
             let len = range.end_exclusive - range.start;
             self.counts.ranged_reads.fetch_add(len, Ordering::SeqCst);
+            self.counts.ranged_gets.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.get(key, range).await
     }
@@ -682,6 +684,11 @@ impl BlobStore for CountingStore {
 
 /// An app whose blob store counts, and a file of `PART_COPY_BASE_BYTES` at `/big.bin`.
 async fn part_copy_app() -> (TestApp, Arc<Counts>, Vec<u8>, ETag) {
+    part_copy_app_of(PART_COPY_BASE_BYTES).await
+}
+
+/// `part_copy_app` with a base of `base_len` bytes.
+async fn part_copy_app_of(base_len: usize) -> (TestApp, Arc<Counts>, Vec<u8>, ETag) {
     let counts = Arc::new(Counts::default());
     let store_counts = counts.clone();
     let app = TestApp::spawn_with_state(move |state: &mut AppState| {
@@ -691,7 +698,7 @@ async fn part_copy_app() -> (TestApp, Arc<Counts>, Vec<u8>, ETag) {
         });
     })
     .await;
-    let base = pattern(PART_COPY_BASE_BYTES);
+    let base = pattern(base_len);
     let etag = put_bytes(&app, "/big.bin", base.clone()).await;
     (app, counts, base, etag)
 }
@@ -786,15 +793,22 @@ async fn insert_near_the_top_of_a_large_file() {
         "parts were copied"
     );
     counts.assert_parts_legal();
+    // Every block after the insert is shifted, so none keeps its hash, yet the base is read
+    // in five ranged reads: the first copy and the rest of the head (the inline limit), the
+    // top-up of the first upload part, the copy part's blocks up to 16 MiB in one read, and
+    // its last block once the result ended.
+    assert_eq!(counts.ranged_gets.load(Ordering::SeqCst), 5);
 }
 
-/// Writes of 16 bytes at 0, 4 KiB, 8 MiB and the end: the copies between them, each too
-/// short for a part once the upload part before it is topped up, are read into upload parts,
-/// and every part is legal.
+/// Writes of 16 bytes at 0, 4 KiB, 8 MiB and the end of a 22 MiB base: the copies before
+/// 8 MiB are too short for a part once the upload part before them is topped up, so they are
+/// read into upload parts; the copy after 8 MiB is long enough to stay a copy part. Every
+/// part is legal.
 #[tokio::test]
 async fn scattered_short_copies_widen_into_legal_parts() {
-    let (app, counts, base, etag) = part_copy_app().await;
-    let (page, eight_mib, end) = (4096, 8 * MIB, PART_COPY_BASE_BYTES);
+    let base_len = 22 * MIB;
+    let (app, counts, base, etag) = part_copy_app_of(base_len).await;
+    let (page, eight_mib, end) = (4096, 8 * MIB, base_len);
     let commands = [
         literal([1u8; 16]),
         copy(16, page - 16),
@@ -805,7 +819,10 @@ async fn scattered_short_copies_widen_into_legal_parts() {
         literal([4u8; 16]),
     ];
     patch_and_check(&app, "/big.bin", &base, &etag, &commands, true).await;
-    assert_eq!(counts.composed.load(Ordering::SeqCst), 1);
+    assert!(
+        counts.copied.load(Ordering::SeqCst) > 0,
+        "the copy after 8 MiB is a copy part"
+    );
     counts.assert_parts_legal();
 }
 

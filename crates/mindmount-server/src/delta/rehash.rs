@@ -3,6 +3,8 @@
 //! hashed from its bytes: the bytes the server holds for upload parts, and ranged reads of
 //! the base for the copy parts it must hash.
 
+use std::ops::Range;
+
 use futures::StreamExt;
 use mindmount_proto::content_hash::{BLOCK_BYTES, BlockHashes, ContentHash, combine};
 use sha2::Digest;
@@ -101,12 +103,14 @@ impl Rehasher {
 
     /// Hashes or reuses the backlog's blocks. `following` is the length of the bytes the
     /// server holds that come next (0: the result ends); `None` means more copies may come,
-    /// so a block that runs past the backlog waits.
+    /// so a block that runs past the backlog waits. A run of blocks to hash is read together,
+    /// so a run within one copy is one ranged read of the base.
     async fn settle(&mut self, following: Option<u64>) -> AppResult<()> {
         let mut window = self.backlog.clone();
         if let Some(len @ 1..) = following {
             window.push((self.backlog_end, Segment::Literal(len)));
         }
+        let mut unread: Option<Range<u64>> = None;
         while self.done < self.backlog_end {
             let block = self.done / BLOCK_BYTES;
             let block_end = (block + 1) * BLOCK_BYTES;
@@ -114,19 +118,30 @@ impl Rehasher {
                 break;
             }
             let stop = block_end.min(self.backlog_end);
-            let reused = (self.current_len == 0)
+            let reused = self
+                .done
+                .is_multiple_of(BLOCK_BYTES)
                 .then(|| reusable_base_block(block, &window, self.base_len))
                 .flatten();
             match reused {
                 Some(base_block) => {
+                    if let Some(run) = unread.take() {
+                        self.read(run).await?;
+                    }
                     let hash = self.base_blocks.get(usize_of(base_block)?).ok_or_else(|| {
                         AppError::internal("a base object has fewer block hashes than blocks")
                     })?;
                     self.blocks.push(*hash);
                 }
-                None => self.read(self.done..stop).await?,
+                None => {
+                    let start = unread.map_or(self.done, |run| run.start);
+                    unread = Some(start..stop);
+                }
             }
             self.done = stop;
+        }
+        if let Some(run) = unread {
+            self.read(run).await?;
         }
         let done = self.done;
         self.backlog
@@ -134,19 +149,24 @@ impl Rehasher {
         Ok(())
     }
 
-    /// Reads the copied result bytes of `range` from the base and hashes them.
-    async fn read(&mut self, range: std::ops::Range<u64>) -> AppResult<()> {
-        let sources: Vec<std::ops::Range<u64>> = self
-            .backlog
-            .iter()
-            .filter_map(|(at, segment)| {
-                let Segment::Copy { offset, len } = *segment else {
-                    return None;
-                };
-                let (from, to) = (range.start.max(*at), range.end.min(at + len));
-                (from < to).then(|| offset + (from - at)..offset + (to - at))
-            })
-            .collect();
+    /// Reads the copied result bytes of `range` from the base and hashes them: one ranged
+    /// read per stretch of the base, copies that continue each other joined.
+    async fn read(&mut self, range: Range<u64>) -> AppResult<()> {
+        let mut sources: Vec<Range<u64>> = Vec::new();
+        for (at, segment) in &self.backlog {
+            let Segment::Copy { offset, len } = *segment else {
+                continue;
+            };
+            let (from, to) = (range.start.max(*at), range.end.min(at + len));
+            if from >= to {
+                continue;
+            }
+            let source = offset + (from - at)..offset + (to - at);
+            match sources.last_mut() {
+                Some(last) if last.end == source.start => last.end = source.end,
+                _ => sources.push(source),
+            }
+        }
         for source in sources {
             let mut bytes = self.base.read(source);
             while let Some(chunk) = bytes.next().await {
