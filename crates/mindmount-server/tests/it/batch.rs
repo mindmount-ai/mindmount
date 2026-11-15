@@ -2312,7 +2312,9 @@ async fn a_clash_found_late_falls_back_per_item() {
 }
 
 /// Fails if the batch took the one-by-one fallback since the statistics were reset: it runs
-/// each item under its own savepoint, through the single-file insert of a new file.
+/// each item under its own savepoint, through the single-file insert of a new file. Either
+/// sign alone proves the fallback (the bulk insert is `INSERT INTO nodes AS n`), so a
+/// reformatted single-file insert still leaves the savepoint check.
 async fn assert_no_one_by_one(app: &TestApp, role: u32) {
     let statements = statements_of(app, role).await;
     let listed = format!("{statements:#?}");
