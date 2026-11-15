@@ -11,9 +11,10 @@ use crate::locks::InodeGuard;
 
 use super::group_commit::{Condition, DeleteQueued};
 use super::listings::ListingChange;
+use super::read::ReadSource;
 use super::rename_plan::{RenameSource, RenameTarget, ReplacePlan, replace_plan};
 use super::virtual_node::refuse_virtual;
-use super::{MountCore, OwnChange, RecordOnFailure};
+use super::{Handle, MountCore, OwnChange, RecordOnFailure};
 
 impl MountCore {
     /// Spec "Folders": one `stat` checks the name is free; the folder then exists only in
@@ -400,21 +401,41 @@ impl MountCore {
 
     /// Mount spec, "Buffers belong to the inode": the handles on a file this mount is about to
     /// unlink or replace keep reading it, but its holes could no longer be read by path once
-    /// the name is gone or names another file. So they are fetched now, under the InodeLock.
-    /// A failure is logged by the fill and does not stop the unlink or rename: the orphan's
-    /// handles meet it at their next read (`ESTALE` once the state is lost).
+    /// the name is gone or names another file. So they are fetched now, under the InodeLock,
+    /// when some open handle can read the buffer: an orphan is never saved, so for write-only
+    /// handles (a log a daemon appends to) nothing would ever read them. A failure is logged
+    /// by the fill and does not stop the unlink or rename: the orphan's handles meet it at
+    /// their next read (`ESTALE` once the state is lost).
     async fn fetch_holes_before_orphaning(&self, inode: &InodeGuard) {
-        let Some(state) = self.write_state(inode.ino()) else {
+        let ino = inode.ino();
+        let Some(state) = self.write_state(ino) else {
             return;
         };
-        let mut state = state.lock().await;
-        if !state.has_handles() {
+        if !self.buffer_has_reader(ino) {
             return;
         }
+        let mut state = state.lock().await;
         let len = state.size();
         if let Err(errno) = self.fill_holes(Some(inode), &mut state, 0..len).await {
             tracing::debug!(?errno, ino = ?inode.ino(), "holes not fetched before the name went");
         }
+    }
+
+    /// An open handle reads `ino`'s write state: a readable write handle, or a read-only
+    /// handle opened while the state existed (Concurrency model rule 3). Found by a scan of
+    /// the handle table, so no count has to follow every open and release.
+    fn buffer_has_reader(&self, ino: Ino) -> bool {
+        self.inner.handles.any(|handle| match handle {
+            Handle::Write {
+                ino: of, readable, ..
+            } => *of == ino && *readable,
+            Handle::Read {
+                ino: of,
+                source: ReadSource::Buffer(_),
+                ..
+            } => *of == ino,
+            Handle::Read { .. } | Handle::Virtual(_) => false,
+        })
     }
 
     /// A file not uploaded yet (an editor's temp file) is uploaded before it is moved.

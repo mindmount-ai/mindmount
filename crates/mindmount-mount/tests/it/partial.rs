@@ -277,11 +277,40 @@ async fn a_hole_of_a_cached_version_is_read_without_a_request() {
     h.core.release(opened.fh).await;
 }
 
-/// A close queues a small file's save with its holes already filled: the batch sender reads
-/// nothing, and a failed hole read is that close's error.
-#[tokio::test]
+/// A close queues a small file's save with its holes already filled: the hole read runs in
+/// the close, before anything is queued, so the batch sender reads nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flush_fills_the_holes_before_queueing() {
-    let h = Harness::with_short_freshness().await;
+    let h = Harness::new().await;
+    h.put("/log.txt", "a\n").await;
+    let ino = h.ino("/log.txt").await;
+    let opened = h.core.open(ino, append_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 2, Bytes::from_static(b"b\n"))
+        .await
+        .unwrap();
+    let hold = h.core.hold_requests(RequestKind::Range);
+    let flush = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.flush(opened.fh).await }
+    });
+    hold.entered().await;
+    let status = h.status_text().await;
+    assert!(
+        status.contains("queued: 0\nbatch in flight: 0\n"),
+        "the hole is read before the save is queued: {status}"
+    );
+    hold.release();
+    flush.await.unwrap().unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
+}
+
+/// A close of a file whose base was replaced fails at the hole read, before queueing.
+#[tokio::test]
+async fn a_flush_of_a_replaced_base_is_estale() {
+    let h = Harness::new().await;
     h.put("/log.txt", "a\n").await;
     let ino = h.ino("/log.txt").await;
     let opened = h.core.open(ino, append_mode()).await.unwrap();
@@ -293,4 +322,44 @@ async fn a_flush_fills_the_holes_before_queueing() {
     assert_eq!(h.core.flush(opened.fh).await, Err(Errno::ESTALE));
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/log.txt").await, b"replaced\n");
+}
+
+/// Nothing can read an unlinked file's buffer through write-only handles (an orphan is never
+/// saved), so its holes are not fetched: `rm` of a log a daemon appends to downloads nothing.
+#[tokio::test]
+async fn unlinking_a_file_open_only_for_writing_fetches_nothing() {
+    let h = Harness::new().await;
+    for (name, mode) in [("append", append_mode()), ("write-only", write_mode())] {
+        h.put("/f.bin", base_bytes()).await;
+        let ino = h.ino("/f.bin").await;
+        let opened = h.core.open(ino, mode).await.unwrap();
+        h.core
+            .write(opened.fh, 3 * MIB as u64, Bytes::from_static(b"tail"))
+            .await
+            .unwrap();
+        let before = h.counts();
+        h.core.unlink(ROOT_INO, "f.bin").await.unwrap();
+        h.settle().await;
+        assert_eq!(h.counts().since(&before)[RequestKind::Range], 0, "{name}");
+        h.core.release(opened.fh).await;
+    }
+}
+
+/// A read-only handle that reads through the write state of a write-only writer keeps reading
+/// the unlinked file, its holes included.
+#[tokio::test]
+async fn a_reader_of_a_write_only_writers_buffer_still_reads_after_unlink() {
+    let h = Harness::new().await;
+    let base = base_bytes();
+    h.put("/f.bin", base.clone()).await;
+    let ino = h.ino("/f.bin").await;
+    let writer = h.core.open(ino, write_mode()).await.unwrap();
+    let reader = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    h.core.unlink(ROOT_INO, "f.bin").await.unwrap();
+    h.settle().await;
+    let at = 2 * MIB;
+    let read = h.core.read(reader.fh, at as u64, 64).await.unwrap();
+    assert_eq!(&read[..], &base[at..at + 64]);
+    h.core.release(reader.fh).await;
+    h.core.release(writer.fh).await;
 }
