@@ -913,10 +913,10 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         );
     }
 
-    // The history statements of a write, a delete or a move (one file or many), as a batch
-    // runs them when an item needs them (`record_batch_history`, in a batch without deletes
-    // as generic plans) and as a single-file write runs them with one-element arrays (the
-    // custom plan). Each reaches its rows by primary key.
+    // The many-row history statements, as a batch runs them when an item needs them
+    // (`record_batch_history`, in a batch without deletes as generic plans) and as a folder
+    // delete, a move and a folder restore run them (custom plans). A single-file write runs
+    // the one-row forms instead. Each reaches its rows by primary key.
     let new_file_path = FsPath::parse("/kb/f7/new.md").unwrap();
     let plans = planner
         .check_batch("batch: merge saves", MERGE_MANY_SQL, |q| {
