@@ -265,7 +265,7 @@ const INSERT_CHANGES_SQL: &str = "INSERT INTO changes (tenant_id, operation_id, 
                                content_sha256, size_bytes, position)
      ORDER BY r.position";
 
-/// Records the idempotency keys of many keyed operations of one path each, numbered after
+/// `REMEMBER_SQL` for many keyed operations of one path each, in one statement, numbered after
 /// `INSERT_CHANGES_SQL`'s parameters and sharing its `$1` tenant and `$3` actor: `$13` the
 /// keys, `$14` the operation names, `$15` the paths, `$16` the outcomes, `$17` the bodies,
 /// `$18` the retention as an interval. A key recorded after the cutoff updates nothing. The

@@ -1,8 +1,8 @@
 use crate::common;
 
 use common::{
-    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, opens_or_commits, reset_statements_of,
-    spawn_counting, statements_of,
+    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, reset_statements_of, spawn_counting,
+    statements_of,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
@@ -516,7 +516,9 @@ async fn a_stat_without_links_runs_one_query() {
         let commits = |query: &str| query == "COMMIT";
         let others = statements
             .iter()
-            .filter(|(query, _)| !(reads_tables(query) || opens_or_commits(query)))
+            .filter(|(query, _)| {
+                !(reads_tables(query) || begins(query) || sets_tenant(query) || commits(query))
+            })
             .count();
         let counts = (
             calls_of(&reads_tables),

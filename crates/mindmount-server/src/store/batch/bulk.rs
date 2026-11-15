@@ -46,7 +46,7 @@ pub const DELETE_NODES_SQL: &str = "DELETE FROM nodes WHERE tenant_id = $1 AND i
 /// The replaced files, as `upsert_node` updates one: inline content by the upload rule,
 /// `None` attributes kept. A statement, not a literal, for the columns it shares with
 /// `upsert_node` (`REPLACED_FILE_COLUMNS`).
-pub fn update_files_sql() -> String {
+fn update_files_sql() -> String {
     format!(
         "UPDATE nodes n
          SET ({REPLACED_FILE_COLUMNS})
