@@ -185,8 +185,9 @@ impl MountCore {
     /// The save's answer `meta` becomes the buffer's base (`WriteState::rebase`, spec
     /// "Saving"). `buffer_is_this_version`: false when the server replayed an older attempt,
     /// so neither the content cache nor the kernel's pages hold `meta`'s version. An answer
-    /// that names no version leaves nothing a later save or hole read could be pinned to:
-    /// these handles refuse further changes (`EIO`, logged).
+    /// that names no version leaves nothing a later save or hole read could be pinned to: the
+    /// save is shown (it happened), and the state is lost, so this call fails with `EIO`
+    /// (logged) and every later one on these handles with `ESTALE`.
     fn after_upload(
         &self,
         state: &mut WriteState,
@@ -198,6 +199,7 @@ impl MountCore {
         state.mark_saved();
         let Some(etag) = meta.etag.clone() else {
             state.mark_lost();
+            self.apply_own_change(path, OwnChange::Wrote { meta });
             return Err(self.log_failure(Op::Save, path, Errno::EIO, SAVED_WITHOUT_ETAG));
         };
         let size = file_size(&meta);

@@ -229,6 +229,12 @@ impl MountCore {
         {
             return Ok(AfterQueue::WaitForRoom(path, state.size()));
         }
+        if self.may_queue(&state) {
+            // A batch item is the whole file: its holes are fetched here, by this close (which
+            // gets any error), not one file at a time by the sender before a batch goes.
+            let len = state.size();
+            self.fill_holes(Some(&inode), &mut state, 0..len).await?;
+        }
         if self.queue_save(&inode, &mut state) {
             return Ok(self.queued(&state));
         }

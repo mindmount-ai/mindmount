@@ -898,7 +898,8 @@ impl MountCore {
     }
 
     /// Copies a queued file's buffer under its mount file lock, its holes fetched first (a
-    /// batch item is the whole file). A dirty file the batch may not carry (grown past the
+    /// batch item is the whole file; a flush fetched them already, so this sends a request
+    /// only for a file queued another way, such as a save at release). A dirty file the batch may not carry (grown past the
     /// inline limit, an upload of unknown outcome to replay) is saved directly instead, still
     /// under that lock: never dropped. A hole read that fails fails the file's save: kept for
     /// its handles, as a failed item's error is.

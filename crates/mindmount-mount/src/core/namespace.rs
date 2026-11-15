@@ -218,7 +218,10 @@ impl MountCore {
                 }
                 return Ok(Unlinked::Done);
             }
-            Some((inode, Origin::Server)) => self.settle_pending_upload(inode).await?,
+            Some((inode, Origin::Server)) => {
+                self.settle_pending_upload(inode).await?;
+                self.fetch_holes_before_orphaning(inode).await;
+            }
             None => {}
         }
         let Some(meta) = self.meta_for_unlink(path).await? else {
@@ -324,6 +327,10 @@ impl MountCore {
         if no_replace && target != RenameTarget::Free {
             return Err(Errno::EEXIST);
         }
+        if let Some(ino) = target_ino {
+            self.fetch_holes_before_orphaning(guard_of(&inodes, ino))
+                .await;
+        }
 
         let source = self.resolve_rename_source(&from, known_source).await?;
         let request = self.move_request(&from, &to, replace_plan(source.kind(), target)?);
@@ -389,6 +396,25 @@ impl MountCore {
             return Ok(());
         }
         self.commit(inode, &mut state).await
+    }
+
+    /// Mount spec, "Buffers belong to the inode": the handles on a file this mount is about to
+    /// unlink or replace keep reading it, but its holes could no longer be read by path once
+    /// the name is gone or names another file. So they are fetched now, under the InodeLock.
+    /// A failure is logged by the fill and does not stop the unlink or rename: the orphan's
+    /// handles meet it at their next read (`ESTALE` once the state is lost).
+    async fn fetch_holes_before_orphaning(&self, inode: &InodeGuard) {
+        let Some(state) = self.write_state(inode.ino()) else {
+            return;
+        };
+        let mut state = state.lock().await;
+        if !state.has_handles() {
+            return;
+        }
+        let len = state.size();
+        if let Err(errno) = self.fill_holes(Some(inode), &mut state, 0..len).await {
+            tracing::debug!(?errno, ino = ?inode.ino(), "holes not fetched before the name went");
+        }
     }
 
     /// A file not uploaded yet (an editor's temp file) is uploaded before it is moved.

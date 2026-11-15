@@ -6,6 +6,7 @@ use crate::common;
 
 use bytes::Bytes;
 use common::{Harness, PAST_FRESHNESS, append_mode, write_mode};
+use mindmount_mount::attr::ROOT_INO;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{OpenMode, SetAttr};
@@ -215,4 +216,81 @@ async fn small_file_append_saves_whole_through_group_commit() {
         "its hole, then one batch"
     );
     assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
+}
+
+/// Mount spec, "Buffers belong to the inode": a handle on a file this mount unlinks keeps
+/// reading it, its holes included (they are fetched before the name goes).
+#[tokio::test]
+async fn an_unlinked_files_handle_still_reads_its_holes() {
+    let h = Harness::new().await;
+    let base = base_bytes();
+    h.put("/f.bin", base.clone()).await;
+    let ino = h.ino("/f.bin").await;
+    let opened = h.core.open(ino, read_write()).await.unwrap();
+    h.core.unlink(ROOT_INO, "f.bin").await.unwrap();
+    h.settle().await;
+    assert!(h.server_lacks("/f.bin").await);
+    let at = 2 * MIB;
+    let read = h.core.read(opened.fh, at as u64, 64).await.unwrap();
+    assert_eq!(&read[..], &base[at..at + 64]);
+    h.core.release(opened.fh).await;
+}
+
+/// The same for a file another one is renamed over (an editor's save of its temp file).
+#[tokio::test]
+async fn a_replaced_files_handle_still_reads_its_holes() {
+    let h = Harness::new().await;
+    let base = base_bytes();
+    h.put("/f.bin", base.clone()).await;
+    let ino = h.ino("/f.bin").await;
+    let opened = h.core.open(ino, read_write()).await.unwrap();
+    h.write_file("/f.bin.tmp", b"new content").await.unwrap();
+    h.core
+        .rename(ROOT_INO, "f.bin.tmp", ROOT_INO, "f.bin", false)
+        .await
+        .unwrap();
+    h.settle().await;
+    let at = 2 * MIB;
+    let read = h.core.read(opened.fh, at as u64, 64).await.unwrap();
+    assert_eq!(&read[..], &base[at..at + 64]);
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"still mine"))
+        .await
+        .expect("the state is not lost");
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/f.bin").await, b"new content");
+}
+
+/// A hole of a version the content cache holds whole is filled from it, with no request.
+#[tokio::test]
+async fn a_hole_of_a_cached_version_is_read_without_a_request() {
+    let h = Harness::new().await;
+    h.put("/small.txt", "cached content").await;
+    assert_eq!(h.read_file("/small.txt").await.unwrap(), b"cached content");
+    let ino = h.ino("/small.txt").await;
+    let opened = h.core.open(ino, read_write()).await.unwrap();
+    let before = h.counts();
+    let read = h.core.read(opened.fh, 0, 64).await.unwrap();
+    assert_eq!(&read[..], b"cached content");
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Range], used[RequestKind::Get]), (0, 0));
+    h.core.release(opened.fh).await;
+}
+
+/// A close queues a small file's save with its holes already filled: the batch sender reads
+/// nothing, and a failed hole read is that close's error.
+#[tokio::test]
+async fn a_flush_fills_the_holes_before_queueing() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/log.txt", "a\n").await;
+    let ino = h.ino("/log.txt").await;
+    let opened = h.core.open(ino, append_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 2, Bytes::from_static(b"b\n"))
+        .await
+        .unwrap();
+    h.put("/log.txt", "replaced\n").await;
+    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::ESTALE));
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/log.txt").await, b"replaced\n");
 }
