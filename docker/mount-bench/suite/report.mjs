@@ -4,12 +4,13 @@
 //   node report.mjs build HEADER STEPS OUTDIR writes OUTDIR/results.json and OUTDIR/report.md,
 //                                             prints the report, and exits 1 when an expected
 //                                             step is missing, failed or was skipped
-// No gate: the report shows times, ratios and requests, never a verdict on them.
+// No gate on times, ratios or requests. The one verdict is the large group's bytes table: its Gate
+// column says whether a step sent more than its limit; it never changes the exit code.
 import os from "node:os";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { GROUPS, REAL_S3, STEPS } from "./steps.mjs";
+import { REAL_S3, STEPS } from "./steps.mjs";
 
 const LOCAL_PASSES = 3;
 const BYTES_PER_GB = 2 ** 30;
@@ -29,6 +30,15 @@ const ROUNDING_EPSILON = 1e-9;
 const SUB_SECOND_DECIMALS = 3;
 const SECONDS_DECIMALS = 1;
 const NO_VALUE = "-";
+const LARGE_GROUP = "large";
+const KIB = 1024;
+const MIB = 2 ** 20;
+// The bytes gate: a step may send 2 x the changed bytes, plus this much per save for requests,
+// headers and the metadata around each save.
+const SENT_PER_SAVE_BYTES = 64 * KIB;
+const SENT_PER_CHANGED_BYTE = 2;
+// An open is one metadata lookup, a few KiB with headers; more means it downloaded content.
+export const OPEN_RX_MAX_BYTES = 64 * KIB;
 // A mount step whose counts settled this much later than the step ended did work after its sync.
 const WORK_AFTER_SYNC_SECONDS = 0.5;
 const WORK_AFTER_SYNC_MARK = " (work after the sync)";
@@ -40,6 +50,8 @@ const REQUIRED_HEADER_VARIABLES = [
   "HEADER_DIRTY",
   "HEADER_STARTED_UTC",
   "HEADER_SMOKE",
+  "HEADER_GROUPS",
+  "HEADER_SQLITE_COMMITS",
   "HEADER_VERSIONED",
   "HEADER_HISTORY_WINDOW_DAYS",
   "HEADER_PROFILES",
@@ -70,6 +82,8 @@ export function buildHeader(env, osInfo = os) {
     dirty: env.HEADER_DIRTY === "true",
     started_utc: env.HEADER_STARTED_UTC,
     smoke: env.HEADER_SMOKE === "true",
+    groups: env.HEADER_GROUPS.split(",").filter((name) => name !== ""),
+    sqlite_commits: Number(env.HEADER_SQLITE_COMMITS),
     versioned: env.HEADER_VERSIONED === "true",
     history_window_days: Number(env.HEADER_HISTORY_WINDOW_DAYS),
     profiles_measured: env.HEADER_PROFILES.split(",").filter((name) => name !== ""),
@@ -141,6 +155,9 @@ function localEntry(steps, group, step) {
   return entry;
 }
 
+// The large group's step-log fields; the other groups have none.
+const BYTE_FIELDS = ["tx_bytes", "rx_bytes", "open_rx_bytes", "changed_bytes", "saves", "file_bytes", "commits", "channel_seconds"];
+
 function profileEntry(steps, profile, group, step) {
   const line = steps.find((s) => s.place === "mount" && s.profile === profile && s.group === group && s.step === step);
   return {
@@ -153,17 +170,18 @@ function profileEntry(steps, profile, group, step) {
     settled: line?.settled ?? null,
     routes: line?.routes ?? {},
     missing: !line,
+    ...(line && BYTE_FIELDS.some((field) => field in line) ? Object.fromEntries(BYTE_FIELDS.map((field) => [field, line[field] ?? null])) : {}),
   };
 }
 
-const everyStep = () => GROUPS.flatMap((group) => STEPS[group].map((step) => [group, step]));
+const everyStep = (header) => header.groups.flatMap((group) => STEPS[group].map((step) => [group, step]));
 
 export function buildResults(header, steps) {
   return {
     header,
-    local: everyStep().map(([group, step]) => localEntry(steps, group, step)),
+    local: everyStep(header).map(([group, step]) => localEntry(steps, group, step)),
     profiles: Object.fromEntries(
-      expectedProfiles(header).map((profile) => [profile, everyStep().map(([group, step]) => profileEntry(steps, profile, group, step))]),
+      expectedProfiles(header).map((profile) => [profile, everyStep(header).map(([group, step]) => profileEntry(steps, profile, group, step))]),
     ),
   };
 }
@@ -210,6 +228,44 @@ function mountStatus(entry) {
 const routeTotals = (routes) =>
   Object.values(routes).reduce((sum, route) => ({ count: sum.count + route.count, seconds: sum.seconds + route.seconds }), { count: 0, seconds: 0 });
 
+export function formatBytes(bytes) {
+  if (bytes >= MIB * KIB) return `${(bytes / (MIB * KIB)).toFixed(2)} GiB`;
+  if (bytes >= MIB) return `${(bytes / MIB).toFixed(1)} MiB`;
+  if (bytes >= KIB) return `${(bytes / KIB).toFixed(1)} KiB`;
+  return `${formatCount(Math.round(bytes))} B`;
+}
+
+// What a step may send, and whether it stayed within it and its open stayed a metadata lookup.
+export function bytesGate(entry) {
+  const limit = SENT_PER_CHANGED_BYTE * entry.changed_bytes + SENT_PER_SAVE_BYTES * entry.saves;
+  const openOk = entry.open_rx_bytes === null || entry.open_rx_bytes <= OPEN_RX_MAX_BYTES;
+  return { limit, pass: entry.tx_bytes <= limit && openOk };
+}
+
+// The large group's steps of a profile that ran and have their byte counts.
+export const largeEntries = (entries) =>
+  entries.filter((entry) => entry.group === LARGE_GROUP && ranOk(entry) && typeof entry.tx_bytes === "number");
+
+// One row per large step. Per-save columns divide by the step's saves, so a run of 3 SQLite
+// commits and a run of 100 compare; the time leaves out the waits for the byte counters.
+function bytesTable(entries) {
+  const lines = [
+    `Bytes the mount sent on its network interface, against its limit (${SENT_PER_CHANGED_BYTE} × changed + ${SENT_PER_SAVE_BYTES / KIB} KiB × saves), and what a full upload of the file sends per save:`,
+    "",
+    "| Step | Sent | Changed | Saves | Limit | Gate | Open received | Full upload per save | Per save: time, bytes |",
+    "|---|---|---|---|---|---|---|---|---|",
+  ];
+  for (const entry of largeEntries(entries)) {
+    const { limit, pass } = bytesGate(entry);
+    const open = entry.open_rx_bytes === null ? NO_VALUE : formatBytes(entry.open_rx_bytes);
+    const perSave = entry.saves > 0 ? `${formatSeconds((entry.seconds - entry.channel_seconds) / entry.saves)}, ${formatBytes(entry.tx_bytes / entry.saves)}` : NO_VALUE;
+    lines.push(
+      `| \`${entry.step}\` | ${formatBytes(entry.tx_bytes)} | ${formatBytes(entry.changed_bytes)} | ${formatCount(entry.saves)} | ${formatBytes(limit)} | ${pass ? "pass" : "miss"} | ${open} | ${formatBytes(entry.file_bytes)} | ${perSave} |`,
+    );
+  }
+  return lines;
+}
+
 const NOT_SETTLED_MARK = " (not settled)";
 
 // The history line of the report header, with the window the run set; compare prints it for both runs.
@@ -233,6 +289,7 @@ function headerList(header) {
     `- Commit: ${header.commit}${header.dirty ? " (with uncommitted changes)" : ""}`,
     `- Started: ${header.started_utc}`,
     `- Fixtures set: ${header.smoke ? "smoke" : "full"}`,
+    `- Groups: ${header.groups.join(", ")}${header.groups.includes(LARGE_GROUP) ? ` (SQLite commits: ${header.sqlite_commits})` : ""}`,
     historyLine(header),
     `- Machine: ${machine.instance_type}, ${machine.cpu_model ?? "unknown CPU"}, ${machine.vcpus} vCPU, ${machine.ram_gb} GB RAM`,
     `- OS: ${header.os}, kernel ${header.kernel}`,
@@ -272,6 +329,7 @@ function profileTable(results, profile) {
   lines.push("", "Requests per route, by count (count, of which 404, and server time), and the time until the counts settled:", "");
   for (const entry of entries) lines.push(`- ${routeDetail(entry)}`);
   lines.push(...profileNotes(results, profile, entries));
+  if (largeEntries(entries).length) lines.push("", ...bytesTable(entries));
   return [...lines, ""];
 }
 

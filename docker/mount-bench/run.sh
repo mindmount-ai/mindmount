@@ -3,10 +3,13 @@
 # in a throwaway stack (Postgres, RustFS or a real bucket, the server, one mount, a runner)
 # behind one toxiproxy. Nothing is mounted on the host; the stack is always torn down.
 # Usage (from anywhere; Linux host with bash, docker and flock):
-#   docker/mount-bench/run.sh [--smoke] [--profile NAME] [--versioned]
+#   docker/mount-bench/run.sh [--smoke] [--profile NAME] [--group NAME] [--versioned]
 #   docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR   two run folders, side by side
 # --smoke: the small fixtures. --profile NAME: after the local-disk passes, measure only that
 # benchmark profile (one of `node suite/steps.mjs --profiles`, or real-s3, which needs BENCH_S3_BUCKET).
+# --group NAME: run only that group (one of `node suite/steps.mjs` groups: npm, git, grep, or the
+# opt-in large, which a run without --group never includes). With --smoke the large group's sizes
+# divide by 64. BENCH_SQLITE_COMMITS: commits of the large group's SQLite step (default 100).
 # --versioned: turns history on (30 days) for the tenant, at its root, to time the suite with file history.
 # Exit 0 when every expected step ran and succeeded; 1 when a step
 # failed, was skipped or is missing (the report is still written), or the set-up failed; 2: usage.
@@ -46,6 +49,11 @@ READY_URL=http://mindmount:7070/ready
 READY_LIMIT_SECONDS=120
 READY_BACKOFF_CAP_MS=2000
 REQUEST_POLL_SECONDS=1
+# The large group: --smoke divides its sizes by this; SQLite's commit count default.
+SMOKE_SIZE_DIVISOR=64
+DEFAULT_SQLITE_COMMITS=100
+# The mount container's network counters, as the suite's `counters` request reads them.
+MOUNT_NET_STATS=/sys/class/net/eth0/statistics
 # --versioned: the anchor route, open mode (no headers: root), from the runner. History goes on at the
 # tenant root, never on the measured folder: an anchor there would create the folder, and the
 # suite stops when BENCH_ROOT already exists.
@@ -78,6 +86,10 @@ real_s3_prefix=""
 started_utc=""
 smoke=false
 versioned=false
+# The groups the suite runs (comma-separated, empty: the default groups), and the SQLite commits.
+run_groups=""
+sqlite_commits=$DEFAULT_SQLITE_COMMITS
+suite_env=()
 # The profiles this run measures, comma-separated; set by main, recorded in the header.
 measured_profiles=""
 # The benchmark profile being measured, empty before the first; names the saved logs.
@@ -90,13 +102,16 @@ real_s3_used=false
 
 fail() { echo "run.sh: $*" >&2; exit 1; }
 usage() {
-  echo "usage: docker/mount-bench/run.sh [--smoke] [--profile NAME] [--versioned] | compare BEFORE_DIR AFTER_DIR" >&2
+  echo "usage: docker/mount-bench/run.sh [--smoke] [--profile NAME] [--group NAME] [--versioned] | compare BEFORE_DIR AFTER_DIR" >&2
   exit 2
 }
 
 # The benchmark profiles steps.mjs lists, one per line. Read with sed, not node: the runner image
 # may not exist yet when the arguments are checked.
 profile_names() { sed -n 's/^export const PROFILES_IN_ORDER = \[\(.*\)\];$/\1/p' "$here/suite/steps.mjs" | tr -d '" ' | tr ',' '\n'; }
+
+# The names in steps.mjs's list VARIABLE (GROUPS, or OPT_IN_GROUPS), one per line.
+steps_list() { sed -n "s/^export const $1 = \\[\\(.*\\)\\];\$/\\1/p" "$here/suite/steps.mjs" | tr -d '" ' | tr ',' '\n'; }
 
 compose() { docker compose -p "$PROJECT" "${compose_files[@]}" "$@" {LOCK_FD}>&-; }
 runner() { compose exec -T -u "$RUNNER_UID:$RUNNER_UID" -e HOME="$RUNNER_HOME" runner "$@"; }
@@ -291,7 +306,14 @@ drop_page_cache() {
   fi
 }
 
-# The request channel: while PID runs, answers the suite's `remount` and `drop-caches` requests.
+# "<tx> <rx>": the bytes the mount container's eth0 has sent and received, or failed.
+mount_counters() {
+  local counters
+  counters=$(compose exec -T mount cat "$MOUNT_NET_STATS/tx_bytes" "$MOUNT_NET_STATS/rx_bytes" | tr '\n' ' ') || { echo failed; return; }
+  echo "${counters% }"
+}
+
+# The request channel: while PID runs, answers the suite's `remount`, `drop-caches` and `counters` requests.
 # The suite holds nothing open under the mount while it waits, so the mount can stop cleanly.
 serve_requests() {
   local pid=$1
@@ -311,6 +333,7 @@ serve_request() {
   case $request in
     remount) answer=ok; recreate_mount "for the cold grep" || answer=failed ;;
     drop-caches) answer=$(drop_page_cache) ;;
+    counters) answer=$(mount_counters) ;;
     *) echo "run.sh: unknown request '$request'" >&2; answer=failed ;;
   esac
   # Renamed into place, so the suite never reads a half-written answer.
@@ -330,7 +353,8 @@ toxics_json=""
 # loads their libraries. Warming only helps, so a file that vanishes between find and cat (in
 # /tmp) never stops the run.
 warm_fixtures() {
-  runner_root find "${WARM_PATHS[@]}" -type f -exec cat {} + > /dev/null || true
+  # The large group's files (gigabytes) are not warmed: the steps copy them in themselves.
+  runner_root find "${WARM_PATHS[@]}" -type f -not -path '/fixtures/large/*' -exec cat {} + > /dev/null || true
   runner sh -c 'npm --version && git --version' > /dev/null
 }
 
@@ -339,7 +363,7 @@ warm_fixtures() {
 run_suite() {
   local pid
   warm_fixtures
-  runner env "$@" "$SUITE/run-suite.sh" &
+  runner env "${suite_env[@]}" "$@" "$SUITE/run-suite.sh" &
   pid=$!
   serve_requests "$pid"
   wait "$pid" || fail "run-suite.sh stopped with a set-up error ($*)"
@@ -395,6 +419,8 @@ write_header() {
     HEADER_DIRTY="$dirty" \
     HEADER_STARTED_UTC="$started_utc" \
     HEADER_SMOKE="$smoke" \
+    HEADER_GROUPS="$run_groups" \
+    HEADER_SQLITE_COMMITS="$sqlite_commits" \
     HEADER_VERSIONED="$versioned" \
     HEADER_HISTORY_WINDOW_DAYS="$HISTORY_WINDOW_DAYS" \
     HEADER_PROFILES="$measured_profiles" \
@@ -428,6 +454,7 @@ compare_runs() {
 main() {
   local profile pass only_profile="" known
   local prepare_args=() profiles=()
+  sqlite_commits=${BENCH_SQLITE_COMMITS:-$DEFAULT_SQLITE_COMMITS}
   case ${1:-} in
     compare)
       (($# == 3)) || usage
@@ -439,6 +466,11 @@ main() {
     case $1 in
       --smoke) smoke=true; prepare_args=(--smoke); shift ;;
       --versioned) versioned=true; shift ;;
+      --group)
+        (($# >= 2)) || usage
+        run_groups=$2
+        shift 2
+        ;;
       --profile)
         (($# >= 2)) || usage
         only_profile=$2
@@ -447,6 +479,24 @@ main() {
       *) usage ;;
     esac
   done
+  local groups=() opt_in_groups=()
+  mapfile -t groups < <(steps_list GROUPS)
+  mapfile -t opt_in_groups < <(steps_list OPT_IN_GROUPS)
+  ((${#groups[@]} > 0)) || fail "steps.mjs lists no groups"
+  if [[ -z $run_groups ]]; then
+    run_groups=$(IFS=,; echo "${groups[*]}")
+  elif ! printf '%s\n' "${groups[@]}" "${opt_in_groups[@]}" | grep -qxF -- "$run_groups"; then
+    echo "run.sh: unknown group '$run_groups'; the groups are:" >&2
+    printf '  %s\n' "${groups[@]}" "${opt_in_groups[@]}" >&2
+    exit 2
+  fi
+  if ! [[ $sqlite_commits =~ ^[1-9][0-9]*$ ]]; then
+    echo "run.sh: BENCH_SQLITE_COMMITS must be a positive integer, not '$sqlite_commits'" >&2
+    exit 2
+  fi
+  local size_divisor=1
+  ! $smoke || size_divisor=$SMOKE_SIZE_DIVISOR
+  suite_env=(BENCH_GROUPS="$run_groups" BENCH_SQLITE_COMMITS="$sqlite_commits" BENCH_SIZE_DIVISOR="$size_divisor")
   mapfile -t profiles < <(profile_names)
   ((${#profiles[@]} > 0)) || fail "steps.mjs lists no benchmark profiles"
   known=("${profiles[@]}" real-s3)

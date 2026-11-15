@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { REAL_S3 } from "./steps.mjs";
-import { historyLine } from "./report.mjs";
+import { bytesGate, formatBytes, historyLine, largeEntries } from "./report.mjs";
 
 const USAGE_EXIT = 2;
 // The commit, the dirty flag, the start time and the real-S3 prefix differ between any two runs.
@@ -78,6 +78,20 @@ function profileTable(profile, beforeEntries, afterEntries) {
   return [...lines, ""];
 }
 
+// Sent before and after, for the large group's steps both runs measured.
+function sentTable(beforeEntries, afterEntries) {
+  const key = (entry) => `${entry.group}\t${entry.step}`;
+  const afterByKey = new Map(largeEntries(afterEntries).map((entry) => [key(entry), entry]));
+  const rows = largeEntries(beforeEntries).flatMap((before) => {
+    const after = afterByKey.get(key(before));
+    if (!after) return [];
+    const gate = (entry) => (bytesGate(entry).pass ? "pass" : "miss");
+    return [`| \`${before.step}\` | ${formatBytes(before.tx_bytes)} → ${formatBytes(after.tx_bytes)} | ${gate(before)} → ${gate(after)} |`];
+  });
+  if (!rows.length) return [];
+  return ["Bytes sent by the mount (large group):", "", "| Step | Sent before → after | Gate before → after |", "|---|---|---|", ...rows, ""];
+}
+
 export function renderComparison(before, after) {
   const lines = ["# Mount benchmark: before and after", ""];
   lines.push(`Before: ${historyLine(before.header ?? {}).slice(2)}`, `After: ${historyLine(after.header ?? {}).slice(2)}`, "");
@@ -90,7 +104,10 @@ export function renderComparison(before, after) {
   for (const profile of skipped) {
     lines.push(`Skipped profile \`${profile}\`: only the ${beforeProfiles.includes(profile) ? "before" : "after"} run has it.`, "");
   }
-  for (const profile of shared) lines.push(...profileTable(profile, before.profiles[profile], after.profiles[profile]));
+  for (const profile of shared) {
+    lines.push(...profileTable(profile, before.profiles[profile], after.profiles[profile]));
+    lines.push(...sentTable(before.profiles[profile], after.profiles[profile]));
+  }
   return lines.join("\n");
 }
 
