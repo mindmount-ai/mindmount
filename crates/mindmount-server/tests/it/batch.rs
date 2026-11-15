@@ -3,8 +3,8 @@ use crate::common;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{
-    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count, counting_role, reset_statements_of,
-    statements_of,
+    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count, counting_role, plans_of,
+    reset_statements_of, statements_of, track_planning_of,
 };
 use futures::TryStreamExt;
 use mindmount_proto::api::BatchResponse;
@@ -3142,14 +3142,18 @@ async fn counted_statements(app: &TestApp, role: u32) -> i64 {
     let statements = statements_of(app, role).await;
     statements
         .iter()
-        .filter(|(query, _)| {
-            !(query.starts_with("BEGIN")
-                || query.starts_with("SELECT set_config")
-                || query.starts_with("SET LOCAL plan_cache_mode")
-                || query == "COMMIT")
-        })
+        .filter(|(query, _)| !opens_or_commits(query))
         .map(|(_, calls)| calls)
         .sum()
+}
+
+/// A part of a transaction's opening statement, or its `COMMIT`: the counting rule leaves
+/// them out.
+fn opens_or_commits(query: &str) -> bool {
+    query.starts_with("BEGIN")
+        || query.starts_with("SELECT set_config")
+        || query.starts_with("SET LOCAL plan_cache_mode")
+        || query == "COMMIT"
 }
 
 async fn batch_statements_listed(app: &TestApp, role: u32, form: BatchForm) -> (i64, String) {
@@ -3248,6 +3252,77 @@ async fn a_batch_without_links_runs_few_statements() {
 const EXPECTED_CREATED: i64 = 5;
 const EXPECTED_REPLACED: i64 = 5;
 const EXPECTED_DELETED: i64 = 5;
+
+/// Once a connection has run a batch of a shape, the next batch of that shape plans none of
+/// its statements again: each reuses its prepared statement's generic plan. The opening
+/// statement's parts are left out, as the counting rule does: a `SELECT set_config` sent as
+/// simple text is planned on every call.
+#[tokio::test]
+async fn a_batch_does_not_plan_its_queries_again() {
+    let (database_url, role) = counting_role().await;
+    track_planning_of(&database_url).await;
+    let app = TestApp::spawn_with(|config| {
+        config.database_url = database_url;
+        // One connection, so the warm-up batches prepare what the checked ones run.
+        config.limits.database.db_max_connections = 1;
+    })
+    .await;
+
+    let warm = ["/w/a.md", "/w/b.md", "/w/c.md"];
+    let mut planned = planned_again(
+        &app,
+        role,
+        three_puts(warm, None),
+        three_puts(SHAPE_PATHS, None),
+    )
+    .await;
+    let [w0, w1, w2] = &etags_of(&app, warm).await;
+    let [c0, c1, c2] = &etags_of(&app, SHAPE_PATHS).await;
+    planned.extend(
+        planned_again(
+            &app,
+            role,
+            three_puts(warm, Some([w0, w1, w2])),
+            three_puts(SHAPE_PATHS, Some([c0, c1, c2])),
+        )
+        .await,
+    );
+    let [w0, w1, w2] = &etags_of(&app, warm).await;
+    let [c0, c1, c2] = &etags_of(&app, SHAPE_PATHS).await;
+    planned.extend(
+        planned_again(
+            &app,
+            role,
+            three_deletes(warm, [w0, w1, w2]),
+            three_deletes(SHAPE_PATHS, [c0, c1, c2]),
+        )
+        .await,
+    );
+    assert!(
+        planned.is_empty(),
+        "statements planned again:\n{}",
+        planned.join("\n")
+    );
+}
+
+/// Runs `warm`, then `checked` of the same shape, and returns the statements `checked`
+/// planned, leaving out the opening statement's parts and `COMMIT`.
+async fn planned_again(
+    app: &TestApp,
+    role: u32,
+    warm: BatchForm,
+    checked: BatchForm,
+) -> Vec<String> {
+    batch_statements(app, role, warm).await;
+    reset_statements_of(app, role).await;
+    let statuses = item_statuses(send_batch(app.root(), checked).await).await;
+    plans_of(app, role)
+        .await
+        .into_iter()
+        .filter(|(query, plans)| *plans > 0 && !opens_or_commits(query))
+        .map(|row| format!("{statuses:?}: {row:?}"))
+        .collect()
+}
 
 /// A batch whose put crosses a link answers as it did before the requested paths were locked
 /// first: the first attempt sees the link and rolls back, and a fresh attempt resolves, locks

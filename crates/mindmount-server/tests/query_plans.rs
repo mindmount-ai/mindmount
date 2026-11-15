@@ -2,7 +2,8 @@
 //! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `snapshots` or
 //! `idempotency_keys`. Each query is
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
-//! a prepared statement settles on after a few executions.
+//! a prepared statement settles on after a few executions. A statement of `POST /v1/batch` is
+//! also planned as the batch runs it: a generic plan from the first call, pruned at start.
 
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
@@ -18,7 +19,8 @@ use mindmount_server::jobs::{
 use mindmount_server::store::advisory_locks::LOCK_PATHS_READING_SETTINGS_SQL;
 use mindmount_server::store::audit::CHANGES_AND_KEYS_SQL;
 use mindmount_server::store::batch::{
-    BATCH_PREFETCH_SQL, DELETE_NODES_SQL, KEY_HOLDERS_SQL, update_files_returning_sql,
+    BATCH_PREFETCH_SQL, DELETE_NODES_SQL, KEY_HOLDERS_SQL, insert_files_returning_sql,
+    update_files_returning_sql,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
@@ -67,6 +69,8 @@ const ACL_ENTRIES_INDEX: &str = "acl_entries_p";
 const TARGET_INDEX_COLUMN: &str = "target_id";
 /// The idempotency retention the batch statements are planned with.
 const RETENTION: Duration = Duration::from_secs(86_400);
+/// The name of the statement a batch query is prepared under to plan it as the batch runs it.
+const BATCH_STATEMENT: &str = "batch_generic";
 /// The caller of the planned stats: no ACL bypass, so the ACL part is planned.
 const STAT_PRINCIPAL: &str = "alice";
 
@@ -317,6 +321,28 @@ fn uses_index(plan: &Value, fragment: &str) -> bool {
         .any(|index| index.contains(fragment))
 }
 
+/// Whether some node of `plan` left out partitions when the executor started: the pruning
+/// on `tenant_id` a generic plan does at run time.
+fn prunes_at_start(plan: &Value) -> bool {
+    match plan {
+        Value::Object(node) => {
+            node.get("Subplans Removed")
+                .and_then(Value::as_i64)
+                .is_some_and(|removed| removed > 0)
+                || node.values().any(prunes_at_start)
+        }
+        Value::Array(items) => items.iter().any(prunes_at_start),
+        _ => false,
+    }
+}
+
+/// Whether some node of `plan` scans the primary key of a partition of `table`.
+fn uses_primary_key(plan: &Value, table: &str) -> bool {
+    index_names(plan)
+        .iter()
+        .any(|name| name.starts_with(&format!("{table}_p")) && name.ends_with("_pkey"))
+}
+
 /// The names of the indexes `plan` scans.
 fn index_names(plan: &Value) -> Vec<String> {
     match plan {
@@ -406,6 +432,78 @@ impl Planner {
         [custom, generic]
     }
 
+    /// A statement of `POST /v1/batch`: planned both ways, then as the batch runs it.
+    async fn check_batch(
+        &mut self,
+        label: &str,
+        sql: &str,
+        bind: impl for<'q> Fn(Explain<'q>) -> Explain<'q>,
+    ) -> [Value; 3] {
+        let [custom, generic] = self.plan_both(label, sql, &bind, false).await;
+        let executed = self.plan_generic_executed(label, sql, &bind).await;
+        [custom, generic, executed]
+    }
+
+    /// Plans `sql` as a batch's transaction runs it (`tenant_tx_generic_plans`): a prepared
+    /// statement under `plan_cache_mode = force_generic_plan`, executed with `bind`'s values.
+    /// Unlike `EXPLAIN (GENERIC_PLAN)`, which skips the pruning at executor start since
+    /// Postgres 16 and lists every partition, the plan shows the partitions it left out.
+    async fn plan_generic_executed(
+        &mut self,
+        label: &str,
+        sql: &str,
+        bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>,
+    ) -> Value {
+        let label = format!("{label} (generic plan, executed)");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE {BATCH_STATEMENT} AS {sql}"
+        )))
+        .execute(&mut *self.tx)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let types: Vec<String> = sqlx::query_scalar(
+            "SELECT parameter_types::text[] FROM pg_prepared_statements WHERE name = $1",
+        )
+        .bind(BATCH_STATEMENT)
+        .fetch_one(&mut *self.tx)
+        .await
+        .unwrap();
+        // `EXECUTE` takes no bound values: Postgres renders `bind`'s values as literals of
+        // the prepared statement's parameter types first.
+        let literals = types
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                let n = index + 1;
+                format!("quote_nullable(${n}::{kind}) || '::{kind}'")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let literals: Value = bind(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT to_jsonb(ARRAY[{literals}])"
+        ))))
+        .fetch_one(&mut *self.tx)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let literals: Vec<String> = serde_json::from_value(literals).unwrap();
+        let explain = format!(
+            "EXPLAIN (FORMAT JSON) EXECUTE {BATCH_STATEMENT}({})",
+            literals.join(", ")
+        );
+        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
+            .fetch_one(&mut *self.tx)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let plan: Value = row.try_get(0).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DEALLOCATE {BATCH_STATEMENT}")))
+            .execute(&mut *self.tx)
+            .await
+            .unwrap();
+        self.record(&label, &plan, false);
+        plan
+    }
+
     fn record(&mut self, label: &str, plan: &Value, tenant_wide: bool) {
         let mut found = Vec::new();
         self.guard.violations(plan, tenant_wide, &mut found);
@@ -443,11 +541,18 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     let no_time = Option::<DateTime<Utc>>::None;
     let long_ago = Utc::now() - chrono::Duration::days(7);
 
-    planner
-        .check("resolve chain", &nodes_at_paths_sql(), |q| {
+    // The resolve, which the batch runs too.
+    let plans = planner
+        .check_batch("resolve chain", &nodes_at_paths_sql(), |q| {
             q.bind(tenant).bind(chain.clone())
         })
         .await;
+    let executed = &plans[2];
+    assert!(
+        uses_index(executed, NODES_PATH_INDEX) && prunes_at_start(executed),
+        "the resolve, as a batch runs it, does not use the nodes path index and prune at \
+         start:\n{executed:#}"
+    );
     planner
         .check("read content", READ_CONTENT_SQL, |q| {
             q.bind(tenant).bind(doc)
@@ -673,10 +778,11 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
 
-    // The bulk statements of `POST /v1/batch`. The lock statement reads `tenants`, which is
-    // tiny and not guarded: the guard's check is the only one.
+    // The bulk statements of `POST /v1/batch`, each also as the batch runs it (a generic
+    // plan, pruned at start). The lock statement reads `tenants`, which is tiny and not
+    // guarded: the guard's check is the only one.
     planner
-        .check(
+        .check_batch(
             "batch: lock and read settings",
             LOCK_PATHS_READING_SETTINGS_SQL,
             |q| {
@@ -691,11 +797,11 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     // The guard refuses a sequential scan on the tenant's partitions of `nodes` and
     // `idempotency_keys`; each of the four reads must also reach its own index.
     let plans = planner
-        .check("batch: prefetch", BATCH_PREFETCH_SQL, |q| {
+        .check_batch("batch: prefetch", BATCH_PREFETCH_SQL, |q| {
             q.bind(tenant)
                 .bind(vec![new_deep.as_str().to_owned()])
-                .bind(vec![new_lo])
-                .bind(vec![new_hi])
+                .bind(vec![new_lo.clone()])
+                .bind(vec![new_hi.clone()])
                 .bind(vec![seeded.root])
                 .bind(vec![doc])
                 .bind(vec![Uuid::new_v4(), Uuid::new_v4()])
@@ -719,18 +825,39 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
              idempotency_keys primary keys and the target_id index:\n{plan:#}"
         );
     }
+    assert!(
+        prunes_at_start(&plans[2]),
+        "the batch prefetch, as a batch runs it, does not prune at start:\n{:#}",
+        plans[2]
+    );
     planner
         .check("batch: external key holders", KEY_HOLDERS_SQL, |q| {
             q.bind(tenant).bind(vec!["src:1".to_owned()])
         })
         .await;
+    let new_file = "/kb/f7/new.md".to_owned();
     planner
-        .check("batch: delete files", DELETE_NODES_SQL, |q| {
+        .check_batch("batch: insert files", &insert_files_returning_sql(), |q| {
+            q.bind(tenant)
+                .bind(vec![new_file.clone()])
+                .bind(vec![seeded.root])
+                .bind(vec![Some("x".to_owned())])
+                .bind(vec![None::<Vec<u8>>])
+                .bind(vec![vec![0_u8; 32]])
+                .bind(vec![1_i64])
+                .bind(vec![None::<String>])
+                .bind(vec![None::<Value>])
+                .bind(vec![None::<String>])
+                .bind("s")
+        })
+        .await;
+    let delete = planner
+        .check_batch("batch: delete files", DELETE_NODES_SQL, |q| {
             q.bind(tenant).bind(vec![doc])
         })
         .await;
-    planner
-        .check("batch: update files", &update_files_returning_sql(), |q| {
+    let update = planner
+        .check_batch("batch: update files", &update_files_returning_sql(), |q| {
             q.bind(tenant)
                 .bind(vec![doc])
                 .bind(vec![Some("x".to_owned())])
@@ -743,6 +870,13 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind("s")
         })
         .await;
+    for (label, plan) in [("delete", &delete[2]), ("update", &update[2])] {
+        assert!(
+            uses_primary_key(plan, "nodes") && prunes_at_start(plan) && !seq_scans(plan, "nodes"),
+            "the batch {label}, as a batch runs it, does not reach nodes by its primary key \
+             and prune at start:\n{plan:#}"
+        );
+    }
     planner
         .check("batch: remember idempotency keys", REMEMBER_KEYS_SQL, |q| {
             q.bind(tenant)
@@ -756,8 +890,8 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
 
-    let [custom, generic] = planner
-        .check("batch: changes and keys", &CHANGES_AND_KEYS_SQL, |q| {
+    let plans = planner
+        .check_batch("batch: changes and keys", &CHANGES_AND_KEYS_SQL, |q| {
             q.bind(tenant)
                 .bind(vec![Uuid::new_v4()])
                 .bind("s")
@@ -778,7 +912,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(vec![None::<i64>])
         })
         .await;
-    for plan in [&custom, &generic] {
+    for plan in &plans {
         assert!(
             arbiters(plan)
                 .iter()

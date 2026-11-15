@@ -73,7 +73,21 @@ impl Db {
 
     /// A transaction scoped to one tenant: row-level security sees only that tenant's rows.
     pub async fn tenant_tx(&self, tenant: TenantId) -> AppResult<Transaction<'static, Postgres>> {
-        self.begin_tenant_tx(tenant, false).await
+        self.begin_tenant_tx(tenant, TxOpening::Write).await
+    }
+
+    /// `tenant_tx` whose prepared statements run their generic plan from the first call
+    /// (`SET LOCAL plan_cache_mode = force_generic_plan`, in the same opening statement).
+    /// A batch's statements look rows up by key on `tenant_id`'s partition, which a generic
+    /// plan prunes at run time, so planning them again for every call's values buys nothing
+    /// and costs about 2 ms a batch. The setting ends with the transaction: other requests on
+    /// the connection, the listings among them, keep their custom plans.
+    pub async fn tenant_tx_generic_plans(
+        &self,
+        tenant: TenantId,
+    ) -> AppResult<Transaction<'static, Postgres>> {
+        self.begin_tenant_tx(tenant, TxOpening::WriteGenericPlans)
+            .await
     }
 
     /// A read-only tenant transaction on one snapshot. Reads take metadata (version, size,
@@ -83,7 +97,7 @@ impl Db {
         &self,
         tenant: TenantId,
     ) -> AppResult<Transaction<'static, Postgres>> {
-        self.begin_tenant_tx(tenant, true).await
+        self.begin_tenant_tx(tenant, TxOpening::ReadOnly).await
     }
 
     /// Opens the transaction and scopes it in one round trip. A lost connection is retried
@@ -92,16 +106,16 @@ impl Db {
     async fn begin_tenant_tx(
         &self,
         tenant: TenantId,
-        read_only: bool,
+        opening: TxOpening,
     ) -> AppResult<Transaction<'static, Postgres>> {
         let opened = match self
             .pool
-            .begin_with(tenant_scope_sql(tenant, read_only))
+            .begin_with(tenant_scope_sql(tenant, opening))
             .await
         {
             Err(error) if is_connection_lost(&error) => {
                 self.pool
-                    .begin_with(tenant_scope_sql(tenant, read_only))
+                    .begin_with(tenant_scope_sql(tenant, opening))
                     .await
             }
             opened => opened,
@@ -110,18 +124,31 @@ impl Db {
     }
 }
 
-/// The opening statement of a tenant transaction: `BEGIN` and the tenant setting that
-/// row-level security reads, transaction-local as `scope_to_tenant` sets it. The tenant is
-/// formatted into the SQL text, which is safe only because the argument is a `TenantId`,
-/// never a string: it prints as a hyphenated UUID, hex digits and dashes, never caller text.
-fn tenant_scope_sql(tenant: TenantId, read_only: bool) -> AssertSqlSafe<String> {
-    let begin = if read_only {
-        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"
-    } else {
-        "BEGIN"
+/// How a tenant transaction opens.
+#[derive(Debug, Clone, Copy)]
+enum TxOpening {
+    Write,
+    ReadOnly,
+    /// A write whose prepared statements run their generic plan (`tenant_tx_generic_plans`).
+    WriteGenericPlans,
+}
+
+/// The opening statement of a tenant transaction: `BEGIN`, the tenant setting that
+/// row-level security reads, transaction-local as `scope_to_tenant` sets it, and for
+/// `WriteGenericPlans` the transaction-local plan cache mode. The tenant is formatted into
+/// the SQL text, which is safe only because the argument is a `TenantId`, never a string: it
+/// prints as a hyphenated UUID, hex digits and dashes, never caller text.
+fn tenant_scope_sql(tenant: TenantId, opening: TxOpening) -> AssertSqlSafe<String> {
+    let begin = match opening {
+        TxOpening::ReadOnly => "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        TxOpening::Write | TxOpening::WriteGenericPlans => "BEGIN",
+    };
+    let plans = match opening {
+        TxOpening::WriteGenericPlans => "; SET LOCAL plan_cache_mode = force_generic_plan",
+        TxOpening::Write | TxOpening::ReadOnly => "",
     };
     AssertSqlSafe(format!(
-        "{begin}; SELECT set_config('mindmount.tenant', '{tenant}', true)"
+        "{begin}; SELECT set_config('mindmount.tenant', '{tenant}', true){plans}"
     ))
 }
 
@@ -151,13 +178,16 @@ mod tests {
         let set_tenant =
             "SELECT set_config('mindmount.tenant', '01234567-89ab-cdef-0123-456789abcdef', true)";
         assert_eq!(
-            tenant_scope_sql(tenant, true).0,
+            tenant_scope_sql(tenant, TxOpening::ReadOnly).0,
             format!("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; {set_tenant}")
         );
-        assert!(
-            tenant_scope_sql(tenant, false)
-                .0
-                .starts_with(&format!("BEGIN; {set_tenant}"))
+        assert_eq!(
+            tenant_scope_sql(tenant, TxOpening::Write).0,
+            format!("BEGIN; {set_tenant}")
+        );
+        assert_eq!(
+            tenant_scope_sql(tenant, TxOpening::WriteGenericPlans).0,
+            format!("BEGIN; {set_tenant}; SET LOCAL plan_cache_mode = force_generic_plan")
         );
     }
 

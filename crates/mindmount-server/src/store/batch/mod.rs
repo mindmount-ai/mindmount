@@ -8,7 +8,9 @@ mod prefetch;
 mod read;
 mod run;
 
-pub use bulk::{DELETE_NODES_SQL, KEY_HOLDERS_SQL, update_files_returning_sql};
+pub use bulk::{
+    DELETE_NODES_SQL, KEY_HOLDERS_SQL, insert_files_returning_sql, update_files_returning_sql,
+};
 pub use lookup::lookup;
 pub use prefetch::BATCH_PREFETCH_SQL;
 pub use read::read_batch;

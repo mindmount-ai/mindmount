@@ -68,6 +68,16 @@ pub(crate) struct Locked<'c, 'env: 'c, V> {
     env: PhantomData<&'c &'env ()>,
 }
 
+/// How a write's transaction plans its prepared statements.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Opening {
+    /// Postgres chooses between custom and generic plans, as by default.
+    Plain,
+    /// Generic plans from the first call (`Db::tenant_tx_generic_plans`): for the batch,
+    /// whose statements would otherwise be planned again on every call.
+    GenericPlans,
+}
+
 /// How a body ends its transaction, with what it returns either way.
 pub(crate) enum TxEnd<T> {
     Commit(T),
@@ -95,7 +105,7 @@ pub(crate) async fn with_locked_retry<'env, L: LockTarget, T: 'env>(
     op: &'static str,
     mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<T>>,
 ) -> AppResult<T> {
-    with_locked_attempt(state, tenant, target, op, |locked| {
+    with_locked_attempt(state, tenant, target, op, Opening::Plain, |locked| {
         let outcome = body(locked);
         Box::pin(async move { outcome.await.map(TxEnd::Commit) })
     })
@@ -105,18 +115,22 @@ pub(crate) async fn with_locked_retry<'env, L: LockTarget, T: 'env>(
 /// `with_locked_retry` for a body that decides how its transaction ends: it commits on
 /// `TxEnd::Commit` and rolls back on `TxEnd::RollBack`, and returns the body's value either
 /// way. A body that finds it locked the wrong paths rolls back what it read and lets its
-/// caller try again another way.
+/// caller try again another way. Each transaction opens as `opening` says.
 pub(crate) async fn with_locked_attempt<'env, L: LockTarget, T>(
     state: &AppState,
     tenant: TenantId,
     target: L,
     op: &'static str,
+    opening: Opening,
     mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<TxEnd<T>>>,
 ) -> AppResult<T> {
     let max_hops = state.config.limits.links.max_link_hops;
     for attempt in 0..MAX_RESOLVE_ATTEMPTS {
         wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
+        let mut tx = match opening {
+            Opening::Plain => state.db.tenant_tx(tenant).await?,
+            Opening::GenericPlans => state.db.tenant_tx_generic_plans(tenant).await?,
+        };
         let Some(locked) = target.resolve_and_lock(&mut tx, tenant, max_hops).await? else {
             tx.rollback().await?;
             continue;

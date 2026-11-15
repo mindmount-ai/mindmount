@@ -649,3 +649,33 @@ pub async fn counting_role() -> (String, u32) {
     url.set_password(None).unwrap();
     (url.to_string(), u32::try_from(oid).unwrap())
 }
+
+/// Makes `pg_stat_statements` count how often `database_url`'s role plans each statement
+/// (`plans`). Off by default for its cost; set for the role before its server connects.
+#[allow(dead_code)] // only some test binaries count statements
+pub async fn track_planning_of(database_url: &str) {
+    let role = reqwest::Url::parse(database_url)
+        .unwrap()
+        .username()
+        .to_owned();
+    let admin = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER ROLE {role} SET pg_stat_statements.track_planning = on"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    admin.close().await;
+}
+
+/// The statements one role planned since its statistics were reset, with their plan counts.
+#[allow(dead_code)] // only some test binaries count statements
+pub async fn plans_of(app: &TestApp, role: u32) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT query, plans FROM pg_stat_statements WHERE userid = $1::oid ORDER BY query",
+    )
+    .bind(i64::from(role))
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap()
+}

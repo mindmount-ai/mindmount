@@ -22,7 +22,7 @@ use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::delete_and_remember;
 use crate::store::ids::{Sha256, TenantId};
-use crate::store::locking::{LockTarget, Locked, TxEnd, with_locked_attempt};
+use crate::store::locking::{LockTarget, Locked, Opening, TxEnd, with_locked_attempt};
 use crate::store::media::guess_media_type;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
@@ -234,6 +234,7 @@ impl Batch<'_> {
                     op.tenant,
                     LockRequested { targets, defaults },
                     "the batch",
+                    Opening::GenericPlans,
                     |Locked { tx, resolved, .. }| {
                         Box::pin(async move {
                             if resolved.link_crossed {
@@ -258,6 +259,7 @@ impl Batch<'_> {
                     op.tenant,
                     LockItems { targets },
                     "the batch",
+                    Opening::GenericPlans,
                     |Locked { tx, resolved, .. }| {
                         Box::pin(async move {
                             let inline_max_bytes = settings::effective(tx, op.tenant, defaults)

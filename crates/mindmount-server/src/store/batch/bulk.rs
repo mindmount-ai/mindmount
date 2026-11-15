@@ -57,6 +57,19 @@ pub fn update_files_returning_sql() -> String {
     format!("{UPDATE_FILES_SQL} RETURNING {FILE_RETURNING}")
 }
 
+/// The new files, returning the rows as written: the statement `insert_files` runs.
+pub fn insert_files_returning_sql() -> String {
+    format!(
+        "INSERT INTO nodes AS n ({NEW_FILE_COLUMNS})
+         SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::bytea, u.sha, u.size,
+                u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
+         FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bytea[],
+                     $7::bigint[], $8::text[], $9::jsonb[], $10::text[])
+              AS u(path, acl, text, bytes, sha, size, media, meta, ekey)
+         RETURNING {FILE_RETURNING}"
+    )
+}
+
 /// What the batch's checks read once for all items, under the locks.
 struct Prefetched {
     readable: Readable,
@@ -854,29 +867,21 @@ async fn insert_files(
         .iter()
         .map(|put| put.put.external_key.as_deref())
         .collect();
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO nodes AS n ({NEW_FILE_COLUMNS})
-         SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::bytea, u.sha, u.size,
-                u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
-         FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bytea[],
-                     $7::bigint[], $8::text[], $9::jsonb[], $10::text[])
-              AS u(path, acl, text, bytes, sha, size, media, meta, ekey)
-         RETURNING {FILE_RETURNING}"
-    )))
-    .bind(tenant)
-    .bind(&paths)
-    .bind(&carriers)
-    .bind(&texts)
-    .bind(&bytes)
-    .bind(&shas)
-    .bind(&sizes)
-    .bind(&media)
-    .bind(&metadata)
-    .bind(&keys)
-    .bind(actor)
-    .fetch_all(&mut *conn)
-    .await
-    .db("insert_files")
+    sqlx::query_as(sqlx::AssertSqlSafe(insert_files_returning_sql()))
+        .bind(tenant)
+        .bind(&paths)
+        .bind(&carriers)
+        .bind(&texts)
+        .bind(&bytes)
+        .bind(&shas)
+        .bind(&sizes)
+        .bind(&media)
+        .bind(&metadata)
+        .bind(&keys)
+        .bind(actor)
+        .fetch_all(&mut *conn)
+        .await
+        .db("insert_files")
 }
 
 /// One insert for the snapshots of the puts under a snapshot setting.
