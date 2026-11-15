@@ -1,5 +1,5 @@
-//! `>>` and other appends, through the partial buffer: the open fetches nothing, a save fills
-//! the holes it needs and uploads the whole file (a small one through group commit).
+//! `>>` and other appends, through the partial buffer: the open fetches nothing; a small file
+//! is saved whole through group commit, a large one as a range delta of the new bytes.
 
 use crate::common;
 
@@ -48,11 +48,12 @@ async fn append_line(h: &Harness, path: &str, line: &[u8]) -> Result<(), Errno> 
     result
 }
 
+/// Spec "Saving": an append to a large file is a range delta: one `COPY` of the base and the
+/// new line, nothing read.
 #[tokio::test]
-async fn an_append_to_a_large_file_reads_its_holes_and_saves_it_whole() {
+async fn an_append_to_a_large_file_is_a_delta_that_reads_nothing() {
     let h = Harness::new().await;
     let data = csv(200_000); // ~3 MB, blob-stored
-    let chunks = data.len().div_ceil(1024 * 1024) as u64;
     h.put("/big.csv", data.clone()).await;
     let before = h.counts();
     append_line(&h, "/big.csv", b"new,row\n").await.unwrap();
@@ -61,10 +62,11 @@ async fn an_append_to_a_large_file_reads_its_holes_and_saves_it_whole() {
         (
             used[RequestKind::Range],
             used[RequestKind::Get],
-            used[RequestKind::Put]
+            used[RequestKind::Put],
+            used[RequestKind::Patch]
         ),
-        (chunks, 0, 1),
-        "its holes in 1 MiB ranges, then one upload"
+        (0, 0, 0, 1),
+        "one delta, no hole read"
     );
     let mut expected = data;
     expected.extend_from_slice(b"new,row\n");
@@ -190,8 +192,9 @@ async fn lose_an_append_save(h: &Harness, proxy: &common::proxy::Proxy) -> (Vec<
     (base, opened.fh)
 }
 
-/// Concurrency model rule 4: the lost save is sent again with its key (the server replays
-/// it), then the bytes written since go up with a new key.
+/// Concurrency model rule 4: the lost delta is sent again as a delta with its key (the server
+/// replays it), then the changes go up once more as a delta with a new key (spec "Lost
+/// answer").
 #[tokio::test]
 async fn a_lost_append_save_is_replayed_once_and_later_bytes_follow() {
     let (h, proxy) = Harness::behind_proxy().await;
@@ -202,9 +205,10 @@ async fn a_lost_append_save_is_replayed_once_and_later_bytes_follow() {
         .unwrap();
     let before = h.counts();
     h.core.fsync(fh).await.unwrap();
+    let used = h.counts().since(&before);
     assert_eq!(
-        h.counts().since(&before)[RequestKind::Put],
-        2,
+        (used[RequestKind::Patch], used[RequestKind::Put]),
+        (2, 0),
         "the replay, then the newer content"
     );
     h.core.release(fh).await;
@@ -217,15 +221,17 @@ async fn a_lost_append_save_is_replayed_once_and_later_bytes_follow() {
     assert!(!h.core.error_log_text().contains("ESTALE"));
 }
 
-/// No bytes are written after the lost flush, so only the fsync's replay can send the save,
-/// and its answer is the lost one's.
+/// No bytes are written after the lost flush: the fsync's retry is answered with the lost
+/// save's result, and the delta that follows (a range delta carries no content hash, so the
+/// mount cannot tell that answer from a fresh one) writes the same bytes again.
 #[tokio::test]
 async fn a_lost_append_save_is_replayed_not_applied_twice() {
     let (h, proxy) = Harness::behind_proxy().await;
     let (base, fh) = lose_an_append_save(&h, &proxy).await;
     let before = h.counts();
     h.core.fsync(fh).await.unwrap();
-    assert_eq!(h.counts().since(&before)[RequestKind::Put], 1);
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Patch], used[RequestKind::Put]), (2, 0));
     h.core.release(fh).await;
     let mut expected = base;
     expected.extend_from_slice(b"b\n");

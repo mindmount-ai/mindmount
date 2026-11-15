@@ -17,6 +17,7 @@ use crate::names::{NameCheck, check_new_name};
 use super::file_table::ServedVersion;
 use super::{Handle, MountCore, VirtualNode};
 
+mod delta;
 mod holes;
 mod open;
 mod release;

@@ -5,6 +5,7 @@
 mod common;
 
 mod append;
+mod delta;
 mod dirs;
 mod emptied_folders;
 mod failures;

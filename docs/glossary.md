@@ -119,6 +119,10 @@ English. A new internal term is added here first.
   the files and folders directly in it then. It is refused where history did not cover that
   moment (before a history start under it, after history was turned off there, or where
   history was never on).
+- **Range delta**: the delta write the mount sends for appends, writes at offsets and cuts
+  of a large file: a copy of the base for every range not changed since it, a literal for
+  each changed range. Built from the partial buffer's ranges alone (no diff, no download),
+  and sent without an expected content hash.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.

@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use super::queue::{DeleteEnd, Pushed, fitting_byte_cap};
 use super::{Condition, Entry, EntryKind, Queue};
 use crate::attr::Ino;
-use crate::buffer::{GroupSend, PendingUpload, WriteState};
+use crate::buffer::{GroupSend, PendingUpload, SaveKind, WriteState};
 use crate::core::listings::ListingChange;
 use crate::core::write::{Attempt, UploadOutcome, outcome_unknown};
 use crate::core::{Binding, Inner, MountCore, log_failure_records};
@@ -1181,7 +1181,11 @@ impl MountCore {
             Ok(Some(meta)) => Ok(meta),
             Ok(None) => {
                 // The server applied something it did not describe: its key is replayed.
-                state.start_upload(PendingUpload { key: put.send.key });
+                state.start_upload(PendingUpload {
+                    key: put.send.key,
+                    sent_len: put.send.sent_len,
+                    kind: SaveKind::Put,
+                });
                 let errno = self.log_failure(Op::Save, &put.path, Errno::EIO, MISSING_RECORD);
                 self.keep_save_error(put.ino, errno);
                 self.discard_if_unheld(&mut state, &put.state, &put.path, errno);
@@ -1197,19 +1201,26 @@ impl MountCore {
         };
         let attempt = Attempt {
             result,
-            sent_hash: put.hash,
+            sent_hash: Some(put.hash),
+            kind: SaveKind::Put,
         };
         // Any item may be a put back after a lost answer, sent again with its key: an answer
         // for other bytes than these is that earlier attempt's (rule 4).
         let outcome = match attempt.outcome(true) {
-            UploadOutcome::Saved(meta) if changed => UploadOutcome::ReplayedOlder(meta),
+            UploadOutcome::Saved(meta) if changed => {
+                UploadOutcome::ReplayedOlder(meta, SaveKind::Put)
+            }
             outcome => outcome,
         };
         if let UploadOutcome::OutcomeUnknown(_) = outcome {
-            state.start_upload(PendingUpload { key: put.send.key });
+            state.start_upload(PendingUpload {
+                key: put.send.key,
+                sent_len: put.send.sent_len,
+                kind: SaveKind::Put,
+            });
         }
         let new_etag = match &outcome {
-            UploadOutcome::Saved(meta) | UploadOutcome::ReplayedOlder(meta) => meta.etag.clone(),
+            UploadOutcome::Saved(meta) | UploadOutcome::ReplayedOlder(meta, _) => meta.etag.clone(),
             _ => None,
         };
         let result = self
@@ -1289,7 +1300,11 @@ impl MountCore {
 /// version that attempt made: a false `ESTALE`, and the buffer lost.
 fn replay_lost_key(state: &mut WriteState, entry: &Entry) {
     if entry.sent && state.pending().is_none() {
-        state.start_upload(PendingUpload { key: entry.key });
+        state.start_upload(PendingUpload {
+            key: entry.key,
+            sent_len: entry.body_len,
+            kind: SaveKind::Put,
+        });
     }
 }
 

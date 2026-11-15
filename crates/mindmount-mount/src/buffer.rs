@@ -234,10 +234,24 @@ pub(crate) async fn off_runtime<T: Send + 'static>(
 }
 
 /// An upload whose outcome is unknown: the next commit reuses its key (Concurrency model
-/// rule 4).
+/// rule 4), with the same kind of request, since the server replays a key only to the
+/// operation that recorded it (large-file writes spec, decision 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingUpload {
     pub key: Uuid,
+    /// The length of the file the pending request would build (a `PUT`'s body, a `PATCH`'s
+    /// result).
+    pub sent_len: u64,
+    pub kind: SaveKind,
+}
+
+/// The request a save is sent with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveKind {
+    /// The whole file.
+    Put,
+    /// A delta onto the base version.
+    Patch,
 }
 
 /// What a save is conditional on: the version it replaces (spec "The base ETag").
@@ -352,6 +366,10 @@ pub struct WriteState {
     /// The ranges written since the base. Every byte at or past `kept_base_len` differs from
     /// the base too (a cut and a regrowth leaves zeros, not base bytes).
     changed: RangeSet,
+    /// A retried delta was answered with a result that may be an earlier attempt's: the
+    /// next save sends the changes again as a delta onto it, whatever their size (spec
+    /// decision 2). Cleared by a save.
+    resend_delta: bool,
     /// Open write handles sharing this state.
     handles: u32,
     status: SaveStatus,
@@ -389,6 +407,8 @@ pub struct GroupSend {
     /// The item's key: an answer that never arrives leaves it pending for the next commit
     /// (Concurrency model rule 4).
     pub key: Uuid,
+    /// The copy's length.
+    pub sent_len: u64,
     /// `WriteFacts::changes` when the copy was taken: if it moved, the answer saved an older
     /// buffer than this one.
     pub changes: u64,
@@ -452,6 +472,7 @@ impl WriteState {
             base_size,
             present: RangeSet::default(),
             changed: RangeSet::default(),
+            resend_delta: false,
             handles: 1,
             status: SaveStatus::Clean,
             written_since_upload: false,
@@ -523,6 +544,7 @@ impl WriteState {
     pub fn start_group_send(&mut self, key: Uuid) -> GroupSend {
         let send = GroupSend {
             key,
+            sent_len: self.size(),
             changes: self.facts.changes(),
         };
         self.group.sending = Some(send);
@@ -604,6 +626,39 @@ impl WriteState {
         self.base_size = Some(size);
         self.kept_base_len = len;
         self.changed.clear();
+        self.resend_delta = false;
+    }
+
+    /// A retried key was answered with a version, `size` long, that may be an earlier
+    /// attempt's result, sent as `kind` (spec "Lost answer"). That attempt sent this buffer
+    /// as it was then, and a byte not changed since the base was the base's byte then too,
+    /// at an offset below the kept length then: so the answered version equals the base
+    /// wherever the buffer did not change, and it becomes the base with `changed` and the
+    /// kept length as they are. The buffer is unsaved: one more save sends the changes onto
+    /// it (a delta after a delta), and a byte the earlier attempt already wrote is written
+    /// again with the same offset and value.
+    pub fn rebase_after_replay(&mut self, etag: ETag, size: u64, kind: SaveKind) {
+        self.base = SaveBase::OnServer { etag: Some(etag) };
+        self.base_size = Some(size);
+        self.kept_base_len = self.kept_base_len.min(size);
+        self.resend_delta = kind == SaveKind::Patch;
+        self.mark_dirty();
+        self.written_since_upload = true;
+    }
+
+    /// The save after a retried delta's answer sends the changes again as a delta.
+    pub fn resends_delta(&self) -> bool {
+        self.resend_delta
+    }
+
+    /// The ranges a save sends: those written since the base, and every byte at or past the
+    /// kept length (written, or the zeros of a regrowth). Every other byte equals the base's
+    /// byte at the same offset.
+    pub fn changed_ranges(&self) -> RangeSet {
+        let len = self.size();
+        let mut changed = self.changed.clone();
+        changed.insert(self.kept_base_len.min(len)..len);
+        changed
     }
 
     /// An upload saved the buffer: nothing is left to save until the next change. The base
@@ -619,15 +674,6 @@ impl WriteState {
     /// leave its save to the last release (spec "When uploads happen").
     pub fn can_save_at_release(&self) -> bool {
         self.status == SaveStatus::Dirty && !self.written_since_upload
-    }
-
-    /// The server answered with an older attempt's result, so the buffer is still unsaved.
-    /// It counts as written: the next flush saves it, whatever changed it. Nothing of the
-    /// buffer is known to equal that result.
-    pub fn mark_unsaved_after_replay(&mut self) {
-        self.changed.insert(0..self.size());
-        self.mark_dirty();
-        self.written_since_upload = true;
     }
 
     /// A flush left this file's save to the last release.
@@ -1037,6 +1083,8 @@ mod tests {
     fn pending() -> PendingUpload {
         PendingUpload {
             key: Uuid::new_v4(),
+            sent_len: 0,
+            kind: SaveKind::Put,
         }
     }
 
@@ -1099,7 +1147,7 @@ mod tests {
         let mut state = state(&dir);
         state.truncate(0).unwrap();
         state.mark_saved();
-        state.mark_unsaved_after_replay();
+        state.rebase_after_replay(ETag::from("\"16:2\""), 0, SaveKind::Put);
         assert!(state.is_dirty());
         assert!(!state.can_save_at_release());
     }

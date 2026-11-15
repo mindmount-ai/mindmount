@@ -2,7 +2,7 @@
 //! checked on every chunk a client sends, not only when a connection opens, so a pooled
 //! keep-alive connection obeys a mode set after it was opened.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +39,7 @@ pub struct Proxy {
     pub url: String,
     mode: Arc<Mutex<Mode>>,
     heads: Arc<Mutex<Vec<String>>>,
+    client_bytes: Arc<AtomicU64>,
 }
 
 impl Proxy {
@@ -48,17 +49,27 @@ impl Proxy {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mode = Arc::new(Mutex::new(Mode::Pass));
         let heads = Arc::new(Mutex::new(Vec::new()));
-        let (shared, recorded) = (mode.clone(), heads.clone());
+        let client_bytes = Arc::new(AtomicU64::new(0));
+        let (shared, recorded, counted) = (mode.clone(), heads.clone(), client_bytes.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((inbound, _)) = listener.accept().await else {
                     return;
                 };
                 let heads = HeadRecorder::new(recorded.clone());
-                tokio::spawn(serve(inbound, upstream.clone(), shared.clone(), heads));
+                let forwarded = Forwarded {
+                    heads,
+                    bytes: counted.clone(),
+                };
+                tokio::spawn(serve(inbound, upstream.clone(), shared.clone(), forwarded));
             }
         });
-        Proxy { url, mode, heads }
+        Proxy {
+            url,
+            mode,
+            heads,
+            client_bytes,
+        }
     }
 
     pub fn set(&self, mode: Mode) {
@@ -69,6 +80,18 @@ impl Proxy {
     pub fn request_heads(&self) -> Vec<String> {
         self.heads.lock().unwrap().clone()
     }
+
+    /// The bytes forwarded from the mount to the server so far, headers included: what the
+    /// mount sent over the network.
+    pub fn client_bytes(&self) -> u64 {
+        self.client_bytes.load(Ordering::SeqCst)
+    }
+}
+
+/// What a connection records of the requests it forwards.
+struct Forwarded {
+    heads: HeadRecorder,
+    bytes: Arc<AtomicU64>,
 }
 
 /// Where a connection's request stream is: in a head, or in a body of either framing.
@@ -159,7 +182,7 @@ async fn serve(
     inbound: TcpStream,
     upstream: String,
     mode: Arc<Mutex<Mode>>,
-    mut heads: HeadRecorder,
+    mut forwarded: Forwarded,
 ) {
     let Ok(outbound) = TcpStream::connect(&upstream).await else {
         return;
@@ -193,8 +216,12 @@ async fn serve(
                     return;
                 }
             }
-            heads.forwarded(&chunk[..read]);
+            forwarded.heads.forwarded(&chunk[..read]);
+            forwarded.bytes.fetch_add(read as u64, Ordering::SeqCst);
             if server_tx.write_all(&chunk[..read]).await.is_err() {
+                // The server closed after answering without reading the whole body: the rest
+                // is read and dropped, so the client gets that answer, not a reset.
+                while client_rx.read(&mut chunk).await.is_ok_and(|read| read > 0) {}
                 return;
             }
         }
@@ -204,8 +231,14 @@ async fn serve(
         loop {
             let read = server_rx.read(&mut chunk).await.unwrap_or(0);
             // The server answered, so it finished the request; the client never hears it.
-            if read == 0 || lose_response.load(Ordering::SeqCst) {
-                return;
+            if lose_response.load(Ordering::SeqCst) {
+                return ServerSide::Lost;
+            }
+            if read == 0 {
+                // The server closed its side, as a server that answers before reading a whole
+                // body does: the client is told so, and may still finish sending.
+                let _ = client_tx.lock().await.shutdown().await;
+                return ServerSide::Closed;
             }
             if client_tx
                 .lock()
@@ -214,15 +247,30 @@ async fn serve(
                 .await
                 .is_err()
             {
-                return;
+                return ServerSide::Lost;
             }
         }
     };
-    // Either direction ending drops both halves of both connections.
+    // Either direction ending drops both halves of both connections, except that a server
+    // closing its side waits for the client's request to end, as a TCP half-close does.
+    tokio::pin!(requests);
     tokio::select! {
-        () = requests => {}
-        () = responses => {}
+        () = &mut requests => {}
+        ended = responses => {
+            if ended == ServerSide::Closed {
+                requests.await;
+            }
+        }
     }
+}
+
+/// How the server's side of a forwarded connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerSide {
+    /// It closed its side after its last answer.
+    Closed,
+    /// Its answer was dropped, or could not reach the client: both connections go.
+    Lost,
 }
 
 /// Reads the rest of the request that starts with `received` (its headers, then a

@@ -107,6 +107,7 @@ request_kinds! {
     Get => "get",
     Range => "range",
     Put => "put",
+    Patch => "patch",
     Delete => "delete",
     Move => "move",
     ReadBatch => "read_batch",
@@ -502,6 +503,27 @@ impl Remote {
             .map(Fresh)
     }
 
+    /// A delta write (`PATCH`) onto `if_match`, building a `result_len`-byte file. The body
+    /// is a stream, sent once: a lost answer is retried by the next commit with the same
+    /// key.
+    pub async fn patch(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        result_len: u64,
+        if_match: &ETag,
+        expected_hash: Option<ContentHash>,
+        key: Uuid,
+    ) -> RemoteResult<Fresh<EntryMeta>> {
+        self.call(
+            RequestKind::Patch,
+            self.client
+                .patch(path, body, result_len, if_match, expected_hash, key),
+        )
+        .await
+        .map(Fresh)
+    }
+
     pub async fn delete(
         &self,
         path: &FsPath,
@@ -587,7 +609,7 @@ mod tests {
         counters.record(RequestKind::ReadBatch);
         assert_eq!(
             counters.snapshot().to_string(),
-            "stat=0 list=0 get=0 range=0 put=0 delete=0 move=2 read_batch=1 batch=0 total=3"
+            "stat=0 list=0 get=0 range=0 put=0 patch=0 delete=0 move=2 read_batch=1 batch=0 total=3"
         );
     }
 

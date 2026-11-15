@@ -882,14 +882,16 @@ async fn a_write_only_partial_overwrite_after_an_unseen_change_is_rejected() {
 // Concurrency model rule 6: the holes a full upload fetches are read in chunks.
 
 #[tokio::test]
-async fn a_partial_write_to_a_large_file_reads_its_holes_in_one_mib_ranges_at_the_save() {
+async fn a_large_rewrite_of_a_large_file_reads_its_holes_in_one_mib_ranges_at_the_save() {
     let h = Harness::new().await;
     let size = 12 * 1024 * 1024 + 5;
     h.put("/big.bin", vec![7u8; size]).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, write_mode()).await.unwrap();
+    // Over half the file changes: a full upload, not a delta.
+    let changed = 6 * 1024 * 1024 + 3;
     h.core
-        .write(opened.fh, 3, Bytes::from_static(b"XY"))
+        .write(opened.fh, 0, Bytes::from(vec![b'X'; changed]))
         .await
         .unwrap();
     let before = h.counts();
@@ -901,13 +903,14 @@ async fn a_partial_write_to_a_large_file_reads_its_holes_in_one_mib_ranges_at_th
             used[RequestKind::Get],
             used[RequestKind::Put]
         ),
-        (13, 0, 1),
-        "13 version-pinned 1 MiB ranges, no whole GET, one upload"
+        (7, 0, 1),
+        "the 7 version-pinned 1 MiB ranges past the change, no whole GET, one upload"
     );
     h.core.release(opened.fh).await;
     let saved = h.server_bytes("/big.bin").await;
     assert_eq!(saved.len(), size);
-    assert_eq!(&saved[..6], &[7, 7, 7, b'X', b'Y', 7]);
+    assert!(saved[..changed].iter().all(|&byte| byte == b'X'));
+    assert!(saved[changed..].iter().all(|&byte| byte == 7));
 }
 
 #[tokio::test]

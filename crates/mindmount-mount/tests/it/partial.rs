@@ -1,6 +1,6 @@
 //! The partial buffer (large-file writes spec, "The mount: one partial buffer"): opening for
-//! writing fetches nothing, reads fill the holes they cover from the base version, and every
-//! save in this form is a full upload of the whole file.
+//! writing fetches nothing, reads fill the holes they cover from the base version, and a full
+//! upload fills every hole first (range deltas: `delta.rs`).
 
 use crate::common;
 

@@ -69,20 +69,20 @@ impl RangeSet {
     pub fn clear(&mut self) {
         self.ranges.clear();
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        self.ranges.iter().map(|(&start, &end)| start..end)
+    }
 }
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the delta save task is their first caller")
+    expect(dead_code, reason = "no caller outside the tests yet")
 )]
 impl RangeSet {
     /// Every offset of `range` is in the set (an empty range always is).
     pub fn covers(&self, range: Range<u64>) -> bool {
         self.missing_in(range).is_empty()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        self.ranges.iter().map(|(&start, &end)| start..end)
     }
 
     /// The number of offsets in the set.
