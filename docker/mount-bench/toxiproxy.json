@@ -1,0 +1,5 @@
+[
+  { "name": "postgres", "listen": "0.0.0.0:15432", "upstream": "postgres:5432", "enabled": true },
+  { "name": "s3", "listen": "0.0.0.0:19000", "upstream": "s3:9000", "enabled": true },
+  { "name": "api", "listen": "0.0.0.0:17070", "upstream": "mindmount:7070", "enabled": true }
+]

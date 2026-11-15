@@ -1,0 +1,350 @@
+// The run's results and report.
+//   node report.mjs header                    prints the header JSON, from the HEADER_* variables
+//                                             run.sh sets and this machine's CPUs and RAM
+//   node report.mjs build HEADER STEPS OUTDIR writes OUTDIR/results.json and OUTDIR/report.md,
+//                                             prints the report, and exits 1 when an expected
+//                                             step is missing, failed or was skipped
+// No gate: the report shows times, ratios and requests, never a verdict on them.
+import os from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { GROUPS, PROFILES_IN_ORDER, REAL_S3, STEPS } from "./steps.mjs";
+
+const LOCAL_PASSES = 3;
+const BYTES_PER_GB = 2 ** 30;
+const INLINE_LIMIT_TEXT = "256 KiB";
+// run-suite.sh's settle wait, for the note on counts that did not settle.
+const SETTLE_MAX_SECONDS = 10;
+// The flags of every npm call in run-suite.sh.
+const NPM_FLAGS = ["--offline", "--no-audit", "--no-fund", "--ignore-scripts", "--no-bin-links", "--loglevel=error", "--cache /npm-cache"];
+const METHOD = [
+  "local: median of 3, measured once per run; mount: one run per profile",
+  "cold grep: an empty mount (kernel and content cache; Postgres still holds the notes in memory) on the mount side, a dropped page cache on the local side",
+];
+const COLD_GREP = "cold grep -r";
+const RATIO_ONE_DECIMAL_BELOW = 10;
+// Ratios round up, so a ratio never shows lower than it is; the epsilon keeps 2.0 at 2.0.
+const ROUNDING_EPSILON = 1e-9;
+const SUB_SECOND_DECIMALS = 3;
+const SECONDS_DECIMALS = 1;
+const NO_VALUE = "-";
+
+// --- the header -------------------------------------------------------------------------------
+
+const REQUIRED_HEADER_VARIABLES = [
+  "HEADER_COMMIT",
+  "HEADER_DIRTY",
+  "HEADER_STARTED_UTC",
+  "HEADER_SMOKE",
+  "HEADER_INSTANCE_TYPE",
+  "HEADER_OS",
+  "HEADER_POSTGRES",
+  "HEADER_DATABASE_ROLE",
+  "HEADER_JOBS",
+  "HEADER_TOXICS",
+  "HEADER_FIXTURES",
+  "HEADER_MOUNT_CONFIG",
+];
+
+const nonEmptyLines = (text) => text.split("\n").filter((line) => line.trim() !== "");
+
+// HEADER_POSTGRES holds one "setting<TAB>value" line per setting, as Postgres's SHOW reports it.
+// HEADER_S3_BUCKET, _REGION and _PREFIX are set only when the real-S3 run ran; HEADER_CPU_MODEL
+// may be empty.
+export function buildHeader(env, osInfo = os) {
+  const missing = REQUIRED_HEADER_VARIABLES.filter((name) => env[name] === undefined);
+  if (missing.length) throw new Error(`missing header variables: ${missing.join(", ")}`);
+  const cpus = osInfo.cpus();
+  const realS3 = env.HEADER_S3_BUCKET
+    ? { bucket: env.HEADER_S3_BUCKET, region: env.HEADER_S3_REGION, prefix: env.HEADER_S3_PREFIX }
+    : "not run";
+  return {
+    commit: env.HEADER_COMMIT,
+    dirty: env.HEADER_DIRTY === "true",
+    started_utc: env.HEADER_STARTED_UTC,
+    smoke: env.HEADER_SMOKE === "true",
+    machine: {
+      instance_type: env.HEADER_INSTANCE_TYPE,
+      // lscpu on the host names ARM cores, which node reports as "unknown".
+      cpu_model: env.HEADER_CPU_MODEL || cpus[0]?.model?.trim() || null,
+      vcpus: cpus.length,
+      ram_gb: Math.round((osInfo.totalmem() / BYTES_PER_GB) * 10) / 10,
+    },
+    os: env.HEADER_OS,
+    kernel: osInfo.release(),
+    postgres: Object.fromEntries(
+      nonEmptyLines(env.HEADER_POSTGRES).map((line) => {
+        const tab = line.indexOf("\t");
+        return [line.slice(0, tab), line.slice(tab + 1)];
+      }),
+    ),
+    database_role: env.HEADER_DATABASE_ROLE,
+    jobs: env.HEADER_JOBS,
+    toxics: JSON.parse(env.HEADER_TOXICS),
+    s3: { profiles: "rustfs", real_s3: realS3 },
+    fixtures: JSON.parse(env.HEADER_FIXTURES),
+    npm_flags: NPM_FLAGS,
+    mount_config: nonEmptyLines(env.HEADER_MOUNT_CONFIG),
+    method: METHOD,
+  };
+}
+
+// --- results ------------------------------------------------------------------------------------
+
+export function parseStepLog(text) {
+  return nonEmptyLines(text).map((line, index) => {
+    try {
+      return JSON.parse(line);
+    } catch (error) {
+      throw new Error(`steps.jsonl line ${index + 1} is not valid JSON: ${error.message}`);
+    }
+  });
+}
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+const ranOk = (line) => line && !line.skipped && line.exit_code === 0;
+
+// The profiles the run was expected to measure: every profile, and the real-S3 run when it ran.
+const expectedProfiles = (header) => [...PROFILES_IN_ORDER, ...(typeof header.s3?.real_s3 === "object" ? [REAL_S3] : [])];
+
+function localEntry(steps, group, step) {
+  const passes = Array.from({ length: LOCAL_PASSES }, (_, index) =>
+    steps.find((s) => s.place === "local" && s.pass === index + 1 && s.group === group && s.step === step),
+  );
+  const failed = passes.find((line) => line && !line.skipped && line.exit_code !== 0);
+  const complete = passes.every(ranOk);
+  const entry = {
+    group,
+    step,
+    seconds: passes.map((line) => (line && !line.skipped ? line.seconds : null)),
+    median: complete ? median(passes.map((line) => line.seconds)) : null,
+    // The first non-zero exit; null when no pass failed but one was skipped or is missing.
+    exit_code: failed ? failed.exit_code : complete ? 0 : null,
+    skipped: passes.some((line) => line?.skipped === true),
+  };
+  if (passes.some((line) => line && "caches_dropped" in line)) entry.caches_dropped = passes.map((line) => line?.caches_dropped ?? null);
+  return entry;
+}
+
+function profileEntry(steps, profile, group, step) {
+  const line = steps.find((s) => s.place === "mount" && s.profile === profile && s.group === group && s.step === step);
+  return {
+    group,
+    step,
+    seconds: line?.seconds ?? null,
+    settled_seconds: line?.settled_seconds ?? null,
+    exit_code: line?.exit_code ?? null,
+    skipped: line?.skipped === true,
+    settled: line?.settled ?? null,
+    routes: line?.routes ?? {},
+    missing: !line,
+  };
+}
+
+const everyStep = () => GROUPS.flatMap((group) => STEPS[group].map((step) => [group, step]));
+
+export function buildResults(header, steps) {
+  return {
+    header,
+    local: everyStep().map(([group, step]) => localEntry(steps, group, step)),
+    profiles: Object.fromEntries(
+      expectedProfiles(header).map((profile) => [profile, everyStep().map(([group, step]) => profileEntry(steps, profile, group, step))]),
+    ),
+  };
+}
+
+// Every expected step that is missing, failed or was skipped, one line each.
+export function incompleteSteps(results) {
+  const problems = [];
+  for (const entry of results.local) {
+    if (entry.median === null) problems.push(`local disk / ${entry.group} / ${entry.step}: ${localStatus(entry)}`);
+  }
+  for (const [profile, entries] of Object.entries(results.profiles)) {
+    for (const entry of entries) {
+      if (!ranOk(entry)) problems.push(`${profile} / ${entry.group} / ${entry.step}: ${mountStatus(entry)}`);
+    }
+  }
+  return problems;
+}
+
+// --- formatting ---------------------------------------------------------------------------------
+
+const formatCount = (count) => count.toLocaleString("en-US");
+const formatSeconds = (seconds) => `${seconds.toFixed(seconds < 1 ? SUB_SECOND_DECIMALS : SECONDS_DECIMALS)} s`;
+
+function formatRatio(local, mount) {
+  if (local === 0) return mount === 0 ? "1.0×" : "∞";
+  const ratio = mount / local;
+  if (ratio >= RATIO_ONE_DECIMAL_BELOW) return `${formatCount(Math.ceil(ratio - ROUNDING_EPSILON))}×`;
+  return `${(Math.ceil(ratio * 10 - ROUNDING_EPSILON) / 10).toFixed(1)}×`;
+}
+
+function localStatus(entry) {
+  if (entry.median !== null) return formatSeconds(entry.median);
+  if (entry.exit_code !== null) return `failed (exit ${entry.exit_code})`;
+  return entry.skipped ? "skipped" : "missing";
+}
+
+function mountStatus(entry) {
+  if (entry.missing) return "missing";
+  if (entry.skipped) return "skipped";
+  if (entry.exit_code !== 0) return `failed (exit ${entry.exit_code})`;
+  return formatSeconds(entry.seconds);
+}
+
+const routeTotals = (routes) =>
+  Object.values(routes).reduce((sum, route) => ({ count: sum.count + route.count, seconds: sum.seconds + route.seconds }), { count: 0, seconds: 0 });
+
+const NOT_SETTLED_MARK = " (not settled)";
+
+function headerList(header) {
+  const machine = header.machine;
+  const fixtures = header.fixtures;
+  const realS3 = header.s3.real_s3;
+  const toxics = Object.entries(header.toxics).map(([profile, proxies]) => {
+    const delays = Object.entries(proxies).flatMap(([proxy, list]) =>
+      list.map((toxic) => `${proxy} ${toxic.latency} ms (${toxic.type}, ${toxic.stream})`),
+    );
+    return `${profile}: ${delays.length ? delays.join(", ") : "none"}`;
+  });
+  const tags = Object.entries(fixtures.git.refs).map(
+    ([ref, facts]) => `tag ${ref} ${formatCount(facts.files)} files (${formatCount(facts.over_inline)} over the inline limit)`,
+  );
+  return [
+    `- Commit: ${header.commit}${header.dirty ? " (with uncommitted changes)" : ""}`,
+    `- Started: ${header.started_utc}`,
+    `- Fixtures set: ${header.smoke ? "smoke" : "full"}`,
+    `- Machine: ${machine.instance_type}, ${machine.cpu_model ?? "unknown CPU"}, ${machine.vcpus} vCPU, ${machine.ram_gb} GB RAM`,
+    `- OS: ${header.os}, kernel ${header.kernel}`,
+    `- Postgres: ${Object.entries(header.postgres).map(([key, value]) => `${key} = ${value}`).join(", ")}`,
+    `- Database role: ${header.database_role}`,
+    `- Background jobs: ${header.jobs}`,
+    `- Toxics, as read back from toxiproxy: ${toxics.join("; ")}`,
+    `- S3: the RustFS container in every benchmark profile; ${
+      typeof realS3 === "object" ? `real S3: bucket ${realS3.bucket}, region ${realS3.region}, prefix ${realS3.prefix}` : `real S3: ${realS3}`
+    }`,
+    `- Fixtures: npm ${formatCount(fixtures.npm.files)} files in node_modules (${formatCount(fixtures.npm.over_inline)} over the inline limit); ` +
+      `git ${formatCount(fixtures.git.objects)} objects, ${tags.join(", ")}; notes ${formatCount(fixtures.notes.files)} files`,
+    `- npm flags: \`${header.npm_flags.join(" ")}\``,
+    `- Mount config: ${header.mount_config.map((line) => `\`${line}\``).join(", ")}`,
+    ...header.method.map((sentence) => `- ${sentence}`),
+  ];
+}
+
+function profileTable(results, profile) {
+  const entries = results.profiles[profile];
+  const title = profile === REAL_S3 ? "Real S3" : `Benchmark profile: ${profile}`;
+  const lines = [
+    `## ${title}`,
+    "",
+    "| Step | Local disk | Mount | Ratio | Requests | Server time, summed over requests |",
+    "|---|---|---|---|---|---|",
+  ];
+  entries.forEach((entry, index) => {
+    const local = results.local[index];
+    const ratio = local.median !== null && ranOk(entry) ? formatRatio(local.median, entry.seconds) : NO_VALUE;
+    const ran = !entry.missing && !entry.skipped;
+    const totals = routeTotals(entry.routes);
+    const requests = ran ? `${formatCount(totals.count)}${entry.settled === false ? NOT_SETTLED_MARK : ""}` : NO_VALUE;
+    const serverTime = ran ? formatSeconds(totals.seconds) : NO_VALUE;
+    lines.push(`| \`${entry.step}\` | ${localStatus(local)} | ${mountStatus(entry)} | ${ratio} | ${requests} | ${serverTime} |`);
+  });
+  lines.push("", "Requests per route, by count (count, of which 404, and server time), and the time until the counts settled:", "");
+  for (const entry of entries) lines.push(`- ${routeDetail(entry)}`);
+  lines.push(...profileNotes(results, profile, entries));
+  return [...lines, ""];
+}
+
+function routeDetail(entry) {
+  const name = `\`${entry.step}\``;
+  if (entry.missing || entry.skipped) return `${name}: ${mountStatus(entry)}`;
+  const settled = entry.settled ? `settled after ${formatSeconds(entry.settled_seconds)}` : "counts not settled";
+  const routes = Object.entries(entry.routes)
+    .sort((a, b) => b[1].count - a[1].count)
+    .map(([route, { count, not_found, seconds }]) => `\`${route}\` ${formatCount(count)} (${formatCount(not_found)} 404, ${formatSeconds(seconds)})`);
+  return `${name}, ${settled}: ${routes.length ? routes.join("; ") : "no requests"}`;
+}
+
+function profileNotes(results, profile, entries) {
+  const notes = [];
+  const unsettled = entries.filter((entry) => entry.settled === false).map((entry) => `\`${entry.step}\``);
+  if (unsettled.length) {
+    notes.push(
+      `Counts not settled: ${unsettled.join(", ")}. Requests still came in ${SETTLE_MAX_SECONDS} s after the step, or the server restarted during it; ` +
+        "these counts may miss requests, which then count in the next step.",
+    );
+  }
+  if (profile === REAL_S3) {
+    const { npm, git } = results.header.fixtures;
+    const tags = Object.entries(git.refs).map(([ref, facts]) => `${formatCount(facts.over_inline)} of ${formatCount(facts.files)} files in tag ${ref}`);
+    notes.push(
+      `Only files over the inline limit (${INLINE_LIMIT_TEXT}) reach S3: ${formatCount(npm.over_inline)} of ${formatCount(npm.files)} files in node_modules, ` +
+        `${tags.join(" and ")} of the git repository, none in grep.`,
+    );
+  }
+  return notes.flatMap((note) => ["", note]);
+}
+
+function warmColdGrepNote(results) {
+  const coldGrep = results.local.find((entry) => entry.step === COLD_GREP);
+  const warmPasses = (coldGrep?.caches_dropped ?? []).flatMap((dropped, index) => (dropped === false ? [index + 1] : []));
+  if (!warmPasses.length) return [];
+  return [
+    `The local cold grep ran warm in pass ${warmPasses.join(", ")}: the page cache could not be dropped, so its ratios overstate the mount's slowdown.`,
+    "",
+  ];
+}
+
+export function renderReport(results) {
+  const lines = [
+    "# Mount benchmark",
+    "",
+    ...headerList(results.header),
+    "",
+    "Local disk is the median of the three local passes. Ratio is mount ÷ local disk, rounded up. " +
+      "Server time stops when a handler returns, so it leaves out sending a streamed body (a large file's content).",
+    "",
+    ...warmColdGrepNote(results),
+  ];
+  for (const profile of Object.keys(results.profiles)) lines.push(...profileTable(results, profile));
+  return lines.join("\n");
+}
+
+// --- the command --------------------------------------------------------------------------------
+
+function build(headerPath, stepsPath, outDir) {
+  const header = JSON.parse(readFileSync(headerPath, "utf8"));
+  const results = buildResults(header, parseStepLog(readFileSync(stepsPath, "utf8")));
+  const report = renderReport(results);
+  writeFileSync(join(outDir, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
+  writeFileSync(join(outDir, "report.md"), report);
+  process.stdout.write(report);
+  const problems = incompleteSteps(results);
+  if (problems.length) {
+    console.error(`report.mjs: ${problems.length} expected step(s) did not run and succeed:\n${problems.join("\n")}`);
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [command, ...args] = process.argv.slice(2);
+  try {
+    if (command === "header" && args.length === 0) {
+      console.log(JSON.stringify(buildHeader(process.env), null, 2));
+    } else if (command === "build" && args.length === 3) {
+      build(...args);
+    } else {
+      console.error("usage: node report.mjs header | node report.mjs build HEADER STEPS OUTDIR");
+      process.exitCode = 2;
+    }
+  } catch (error) {
+    console.error(`report.mjs: ${error.message}`);
+    process.exitCode = 1;
+  }
+}

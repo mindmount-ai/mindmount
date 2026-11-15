@@ -1,0 +1,9 @@
+# Added with -f by run.sh for the real-S3 run only. Names without values: compose copies each
+# from the caller's environment when it is set, so no credential is ever written to a file.
+services:
+  mindmount:
+    environment:
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - MINDMOUNT_BLOBS__REGION

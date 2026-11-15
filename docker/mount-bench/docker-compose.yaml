@@ -1,0 +1,103 @@
+# The mount benchmark stack: its own Postgres and RustFS (S3), never a shared database, no
+# published ports. Run through docker/mount-bench/run.sh, which sets the BENCH_* variables below,
+# starts the services in order (the server only after migrate and its role exist) and always
+# ends with `down -v`.
+name: mindmount-bench
+
+x-share: &share ${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}/bench
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: mindmount }
+    # Parallel hashes use /dev/shm, which Docker sizes at 64 MB by default.
+    shm_size: 256mb
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    volumes:
+      - ./postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres-profile.conf:/etc/postgresql/profile.conf:ro
+    # Over TCP: the init scripts' temporary server listens on the socket only.
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 2s, retries: 60 }
+  s3:
+    image: rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
+    # RustFS serves every folder under /data as a bucket, so the bucket is made before it starts.
+    entrypoint: ["sh", "-c", "mkdir -p /data/mindmount && exec /entrypoint.sh rustfs"]
+    # Objects live in memory: the stack is thrown away after each run. RustFS runs as its own user.
+    tmpfs: ["/data:mode=1777"]
+    environment:
+      RUSTFS_ACCESS_KEY: mindmountdev
+      RUSTFS_SECRET_KEY: mindmountdevsecret
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    command: ["-host=0.0.0.0", "-config=/toxiproxy.json"]
+    volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
+  migrate:
+    image: mindmount-bench/server
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
+    # Only `compose run`: `up` never starts it.
+    profiles: [tools]
+    command: ["migrate"]
+    # As the owner, straight to Postgres: no delay on the untimed set-up.
+    environment: { MINDMOUNT_MIGRATE_DATABASE_URL: "postgres://postgres:postgres@postgres:5432/mindmount" }
+    depends_on: { postgres: { condition: service_healthy } }
+  mindmount:
+    image: mindmount-bench/server
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
+    # Blob settings, written by run.sh; never a caller's credentials (real-s3.yaml passes those).
+    env_file: ${BENCH_SERVER_ENV_FILE:?run through run.sh}
+    environment:
+      MINDMOUNT_AUTH_MODE: none
+      # Plain logs, saved to the run folder.
+      NO_COLOR: "1"
+      # The login role run.sh creates, a member of mindmount_app: row-level security applies,
+      # as in production.
+      MINDMOUNT_DATABASE_URL: postgres://mindmount_server:bench@toxiproxy:15432/mindmount
+  mount:
+    image: mindmount-bench/mount
+    build: { context: ../.., dockerfile: Dockerfile, target: mount }
+    # NO_COLOR: plain logs, saved to the run folder.
+    environment: { MINDMOUNT_TENANT: default, NO_COLOR: "1" }
+    devices: ["/dev/fuse"]
+    cap_add: ["SYS_ADMIN"]
+    security_opt: ["apparmor:unconfined"]
+    stop_grace_period: 30s
+    command: ["--server", "http://toxiproxy:17070", "mount", "/share/fs", "--uid", "1000", "--gid", "1000", "--config", "/bench/mount.toml"]
+    volumes:
+      - type: bind
+        source: *share
+        target: /share
+        bind: { propagation: rshared, create_host_path: true }
+      - ./mount.toml:/bench/mount.toml:ro
+      # The content cache on local disk, as a production mount's, not in the container's layer.
+      - mount-cache:/var/cache/mindmount
+    # The benchmark counts this mount's requests. Each check walks the mount root, which can
+    # cost a `stat`; once healthy, the check never runs again within a run.
+    healthcheck:
+      test: ["CMD", "cat", "/share/fs/.mindmount/status"]
+      start_period: 120s
+      start_interval: 2s
+      interval: 1000h
+  runner:
+    image: mindmount-bench/runner
+    build: { context: ., dockerfile: runner.Dockerfile }
+    command: ["sleep", "infinity"]
+    init: true
+    volumes:
+      - .:/bench:ro
+      - fixtures:/fixtures
+      - npm-cache:/npm-cache
+      - local:/local
+      - ${BENCH_RUN_DIR:?run through run.sh}:/out
+      - type: bind
+        source: *share
+        target: /share
+        bind: { propagation: rslave, create_host_path: true }
+
+volumes:
+  fixtures:
+  local:
+  mount-cache:
+  # Outside the project, so `down -v` keeps it and a repeat run downloads nothing.
+  npm-cache:
+    external: true
+    name: mindmount-bench-npm-cache
