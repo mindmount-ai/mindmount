@@ -22,8 +22,7 @@ use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use super::settings;
 use super::versions::{
-    Ending, MergeItem, NewVersion, end_newest_many, lock_source, record_versions, try_merge_many,
-    version_key,
+    MergeOutcome, NewVersion, end_newest, lock_source, record_version, try_merge, version_key,
 };
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -898,12 +897,7 @@ async fn record_history(
             if let Some(locked) = written.previous
                 && resolved.history.is_none()
             {
-                let ending = Ending {
-                    node: written.node_id,
-                    newest: locked.history_change_id,
-                    ending: written.change_id,
-                };
-                end_newest_many(conn, tenant, &[ending]).await?;
+                end_newest(conn, tenant, written.node_id, locked, written.change_id).await?;
             }
             None
         }
@@ -941,18 +935,12 @@ async fn version_write(
     written: &WrittenFile<'_>,
     policy: &HistoryPolicy,
 ) -> AppResult<Option<BlobKey>> {
-    if let Some(newest) = written.previous.and_then(|locked| locked.history_change_id)
+    if let Some(locked) = written.previous
         && written.kind != WriteKind::Restore
+        && let MergeOutcome::Merged { replaced_key } =
+            try_merge(conn, op.tenant, written.node_id, locked, &op.ctx.actor).await?
     {
-        let merge = MergeItem {
-            node: written.node_id,
-            newest,
-            actor: &op.ctx.actor,
-        };
-        let mut merged = try_merge_many(conn, op.tenant, &[merge]).await?;
-        if let Some(replaced_key) = merged.remove(&written.node_id) {
-            return Ok(replaced_key);
-        }
+        return Ok(replaced_key);
     }
     let kind = match (written.kind, written.previous) {
         (WriteKind::Restore, _) => VersionKind::Restore,
@@ -970,6 +958,6 @@ async fn version_write(
         ends_at_start: false,
         previous: written.previous.and_then(|locked| locked.history_change_id),
     };
-    record_versions(conn, op.tenant, &[new]).await?;
+    record_version(conn, op.tenant, &new).await?;
     Ok(None)
 }
