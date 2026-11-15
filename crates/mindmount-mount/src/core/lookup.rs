@@ -80,12 +80,7 @@ impl MountCore {
             let made_here = self.is_local_folder(&folder);
             let recent = &self.inner.recent_listings;
             let now = Instant::now();
-            let miss = if made_here {
-                recent.note_miss_in_local_folder(&folder, now)
-            } else {
-                recent.note_miss(&folder, now)
-            };
-            match miss {
+            match recent.note_miss(&folder, now, made_here) {
                 Miss::Stat => {}
                 Miss::List(ticket) => self.prefetch_folder(&folder, ticket).await?,
                 Miss::Wait(wait) => {

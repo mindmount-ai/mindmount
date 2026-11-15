@@ -72,6 +72,16 @@ struct Listed {
     covers: Covers,
 }
 
+impl Listed {
+    fn new(sent_at: Instant, names: Vec<String>, covers: Covers) -> Self {
+        Self {
+            sent_at,
+            names: names.into_iter().collect(),
+            covers,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     next_ticket: u64,
@@ -148,18 +158,11 @@ impl RecentListings {
     /// the last one is a window old) is stat'ed; the second within the window lists the folder.
     /// A miss while the folder holds a fresh answer is a name past what that answer covers:
     /// listing the same first page again could never answer it, so it is stat'ed.
-    pub fn note_miss(&self, folder: &FsPath, now: Instant) -> Miss {
-        self.miss(folder, now, false)
-    }
-
-    /// Spec "A missing folder answers not found": a miss in a folder this mount made lists it
-    /// at once. The server most likely lacks the folder, and its listing's `404` answers every
-    /// name for a window at the cost of the one stat it replaces. Otherwise as `note_miss`.
-    pub fn note_miss_in_local_folder(&self, folder: &FsPath, now: Instant) -> Miss {
-        self.miss(folder, now, true)
-    }
-
-    fn miss(&self, folder: &FsPath, now: Instant, list_at_once: bool) -> Miss {
+    ///
+    /// Spec "A missing folder answers not found": a miss in a folder `made_here` (this mount
+    /// made it) lists it at once. The server most likely lacks the folder, and its listing's
+    /// `404` answers every name for a window at the cost of the one stat it replaces.
+    pub fn note_miss(&self, folder: &FsPath, now: Instant, made_here: bool) -> Miss {
         let mut state = self.state.lock().unwrap();
         let id = state.next_ticket;
         let window = self.window;
@@ -177,7 +180,7 @@ impl RecentListings {
         let counted = entry
             .last_miss
             .is_some_and(|at| now.saturating_duration_since(at) < window);
-        if !counted && !list_at_once {
+        if !counted && !made_here {
             entry.last_miss = Some(now);
             return Miss::Stat;
         }
@@ -194,11 +197,7 @@ impl RecentListings {
     /// A complete listing of `folder` (an opendir, a snapshot) whose request was sent at
     /// `sent_at`. It replaces an older answer, never a newer one.
     pub fn record(&self, folder: &FsPath, sent_at: Instant, names: Vec<String>, covers: Covers) {
-        let listed = Listed {
-            sent_at,
-            names: names.into_iter().collect(),
-            covers,
-        };
+        let listed = Listed::new(sent_at, names, covers);
         self.state.lock().unwrap().install(folder, listed);
     }
 
@@ -275,11 +274,7 @@ impl ListTicket {
     /// The listing was requested at `sent_at` and returned `names`. Installed only if the
     /// folder was not forgotten while it was in flight.
     pub fn listed(self, sent_at: Instant, names: Vec<String>, covers: Covers) {
-        let listed = Listed {
-            sent_at,
-            names: names.into_iter().collect(),
-            covers,
-        };
+        let listed = Listed::new(sent_at, names, covers);
         let mut state = self.state.lock().unwrap();
         if self.in_flight(&state) {
             state.install(&self.folder, listed);
@@ -340,8 +335,8 @@ mod tests {
     }
 
     fn two_misses(recent: &RecentListings, folder: &FsPath, at: Instant) -> ListTicket {
-        assert!(matches!(recent.note_miss(folder, at), Miss::Stat));
-        match recent.note_miss(folder, at) {
+        assert!(matches!(recent.note_miss(folder, at, false), Miss::Stat));
+        match recent.note_miss(folder, at, false) {
             Miss::List(ticket) => ticket,
             _ => panic!("the second miss should list"),
         }
@@ -351,7 +346,7 @@ mod tests {
     fn the_first_miss_stats() {
         let recent = RecentListings::new(WINDOW);
         assert!(matches!(
-            recent.note_miss(&p("/d"), Instant::now()),
+            recent.note_miss(&p("/d"), Instant::now(), false),
             Miss::Stat
         ));
     }
@@ -360,13 +355,13 @@ mod tests {
     fn a_second_miss_within_the_window_lists() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        assert!(matches!(recent.note_miss(&p("/d"), t0), Miss::Stat));
+        assert!(matches!(recent.note_miss(&p("/d"), t0, false), Miss::Stat));
         assert!(matches!(
-            recent.note_miss(&p("/d"), t0 + WINDOW / 2),
+            recent.note_miss(&p("/d"), t0 + WINDOW / 2, false),
             Miss::List(_)
         ));
         assert!(
-            matches!(recent.note_miss(&p("/e"), t0), Miss::Stat),
+            matches!(recent.note_miss(&p("/e"), t0, false), Miss::Stat),
             "per folder"
         );
     }
@@ -375,13 +370,13 @@ mod tests {
     fn a_miss_after_the_window_starts_over() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        assert!(matches!(recent.note_miss(&p("/d"), t0), Miss::Stat));
+        assert!(matches!(recent.note_miss(&p("/d"), t0, false), Miss::Stat));
         assert!(matches!(
-            recent.note_miss(&p("/d"), t0 + WINDOW),
+            recent.note_miss(&p("/d"), t0 + WINDOW, false),
             Miss::Stat
         ));
         assert!(matches!(
-            recent.note_miss(&p("/d"), t0 + WINDOW + WINDOW / 2),
+            recent.note_miss(&p("/d"), t0 + WINDOW + WINDOW / 2, false),
             Miss::List(_)
         ));
     }
@@ -391,9 +386,12 @@ mod tests {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
         let _ticket = two_misses(&recent, &p("/d"), t0);
-        assert!(matches!(recent.note_miss(&p("/d"), t0), Miss::Wait(_)));
         assert!(matches!(
-            recent.note_miss(&p("/d"), t0 + WINDOW * 5),
+            recent.note_miss(&p("/d"), t0, false),
+            Miss::Wait(_)
+        ));
+        assert!(matches!(
+            recent.note_miss(&p("/d"), t0 + WINDOW * 5, false),
             Miss::Wait(_)
         ));
     }
@@ -403,14 +401,14 @@ mod tests {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
         let ticket = two_misses(&recent, &p("/d"), t0);
-        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0) else {
+        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0, false) else {
             panic!("should wait");
         };
         ticket.failed();
         assert_eq!(wait.done().await, None, "waiters stat");
         assert_eq!(recent.answer(&p("/d/x"), t0), Answer::Unknown);
         assert!(
-            matches!(recent.note_miss(&p("/d"), t0), Miss::Stat),
+            matches!(recent.note_miss(&p("/d"), t0, false), Miss::Stat),
             "from zero"
         );
     }
@@ -420,14 +418,14 @@ mod tests {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
         let ticket = two_misses(&recent, &p("/d"), t0);
-        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0) else {
+        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0, false) else {
             panic!("should wait");
         };
         ticket.got_no_answer(Errno::ETIMEDOUT);
         assert_eq!(wait.done().await, Some(Errno::ETIMEDOUT));
         assert_eq!(recent.answer(&p("/d/x"), t0), Answer::Unknown);
         assert!(
-            matches!(recent.note_miss(&p("/d"), t0), Miss::Stat),
+            matches!(recent.note_miss(&p("/d"), t0, false), Miss::Stat),
             "from zero"
         );
     }
@@ -437,12 +435,12 @@ mod tests {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
         let ticket = two_misses(&recent, &p("/d"), t0);
-        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0) else {
+        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0, false) else {
             panic!("should wait");
         };
         drop(ticket);
         wait.done().await;
-        assert!(matches!(recent.note_miss(&p("/d"), t0), Miss::Stat));
+        assert!(matches!(recent.note_miss(&p("/d"), t0, false), Miss::Stat));
     }
 
     #[tokio::test]
@@ -450,7 +448,7 @@ mod tests {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
         let ticket = two_misses(&recent, &p("/d"), t0);
-        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0) else {
+        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0, false) else {
             panic!("should wait");
         };
         ticket.listed(t0, names(&["a"]), Covers::All);
@@ -548,12 +546,15 @@ mod tests {
         two_misses(&recent, &p("/d"), t0).listed(t0, names(&["a"]), Covers::UpTo("a".into()));
         assert_eq!(recent.answer(&p("/d/b"), t0), Answer::Unknown);
         for _ in 0..3 {
-            assert!(matches!(recent.note_miss(&p("/d"), t0), Miss::Stat));
+            assert!(matches!(recent.note_miss(&p("/d"), t0, false), Miss::Stat));
         }
         let expired = t0 + WINDOW;
-        assert!(matches!(recent.note_miss(&p("/d"), expired), Miss::Stat));
+        assert!(matches!(
+            recent.note_miss(&p("/d"), expired, false),
+            Miss::Stat
+        ));
         assert!(
-            matches!(recent.note_miss(&p("/d"), expired), Miss::List(_)),
+            matches!(recent.note_miss(&p("/d"), expired, false), Miss::List(_)),
             "once the answer ends, misses count again"
         );
     }
@@ -576,7 +577,10 @@ mod tests {
             recent.record(&p(&format!("/d{i}")), t0, Vec::new(), Covers::All);
             assert!(recent.remembered() <= REMEMBERED_FOLDERS);
         }
-        assert!(matches!(recent.note_miss(&p("/flying"), t0), Miss::Wait(_)));
+        assert!(matches!(
+            recent.note_miss(&p("/flying"), t0, false),
+            Miss::Wait(_)
+        ));
         assert_eq!(
             recent.answer(&p("/d0/x"), t0),
             Answer::Unknown,
@@ -593,14 +597,17 @@ mod tests {
     fn a_miss_in_a_local_folder_lists_at_once_and_others_wait() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        let Miss::List(_ticket) = recent.note_miss_in_local_folder(&p("/d"), t0) else {
+        let Miss::List(_ticket) = recent.note_miss(&p("/d"), t0, true) else {
             panic!("the first miss in a local folder lists");
         };
         assert!(matches!(
-            recent.note_miss_in_local_folder(&p("/d"), t0),
+            recent.note_miss(&p("/d"), t0, true),
             Miss::Wait(_)
         ));
-        assert!(matches!(recent.note_miss(&p("/d"), t0), Miss::Wait(_)));
+        assert!(matches!(
+            recent.note_miss(&p("/d"), t0, false),
+            Miss::Wait(_)
+        ));
     }
 
     #[test]
