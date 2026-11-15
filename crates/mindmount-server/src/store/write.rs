@@ -101,11 +101,37 @@ impl WriteOutcome {
 }
 
 /// A row of the `nodes_below` query: the new path it answers for and the node found below it.
-#[derive(sqlx::FromRow)]
-struct NodeBelowRow {
+/// Decoded from a column set (`nodes_below`) or from the batch prefetch's `jsonb`.
+#[derive(sqlx::FromRow, serde::Deserialize)]
+pub(crate) struct NodeBelowRow {
     new_path: String,
     carrier_id: CarrierId,
     path: FsPath,
+}
+
+impl NodeBelowRow {
+    /// The new path and the node found below it.
+    pub(crate) fn into_entry(self) -> (String, NodeBelow) {
+        (
+            self.new_path,
+            NodeBelow {
+                carrier_id: self.carrier_id,
+                path: self.path,
+            },
+        )
+    }
+}
+
+/// The paths, lower bounds and upper bounds `nodes_below_sql!` takes as `$2`, `$3` and `$4`.
+pub(crate) fn below_bounds<'p>(
+    new_paths: &[&'p FsPath],
+) -> (Vec<&'p str>, Vec<String>, Vec<String>) {
+    let raw = new_paths.iter().map(|path| path.as_str()).collect();
+    let (lowers, uppers) = new_paths
+        .iter()
+        .map(|path| path.descendant_bounds())
+        .unzip();
+    (raw, lowers, uppers)
 }
 
 /// A node under a new file's path, preferring one the caller can read.
@@ -143,11 +169,7 @@ pub async fn nodes_below(
     if new_paths.is_empty() {
         return Ok(HashMap::new());
     }
-    let (lowers, uppers): (Vec<String>, Vec<String>) = new_paths
-        .iter()
-        .map(|path| path.descendant_bounds())
-        .unzip();
-    let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
+    let (raw, lowers, uppers) = below_bounds(new_paths);
     let rows: Vec<NodeBelowRow> = sqlx::query_as(nodes_below_sql!())
         .bind(tenant)
         .bind(&raw)
@@ -157,18 +179,7 @@ pub async fn nodes_below(
         .fetch_all(&mut *conn)
         .await
         .db("nodes_below")?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.new_path,
-                NodeBelow {
-                    carrier_id: row.carrier_id,
-                    path: row.path,
-                },
-            )
-        })
-        .collect())
+    Ok(rows.into_iter().map(NodeBelowRow::into_entry).collect())
 }
 
 /// The carriers `nodes_below_sql!` prefers. Only orders the candidates: under `All` every

@@ -15,7 +15,9 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::Readable;
 use crate::store::idempotency::{RecordedKeys, RecordedRow};
 use crate::store::ids::TenantId;
-use crate::store::write::{NodeBelow, nodes_below_sql, preferred_carriers};
+use crate::store::write::{
+    NodeBelow, NodeBelowRow, below_bounds, nodes_below_sql, preferred_carriers,
+};
 
 const BELOW: &str = "below";
 const VERSION: &str = "version";
@@ -88,14 +90,6 @@ pub(super) struct LinkToFile {
     pub target_id: NodeId,
 }
 
-/// A row of the `below` CTE.
-#[derive(Deserialize)]
-struct BelowRow {
-    new_path: String,
-    carrier_id: CarrierId,
-    path: FsPath,
-}
-
 /// A row of the `locked` CTE.
 #[derive(Deserialize)]
 struct VersionRow {
@@ -109,12 +103,7 @@ pub(super) async fn prefetch_rows(
     tenant: TenantId,
     input: &PrefetchInput<'_>,
 ) -> AppResult<PrefetchRows> {
-    let (lowers, uppers): (Vec<String>, Vec<String>) = input
-        .new_paths
-        .iter()
-        .map(|path| path.descendant_bounds())
-        .unzip();
-    let raw: Vec<&str> = input.new_paths.iter().map(|path| path.as_str()).collect();
+    let (raw, lowers, uppers) = below_bounds(input.new_paths);
     let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(BATCH_PREFETCH_SQL)
         .bind(tenant)
         .bind(&raw)
@@ -136,14 +125,8 @@ pub(super) async fn prefetch_rows(
     for (kind, payload) in rows {
         match kind.as_str() {
             BELOW => {
-                let row: BelowRow = decode(payload)?;
-                below.insert(
-                    row.new_path,
-                    NodeBelow {
-                        carrier_id: row.carrier_id,
-                        path: row.path,
-                    },
-                );
+                let (new_path, node) = decode::<NodeBelowRow>(payload)?.into_entry();
+                below.insert(new_path, node);
             }
             VERSION => {
                 let row: VersionRow = decode(payload)?;
