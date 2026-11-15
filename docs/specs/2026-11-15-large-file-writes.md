@@ -151,10 +151,10 @@ reversibility.
    The mount's own save never causes it: a hole read first settles a save whose answer was lost
    (section 5.2).
 4. **A rewrite's signature is computed at `O_TRUNC` from local content** (proxy, question on
-   a rewrite's old content). When every byte of the base is local (content cache, whole or all
-   chunks, or the buffer's present ranges, whose temp file is set aside at the cut), the mount
-   computes the base's signature in the background and keeps only it; otherwise the save is a
-   full upload. Eviction after that does
+   a rewrite's old content; narrowed in its pre-review). When every byte of the base is in the
+   content cache (the whole version or all its chunks), the mount computes the base's signature
+   in the background and keeps only it; otherwise the save is a full upload. Hole reads fill the
+   cache, so a file read through the mount is there unless evicted. Eviction after that does
    not matter.
 5. **The mount diffs a memory-mapped buffer** (proxy): `memmap2` maps the buffer's temp file
    read-only and `fast_rsync::diff` reads it as one slice; the page cache holds it, not the
@@ -188,7 +188,7 @@ reversibility.
     note's "fallback when a plan would exceed 10,000 parts": such a plan cannot exist.
 13. **Copy parts follow S3's documented limits** (proxy pre-review): a copy part may be up to
     5 GiB, so copy spans are never split below `max_file_bytes`; part requests run concurrently
-    up to the existing `large_upload_concurrency` (`config.rs:294`). No constants are tuned on
+    per upload up to the existing `upload_parts_in_flight` (`config.rs:296`, default 2). No constants are tuned on
     RustFS, whose part copy is a real disk copy.
 
 ## Approaches
@@ -322,7 +322,9 @@ is read at most once per save.
 
 **A small result.** The multipart upload starts only once the result passes the tenant's
 inline limit: until then the result's bytes are held in memory, as `ingest` holds a body's
-first bytes, and a delta that ends within the limit (a cut to a few bytes) is stored inline.
+first bytes, through the same step `ingest` uses (one owner of the inline decision), and a
+delta that ends within the limit (a cut to a few bytes) is stored inline. The mount never takes
+this path (it sends a full upload for a result within the inline limit); other clients can.
 
 **A base that goes meanwhile.** The applier holds no lock. If another writer replaces the base
 during the build, its key is queued, and the delete grace (`OBJECT_DELETE_GRACE`, 1 h) keeps
@@ -423,7 +425,8 @@ mount picks one of:
   - **Rewrite** (a `signature` exists): the buffer is mapped read-only (`memmap2`) and passed to
     `fast_rsync::diff` as one slice; the delta goes to an unnamed temp file in the buffers
     folder and is sent from it. The diff stops as soon as its output reaches half of `len`
-    (a writer that refuses more), and the save becomes a full upload.
+    (a writer that refuses more), and the save becomes a full upload (not on a retry of a
+    pending `PATCH`, decision 2).
     `x-mindmount-content-hash` is sent, computed from the mapped buffer on the blocking pool.
   - **Append or offset writes** (no signature): the delta is encoded from the range sets with
     the shared encoder, streamed: `COPY` for each kept range of the base not changed, `LITERAL`
@@ -461,14 +464,13 @@ a delta write alike.
 #### 5.4 A rewrite's signature
 
 When a handle opens with `O_TRUNC`, or the open buffer is cut to 0, and the base is over the
-inline limit, the mount checks whether every byte of the base is local: in the content cache
-(the whole version, or every chunk of it) or in the buffer's `present` ranges before the cut
-(with cache chunks for the rest). A cut of an open buffer sets its temp file aside and starts a
-new one, so those bytes survive the cut until the signature is computed; then the old file is
-dropped. If every byte is local, a background task on the blocking pool computes the signature
-with the block size of decision 6: one reader yields the base in order across the sources
-(chunk files of any `range_chunk_bytes`, the set-aside file), the signature is computed over
-batches of whole blocks, and the batches are joined (one header, the blocks in order). Only the
+inline limit, the mount checks whether every byte of the base is in the content cache (the
+whole version, or every chunk of it). The buffer's own ranges are not used: the cut destroys
+them, and keeping a second copy of a file up to 5 GiB for the rare case of evicted chunks is
+not worth it. If every byte is cached, a background task on the blocking pool computes the
+signature with the block size of decision 6: one reader yields the base in order across the
+chunk files (of any `range_chunk_bytes`), the signature is computed over batches of whole
+blocks, and the batches are joined (one header, the blocks in order). Only the
 signature is kept (about 12 bytes per block). A chunk evicted before
 it is read cancels the signature: the save will be a full upload. A save waits for a task still
 running. Without a signature a rewrite is a full upload; the mount never downloads a base to
@@ -611,8 +613,8 @@ All server tests are modules of `crates/mindmount-server/tests/it/`; mount core 
   (with and without a hash) and the `422` fallback; a retry resends the same kind of request
   (a pending `PATCH` whose next delta would be over half the file is still a `PATCH`); a hole
   read after a lost answer that committed settles it and reads, never `ESTALE`; rebase after a
-  save; an `O_TRUNC` of a buffer whose present ranges hold the base yields a signature; the
-  signature spike's parity test (also with a `range_chunk_bytes` that is not a multiple of the
+  save; an `O_TRUNC` with every chunk cached yields a signature, and with one chunk evicted
+  yields a full upload; the signature spike's parity test (also with a `range_chunk_bytes` that is not a multiple of the
   block size).
 - **Mount e2e** (`docker/mount-e2e/tests/`): `>>` on a large file, `dd conv=notrunc` at an
   offset, a rewrite after a read, a SQLite database over the inline limit with a few commits;
@@ -630,6 +632,11 @@ All server tests are modules of `crates/mindmount-server/tests/it/`; mount core 
 - Chunked storage, a CRC64NVME check, the mount diffing a rewrite whose old content is not local
   (initiative note, "Out of scope").
 - Reading a replaced version by its ETag (decision 3).
+- Caching the mount's own large saves: `cache_saved` (`core/write/upload.rs`) keeps a saved
+  version only up to `whole_file_max_bytes` (8 MiB), so a second rewrite of a 200 MB file right
+  after the first downloads it again before it can diff (as today; not gated, since received
+  bytes are gated only at the open). A follow-up issue: cache the saved version's present ranges
+  as chunks.
 - Delta items in `/v1/batch`.
 - Any upgrade path for existing databases (clean break).
 
