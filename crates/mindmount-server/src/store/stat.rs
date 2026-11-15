@@ -97,10 +97,7 @@ async fn fetch_stat_rows(
             row.try_get("can_read").db("fetch_stat_rows")?,
             row.try_get("can_write").db("fetch_stat_rows")?,
         );
-        let perm = Perm {
-            read: bypass || (read && caller.scopes.read),
-            write: bypass || (write && caller.scopes.write),
-        };
+        let perm = Perm::capped_by_scopes(caller, read, write);
         loaded.perms.insert(node.carrier_id, perm);
         loaded.nodes.insert(node.path.clone(), node);
     }

@@ -27,6 +27,19 @@ pub struct Perm {
     pub write: bool,
 }
 
+impl Perm {
+    /// What the ACL entries `read` and `write` grant, capped by the token's scopes: a token
+    /// without `fs:read` reads nothing whatever the ACL says. A caller that bypasses the ACL
+    /// (`fs:admin`) has both, since the entries do not apply to it.
+    pub(crate) fn capped_by_scopes(caller: &Caller, read: bool, write: bool) -> Self {
+        let bypass = caller.bypasses_acl();
+        Self {
+            read: bypass || (read && caller.scopes.read),
+            write: bypass || (write && caller.scopes.write),
+        }
+    }
+}
+
 /// The carriers a caller may read: the one input of every ACL filter.
 #[derive(Debug, Clone)]
 pub enum Readable {
@@ -115,10 +128,7 @@ async fn carrier_perm(
     .fetch_one(&mut *conn)
     .await
     .db("carrier_perm")?;
-    Ok(Perm {
-        read: read && caller.scopes.read,
-        write: write && caller.scopes.write,
-    })
+    Ok(Perm::capped_by_scopes(caller, read, write))
 }
 
 /// `carrier_perm` for many carriers in one query; a carrier with no matching entry gets no
@@ -157,11 +167,7 @@ async fn carrier_perms(
         .iter()
         .map(|id| {
             let (read, write) = granted.get(id).copied().unwrap_or_default();
-            let perm = Perm {
-                read: read && caller.scopes.read,
-                write: write && caller.scopes.write,
-            };
-            (*id, perm)
+            (*id, Perm::capped_by_scopes(caller, read, write))
         })
         .collect())
 }
