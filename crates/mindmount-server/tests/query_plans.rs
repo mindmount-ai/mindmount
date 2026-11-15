@@ -37,7 +37,7 @@ use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
 use mindmount_server::store::stat::STAT_SQL;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
 use sqlx::{Postgres, Row, Transaction};
@@ -240,30 +240,38 @@ impl Guard {
     /// Full scans of a guarded partition, and, unless the query reads the whole tenant by
     /// design, index scans that only narrow to the tenant (they read all of its rows).
     fn violations(&self, plan: &Value, tenant_wide: bool, found: &mut Vec<String>) {
-        match plan {
-            Value::Object(node) => {
-                let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
-                let node_type = field("Node Type");
-                let relation = field("Relation Name");
-                let index = field("Index Name");
-                if node_type == "Seq Scan" && self.partitions.iter().any(|p| p == relation) {
-                    found.push(format!("Seq Scan on {relation}"));
-                }
-                if !tenant_wide
-                    && self.is_guarded_index(index)
-                    && only_narrows_tenant(field("Index Cond"))
-                {
-                    found.push(format!("{node_type} of all the tenant's rows in {index}"));
-                }
-                node.values()
-                    .for_each(|value| self.violations(value, tenant_wide, found));
+        for node in plan_nodes(plan) {
+            let node_type = text_field(node, "Node Type");
+            let relation = text_field(node, "Relation Name");
+            let index = text_field(node, "Index Name");
+            if node_type == "Seq Scan" && self.partitions.iter().any(|p| p == relation) {
+                found.push(format!("Seq Scan on {relation}"));
             }
-            Value::Array(items) => items
-                .iter()
-                .for_each(|value| self.violations(value, tenant_wide, found)),
-            _ => {}
+            if !tenant_wide
+                && self.is_guarded_index(index)
+                && only_narrows_tenant(text_field(node, "Index Cond"))
+            {
+                found.push(format!("{node_type} of all the tenant's rows in {index}"));
+            }
         }
     }
+}
+
+/// Every node of `plan`, the plan's own nodes and whatever objects they hold, in document
+/// order.
+fn plan_nodes(plan: &Value) -> Vec<&Map<String, Value>> {
+    match plan {
+        Value::Object(node) => std::iter::once(node)
+            .chain(node.values().flat_map(plan_nodes))
+            .collect(),
+        Value::Array(items) => items.iter().flat_map(plan_nodes).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A node's text field, or `""` when it has none.
+fn text_field<'n>(node: &'n Map<String, Value>, name: &str) -> &'n str {
+    node.get(name).and_then(Value::as_str).unwrap_or("")
 }
 
 /// Whether an index condition compares no column but `tenant_id`, as in
@@ -287,32 +295,20 @@ fn only_narrows_tenant(index_cond: &str) -> bool {
 /// Whether some node of `plan` reads `relation_prefix` (a table or one of its partitions)
 /// without an index.
 fn seq_scans(plan: &Value, relation_prefix: &str) -> bool {
-    match plan {
-        Value::Object(node) => {
-            let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
-            (field("Node Type") == "Seq Scan"
-                && field("Relation Name").starts_with(relation_prefix))
-                || node.values().any(|value| seq_scans(value, relation_prefix))
-        }
-        Value::Array(items) => items.iter().any(|value| seq_scans(value, relation_prefix)),
-        _ => false,
-    }
+    plan_nodes(plan).into_iter().any(|node| {
+        text_field(node, "Node Type") == "Seq Scan"
+            && text_field(node, "Relation Name").starts_with(relation_prefix)
+    })
 }
 
 /// The unique indexes an `INSERT … ON CONFLICT` plan names as its arbiters.
 fn arbiters(plan: &Value) -> Vec<String> {
-    match plan {
-        Value::Object(node) => node
-            .get("Conflict Arbiter Indexes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|name| name.as_str().map(str::to_owned))
-            .chain(node.values().flat_map(arbiters))
-            .collect(),
-        Value::Array(items) => items.iter().flat_map(arbiters).collect(),
-        _ => Vec::new(),
-    }
+    plan_nodes(plan)
+        .into_iter()
+        .filter_map(|node| node.get("Conflict Arbiter Indexes")?.as_array())
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Whether some node of `plan` scans an index whose name contains `fragment`.
@@ -325,16 +321,11 @@ fn uses_index(plan: &Value, fragment: &str) -> bool {
 /// Whether some node of `plan` left out partitions when the executor started: the pruning
 /// on `tenant_id` a generic plan does at run time.
 fn prunes_at_start(plan: &Value) -> bool {
-    match plan {
-        Value::Object(node) => {
-            node.get("Subplans Removed")
-                .and_then(Value::as_i64)
-                .is_some_and(|removed| removed > 0)
-                || node.values().any(prunes_at_start)
-        }
-        Value::Array(items) => items.iter().any(prunes_at_start),
-        _ => false,
-    }
+    plan_nodes(plan).into_iter().any(|node| {
+        node.get("Subplans Removed")
+            .and_then(Value::as_i64)
+            .is_some_and(|removed| removed > 0)
+    })
 }
 
 /// Whether some node of `plan` scans the primary key of a partition of `table`.
@@ -346,17 +337,10 @@ fn uses_primary_key(plan: &Value, table: &str) -> bool {
 
 /// The names of the indexes `plan` scans.
 fn index_names(plan: &Value) -> Vec<String> {
-    match plan {
-        Value::Object(node) => node
-            .get("Index Name")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .into_iter()
-            .chain(node.values().flat_map(index_names))
-            .collect(),
-        Value::Array(items) => items.iter().flat_map(index_names).collect(),
-        _ => Vec::new(),
-    }
+    plan_nodes(plan)
+        .into_iter()
+        .filter_map(|node| node.get("Index Name")?.as_str().map(str::to_owned))
+        .collect()
 }
 
 type Explain<'q> = QueryScalar<'q, Postgres, Value, PgArguments>;
