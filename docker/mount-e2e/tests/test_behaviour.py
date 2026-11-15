@@ -646,7 +646,7 @@ def test_rewrite_after_read(folder):
     put(f"{folder}/table.csv", rows)
     path = f"{MOUNT_A}{folder}/table.csv"
     # Reading the file through the mount puts its chunks in the content cache, so the rewrite
-    # can be diffed against them.
+    # can be diffed against them; the default cache (1 GiB) holds the whole file.
     cached_before = cache_bytes(MOUNT_A)
     with open(path, "rb") as table:
         assert table.read() == rows
@@ -688,9 +688,11 @@ def test_sqlite_over_the_inline_limit(folder):
     used = delta(before, requests_of(MOUNT_A))
     # The database's saves are deltas; its journal is a small file saved through batches.
     assert used["patch"] >= SQLITE_COMMITS and used["put"] == 0, used
+    saved = get(f"{folder}/app.db")
+    assert server_hash(f"{folder}/app.db") == content_hash(saved)
     with tempfile.TemporaryDirectory() as local:
         with open(f"{local}/copy.db", "wb") as copy:
-            copy.write(get(f"{folder}/app.db"))
+            copy.write(saved)
         database = sqlite3.connect(f"{local}/copy.db")
         assert database.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert database.execute("SELECT count(*) FROM rows").fetchone() == (SQLITE_ROWS + SQLITE_COMMITS,)

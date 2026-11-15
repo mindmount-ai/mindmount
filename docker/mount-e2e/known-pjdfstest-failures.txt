@@ -7,10 +7,7 @@
 #   symlink creation    symlink(2) returns EPERM (links are admin-managed).
 #   server path limit   server paths are at most 4096 bytes from the tenant root, so a
 #                       PATH_MAX path relative to a subfolder is ENAMETOOLONG.
-#   times after truncate  right after ftruncate(2), stat(2) still shows the attributes
-#                       cached before it; the new ctime shows once they expire (1 s).
 # A failure follows its script's first failure (the cascade shares the reason).
-ftruncate/00.t:15  # times after truncate
 ftruncate/00.t:24  # modes not stored
 ftruncate/00.t:25  # modes not stored
 ftruncate/03.t:1  # server path limit
@@ -77,8 +74,6 @@ open/00.t:23  # modes not stored
 open/00.t:25  # modes not stored
 open/00.t:26  # modes not stored
 open/00.t:27  # modes not stored
-open/00.t:33  # modes not stored
-open/00.t:34  # modes not stored
 open/02.t:2  # modes not stored
 open/03.t:1  # server path limit
 open/03.t:2  # server path limit
@@ -231,7 +226,6 @@ rename/00.t:42  # hard links
 rename/00.t:43  # hard links
 rename/00.t:44  # hard links
 rename/00.t:45  # hard links
-rename/00.t:52  # hard links
 rename/00.t:54  # hard links
 rename/00.t:55  # hard links
 rename/00.t:56  # hard links

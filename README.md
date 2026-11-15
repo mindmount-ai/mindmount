@@ -566,10 +566,12 @@ How it behaves:
   The file's write buffer holds only what was written or read: a read of a part not held (a
   hole) fetches it first as 1 MiB ranges of the version the buffer started from (from the
   content cache when it has them), never over written bytes. If another writer replaced that
-  version, the read fails with `ESTALE` and the buffer is lost, as a lost save is; handles on
-  the same mount share the buffer, so one's save never makes another's reads fail. Before
-  this mount deletes or renames over a file that is open for reading here, it fetches the
-  file's holes, so open handles keep reading it.
+  version, the read fails with `ESTALE` and the buffer is lost, as a lost save is. Handles
+  that read it through this mount's write buffer (opened while it is being written) share
+  it, so one's save never makes another's reads fail; a read-only handle opened before the
+  file was opened for writing stays on its own version and reads `ESTALE` after this mount's
+  save. Before this mount deletes or renames over a file being written here that a handle
+  reads, it fetches the file's holes, so that handle keeps reading it.
 - A change to a file over the inline limit is sent as a delta write (`PATCH`): an append or
   writes at offsets (`>>`, `dd conv=notrunc`, a database) send about the bytes written, with
   nothing downloaded; a rewrite of the whole file (`O_TRUNC`, as an editor or an agent

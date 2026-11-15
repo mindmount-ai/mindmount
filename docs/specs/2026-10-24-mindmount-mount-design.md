@@ -291,10 +291,12 @@ removes its own folder.
     a line goes to `/.mindmount/errors`. Re-opening reads the new
     version. Old versions are not kept readable for open handles.
   - **A file open for writing on this mount** is read through its partial buffer by every
-    handle (see "Writing", "Hole reads"): written bytes come from the buffer, holes are fetched
-    as the same version-pinned chunks, pinned to the buffer's base. Since every handle on this
-    mount shares that base, a save by one handle never makes another's reads `ESTALE`; a save
-    by another writer does (a replaced version is not kept readable).
+    handle opened while it is being written (see "Writing", "Hole reads"): written bytes come
+    from the buffer, holes are fetched as the same version-pinned chunks, pinned to the
+    buffer's base. Since those handles share that base, a save by one never makes another's
+    reads `ESTALE`; a save by another writer does (a replaced version is not kept readable). A
+    read-only handle opened before the write state existed keeps reading ranges pinned to its
+    own version (see "Known limitations").
 - Content in Postgres (≤ 256 KB by default, text or binary) is always under the
   threshold, so it is fetched whole in one request. Blob-stored files serve ranges
   straight from S3.
@@ -366,8 +368,8 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   (which also fill the content cache), written straight into the temp file, and only where
   nothing is held, so a write is never overwritten by base bytes and a small edit of a
   multi-gigabyte file uses bounded memory. A `412` (another writer replaced the base) is
-  `ESTALE` and loses the buffer, as a lost save does. Handles on the same mount share the
-  buffer, so a save by one of them moves the base for all, and their later hole reads are
+  `ESTALE` and loses the buffer, as a lost save does. Handles on the same mount opened while
+  the file is being written share the buffer, so a save by one of them moves the base for all, and their later hole reads are
   pinned to the saved version, never `ESTALE`. A hole read on a file whose last save's answer
   was lost settles that save first (see "A pending upload keeps its key across flushes").
 - **One file, one sequence of changes.** Each file has a per-mount lock held while its
@@ -531,7 +533,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     `ftruncate` on such a handle answer from the inode and its buffer. Hole reads go by path,
     so before orphaning the inode this mount fetches its holes when an open handle can read
     the buffer (a readable write handle, or a read-only handle reading through it); write-only
-    and `O_APPEND` handles never read, so `rm` of a log a daemon appends to fetches nothing. A
+    handles (as `>>` opens) never read, so `rm` of a log a daemon appends to fetches nothing. A
     failed fetch is logged and does not fail the `unlink` or `rename`.
   - A file or folder moved into a folder made by `mkdir` makes that folder a server
     folder: it is listed from the server, and `rmdir` of it is `ENOTEMPTY`.
@@ -853,6 +855,11 @@ has no fixed capacity, and tools that check free space before writing then go ah
   must be reopened. Several writers of one database across mounts are not supported; there is
   no cross-mount locking anyway. Processes on the same mount share one write state and are not
   affected.
+- **A reader opened before the writer** (a read-only handle opened through ranges before this
+  mount opened the file for writing) stays pinned to its version and reads `ESTALE` (`EIO`
+  through the page cache) after this mount's own save, as for a save by another writer; only
+  handles opened while the file is being written read through its buffer. Reopen to read the
+  new version.
 - **A write-only open after another writer's change** serves the old version through the
   buffer: its base is the version this mount served, so reads through the buffer and `fstat`
   show the old content and size until the save fails with `ESTALE`.

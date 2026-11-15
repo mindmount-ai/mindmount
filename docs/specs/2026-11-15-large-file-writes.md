@@ -434,7 +434,7 @@ handle joins the state, as today.
   would fail once this mount orphans the inode. Before this mount unlinks a file with a live
   write state, or replaces it (a rename over it), it fetches the file's holes when an open
   handle can read them: a readable write handle, or a read-only handle reading through the
-  buffer. Write-only and `O_APPEND` handles never read, and an orphan is never saved, so `rm`
+  buffer. Write-only handles (as `>>` opens) never read, and an orphan is never saved, so `rm`
   of a log a daemon appends to fetches nothing. A failed fetch is logged and does not fail the
   unlink or rename (a `412` loses the state, so the orphan's next read reports `ESTALE`).
 

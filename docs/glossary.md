@@ -57,11 +57,11 @@ English. A new internal term is added here first.
   release, or a save whose close wait failed may still wait in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
+- **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
+  within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
 - **Folder version**: the record of when a folder existed while its parent was versioned,
   from its first entry (a file, a link or an anchor) to its last (`folder_versions`). A
   point-in-time view of a folder reads its subfolders from these rows.
-- **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
-  within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
 - **Group commit**: the mount's way of saving: saves and deletes wait in a queue for up to
   `group_commit_window_ms` (10 ms by default) and go to the server together, as one batch.
 - **History policy**: whether the changes of the files below a folder keep versions: `on`
