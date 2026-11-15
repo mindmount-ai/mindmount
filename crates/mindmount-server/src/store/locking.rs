@@ -8,6 +8,7 @@ use sqlx::PgConnection;
 use super::advisory_locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
+use crate::db::Opening;
 use crate::error::{AppError, AppResult};
 use crate::store::ids::TenantId;
 
@@ -68,30 +69,10 @@ pub(crate) struct Locked<'c, 'env: 'c, V> {
     env: PhantomData<&'c &'env ()>,
 }
 
-/// How a write's transaction plans its prepared statements.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Opening {
-    /// Postgres chooses between custom and generic plans, as by default.
-    Plain,
-    /// Generic plans from the first call (`Db::tenant_tx_generic_plans`): for a batch
-    /// without deletes, whose statements would otherwise be planned again on every call.
-    GenericPlans,
-}
-
 /// How a body ends its transaction, with what it returns either way.
 pub(crate) enum TxEnd<T> {
     Commit(T),
     RollBack(T),
-}
-
-impl<T> TxEnd<T> {
-    /// Whether the transaction commits, and the body's value, which it returns either way.
-    fn split(self) -> (bool, T) {
-        match self {
-            Self::Commit(value) => (true, value),
-            Self::RollBack(value) => (false, value),
-        }
-    }
 }
 
 /// Runs `body` in a tenant transaction that holds the locks of `target`, and commits what it
@@ -127,10 +108,7 @@ pub(crate) async fn with_locked_attempt<'env, L: LockTarget, T>(
     let max_hops = state.config.limits.links.max_link_hops;
     for attempt in 0..MAX_RESOLVE_ATTEMPTS {
         wait_before_attempt(attempt).await;
-        let mut tx = match opening {
-            Opening::Plain => state.db.tenant_tx(tenant).await?,
-            Opening::GenericPlans => state.db.tenant_tx_generic_plans(tenant).await?,
-        };
+        let mut tx = state.db.tenant_tx_opened(tenant, opening).await?;
         let Some(locked) = target.resolve_and_lock(&mut tx, tenant, max_hops).await? else {
             tx.rollback().await?;
             continue;
@@ -141,13 +119,16 @@ pub(crate) async fn with_locked_attempt<'env, L: LockTarget, T>(
             env: PhantomData,
         })
         .await?;
-        let (commits, outcome) = end.split();
-        if commits {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        return Ok(outcome);
+        return match end {
+            TxEnd::Commit(outcome) => {
+                tx.commit().await?;
+                Ok(outcome)
+            }
+            TxEnd::RollBack(outcome) => {
+                tx.rollback().await?;
+                Ok(outcome)
+            }
+        };
     }
     Err(AppError::unavailable(format!(
         "the path kept changing during {op}; retry"
@@ -181,11 +162,5 @@ mod tests {
             .map(|attempt| resolve_retry_delay(attempt).as_millis())
             .collect();
         assert_eq!(delays, vec![0, 10, 20]);
-    }
-
-    #[test]
-    fn a_body_commits_or_rolls_back_and_keeps_its_value() {
-        assert_eq!(TxEnd::Commit("done").split(), (true, "done"));
-        assert_eq!(TxEnd::RollBack("again").split(), (false, "again"));
     }
 }

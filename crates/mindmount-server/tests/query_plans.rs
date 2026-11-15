@@ -445,7 +445,7 @@ impl Planner {
         [custom, generic, executed]
     }
 
-    /// Plans `sql` as a batch's transaction runs it (`tenant_tx_generic_plans`): a prepared
+    /// Plans `sql` as a batch's transaction runs it (`Opening::GenericPlans`): a prepared
     /// statement under `plan_cache_mode = force_generic_plan`, executed with `bind`'s values.
     /// Unlike `EXPLAIN (GENERIC_PLAN)`, which skips the pruning at executor start since
     /// Postgres 16 and lists every partition, the plan shows the partitions it left out.
