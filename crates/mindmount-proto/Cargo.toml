@@ -6,16 +6,21 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes.workspace = true
 chrono = { workspace = true, features = ["serde"] }
+hex.workspace = true
 percent-encoding = "2.3.2"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 utoipa = { workspace = true, features = ["chrono", "uuid"], optional = true }
 sqlx = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
+fast_rsync = "0.2.0"
+rand = "0.10.3"
 serde_urlencoded = "0.7.1"
 
 [features]
