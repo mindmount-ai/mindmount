@@ -3,8 +3,9 @@ use crate::common;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{
-    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count, counting_role, plans_of,
-    reset_statements_of, statements_of, track_planning_of,
+    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count, counted_statements, counting_role,
+    opens_or_commits, plans_of, reset_statements_of, spawn_counting, spawn_counting_on,
+    statements_of, track_planning_of,
 };
 use futures::TryStreamExt;
 use mindmount_proto::api::BatchResponse;
@@ -3136,26 +3137,6 @@ async fn batch_statements(app: &TestApp, role: u32, form: BatchForm) -> i64 {
     counted_statements(app, role).await
 }
 
-/// The statements `role` ran since the last reset, without a transaction's opening and
-/// `COMMIT`.
-async fn counted_statements(app: &TestApp, role: u32) -> i64 {
-    let statements = statements_of(app, role).await;
-    statements
-        .iter()
-        .filter(|(query, _)| !opens_or_commits(query))
-        .map(|(_, calls)| calls)
-        .sum()
-}
-
-/// A part of a transaction's opening statement, or its `COMMIT`: the counting rule leaves
-/// them out.
-fn opens_or_commits(query: &str) -> bool {
-    query.starts_with("BEGIN")
-        || query.starts_with("SELECT set_config")
-        || query.starts_with("SET LOCAL plan_cache_mode")
-        || query == "COMMIT"
-}
-
 async fn batch_statements_listed(app: &TestApp, role: u32, form: BatchForm) -> (i64, String) {
     batch_statements(app, role, form).await;
     statements_listed(app, role).await
@@ -3212,13 +3193,7 @@ async fn etags_of(app: &TestApp, paths: [&str; 3]) -> [String; 3] {
 /// items it holds: new files, replaced files with `if_match`, deleted files with `if_match`.
 #[tokio::test]
 async fn a_batch_without_links_runs_few_statements() {
-    let (database_url, role) = counting_role().await;
-    let app = TestApp::spawn_with(|config| {
-        config.database_url = database_url;
-        // One connection, so the warm-up batches prepare what the counted ones run.
-        config.limits.database.db_max_connections = 1;
-    })
-    .await;
+    let (app, role) = spawn_counting().await;
     let warm_paths = ["/w/a.md", "/w/b.md", "/w/c.md"];
 
     // Warm-up of each shape: the first run on a connection may look up types first.
@@ -3263,12 +3238,7 @@ const EXPECTED_DELETED: i64 = 5;
 async fn a_batch_of_puts_does_not_plan_its_queries_again() {
     let (database_url, role) = counting_role().await;
     track_planning_of(&database_url).await;
-    let app = TestApp::spawn_with(|config| {
-        config.database_url = database_url;
-        // One connection, so the warm-up batches prepare what the checked ones run.
-        config.limits.database.db_max_connections = 1;
-    })
-    .await;
+    let app = spawn_counting_on(database_url).await;
 
     let warm = ["/w/a.md", "/w/b.md", "/w/c.md"];
     let mut planned = planned_again(
@@ -3363,13 +3333,7 @@ async fn planned_again(
 /// the physical paths and resolves again.
 #[tokio::test]
 async fn a_batch_crossing_a_link_takes_the_old_path() {
-    let (database_url, role) = counting_role().await;
-    let app = TestApp::spawn_with(|config| {
-        config.database_url = database_url;
-        // One connection, so the warm-up batch prepares what the counted one runs.
-        config.limits.database.db_max_connections = 1;
-    })
-    .await;
+    let (app, role) = spawn_counting().await;
     for (link, target) in [("/wl", "/w.md"), ("/l", "/a.md")] {
         app.root().seed_text(target, "old").await;
         app.db_insert_link(link, target, true).await;

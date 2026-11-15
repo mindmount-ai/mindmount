@@ -1,7 +1,8 @@
 use crate::common;
 
 use common::{
-    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, counting_role, reset_statements_of, statements_of,
+    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, opens_or_commits, reset_statements_of,
+    spawn_counting, statements_of,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
@@ -488,13 +489,7 @@ async fn stat_answers_for_each_kind_of_path() {
 /// transaction: `BEGIN` with the tenant setting, the statement, `COMMIT`.
 #[tokio::test]
 async fn a_stat_without_links_runs_one_query() {
-    let (database_url, role) = counting_role().await;
-    let app = TestApp::spawn_with(|config| {
-        config.database_url = database_url;
-        // One connection, so the warm-up request below prepares what the counted one runs.
-        config.limits.database.db_max_connections = 1;
-    })
-    .await;
+    let (app, role) = spawn_counting().await;
     app.root().seed_text("/f.md", "x").await;
     app.root().seed_text("/implicit/x.md", "x").await;
     app.db_make_carrier("/anchor", &[("tenant", "*", true, true)])
@@ -521,9 +516,7 @@ async fn a_stat_without_links_runs_one_query() {
         let commits = |query: &str| query == "COMMIT";
         let others = statements
             .iter()
-            .filter(|(query, _)| {
-                !(reads_tables(query) || begins(query) || sets_tenant(query) || commits(query))
-            })
+            .filter(|(query, _)| !(reads_tables(query) || opens_or_commits(query)))
             .count();
         let counts = (
             calls_of(&reads_tables),
