@@ -126,6 +126,10 @@ English. A new internal term is added here first.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
+- **Rewrite delta**: the delta write the mount sends for a large file opened with `O_TRUNC`
+  (or cut to 0) and written again: `fast_rsync`'s diff of the new content against a
+  signature of the base, computed from the content cache only. Sent with the expected content
+  hash; a base not wholly cached, or a diff of half the file or more, is a full upload.
 - **Restore**: writing a file's or folder's content as it was at a moment back as new
   versions (`POST /v1/restore`); it never rewrites history, so a restore can be undone. A
   restored file reuses the version's S3 key or copies its inline bytes, so no S3 call runs. A

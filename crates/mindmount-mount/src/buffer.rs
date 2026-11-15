@@ -254,6 +254,17 @@ pub enum SaveKind {
     Patch,
 }
 
+/// A rewrite's signature of its base (large-file writes spec, "A rewrite's signature"),
+/// computed in the background from the content cache at `O_TRUNC` or a cut to 0. Only it is
+/// kept of the base; it stays valid until the base moves.
+pub enum SignatureSlot {
+    /// No rewrite, or the base was not wholly cached: a rewrite is a full upload.
+    None,
+    /// Being computed; `None` when a chunk was evicted before it was read.
+    Computing(tokio::task::JoinHandle<Option<fast_rsync::Signature>>),
+    Ready(fast_rsync::Signature),
+}
+
 /// What a save is conditional on: the version it replaces (spec "The base ETag").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveBase {
@@ -366,6 +377,8 @@ pub struct WriteState {
     /// The ranges written since the base. Every byte at or past `kept_base_len` differs from
     /// the base too (a cut and a regrowth leaves zeros, not base bytes).
     changed: RangeSet,
+    /// The base's signature for a rewrite delta; cleared when the base moves.
+    signature: SignatureSlot,
     /// A retried delta was answered with a result that may be an earlier attempt's: the
     /// next save sends the changes again as a delta onto it, whatever their size (spec
     /// decision 2). Cleared by a save.
@@ -472,6 +485,7 @@ impl WriteState {
             base_size,
             present: RangeSet::default(),
             changed: RangeSet::default(),
+            signature: SignatureSlot::None,
             resend_delta: false,
             handles: 1,
             status: SaveStatus::Clean,
@@ -626,6 +640,7 @@ impl WriteState {
         self.base_size = Some(size);
         self.kept_base_len = len;
         self.changed.clear();
+        self.signature = SignatureSlot::None;
         self.resend_delta = false;
     }
 
@@ -641,9 +656,22 @@ impl WriteState {
         self.base = SaveBase::OnServer { etag: Some(etag) };
         self.base_size = Some(size);
         self.kept_base_len = self.kept_base_len.min(size);
-        self.resend_delta = kind == SaveKind::Patch;
+        // A rewrite delta's follow-up is a full upload: its signature is of the old base, and
+        // a range delta of a rewrite would send every byte without the expected hash.
+        let rewrite = std::mem::replace(&mut self.signature, SignatureSlot::None);
+        self.resend_delta = kind == SaveKind::Patch && matches!(rewrite, SignatureSlot::None);
         self.mark_dirty();
         self.written_since_upload = true;
+    }
+
+    /// A signature of the base is kept or being computed: the next save is a rewrite delta.
+    pub fn has_signature(&self) -> bool {
+        !matches!(self.signature, SignatureSlot::None)
+    }
+
+    /// The signature slot, for the rewrite code that fills, awaits and drops it.
+    pub fn signature_slot(&mut self) -> &mut SignatureSlot {
+        &mut self.signature
     }
 
     /// The save after a retried delta's answer sends the changes again as a delta.

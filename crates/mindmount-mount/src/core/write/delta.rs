@@ -30,6 +30,9 @@ pub(super) enum SaveChoice {
     /// A full upload of the whole file.
     Full,
     RangeDelta(RangeDelta),
+    /// A delta against the base's signature (`rewrite.rs`), when one is kept or being
+    /// computed; a full upload if the diff gives up.
+    Rewrite,
 }
 
 /// One command of a range delta, over the file's offsets.
@@ -172,15 +175,18 @@ impl DeltaPieces {
 
 /// How the next save is sent (spec "Saving"), rules in order:
 /// 1. A pending key is resent as the request it was recorded with, whatever else holds: the
-///    server replays a key only to the same operation. The save after a retried delta's
-///    answer, which may be the earlier attempt's, sends the changes again as a delta.
+///    server replays a key only to the same operation; a `PATCH` diffs again when the state
+///    has a signature. The save after a retried range delta's answer, which may be the
+///    earlier attempt's, sends the changes again as a delta.
 /// 2. A full upload for a new file, a base not known, a base or result within the inline
-///    limit (`inline_max`; none known: no such rule), or a delta of at least half the file.
-/// 3. Else a range delta.
+///    limit (`inline_max`; none known: no such rule).
+/// 3. A rewrite delta when the state has a signature of its base.
+/// 4. A full upload for a range delta of at least half the file, else that range delta.
 pub(super) fn choose_save(state: &WriteState, inline_max: Option<u64>) -> SaveChoice {
     if let Some(pending) = state.pending() {
         return match pending.kind {
             SaveKind::Put => SaveChoice::Full,
+            SaveKind::Patch if state.has_signature() => SaveChoice::Rewrite,
             SaveKind::Patch => SaveChoice::RangeDelta(range_delta(state)),
         };
     }
@@ -194,6 +200,9 @@ pub(super) fn choose_save(state: &WriteState, inline_max: Option<u64>) -> SaveCh
     let within_inline = |len: u64| inline_max.is_some_and(|max| len <= max);
     if within_inline(base_size) || within_inline(state.size()) {
         return SaveChoice::Full;
+    }
+    if state.has_signature() {
+        return SaveChoice::Rewrite;
     }
     let delta = range_delta(state);
     if delta.encoded_len.saturating_mul(2) >= delta.result_len {
@@ -210,7 +219,7 @@ mod tests {
 
     use super::*;
     use crate::attr::Ino;
-    use crate::buffer::{PendingUpload, SaveKind, WriteBuffer};
+    use crate::buffer::{PendingUpload, SaveKind, SignatureSlot, WriteBuffer};
 
     const MIB: u64 = 1024 * 1024;
     const INLINE_MAX: u64 = 256 * 1024;
@@ -391,6 +400,42 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// A state with a signature of its base: a rewrite delta, also when its pending `PATCH`
+    /// is retried; the inline rules still come first.
+    #[test]
+    fn a_signature_makes_a_rewrite() {
+        fn with_signature(state: &mut WriteState) {
+            let signature = crate::signature::SignatureBuilder::new(4096).finish();
+            *state.signature_slot() = SignatureSlot::Ready(signature);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut rewritten = lazy(&dir, LARGE);
+        rewritten.truncate(0).unwrap();
+        rewritten
+            .write_at(0, &vec![b'x'; usize::try_from(MIB).unwrap()])
+            .unwrap();
+        with_signature(&mut rewritten);
+        assert_eq!(
+            choose_save(&rewritten, Some(INLINE_MAX)),
+            SaveChoice::Rewrite
+        );
+        pending(&mut rewritten, SaveKind::Patch);
+        assert_eq!(
+            choose_save(&rewritten, Some(INLINE_MAX)),
+            SaveChoice::Rewrite,
+            "a retry diffs again"
+        );
+        let mut small = lazy(&dir, LARGE);
+        small.truncate(0).unwrap();
+        small.write_at(0, b"short").unwrap();
+        with_signature(&mut small);
+        assert_eq!(
+            choose_save(&small, Some(INLINE_MAX)),
+            SaveChoice::Full,
+            "a result within the inline limit"
+        );
     }
 
     /// A cut of a closed file keeps a prefix of its base: one `COPY`, no literal byte.

@@ -21,7 +21,11 @@ mod delta;
 mod holes;
 mod open;
 mod release;
+mod rewrite;
 mod upload;
+
+#[cfg(any(test, feature = "test-seams"))]
+pub use rewrite::SignatureHold;
 
 pub(super) use release::ReleasedWrites;
 pub(super) use upload::{Attempt, UploadOutcome, outcome_unknown};
@@ -190,7 +194,8 @@ impl MountCore {
     }
 
     /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount, under its
-    /// InodeLock. Nothing is fetched: a cut only lowers the bytes kept from the base.
+    /// InodeLock. Nothing is fetched: a cut only lowers the bytes kept from the base. A cut
+    /// to 0 is a rewrite: the base's signature starts if the base is cached.
     fn truncate_buffer(
         &self,
         inode: &InodeGuard,
@@ -202,7 +207,11 @@ impl MountCore {
         let ino = state.ino();
         state
             .truncate(size)
-            .map_err(|error| self.buffer_failure_of(ino, &error))
+            .map_err(|error| self.buffer_failure_of(ino, &error))?;
+        if size == 0 {
+            self.start_signature(state);
+        }
+        Ok(())
     }
 
     /// `truncate(2)` on a file nobody here has open: a fresh partial buffer on the base (no

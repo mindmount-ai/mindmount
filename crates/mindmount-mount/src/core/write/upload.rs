@@ -1,15 +1,19 @@
 use mindmount_client::{ClientError, WriteCondition};
 use mindmount_proto::content_hash::ContentHash;
+use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use uuid::Uuid;
 
 use crate::attr::file_size;
-use crate::buffer::{PendingUpload, SaveKind, WriteState};
+use crate::buffer::{PendingUpload, SaveKind, SignatureSlot, WriteState};
 use crate::content::ContentKey;
 use crate::core::file_table::ServedVersion;
-use crate::core::write::delta::{RangeDelta, SaveChoice, choose_save, range_delta_body};
+use crate::core::write::delta::{
+    RangeDelta, SaveChoice, choose_save, range_delta, range_delta_body,
+};
+use crate::core::write::rewrite::{RewriteDelta, delta_body};
 use crate::core::{Binding, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op, errno_for, is_no_answer};
 use crate::locks::InodeGuard;
@@ -19,6 +23,7 @@ use crate::remote::Fresh;
 /// content (Concurrency model rule 4).
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
 
+const REWRITE_DELTA_MISMATCH: &str = "mount bug: a rewrite delta built other content than its expected content hash; saved by a full upload instead";
 const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
 const EXCLUSIVE_CREATE_LOST: &str = "exclusive create lost: before its first save, the name was taken (or the file it replaces changed) elsewhere";
 
@@ -75,6 +80,14 @@ impl Attempt {
     }
 }
 
+/// The server refused the content: it does not have the expected content hash.
+fn is_content_mismatch(result: &Result<Fresh<EntryMeta>, ClientError>) -> bool {
+    matches!(
+        result,
+        Err(ClientError::Api { error: Some(error), .. }) if error.code == ErrorCode::ContentMismatch
+    )
+}
+
 impl MountCore {
     /// Saves a dirty buffer, conditional on the base ETag (spec "When uploads happen"), under
     /// the file's InodeLock (Concurrency model rule 1): a full upload or a range delta
@@ -117,15 +130,25 @@ impl MountCore {
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
         let inline_max = Some(self.inner.group_commit.inline_limit());
         let attempt = match choose_save(state, inline_max) {
-            SaveChoice::Full => {
-                let len = state.size();
-                self.fill_from_base(state, 0..len).await?;
-                let condition = state.base().condition();
-                self.send_whole(state, path, condition, key).await?
-            }
+            SaveChoice::Full => self.send_full(state, path, key).await?,
             SaveChoice::RangeDelta(delta) => self.send_range_delta(state, path, delta, key).await?,
+            SaveChoice::Rewrite => match self.rewrite_delta(state, path).await? {
+                Some(delta) => {
+                    let attempt = self.send_rewrite_delta(state, path, delta, key).await?;
+                    self.full_upload_if_mismatched(state, path, key, attempt)
+                        .await?
+                }
+                // A pending `PATCH` is resent as one: its signature was cancelled meanwhile.
+                None if retrying.is_some() => {
+                    let delta = range_delta(state);
+                    self.send_range_delta(state, path, delta, key).await?
+                }
+                None => self.send_full(state, path, key).await?,
+            },
         };
-        let outcome = attempt.outcome(retrying.is_some());
+        // A full upload after a refused delta used a new key: not a retry.
+        let retried = retrying.is_some_and(|pending| pending.kind == attempt.kind);
+        let outcome = attempt.outcome(retried);
         if let (Some(pending), UploadOutcome::ReplayedOlder(meta, _)) = (retrying, &outcome) {
             tracing::debug!(
                 key = %pending.key,
@@ -173,6 +196,81 @@ impl MountCore {
                 Err(self.remote_failure(Op::Save, path, &error, RecordOnFailure::Keep))
             }
         }
+    }
+
+    /// A full upload: the holes fetched first, then the whole buffer on the base.
+    async fn send_full(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        key: Uuid,
+    ) -> Result<Attempt, Errno> {
+        let len = state.size();
+        self.fill_from_base(state, 0..len).await?;
+        let condition = state.base().condition();
+        self.send_whole(state, path, condition, key).await
+    }
+
+    /// Sends a rewrite delta onto the base (`If-Match`) with the expected content hash, from
+    /// its temp file. The key is recorded as pending, with its kind, before the request.
+    async fn send_rewrite_delta(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        delta: RewriteDelta,
+        key: Uuid,
+    ) -> Result<Attempt, Errno> {
+        let if_match = state
+            .base_etag()
+            .cloned()
+            .expect("a rewrite delta is chosen only onto a known base version");
+        let body = delta_body(&delta).map_err(|error| self.buffer_failure(path, &error))?;
+        let result_len = state.size();
+        state.start_upload(PendingUpload {
+            key,
+            sent_len: result_len,
+            kind: SaveKind::Patch,
+        });
+        let result = self
+            .inner
+            .remote
+            .patch(path, body, result_len, &if_match, Some(delta.hash), key)
+            .await;
+        Ok(Attempt {
+            result,
+            sent_hash: Some(delta.hash),
+            kind: SaveKind::Patch,
+        })
+    }
+
+    /// A rewrite delta refused with `422 content_mismatch` built other bytes than the buffer:
+    /// a bug in the mount's diff, logged with the base and the expected hash. Nothing was
+    /// stored, so the file is saved by one full upload on the same base, under a new key, and
+    /// the signature is dropped. Any other answer is returned as it is.
+    async fn full_upload_if_mismatched(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        key: Uuid,
+        attempt: Attempt,
+    ) -> Result<Attempt, Errno> {
+        if !is_content_mismatch(&attempt.result) {
+            return Ok(attempt);
+        }
+        state.upload_not_applied();
+        *state.signature_slot() = SignatureSlot::None;
+        let detail = format!(
+            "{REWRITE_DELTA_MISMATCH}: base={} expected_hash={} key={key}",
+            state.base_etag().map_or("none", ETag::as_str),
+            attempt
+                .sent_hash
+                .map(|hash| hash.to_hex())
+                .unwrap_or_default(),
+        );
+        self.inner
+            .errors
+            .record(Op::Save.into(), path, Errno::EIO, &detail);
+        self.send_full(state, path, Uuid::new_v4()).await
     }
 
     /// Uploads the whole buffer on `condition` (see `SaveBase::condition`). The key is

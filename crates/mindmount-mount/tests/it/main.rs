@@ -18,5 +18,6 @@ mod prefetch;
 mod read_large;
 mod read_small;
 mod remote;
+mod rewrite;
 mod workdir;
 mod write;

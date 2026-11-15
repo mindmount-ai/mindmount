@@ -114,26 +114,29 @@ mod tests {
         assert_eq!(block_size_for(0), 4096);
         assert_eq!(block_size_for(200_000_000), 4096);
         assert_eq!(block_size_for(4_096_000_001), 8192);
+        assert_eq!(block_size_for(4_096_000_000), 4096);
         assert_eq!(block_size_for(5 * 1024 * 1024 * 1024), 8192);
+        assert_eq!(block_size_for(8_192_000_001), 16384);
     }
 
     #[test]
     fn builder_matches_one_slice() {
         let data = pseudo_random(9 * 1024 * 1024 + 123);
-        let block_size = 4096;
-        let whole = Signature::calculate(
-            &data,
-            SignatureOptions {
-                block_size,
-                crypto_hash_size: SIGNATURE_CRYPTO_HASH_BYTES,
-            },
-        );
-        for piece in [1024 * 1024, 3 * 1024 * 1024 + 7, 1] {
-            let built = build(&data, piece, block_size);
-            assert!(
-                built.serialized() == whole.serialized(),
-                "piece size {piece}"
+        for block_size in [4096, 8192] {
+            let whole = Signature::calculate(
+                &data,
+                SignatureOptions {
+                    block_size,
+                    crypto_hash_size: SIGNATURE_CRYPTO_HASH_BYTES,
+                },
             );
+            for piece in [1024 * 1024, 3 * 1024 * 1024 + 7, 1] {
+                let built = build(&data, piece, block_size);
+                assert!(
+                    built.serialized() == whole.serialized(),
+                    "block size {block_size}, piece size {piece}"
+                );
+            }
         }
     }
 

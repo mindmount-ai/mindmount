@@ -15,6 +15,8 @@ use mindmount_client::{
 };
 use mindmount_proto::api::{BatchItemResult, MoveRequest, ReadBatchRequest};
 use mindmount_proto::content_hash::ContentHash;
+#[cfg(any(test, feature = "test-seams"))]
+use mindmount_proto::error::ApiError;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, ListResponse};
@@ -311,6 +313,16 @@ pub struct Remote {
     health: Mutex<Health>,
     #[cfg(any(test, feature = "test-seams"))]
     hold: Mutex<Option<Arc<Hold>>>,
+    #[cfg(any(test, feature = "test-seams"))]
+    refusal: Mutex<Option<Refusal>>,
+}
+
+/// Test seam: the next request of `kind` is answered with this error without being sent.
+#[cfg(any(test, feature = "test-seams"))]
+struct Refusal {
+    kind: RequestKind,
+    status: u16,
+    error: ApiError,
 }
 
 impl Remote {
@@ -322,6 +334,8 @@ impl Remote {
             health: Mutex::new(Health::default()),
             #[cfg(any(test, feature = "test-seams"))]
             hold: Mutex::new(None),
+            #[cfg(any(test, feature = "test-seams"))]
+            refusal: Mutex::new(None),
         }
     }
 
@@ -351,6 +365,32 @@ impl Remote {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn answer_status(&self, kind: RequestKind, status: u16) -> Arc<Hold> {
         self.install_hold(kind, HoldPoint::AnswerStatus(status))
+    }
+
+    /// Test seam: the next request of `kind` is not sent, and is answered with the HTTP error
+    /// `status` carrying `error` (a server refusal the test server would not give).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn refuse_next(&self, kind: RequestKind, status: u16, error: ApiError) {
+        *self.refusal.lock().unwrap() = Some(Refusal {
+            kind,
+            status,
+            error,
+        });
+    }
+
+    /// The refusal waiting for a request of `kind`, taken.
+    #[cfg(any(test, feature = "test-seams"))]
+    fn take_refusal(&self, kind: RequestKind) -> Option<ClientError> {
+        let mut refusal = self.refusal.lock().unwrap();
+        if refusal.as_ref()?.kind != kind {
+            return None;
+        }
+        let refusal = refusal.take()?;
+        Some(ClientError::Api {
+            status: refusal.status,
+            error: Some(refusal.error),
+            unrecognized: None,
+        })
     }
 
     #[cfg(any(test, feature = "test-seams"))]
@@ -387,6 +427,12 @@ impl Remote {
             .await
             .expect("the semaphore is never closed");
         self.counters.record(kind);
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some(refused) = self.take_refusal(kind) {
+            let result = Err(refused);
+            self.record(&result);
+            return result;
+        }
         #[cfg(any(test, feature = "test-seams"))]
         let hold = self.active_hold(kind);
         #[cfg(any(test, feature = "test-seams"))]

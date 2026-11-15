@@ -15,6 +15,7 @@ fast_rsync = "0.2.0"
 futures.workspace = true
 globset.workspace = true
 libc = "0.2.191"
+memmap2 = "0.9.12"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true

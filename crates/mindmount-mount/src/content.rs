@@ -192,6 +192,18 @@ impl ContentCache {
         }
     }
 
+    /// Test seam: drops `key`'s entry and its file, as an eviction does; whether it was cached.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn remove(&self, key: &ContentKey) -> bool {
+        let mut index = self.index.lock().unwrap();
+        let Some(size) = index.sizes.remove(key) else {
+            return false;
+        };
+        index.used -= size;
+        let _ = std::fs::remove_file(self.dir.join(key.file_name()));
+        true
+    }
+
     pub fn insert(&self, key: ContentKey, bytes: &[u8]) -> io::Result<File> {
         self.store(key, bytes.len() as u64, |file| file.write_all(bytes))
     }

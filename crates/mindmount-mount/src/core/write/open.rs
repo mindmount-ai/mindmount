@@ -219,7 +219,8 @@ impl MountCore {
         if mode.truncate {
             let base = self.base_version(ino, &meta);
             let (etag, size) = base.map_or((None, None), |base| (Some(base.etag), Some(base.size)));
-            let state = WriteState::truncated(ino, buffer, etag, size);
+            let mut state = WriteState::truncated(ino, buffer, etag, size);
+            self.start_signature(&mut state);
             return Ok(self.install_write(inode, state));
         }
         // Its holes are read pinned to the base: the record must name a version.
