@@ -46,6 +46,9 @@ pub struct AffectedFolders {
 impl AffectedFolders {
     /// Adds the folders above `paths` whose parent `policies` versions.
     pub fn add(&mut self, policies: &ChainPolicies, paths: &[&FsPath]) {
+        if policies.is_empty() {
+            return;
+        }
         for path in paths {
             for folder in path.ancestors() {
                 if self.seen.contains(&folder) {

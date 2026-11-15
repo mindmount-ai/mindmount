@@ -516,7 +516,7 @@ pub(super) fn if_match_precondition(
 /// A put body held in memory, stored in Postgres by the upload rule (`Stored::inline`).
 fn inline_content(body: &Bytes) -> Ingested {
     Ingested {
-        stored: Stored::inline(body.to_vec()),
+        stored: Stored::inline_shared(body),
         sha256: Sha256::of(body),
         size: body.len() as u64,
         upload: None,

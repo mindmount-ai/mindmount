@@ -37,6 +37,14 @@ impl Stored {
             Err(not_utf8) => Self::Bytes(Bytes::from(not_utf8.into_bytes())),
         }
     }
+
+    /// `inline` for a body already in a shared buffer: bytes keep that buffer, uncopied.
+    pub fn inline_shared(bytes: &Bytes) -> Self {
+        match std::str::from_utf8(bytes) {
+            Ok(text) if !bytes.contains(&NUL) => Self::Text(text.to_owned()),
+            _ => Self::Bytes(bytes.clone()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -237,6 +245,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::Stored;
 
     #[test]
@@ -257,5 +267,18 @@ mod tests {
     #[test]
     fn empty_bytes_are_text() {
         assert!(matches!(Stored::inline(Vec::new()), Stored::Text(text) if text.is_empty()));
+    }
+
+    /// The shared-buffer form decides by the same rule.
+    #[test]
+    fn a_shared_body_follows_the_same_rule() {
+        for body in [&b"a\0b"[..], "héllo".as_bytes(), &[0xff, 0xfe], b""] {
+            let shared = Stored::inline_shared(&Bytes::copy_from_slice(body));
+            match (Stored::inline(body.to_vec()), shared) {
+                (Stored::Text(a), Stored::Text(b)) => assert_eq!(a, b),
+                (Stored::Bytes(a), Stored::Bytes(b)) => assert_eq!(a, b),
+                (owned, shared) => panic!("{body:?}: {owned:?} but {shared:?}"),
+            }
+        }
     }
 }

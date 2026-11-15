@@ -550,7 +550,7 @@ impl ItemCheck<'_, '_, '_> {
             item,
             put,
             resolved,
-            stored: Stored::inline(body.to_vec()),
+            stored: Stored::inline_shared(body),
             sha: Sha256::of(body),
             size,
             existing: existing.map(|(id, _)| id),
@@ -897,8 +897,9 @@ async fn record_batch_history(
         .filter_map(|delete| delete.object_key.as_ref())
         .chain(puts.iter().filter_map(|put| put.replaced_key.as_ref()))
         .collect();
+    let mut seen: HashSet<&BlobKey> = released.iter().copied().collect();
     for key in merged.values().flatten() {
-        if !released.contains(&key) {
+        if seen.insert(key) {
             released.push(key);
         }
     }

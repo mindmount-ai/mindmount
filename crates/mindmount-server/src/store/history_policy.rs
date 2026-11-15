@@ -66,8 +66,15 @@ impl PolicyAnchor {
 pub struct ChainPolicies(Vec<PolicyAnchor>);
 
 impl ChainPolicies {
-    /// The anchors among `rows` (the rows of `physical`'s chain) that set a policy.
+    /// The anchors among `rows` (the rows of `physical`'s chain) that set a policy. A chain
+    /// with none, every resolve in a tree without history, builds no list of its paths.
     pub fn from_chain(rows: &HashMap<FsPath, NodeRow>, physical: &FsPath) -> Self {
+        if !rows
+            .values()
+            .any(|row| row.kind == NodeKind::Dir && row.history.is_set())
+        {
+            return Self::default();
+        }
         Self(
             physical
                 .ancestors_and_self()
@@ -78,6 +85,11 @@ impl ChainPolicies {
                 })
                 .collect(),
         )
+    }
+
+    /// Whether no anchor sets a policy: no path of the chain is versioned.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// These policies with `more` anchors added: anchors of other chains, or anchors that
