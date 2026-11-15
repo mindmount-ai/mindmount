@@ -92,16 +92,24 @@ struct State {
 }
 
 impl State {
-    /// The entry for `folder`, created if missing and now the newest. Room is made first by
+    /// The entry for `folder`, created if missing and now the newest (left as it is when it
+    /// already is). Room is made first by
     /// dropping the oldest folders with no listing in flight, so the map never passes the cap
     /// and a folder with a listing in flight is never dropped.
     fn touch(&mut self, folder: &FsPath) -> &mut Folder {
-        let number = self.next_number;
-        self.next_number += 1;
         if !self.folders.contains_key(folder) {
             self.make_room();
+            self.folders.insert(folder.clone(), Folder::default());
         }
-        let entry = self.folders.entry(folder.clone()).or_default();
+        let entry = self.folders.get_mut(folder).expect("inserted above");
+        if entry
+            .number
+            .is_some_and(|number| number + 1 == self.next_number)
+        {
+            return entry;
+        }
+        let number = self.next_number;
+        self.next_number += 1;
         if let Some(old) = entry.number.replace(number) {
             self.oldest_first.remove(&old);
         }
