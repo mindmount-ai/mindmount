@@ -15,7 +15,7 @@ use mindmount_server::jobs::{
 };
 use mindmount_server::store::audit::CHANGES_AND_KEYS_SQL;
 use mindmount_server::store::batch::{
-    DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
+    DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, update_files_returning_sql,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
@@ -288,6 +288,22 @@ fn seq_scans(plan: &Value, relation_prefix: &str) -> bool {
 }
 
 /// Whether some node of `plan` scans an index whose name contains `fragment`.
+/// The unique indexes an `INSERT … ON CONFLICT` plan names as its arbiters.
+fn arbiters(plan: &Value) -> Vec<String> {
+    match plan {
+        Value::Object(node) => node
+            .get("Conflict Arbiter Indexes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str().map(str::to_owned))
+            .chain(node.values().flat_map(arbiters))
+            .collect(),
+        Value::Array(items) => items.iter().flat_map(arbiters).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn uses_index(plan: &Value, fragment: &str) -> bool {
     match plan {
         Value::Object(node) => {
@@ -664,7 +680,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
     planner
-        .check("batch: update files", UPDATE_FILES_SQL, |q| {
+        .check("batch: update files", &update_files_returning_sql(), |q| {
             q.bind(tenant)
                 .bind(vec![doc])
                 .bind(vec![Some("x".to_owned())])
@@ -696,10 +712,16 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         .await;
 
     let [custom, generic] = planner
-        .check("batch: changes and keys", CHANGES_AND_KEYS_SQL, |q| {
+        .check("batch: changes and keys", &CHANGES_AND_KEYS_SQL, |q| {
             q.bind(tenant)
-                .bind(Uuid::new_v4())
+                .bind(vec![Uuid::new_v4()])
                 .bind("s")
+                .bind(vec!["put".to_owned()])
+                .bind(vec!["/kb/doc1.md".to_owned()])
+                .bind(vec![201_i16])
+                .bind(vec![None::<Value>])
+                .bind(long_ago)
+                .bind(Uuid::new_v4())
                 .bind(None::<Value>)
                 .bind(vec![doc])
                 .bind(vec!["write".to_owned()])
@@ -709,19 +731,15 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(vec![None::<Uuid>])
                 .bind(vec![None::<Vec<u8>>])
                 .bind(vec![None::<i64>])
-                .bind(vec![Uuid::new_v4()])
-                .bind(vec!["put".to_owned()])
-                .bind(vec!["/kb/doc1.md".to_owned()])
-                .bind(vec![201_i16])
-                .bind(vec![None::<Value>])
-                .bind(long_ago)
         })
         .await;
     for plan in [&custom, &generic] {
         assert!(
-            plan.to_string().contains("Conflict Arbiter Indexes")
-                && plan.to_string().contains("idempotency_keys_p"),
-            "the key insert has no unique-index arbiter:\n{plan:#}"
+            arbiters(plan)
+                .iter()
+                .all(|name| name.starts_with("idempotency_keys_p") && name.ends_with("_pkey"))
+                && !arbiters(plan).is_empty(),
+            "the key insert's arbiter is not the key's primary key:\n{plan:#}"
         );
     }
 

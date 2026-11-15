@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use chrono::{DateTime, Utc};
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
@@ -8,7 +10,7 @@ use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::store::idempotency::{KeyColumns, KeyRecord, check_keys_recorded};
+use crate::store::idempotency::{KeyColumns, KeyRecord, REMEMBER_KEYS_SQL, check_keys_recorded};
 use crate::store::ids::{Sha256, TenantId};
 
 /// A node's carrier before and after a change. Named fields, because `moved` and `acl` took
@@ -249,17 +251,40 @@ impl<'a> ChangeColumns<'a> {
     }
 }
 
-/// The audit rows insert of `record_changes`; `$1` the tenant, `$2` the operation, `$3` the
-/// actor, `$4` the context, `$5` to `$12` the columns.
-const INSERT_CHANGES_SQL: &str = "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path,
+/// The audit rows insert, with the parameters named by the caller: the tenant, the operation,
+/// the actor, the context, then the eight columns. Rows go in item order (`ORDER BY
+/// position`), because `changes.id` is an identity that readers take as the change order.
+macro_rules! insert_changes_sql {
+    ($tenant:literal, $operation:literal, $actor:literal, $context:literal,
+     $node_ids:literal, $ops:literal, $paths:literal, $old_paths:literal, $carriers:literal,
+     $old_carriers:literal, $shas:literal, $sizes:literal) => {
+        concat!(
+            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path,
                               acl_node_id, old_acl_node_id, content_sha256, size_bytes, actor, context)
-         SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
-                r.content_sha256, r.size_bytes, $3, $4
-         FROM unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[], $10::uuid[],
-                     $11::bytea[], $12::bigint[])
+         SELECT ", $tenant, ", ", $operation, ", r.node_id, r.op, r.path, r.old_path,
+                r.acl_node_id, r.old_acl_node_id, r.content_sha256, r.size_bytes, ", $actor, ", ",
+                $context, "
+         FROM unnest(", $node_ids, "::uuid[], ", $ops, "::text[], ", $paths, "::text[], ",
+                     $old_paths, "::text[], ", $carriers, "::uuid[], ", $old_carriers, "::uuid[], ",
+                     $shas, "::bytea[], ", $sizes, "::bigint[])
               WITH ORDINALITY AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
                                    content_sha256, size_bytes, position)
-         ORDER BY r.position";
+         ORDER BY r.position"
+        )
+    };
+}
+
+/// `record_changes`' insert: `$1` the tenant, `$2` the operation, `$3` the actor, `$4` the
+/// context, `$5` to `$12` the columns.
+const INSERT_CHANGES_SQL: &str = insert_changes_sql!(
+    "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12"
+);
+
+/// The same insert in `CHANGES_AND_KEYS_SQL`, numbered after `REMEMBER_KEYS_SQL`'s `$1` to
+/// `$8`: `$9` the operation, `$10` the context, `$11` to `$18` the columns.
+const INSERT_CHANGES_AFTER_KEYS_SQL: &str = insert_changes_sql!(
+    "$1", "$9", "$3", "$10", "$11", "$12", "$13", "$14", "$15", "$16", "$17", "$18"
+);
 
 /// Writes many audit rows of one request in a single statement. Returns each row's
 /// `(node_id, change id)`.
@@ -290,31 +315,16 @@ pub async fn record_changes(
     .db("record_changes")
 }
 
-/// `INSERT_CHANGES_SQL` with the keys of `REMEMBER_KEYS_SQL` in a data-modifying CTE beside
-/// it (`$13` to `$17` its columns, `$18` the retention cutoff), so a keyed request writes
-/// both in one round trip. Each row returned carries the count of key rows written.
-pub const CHANGES_AND_KEYS_SQL: &str = "WITH keys AS (
-         INSERT INTO idempotency_keys (tenant_id, key, actor, operation, paths, status, body)
-         SELECT $1, k.key, $3, k.operation, ARRAY[k.path], k.status, k.body
-         FROM unnest($13::uuid[], $14::text[], $15::text[], $16::smallint[], $17::jsonb[])
-              AS k(key, operation, path, status, body)
-         ON CONFLICT (tenant_id, key) DO UPDATE
-           SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
-               status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
-           WHERE idempotency_keys.created_at <= $18
-         RETURNING 1
-     ), written AS (
-         INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path,
-                              acl_node_id, old_acl_node_id, content_sha256, size_bytes, actor, context)
-         SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
-                r.content_sha256, r.size_bytes, $3, $4
-         FROM unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[], $10::uuid[],
-                     $11::bytea[], $12::bigint[])
-              AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
-                   content_sha256, size_bytes)
-         RETURNING node_id, id
-     )
-     SELECT node_id, id, (SELECT count(*) FROM keys) AS keys_written FROM written";
+/// The statement of `record_changes_and_keys`: `REMEMBER_KEYS_SQL` (`$1` to `$8`) and the audit
+/// rows insert (`$9` to `$18`) as the two parts of one statement, so neither rule is
+/// written twice. Each row returned carries the count of key rows written.
+pub static CHANGES_AND_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH keys AS ({REMEMBER_KEYS_SQL} RETURNING 1),
+              written AS ({INSERT_CHANGES_AFTER_KEYS_SQL} RETURNING node_id, id)
+         SELECT node_id, id, (SELECT count(*) FROM keys) AS keys_written FROM written"
+    )
+});
 
 /// Writes the audit rows of one request and the idempotency keys of its items in one
 /// statement, which saves a round trip over `record_changes` then `remember_keys`. Returns
@@ -327,35 +337,37 @@ pub async fn record_changes_and_keys(
     request: &RequestContext,
     records: &[ChangeRecord<'_>],
     keys: &[KeyRecord<'_>],
-    cutoff: DateTime<Utc>,
+    cutoff: Option<DateTime<Utc>>,
 ) -> AppResult<Vec<(NodeId, ChangeId)>> {
     if keys.is_empty() {
         return record_changes(conn, tenant, request, records).await;
     }
+    let cutoff = cutoff.ok_or_else(|| AppError::internal("keyed items without a cutoff"))?;
     let columns = ChangeColumns::new(records);
     let key_columns = KeyColumns::new(keys)?;
-    let rows: Vec<(NodeId, ChangeId, i64)> = sqlx::query_as(CHANGES_AND_KEYS_SQL)
-        .bind(tenant)
-        .bind(request.operation_id)
-        .bind(&request.actor)
-        .bind(&request.context)
-        .bind(&columns.node_ids)
-        .bind(&columns.ops)
-        .bind(&columns.paths)
-        .bind(&columns.old_paths)
-        .bind(&columns.carrier_ids)
-        .bind(&columns.old_carrier_ids)
-        .bind(&columns.content_sha256s)
-        .bind(&columns.sizes)
-        .bind(&key_columns.keys)
-        .bind(&key_columns.operations)
-        .bind(&key_columns.paths)
-        .bind(&key_columns.outcomes)
-        .bind(&key_columns.bodies)
-        .bind(cutoff)
-        .fetch_all(&mut *conn)
-        .await
-        .db("record_changes_and_keys")?;
+    let rows: Vec<(NodeId, ChangeId, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(CHANGES_AND_KEYS_SQL.as_str()))
+            .bind(tenant)
+            .bind(&key_columns.keys)
+            .bind(&request.actor)
+            .bind(&key_columns.operations)
+            .bind(&key_columns.paths)
+            .bind(&key_columns.outcomes)
+            .bind(&key_columns.bodies)
+            .bind(cutoff)
+            .bind(request.operation_id)
+            .bind(&request.context)
+            .bind(&columns.node_ids)
+            .bind(&columns.ops)
+            .bind(&columns.paths)
+            .bind(&columns.old_paths)
+            .bind(&columns.carrier_ids)
+            .bind(&columns.old_carrier_ids)
+            .bind(&columns.content_sha256s)
+            .bind(&columns.sizes)
+            .fetch_all(&mut *conn)
+            .await
+            .db("record_changes_and_keys")?;
     let written = rows.first().map_or(0, |(_, _, count)| *count);
     check_keys_recorded(written.cast_unsigned(), keys.len())?;
     Ok(rows

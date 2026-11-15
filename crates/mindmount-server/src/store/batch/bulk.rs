@@ -64,6 +64,11 @@ pub const UPDATE_FILES_SQL: &str = "UPDATE nodes n
              $8::jsonb[], $9::text[]) AS u(id, text, bytes, sha, size, media, meta, ekey)
  WHERE n.tenant_id = $1 AND n.id = u.id";
 
+/// `UPDATE_FILES_SQL` returning the rows as written, the statement `update_files` runs.
+pub fn update_files_returning_sql() -> String {
+    format!("{UPDATE_FILES_SQL} RETURNING {FILE_RETURNING}")
+}
+
 /// What the batch's checks read once for all items, under the locks.
 struct Prefetched {
     readable: Readable,
@@ -651,7 +656,8 @@ struct LinkToFile {
 }
 
 /// Step 3 of the run: the deletes, the updates, the inserts (which return their rows), then
-/// one insert for the audit rows with the keys, and one for the snapshots. Each item is its own change, as if sent alone.
+/// one insert for the audit rows with the keys, and one for the snapshots. Each item is its
+/// own change, as if sent alone.
 async fn write_checked(
     conn: &mut PgConnection,
     op: &Operation,
@@ -750,11 +756,6 @@ async fn write_checked(
         }
     }
     let keys = item_keys(writes, &done)?;
-    let cutoff = match cutoff {
-        Some(cutoff) => cutoff,
-        None if keys.is_empty() => Utc::now(),
-        None => return Err(AppError::internal("keyed items without a cutoff")),
-    };
     let change_ids: HashMap<NodeId, ChangeId> =
         record_changes_and_keys(conn, tenant, &op.ctx, &records, &keys, cutoff)
             .await?
@@ -823,22 +824,20 @@ async fn update_files(
         .iter()
         .map(|put| put.put.external_key.as_deref())
         .collect();
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{UPDATE_FILES_SQL} RETURNING {FILE_RETURNING}"
-    )))
-    .bind(tenant)
-    .bind(&ids)
-    .bind(&texts)
-    .bind(&bytes)
-    .bind(&shas)
-    .bind(&sizes)
-    .bind(&media)
-    .bind(&metadata)
-    .bind(&keys)
-    .bind(actor)
-    .fetch_all(&mut *conn)
-    .await
-    .db("update_files")
+    sqlx::query_as(sqlx::AssertSqlSafe(update_files_returning_sql()))
+        .bind(tenant)
+        .bind(&ids)
+        .bind(&texts)
+        .bind(&bytes)
+        .bind(&shas)
+        .bind(&sizes)
+        .bind(&media)
+        .bind(&metadata)
+        .bind(&keys)
+        .bind(actor)
+        .fetch_all(&mut *conn)
+        .await
+        .db("update_files")
 }
 
 /// Inserts every new file; returns the rows as written, in no order.

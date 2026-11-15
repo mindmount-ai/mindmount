@@ -2279,6 +2279,36 @@ async fn a_clash_found_late_falls_back_per_item() {
     );
 }
 
+/// The audit rows of keyed items, written in one statement with their keys, still take ids in
+/// item order: readers take `changes.id` as the order the changes happened in.
+#[tokio::test]
+async fn keyed_items_make_changes_in_item_order() {
+    let app = TestApp::spawn().await;
+    let changes_before = count(&app, "SELECT count(*) FROM changes").await;
+    let paths = ["/o/z.md", "/o/a.md", "/o/m.md", "/o/b.md"];
+    let items = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| keyed(put_json(path, &format!("p{index}")), Uuid::new_v4()))
+        .collect();
+    let mut form = BatchForm::new(items_json(items));
+    for index in 0..paths.len() {
+        form = form.part(&format!("p{index}"), format!("body {index}"));
+    }
+    assert_eq!(
+        item_statuses(send_batch(app.root(), form).await).await,
+        [201; 4]
+    );
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar("SELECT path FROM changes ORDER BY id OFFSET $1")
+        .bind(changes_before)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(rows, paths);
+}
+
 #[tokio::test]
 async fn each_item_is_its_own_change() {
     let app = TestApp::spawn().await;
