@@ -149,17 +149,22 @@ fn set_of<const N: usize>(keys: [&String; N]) -> BTreeSet<String> {
     keys.into_iter().cloned().collect()
 }
 
-/// Points the file at `path` at `key`, as the table owner: two nodes then share one key, as
-/// a restore to another path will make them.
+/// Points the file at `path` at `key` (with its block hashes, hash and size), as the table
+/// owner: two nodes then share one key, as a restore to another path makes them.
 async fn share_key(app: &TestApp, path: &str, key: &str) {
     let tenant = app.tenant_id().await;
-    sqlx::query("UPDATE nodes SET object_key = $3 WHERE tenant_id = $1 AND path = $2")
-        .bind(tenant)
-        .bind(path)
-        .bind(key)
-        .execute(app.owner_pool().await)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE nodes SET (object_key, content_blocks, content_hash, size_bytes) =
+             (SELECT o.object_key, o.content_blocks, o.content_hash, o.size_bytes FROM nodes o
+              WHERE o.tenant_id = $1 AND o.object_key = $3)
+         WHERE tenant_id = $1 AND path = $2",
+    )
+    .bind(tenant)
+    .bind(path)
+    .bind(key)
+    .execute(app.owner_pool().await)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

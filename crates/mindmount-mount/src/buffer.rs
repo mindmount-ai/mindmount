@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use mindmount_client::{WriteCondition, reqwest};
+use mindmount_proto::content_hash::{ContentHash, ContentHasher};
 use mindmount_proto::ids::ETag;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::attr::Ino;
@@ -218,27 +218,29 @@ impl WriteBuffer {
         self.set_len(self.len - count)
     }
 
-    /// The upload body and the SHA-256 (lowercase hex) of exactly what it sends. In memory
-    /// (so the client can retry it) up to 64 MiB, else streamed from the temp file (sent
-    /// once; a failed upload keeps its buffer for the next `flush`/`fsync`).
-    pub async fn upload_body(&self) -> io::Result<(reqwest::Body, String)> {
+    /// The upload body and the content hash of exactly what it sends, computed in the one
+    /// pass that reads it. In memory (so the client can retry it) up to 64 MiB, else streamed
+    /// from the temp file (sent once; a failed upload keeps its buffer for the next
+    /// `flush`/`fsync`).
+    pub async fn upload_body(&self) -> io::Result<(reqwest::Body, ContentHash)> {
         if self.len <= IN_MEMORY_UPLOAD_MAX_BYTES {
-            let (bytes, sha) = self.bytes_and_sha256().await?;
-            return Ok((reqwest::Body::from(bytes), sha));
+            let (bytes, hash) = self.bytes_and_hash().await?;
+            return Ok((reqwest::Body::from(bytes), hash));
         }
         let content = self.try_clone()?;
-        let sha = off_runtime(move || content.sha256()).await?;
-        Ok((reqwest::Body::wrap_stream(self.streamed_chunks()?), sha))
+        let hash = off_runtime(move || content.content_hash()).await?;
+        Ok((reqwest::Body::wrap_stream(self.streamed_chunks()?), hash))
     }
 
-    /// The whole content in memory and its SHA-256 (lowercase hex), read on the blocking
-    /// pool. Only for a buffer known to be small (an upload body, a batch item).
-    pub async fn bytes_and_sha256(&self) -> io::Result<(Bytes, String)> {
+    /// The whole content in memory and its content hash, read on the blocking pool. Only for
+    /// a buffer known to be small (an upload body, a batch item).
+    pub async fn bytes_and_hash(&self) -> io::Result<(Bytes, ContentHash)> {
         let content = self.try_clone()?;
         off_runtime(move || {
             let bytes = content.read_all()?;
-            let sha = hex::encode(Sha256::digest(&bytes));
-            Ok((bytes, sha))
+            let mut hasher = ContentHasher::new();
+            hasher.update(&bytes);
+            Ok((bytes, hasher.finish().0))
         })
         .await
     }
@@ -267,12 +269,12 @@ impl WriteBuffer {
         ))
     }
 
-    fn sha256(&self) -> io::Result<String> {
-        let mut hasher = Sha256::new();
+    fn content_hash(&self) -> io::Result<ContentHash> {
+        let mut hasher = ContentHasher::new();
         for chunk in self.chunks_from(0) {
             hasher.update(&chunk?);
         }
-        Ok(hex::encode(hasher.finalize()))
+        Ok(hasher.finish().0)
     }
 }
 
@@ -1126,16 +1128,27 @@ mod tests {
         assert!(sent == data, "sent {} bytes", sent.len());
     }
 
+    /// The content hash of `hello`: SHA-256 of its one block's SHA-256.
+    const HELLO_HASH: &str = "9595c9df90075148eb06860365df33584b75bff782a510c6cd4883a419833d50";
+    /// rclone's vector for 4,194,305 bytes of `A`: one byte past the first block.
+    const TWO_BLOCK_HASH: &str = "8f553da8d00d0bf509d8470e242888be33019c20c0544811f5b2b89e98360b92";
+
     #[tokio::test(flavor = "current_thread")]
     async fn the_upload_hash_matches_the_content() {
         let dir = tempfile::tempdir().unwrap();
         let mut buffer = WriteBuffer::new(dir.path()).unwrap();
         buffer.write_at(0, b"hello").unwrap();
-        let (_, sha) = buffer.upload_body().await.unwrap();
-        assert_eq!(
-            sha,
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
+        let (_, hash) = buffer.upload_body().await.unwrap();
+        assert_eq!(hash.to_hex(), HELLO_HASH);
+    }
+
+    /// A body streamed from the temp file is hashed chunk by chunk, across block boundaries.
+    #[test]
+    fn the_streamed_hash_matches_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, &vec![b'A'; 4_194_305]).unwrap();
+        assert_eq!(buffer.content_hash().unwrap().to_hex(), TWO_BLOCK_HASH);
     }
 
     /// Building an upload body awaits its file work, so other tasks on the runtime run

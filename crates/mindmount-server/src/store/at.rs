@@ -22,8 +22,9 @@ use super::node::HistoryFlag;
 use super::resolver::Resolved;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
 use crate::store::sql_count;
+use mindmount_proto::content_hash::ContentHash;
 
 /// A time names the last change made at or before it: one probe of `changes_created`, so
 /// its cost does not grow with the changes made since.
@@ -60,7 +61,7 @@ pub struct VersionRow {
     pub kind: VersionKind,
     /// Its S3 content; `None` when its bytes are inline (`versions::read_inline_content`).
     pub object_key: Option<BlobKey>,
-    pub content_sha256: Option<Sha256>,
+    pub content_hash: Option<ContentHash>,
     pub size_bytes: Option<i64>,
     pub updated_at: DateTime<Utc>,
     pub op: ChangeOp,
@@ -79,7 +80,7 @@ impl VersionRow {
             actor: Some(self.actor.clone()),
             op: Some(self.op),
             size_bytes: self.size_bytes,
-            content_sha256: self.content_sha256.map(|sha| sha.to_hex()),
+            content_hash: self.content_hash.map(|sha| sha.to_hex()),
         }
     }
 }
@@ -88,14 +89,14 @@ impl VersionRow {
 /// started by then (`versions_path`), each node's newest version by then (`versions_node`),
 /// kept when its state still held, it is at the path, and it is not a delete.
 pub const FILE_AT_SQL: &str = r#"
-SELECT a.change_id, a.node_id, a.path, a.kind, a.object_key, a.content_sha256, a.size_bytes,
+SELECT a.change_id, a.node_id, a.path, a.kind, a.object_key, a.content_hash, a.size_bytes,
        a.updated_at, c.op, c.actor
 FROM (
     SELECT answer.*
     FROM (SELECT DISTINCT node_id FROM versions
           WHERE tenant_id = $1 AND path = $2 AND change_id <= $3) candidate
     CROSS JOIN LATERAL (
-        SELECT v.change_id, v.node_id, v.path, v.kind, v.object_key, v.content_sha256,
+        SELECT v.change_id, v.node_id, v.path, v.kind, v.object_key, v.content_hash,
                v.size_bytes, v.updated_at, v.superseded_by
         FROM versions v
         WHERE v.tenant_id = $1 AND v.node_id = candidate.node_id AND v.change_id <= $3
@@ -213,7 +214,7 @@ pub struct ViewFile {
     pub change_id: ChangeId,
     pub node_id: NodeId,
     pub path: FsPath,
-    pub content_sha256: Option<Sha256>,
+    pub content_hash: Option<ContentHash>,
 }
 
 /// Every file under the folder bounds `$2`..`$3` at moment `$4`, at most `$5`: the nodes
@@ -222,11 +223,11 @@ pub struct ViewFile {
 /// is under the folder, and it is not a delete. It reads the subtree's versions up to the
 /// moment, so only a restore (bounded by its caps) runs it.
 pub const VIEW_ALL_SQL: &str = r#"
-SELECT a.change_id, a.node_id, a.path, a.content_sha256
+SELECT a.change_id, a.node_id, a.path, a.content_hash
 FROM (SELECT DISTINCT node_id FROM versions
       WHERE tenant_id = $1 AND path > $2 AND path < $3 AND change_id <= $4) candidate
 CROSS JOIN LATERAL (
-    SELECT v.change_id, v.node_id, v.path, v.kind, v.content_sha256, v.superseded_by
+    SELECT v.change_id, v.node_id, v.path, v.kind, v.content_hash, v.superseded_by
     FROM versions v
     WHERE v.tenant_id = $1 AND v.node_id = candidate.node_id AND v.change_id <= $4
     ORDER BY v.change_id DESC LIMIT 1
@@ -409,16 +410,16 @@ WITH scanned AS (
     LIMIT $5
 )
 SELECT s.path AS scanned, a.change_id, a.node_id, a.path, a.kind, a.object_key,
-       a.content_sha256, a.size_bytes, a.updated_at, a.op, a.actor, a.live
+       a.content_hash, a.size_bytes, a.updated_at, a.op, a.actor, a.live
 FROM scanned s
 LEFT JOIN LATERAL (
     SELECT answer.change_id, answer.node_id, answer.path, answer.kind, answer.object_key,
-           answer.content_sha256, answer.size_bytes, answer.updated_at, c.op, c.actor,
+           answer.content_hash, answer.size_bytes, answer.updated_at, c.op, c.actor,
            n.id IS NOT NULL AS live
     FROM (SELECT DISTINCT w.node_id FROM versions w
           WHERE w.tenant_id = $1 AND w.path = s.path AND w.change_id <= $3) candidate
     CROSS JOIN LATERAL (
-        SELECT x.change_id, x.node_id, x.path, x.kind, x.object_key, x.content_sha256,
+        SELECT x.change_id, x.node_id, x.path, x.kind, x.object_key, x.content_hash,
                x.size_bytes, x.updated_at, x.superseded_by
         FROM versions x
         WHERE x.tenant_id = $1 AND x.node_id = candidate.node_id AND x.change_id <= $3
@@ -486,7 +487,7 @@ struct ScannedPath {
     path: Option<FsPath>,
     kind: Option<VersionKind>,
     object_key: Option<BlobKey>,
-    content_sha256: Option<Sha256>,
+    content_hash: Option<ContentHash>,
     size_bytes: Option<i64>,
     updated_at: Option<DateTime<Utc>>,
     op: Option<ChangeOp>,
@@ -504,7 +505,7 @@ impl ScannedPath {
                 path: self.path?,
                 kind: self.kind?,
                 object_key: self.object_key,
-                content_sha256: self.content_sha256,
+                content_hash: self.content_hash,
                 size_bytes: self.size_bytes,
                 updated_at: self.updated_at?,
                 op: self.op?,

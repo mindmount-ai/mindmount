@@ -10,7 +10,9 @@ use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{Lookup, OpenMode, SetAttr};
 use mindmount_proto::api::PrincipalType;
+use mindmount_proto::content_hash::ContentHasher;
 use mindmount_proto::ids::Version;
+use mindmount_proto::wire::CONTENT_HASH_HEADER;
 
 #[tokio::test]
 async fn a_python_style_write_creates_the_file_with_one_upload() {
@@ -1147,4 +1149,31 @@ async fn a_create_in_a_prefetched_folder_follows_its_record() {
     assert_eq!(h.counts()[RequestKind::ReadBatch], 1);
     let folder = h.ino("/p/q/r").await;
     assert!(h.core.create(folder, "x", write_mode()).await.is_ok());
+}
+
+/// A full upload sends the content hash of what it uploads, which the server checks
+/// (large-file writes spec, section 5.3). Over the inline limit, the save is a direct `PUT`.
+#[tokio::test]
+async fn a_full_upload_sends_the_content_hash() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let body: Vec<u8> = (0..mindmount_proto::DEFAULT_INLINE_MAX_BYTES * 4)
+        .map(|at| u8::try_from(at % 251).unwrap())
+        .collect();
+    h.write_file("/big.bin", &body).await.unwrap();
+    h.settle().await;
+    let mut hasher = ContentHasher::new();
+    hasher.update(&body);
+    let (hash, _) = hasher.finish();
+    let puts: Vec<String> = proxy
+        .request_heads()
+        .into_iter()
+        .filter(|head| head.starts_with("put "))
+        .collect();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert!(
+        puts[0].contains(&format!("\r\n{CONTENT_HASH_HEADER}: {}\r\n", hash.to_hex())),
+        "{}",
+        puts[0]
+    );
+    assert_eq!(h.server_bytes("/big.bin").await, body);
 }

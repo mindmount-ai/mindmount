@@ -14,6 +14,7 @@ use mindmount_client::{
     reqwest,
 };
 use mindmount_proto::api::{BatchItemResult, MoveRequest, ReadBatchRequest};
+use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, ListResponse};
@@ -480,6 +481,7 @@ impl Remote {
     }
 
     /// `content_length` must be set for a streamed body (its upload deadline comes from it).
+    /// `content_hash`, the hash of the body, is checked by the server (`422` on a mismatch).
     pub async fn put(
         &self,
         path: &FsPath,
@@ -487,12 +489,14 @@ impl Remote {
         content_length: Option<u64>,
         condition: WriteCondition,
         key: Uuid,
+        content_hash: Option<ContentHash>,
     ) -> RemoteResult<Fresh<EntryMeta>> {
         let options = WriteOptions {
             condition,
             idempotency_key: Some(key),
             media_type: None,
             content_length,
+            content_hash,
         };
         self.call(RequestKind::Put, self.client.put_with(path, body, &options))
             .await
@@ -527,6 +531,7 @@ impl Remote {
             idempotency_key: Some(key),
             media_type: None,
             content_length: None,
+            content_hash: None,
         };
         self.call(RequestKind::Delete, self.client.delete_with(path, &options))
             .await

@@ -573,7 +573,7 @@ async fn record_move_history(
             node_id: row.id,
             path: &new_paths[plan.row],
             kind: VersionKind::Move,
-            sha: row.content_sha256,
+            hash: row.content_hash,
             size: row.size_bytes,
             policy: &plan.policy,
             ends_at_start: plan.ends_at_start,
@@ -733,7 +733,7 @@ mod tests {
             path,
             kind: NodeKind::File,
             carrier_id: CarrierId::new(Uuid::nil()),
-            content_sha256: None,
+            content_hash: None,
             size_bytes: None,
             history: HistoryFlag::Inherit {
                 since: None,

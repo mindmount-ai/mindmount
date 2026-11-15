@@ -98,8 +98,8 @@ pub struct EntryMeta {
     pub version: Option<Version>,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
     pub etag: Option<ETag>,
-    /// Lowercase hex.
-    pub content_sha256: Option<String>,
+    /// The Dropbox content hash (`content_hash::ContentHash`), lowercase hex.
+    pub content_hash: Option<String>,
     pub created_at: Option<DateTime<Utc>>,
     pub created_by: Option<String>,
     pub modified_at: Option<DateTime<Utc>>,
@@ -124,7 +124,7 @@ impl EntryMeta {
             media_type: None,
             version: None,
             etag: None,
-            content_sha256: None,
+            content_hash: None,
             created_at: None,
             created_by: None,
             modified_at: None,

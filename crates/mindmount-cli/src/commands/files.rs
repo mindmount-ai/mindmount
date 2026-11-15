@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::Subcommand;
@@ -9,6 +9,7 @@ use mindmount_proto::api::{
     DeleteFolderResponse, EditRequest, LookupRequest, LookupResponse, MoveResponse,
     SetMetadataRequest, TreeResponse,
 };
+use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, ListResponse, NodeKind};
@@ -108,6 +109,19 @@ fn known_length(metadata: &std::fs::Metadata) -> Option<u64> {
     (metadata.is_file() && metadata.len() > 0).then_some(metadata.len())
 }
 
+/// The content hash of the first `length` bytes of a local file (what its upload sends),
+/// read once before the upload, so the server refuses a body that changed meanwhile. Read on
+/// the blocking pool: it may be GiBs.
+async fn local_content_hash(local: &Path, length: u64) -> anyhow::Result<ContentHash> {
+    let path = local.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path)?;
+        crate::hash::hash_reader(io::Read::take(file, length))
+    })
+    .await?
+    .with_context(|| format!("cannot hash local file {}", local.display()))
+}
+
 fn parse_json(raw: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(raw).map_err(|error| format!("not JSON: {error}"))
 }
@@ -140,6 +154,7 @@ impl Respond for FileCommand {
                     Some(length) => {
                         let opts = WriteOptions {
                             content_length: Some(length),
+                            content_hash: Some(local_content_hash(&local, length).await?),
                             ..WriteOptions::default()
                         };
                         client.put_with(&remote, body, &opts).await?
@@ -254,7 +269,7 @@ impl Text for EntryMeta {
                 self.etag.as_ref().map(|tag| tag.as_str().to_owned()),
             ),
             ("media_type", self.media_type.clone()),
-            ("content_sha256", self.content_sha256.clone()),
+            ("content_hash", self.content_hash.clone()),
             ("created_at", self.created_at.map(|t| t.to_rfc3339())),
             ("created_by", self.created_by.clone()),
             ("modified_at", self.modified_at.map(|t| t.to_rfc3339())),

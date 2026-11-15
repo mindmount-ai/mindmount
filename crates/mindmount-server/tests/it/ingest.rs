@@ -13,7 +13,9 @@ use mindmount_server::blobs::{
 };
 use mindmount_server::db::Db;
 use mindmount_server::error::AppError;
-use mindmount_server::ingest::{IngestLimits, Stored, ingest};
+use mindmount_server::ingest::{
+    ExpectedContent, IngestLimits, Stored, StoredObject, content_hash_of, ingest,
+};
 use mindmount_server::store::ids::{Sha256, TenantId};
 use tokio::sync::Semaphore;
 
@@ -148,6 +150,14 @@ fn assert_upload_aborted(store: &RecordingStore) {
     );
 }
 
+/// A `Content-Digest` no body has.
+fn wrong_digest() -> ExpectedContent {
+    ExpectedContent {
+        digest: Some(Sha256::from_bytes([0; 32])),
+        hash: None,
+    }
+}
+
 async fn ingest_small(data: &[u8]) -> mindmount_server::ingest::Ingested {
     let blobs = real_store();
     let slots = Semaphore::new(1);
@@ -157,7 +167,7 @@ async fn ingest_small(data: &[u8]) -> mindmount_server::ingest::Ingested {
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
-        None,
+        ExpectedContent::default(),
         &slots,
     )
     .await
@@ -183,7 +193,7 @@ async fn small_utf8_is_stored_in_postgres_as_text() {
         result.stored,
         Stored::Text(ref text) if text.as_bytes() == data
     ));
-    assert_eq!(result.sha256, Sha256::of(data));
+    assert_eq!(result.hash, content_hash_of(data));
     assert_eq!(result.size, data.len() as u64);
 }
 
@@ -199,7 +209,7 @@ async fn small_bytes_with_nul_are_stored_in_postgres_as_binary() {
         "{:?}",
         result.stored
     );
-    assert_eq!(result.sha256, Sha256::of(data));
+    assert_eq!(result.hash, content_hash_of(data));
     assert_eq!(result.size, data.len() as u64);
 }
 
@@ -215,7 +225,7 @@ async fn small_invalid_utf8_is_stored_in_postgres_as_binary() {
         "{:?}",
         result.stored
     );
-    assert_eq!(result.sha256, Sha256::of(&data));
+    assert_eq!(result.hash, content_hash_of(&data));
 }
 
 #[tokio::test]
@@ -241,12 +251,12 @@ async fn a_body_one_byte_over_the_limit_goes_to_s3() {
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
-        None,
+        ExpectedContent::default(),
         &slots,
     )
     .await
     .unwrap();
-    let Stored::Blob(key) = result.stored else {
+    let Stored::Blob(StoredObject { key, .. }) = result.stored else {
         panic!("expected blob, got {:?}", result.stored)
     };
     assert_eq!(object_bytes(blobs.as_ref(), &key).await, binary);
@@ -258,16 +268,24 @@ async fn a_body_one_byte_over_the_limit_goes_to_s3() {
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
-        None,
+        ExpectedContent::default(),
         &slots,
     )
     .await
     .unwrap();
-    let Stored::Blob(key) = result.stored else {
+    let Stored::Blob(object) = result.stored else {
         panic!("expected blob")
     };
-    assert_eq!(object_bytes(blobs.as_ref(), &key).await, large.as_bytes());
-    assert_eq!(result.sha256, Sha256::of(large.as_bytes()));
+    assert_eq!(
+        object_bytes(blobs.as_ref(), &object.key).await,
+        large.as_bytes()
+    );
+    assert_eq!(result.hash, content_hash_of(large.as_bytes()));
+    assert_eq!(
+        (object.hash, object.size, object.blocks.len()),
+        (result.hash, 5000, 1),
+        "the object carries its hash, size and block hashes"
+    );
 }
 
 #[tokio::test]
@@ -286,7 +304,7 @@ async fn writes_to_the_blob_store_never_exceed_the_part_size() {
         &store,
         TenantId::new_v4(),
         &small_parts,
-        None,
+        ExpectedContent::default(),
         &slots,
     )
     .await
@@ -307,7 +325,7 @@ async fn oversized_upload_is_rejected_while_streaming() {
         &store,
         TenantId::new_v4(),
         &limits(100, 5_000),
-        None,
+        ExpectedContent::default(),
         &slots,
     )
     .await
@@ -326,7 +344,7 @@ async fn digest_mismatch_is_rejected() {
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
-        Some(Sha256::from_bytes([0; 32])),
+        wrong_digest(),
         &slots,
     )
     .await
@@ -345,12 +363,36 @@ async fn digest_mismatch_on_a_blob_completes_no_object() {
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
-        Some(Sha256::from_bytes([0; 32])),
+        wrong_digest(),
         &slots,
     )
     .await
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_upload_aborted(&store);
+}
+
+/// A content hash mismatch on a body over the inline limit aborts the upload: no object.
+#[tokio::test]
+async fn hash_mismatch_on_a_blob_completes_no_object() {
+    let store = RecordingStore::new();
+    let slots = Semaphore::new(1);
+    let data = vec![b'x'; 5000];
+    let error = ingest(
+        chunks(&data, 700),
+        &test_db().await,
+        &store,
+        TenantId::new_v4(),
+        &limits(100, 1 << 20),
+        ExpectedContent {
+            digest: None,
+            hash: Some(content_hash_of(b"other")),
+        },
+        &slots,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ContentMismatch);
     assert_upload_aborted(&store);
 }
 
@@ -367,7 +409,7 @@ async fn a_failed_abort_is_logged() {
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
-        Some(Sha256::from_bytes([0; 32])),
+        wrong_digest(),
         &slots,
     )
     .await
@@ -397,7 +439,7 @@ async fn interrupted_stream_fails_and_aborts() {
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
-        None,
+        ExpectedContent::default(),
         &slots,
     )
     .await
@@ -422,7 +464,7 @@ async fn a_storage_error_in_the_stream_passes_through_unchanged() {
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
-        None,
+        ExpectedContent::default(),
         &slots,
     )
     .await
@@ -444,7 +486,7 @@ async fn a_full_upload_queue_answers_unavailable_after_the_slot_wait() {
             &store,
             TenantId::new_v4(),
             &limits(100, 1 << 20),
-            None,
+            ExpectedContent::default(),
             &no_slots,
         ),
     )

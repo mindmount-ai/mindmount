@@ -29,11 +29,19 @@ English. A new internal term is added here first.
 - **Blob**: file content stored in S3 storage instead of in Postgres. Every upload is its own
   object, named by a random key; content is never shared by hash, so two files with the same
   bytes are two objects. The file that stored it references it by key (`object_key`), and
-  later its versions do too. Once no file and no version references a key, the object is
-  queued for deletion (the `object_deletes` table) and deleted after a grace period.
+  later its versions do too. Every row that names a key also stores the object's block
+  hashes (`content_blocks`, see "Content hash"). Once no file and no version references a
+  key, the object is queued for deletion (the `object_deletes` table) and deleted after a
+  grace period.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
+- **Content hash**: a file's identity (`content_hash`): the Dropbox content hash, SHA-256 of
+  each 4 MiB block, then SHA-256 of those block digests in order. It is not the `sha256sum` of
+  the file. The server computes it for every write; a write that sends the expected hash
+  (`x-mindmount-content-hash`) is refused with `422 content_mismatch` when it differs.
+  `mindmount hash <file>` prints it for a local file. The block hashes of a blob are stored
+  with its key, so a change to some blocks rehashes only those.
 - **Content cache**: the mount's copy of file content on local disk, kept under
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.

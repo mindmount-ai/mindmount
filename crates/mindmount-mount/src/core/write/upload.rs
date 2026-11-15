@@ -1,4 +1,5 @@
 use mindmount_client::{ClientError, WriteCondition};
+use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
@@ -32,8 +33,8 @@ pub(in crate::core) struct Attempt {
     pub result: Result<Fresh<EntryMeta>, ClientError>,
     /// An append's byte count, or the whole size that was uploaded.
     pub sent_len: u64,
-    /// The SHA-256 of a whole-file upload's body.
-    pub sent_sha: Option<String>,
+    /// The content hash of a whole-file upload's body.
+    pub sent_hash: Option<ContentHash>,
 }
 
 /// What an upload did to the file on the server.
@@ -57,8 +58,9 @@ impl Attempt {
         match self.result {
             Ok(meta) => {
                 let replayed_older = retried
-                    && self.sent_sha.is_some()
-                    && meta.content_sha256.as_deref() != self.sent_sha.as_deref();
+                    && self.sent_hash.is_some_and(|sent| {
+                        meta.content_hash.as_deref() != Some(sent.to_hex().as_str())
+                    });
                 if replayed_older {
                     UploadOutcome::ReplayedOlder(meta)
                 } else {
@@ -201,7 +203,7 @@ impl MountCore {
         Ok(Attempt {
             result,
             sent_len,
-            sent_sha: None,
+            sent_hash: None,
         })
     }
 
@@ -214,7 +216,7 @@ impl MountCore {
         condition: WriteCondition,
         key: Uuid,
     ) -> Result<Attempt, Errno> {
-        let (body, sha) = state
+        let (body, hash) = state
             .buffer()
             .upload_body()
             .await
@@ -224,12 +226,12 @@ impl MountCore {
         let result = self
             .inner
             .remote
-            .put(path, body, Some(sent_len), condition, key)
+            .put(path, body, Some(sent_len), condition, key, Some(hash))
             .await;
         Ok(Attempt {
             result,
             sent_len,
-            sent_sha: Some(sha),
+            sent_hash: Some(hash),
         })
     }
 

@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use mindmount_proto::api::SetMetadataRequest;
+use mindmount_proto::api::{MoveRequest, SetMetadataRequest};
 use mindmount_proto::wire::routes::{ANCHORS, METADATA};
 use mindmount_server::blobs::BlobKey;
 use mindmount_server::store::object_queue::{self, OBJECT_DELETE_GRACE};
@@ -478,8 +478,8 @@ async fn a_new_reference_racing_the_last_removal_of_its_key_never_loses_content(
     let released = object_key(&app, "/docs/a.bin").await;
     let (mut owner, pid) = owner_session(&app).await;
     sqlx::query(
-        "UPDATE nodes SET object_key = NULL, content_bytes = '\\x01',
-                content_sha256 = sha256('\\x01'), size_bytes = 1
+        "UPDATE nodes SET object_key = NULL, content_blocks = NULL, content_bytes = '\\x01',
+                content_hash = sha256('\\x01'), size_bytes = 1
          WHERE tenant_id = $1 AND path = '/docs/a.bin'",
     )
     .bind(tenant)
@@ -545,4 +545,98 @@ async fn an_unversioned_folder_never_gets_versions() {
     delete(&app, "/plain/a.md").await;
     delete(&app, "/docs/private/b.md").await;
     assert_eq!(super::policy::version_count(&app).await, 0);
+}
+
+/// The file at `path` and the version its pointer names hold the same key and the same block
+/// hashes: the step that made the version copied the blocks with the key.
+async fn assert_newest_version_has_the_nodes_blocks(app: &TestApp, path: &str, step: &str) {
+    let tenant = app.tenant_id().await;
+    type Copied = (
+        Option<String>,
+        Option<String>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    );
+    let (node_key, version_key, node_blocks, version_blocks): Copied = sqlx::query_as(
+        "SELECT n.object_key, v.object_key, n.content_blocks, v.content_blocks
+         FROM nodes n JOIN versions v ON v.tenant_id = n.tenant_id
+                                     AND v.change_id = n.history_change_id
+         WHERE n.tenant_id = $1 AND n.path = $2",
+    )
+    .bind(tenant)
+    .bind(path)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap_or_else(|error| panic!("{step}: {error}"));
+    assert!(node_key.is_some(), "{step}: the file is in object storage");
+    assert_eq!(version_key, node_key, "{step}: the key");
+    assert!(node_blocks.is_some(), "{step}: the file has block hashes");
+    assert_eq!(version_blocks, node_blocks, "{step}: the block hashes");
+}
+
+/// The content hash of the newest change to `path` and of its file.
+async fn change_and_node_hashes(app: &TestApp, path: &str) -> (Vec<u8>, Vec<u8>) {
+    let tenant = app.tenant_id().await;
+    sqlx::query_as(
+        "SELECT c.content_hash, n.content_hash FROM nodes n
+         JOIN changes c ON c.tenant_id = n.tenant_id AND c.node_id = n.id
+         WHERE n.tenant_id = $1 AND n.path = $2
+         ORDER BY c.id DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .bind(path)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap()
+}
+
+/// Every step that copies an object key into a version or back into a file copies its block
+/// hashes with it (large-file writes spec, decision 11): a baseline, a create, a save, a
+/// merge, a file restore, a folder restore and a move.
+#[tokio::test]
+async fn versions_copy_blocks_with_the_key() {
+    use super::restore::{latest, next_minute, request, restore};
+    let app = TestApp::spawn().await;
+    large(&app, "/docs/base.bin", 1).await;
+    history_on(&app, "/docs", 30).await;
+    assert_newest_version_has_the_nodes_blocks(&app, "/docs/base.bin", "baseline").await;
+
+    large(&app, "/docs/big.bin", 2).await;
+    assert_newest_version_has_the_nodes_blocks(&app, "/docs/big.bin", "create").await;
+    let created = latest(&app).await;
+    same_minute(&app).await;
+    put_large(&app, "/docs/big.bin", 3).await;
+    let (change, node) = change_and_node_hashes(&app, "/docs/big.bin").await;
+    assert_eq!(
+        change, node,
+        "the save's change records the file's content hash"
+    );
+    assert_newest_version_has_the_nodes_blocks(&app, "/docs/big.bin", "save").await;
+    put_large(&app, "/docs/big.bin", 4).await;
+    invariant::check(&app, None).await;
+    assert_eq!(
+        kinds(&versions_at(&app, "/docs/big.bin").await),
+        ["create", "save"],
+        "the second save merged"
+    );
+    assert_newest_version_has_the_nodes_blocks(&app, "/docs/big.bin", "merge").await;
+
+    restore(&app, &request("/docs/big.bin", created)).await;
+    assert_newest_version_has_the_nodes_blocks(&app, "/docs/big.bin", "file restore").await;
+    let then = latest(&app).await;
+    next_minute(&app).await;
+    large(&app, "/docs/big.bin", 5).await;
+    restore(&app, &request("/docs", then)).await;
+    assert_newest_version_has_the_nodes_blocks(&app, "/docs/big.bin", "folder restore").await;
+
+    let moved = MoveRequest {
+        from: p("/docs/big.bin"),
+        to: p("/docs/moved.bin"),
+        overwrite: false,
+        target_if_match: None,
+    };
+    let response = app.root().move_path(&moved).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    invariant::check(&app, None).await;
+    assert_newest_version_has_the_nodes_blocks(&app, "/docs/moved.bin", "move").await;
 }

@@ -38,6 +38,7 @@ pub enum Mode {
 pub struct Proxy {
     pub url: String,
     mode: Arc<Mutex<Mode>>,
+    heads: Arc<Mutex<Vec<String>>>,
 }
 
 impl Proxy {
@@ -46,24 +47,120 @@ impl Proxy {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mode = Arc::new(Mutex::new(Mode::Pass));
-        let shared = mode.clone();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let (shared, recorded) = (mode.clone(), heads.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((inbound, _)) = listener.accept().await else {
                     return;
                 };
-                tokio::spawn(serve(inbound, upstream.clone(), shared.clone()));
+                let heads = HeadRecorder::new(recorded.clone());
+                tokio::spawn(serve(inbound, upstream.clone(), shared.clone(), heads));
             }
         });
-        Proxy { url, mode }
+        Proxy { url, mode, heads }
     }
 
     pub fn set(&self, mode: Mode) {
         *self.mode.lock().unwrap() = mode;
     }
+
+    /// The head (request line and headers, lowercased) of every request forwarded so far.
+    pub fn request_heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
+    }
 }
 
-async fn serve(inbound: TcpStream, upstream: String, mode: Arc<Mutex<Mode>>) {
+/// Where a connection's request stream is: in a head, or in a body of either framing.
+enum Framing {
+    Head,
+    Length(usize),
+    Chunked,
+}
+
+/// Records the head of each request a connection forwards, skipping each body by its
+/// `Content-Length` or up to its last chunk.
+struct HeadRecorder {
+    heads: Arc<Mutex<Vec<String>>>,
+    pending: Vec<u8>,
+    framing: Framing,
+}
+
+impl HeadRecorder {
+    fn new(heads: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            heads,
+            pending: Vec::new(),
+            framing: Framing::Head,
+        }
+    }
+
+    fn forwarded(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match &mut self.framing {
+                Framing::Head => {
+                    self.pending.extend_from_slice(bytes);
+                    let Some(end) = find(&self.pending, HEADERS_END) else {
+                        return;
+                    };
+                    let head_len = end + HEADERS_END.len();
+                    let head = String::from_utf8_lossy(&self.pending[..head_len]).to_lowercase();
+                    let rest = self.pending.split_off(head_len);
+                    self.framing = if head.contains("transfer-encoding: chunked") {
+                        Framing::Chunked
+                    } else {
+                        Framing::Length(content_length(&head))
+                    };
+                    self.heads.lock().unwrap().push(head);
+                    self.pending.clear();
+                    self.forwarded(&rest);
+                    return;
+                }
+                Framing::Length(left) => {
+                    let taken = (*left).min(bytes.len());
+                    *left -= taken;
+                    bytes = &bytes[taken..];
+                    if *left == 0 {
+                        self.framing = Framing::Head;
+                    }
+                }
+                Framing::Chunked => {
+                    self.pending.extend_from_slice(bytes);
+                    let Some(end) = find(&self.pending, LAST_CHUNK) else {
+                        let keep = self.pending.len().saturating_sub(LAST_CHUNK.len());
+                        self.pending.drain(..keep);
+                        return;
+                    };
+                    let rest = self.pending.split_off(end + LAST_CHUNK.len());
+                    self.pending.clear();
+                    self.framing = Framing::Head;
+                    self.forwarded(&rest);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn content_length(head: &str) -> usize {
+    head.lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+async fn serve(
+    inbound: TcpStream,
+    upstream: String,
+    mode: Arc<Mutex<Mode>>,
+    mut heads: HeadRecorder,
+) {
     let Ok(outbound) = TcpStream::connect(&upstream).await else {
         return;
     };
@@ -96,6 +193,7 @@ async fn serve(inbound: TcpStream, upstream: String, mode: Arc<Mutex<Mode>>) {
                     return;
                 }
             }
+            heads.forwarded(&chunk[..read]);
             if server_tx.write_all(&chunk[..read]).await.is_err() {
                 return;
             }
@@ -163,10 +261,5 @@ fn request_complete(received: &[u8]) -> bool {
     if headers.contains("transfer-encoding: chunked") {
         return body.ends_with(LAST_CHUNK);
     }
-    let length = headers
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length:"))
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    body.len() >= length
+    body.len() >= content_length(&headers)
 }

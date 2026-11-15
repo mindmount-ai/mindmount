@@ -231,7 +231,7 @@ pub(crate) async fn delete_file_rows(
         node.id,
         physical,
         node.carrier_id,
-        node.content_sha256,
+        node.content_hash,
         node.size_bytes,
     );
     let unlinked = links

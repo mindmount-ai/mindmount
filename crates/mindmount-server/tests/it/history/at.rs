@@ -821,7 +821,7 @@ async fn stat_at_answers_the_entry_as_it_was() {
     assert_eq!(then.op, Some(ChangeOp::Create));
     assert_eq!(then.size_bytes, Some(3));
     assert_eq!(then.actor.as_deref(), Some("root"));
-    assert_eq!(then.content_sha256.as_ref().map(String::len), Some(64));
+    assert_eq!(then.content_hash.as_ref().map(String::len), Some(64));
     let now = past_entry(&app.root(), "/docs/sub/a.md", saved).await;
     assert_eq!(
         (now.version_kind, now.op),

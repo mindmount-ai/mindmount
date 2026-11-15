@@ -5,6 +5,7 @@ use commands::Respond;
 use output::{Differs, Printer, Reported, StdoutClosed};
 
 mod commands;
+mod hash;
 mod logging;
 #[cfg(target_os = "linux")]
 mod mount;
@@ -26,6 +27,9 @@ struct Cli {
 enum Command {
     #[command(flatten)]
     Api(commands::ApiCommand),
+    /// Print the content hash of local files (`-` is standard input), as the server
+    /// computes it: one line per file, `<hash>  <file>`.
+    Hash(hash::HashArgs),
     /// Mount a server folder as a local folder (Linux, FUSE).
     #[cfg(target_os = "linux")]
     Mount(mount::MountArgs),
@@ -44,6 +48,7 @@ async fn main() -> ExitCode {
             logging::init(false);
             respond(command, &cli.connection, cli.json).await
         }
+        Command::Hash(args) => local_outcome(args.run()),
         #[cfg(target_os = "linux")]
         Command::Mount(args) => {
             // Settings come first: `--quiet` can also be set in the config file.

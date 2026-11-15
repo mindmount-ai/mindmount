@@ -17,6 +17,7 @@ mod client_routes;
 mod commands;
 mod concealment;
 mod concurrency;
+mod content_hash;
 mod db;
 mod edit;
 mod errors;

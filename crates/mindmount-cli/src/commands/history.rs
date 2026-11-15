@@ -377,7 +377,7 @@ mod tests {
             path: path.map(|raw| FsPath::parse(raw).unwrap()),
             old_path: None,
             redacted: path.is_none(),
-            content_sha256: None,
+            content_hash: None,
             size_bytes: None,
             actor: actor.to_owned(),
             context: None,
@@ -421,7 +421,7 @@ mod tests {
                 "changes": [{
                     "id": 9, "operation_id": ID_1, "node_id": ID_2, "op": "move",
                     "path": "/w/b.md", "old_path": "/w/a.md", "redacted": false,
-                    "content_sha256": "ab12", "size_bytes": 5, "actor": "ann",
+                    "content_hash": "ab12", "size_bytes": 5, "actor": "ann",
                     "context": {"run": "r1"}, "created_at": AT
                 }],
                 "next_cursor": 8

@@ -100,6 +100,7 @@ mod tests {
             ErrorCode::ExternalKeyConflict,
             ErrorCode::VersionConflict,
             ErrorCode::TooLarge,
+            ErrorCode::ContentMismatch,
             ErrorCode::Unavailable,
             ErrorCode::Internal,
         ]);

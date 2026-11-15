@@ -11,6 +11,7 @@ use bytes::Bytes;
 use mindmount_client::{BatchRequest, ClientError};
 use mindmount_proto::DEFAULT_INLINE_MAX_BYTES;
 use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
+use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
@@ -817,7 +818,7 @@ struct CopiedPut {
     path: FsPath,
     state: Arc<AsyncMutex<WriteState>>,
     body: Bytes,
-    sha: String,
+    hash: ContentHash,
     send: GroupSend,
 }
 
@@ -930,7 +931,7 @@ impl MountCore {
                 state: shared,
             });
         }
-        let (body, sha) = match state.buffer().bytes_and_sha256().await {
+        let (body, hash) = match state.buffer().bytes_and_hash().await {
             Ok(copied) => copied,
             Err(error) => {
                 self.buffer_failure(&path, &error);
@@ -947,7 +948,7 @@ impl MountCore {
             path,
             state: shared,
             body,
-            sha,
+            hash,
             send,
         }))
     }
@@ -1193,7 +1194,7 @@ impl MountCore {
         let attempt = Attempt {
             result,
             sent_len,
-            sent_sha: Some(put.sha.clone()),
+            sent_hash: Some(put.hash),
         };
         // Any item may be a put back after a lost answer, sent again with its key: an answer
         // for other bytes than these is that earlier attempt's (rule 4).

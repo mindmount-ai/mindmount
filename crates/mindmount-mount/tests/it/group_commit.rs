@@ -726,7 +726,7 @@ async fn a_lost_answer_is_resent_with_the_same_keys() {
 }
 
 #[tokio::test]
-async fn a_lost_answer_whose_sha_differs_takes_the_older_result_as_base() {
+async fn a_lost_answer_whose_hash_differs_takes_the_older_result_as_base() {
     let (h, proxy) = Harness::behind_proxy_with(|config| {
         config.group_commit_window = NO_WINDOW_END;
     })

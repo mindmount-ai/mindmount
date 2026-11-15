@@ -75,6 +75,11 @@ pub mod error_responses {
     #[response(status = 413)]
     pub struct PayloadTooLarge(pub ApiError);
 
+    /// `content_mismatch`: the content does not have the expected content hash.
+    #[derive(IntoResponses)]
+    #[response(status = 422)]
+    pub struct UnprocessableContent(pub ApiError);
+
     /// Busy or a dependency is down; includes `Retry-After`.
     #[derive(IntoResponses)]
     #[response(status = 503)]

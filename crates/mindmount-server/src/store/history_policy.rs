@@ -669,12 +669,13 @@ const INSERT_BASELINES_SQL: &str = "WITH b AS (
            AND v.superseded_by IS NULL
      ), inserted AS (
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_sha256, size_bytes, window_days,
-                               policy_node_id, updated_at)
+                               object_key, content_blocks, content_hash, size_bytes,
+                               window_days, policy_node_id, updated_at)
          SELECT $1, b.change_id, b.node_id, b.path, b.parent_path, 'baseline',
                 CASE WHEN n.object_key IS NULL
                      THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-                n.object_key, n.content_sha256, n.size_bytes, $7, $8, b.changed_at
+                n.object_key, n.content_blocks, n.content_hash, n.size_bytes, $7, $8,
+                b.changed_at
          FROM b JOIN nodes n ON n.tenant_id = $1 AND n.id = b.node_id
          WHERE n.object_key IS NULL OR NOT EXISTS (
              SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = n.object_key)

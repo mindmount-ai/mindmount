@@ -4,8 +4,8 @@ use common::TestApp;
 use mindmount_proto::ids::{CarrierId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_server::auth::Caller;
+use mindmount_server::ingest::content_hash_of;
 use mindmount_server::store::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
-use mindmount_server::store::ids::Sha256;
 
 #[tokio::test]
 async fn records_changes() {
@@ -27,7 +27,7 @@ async fn records_changes() {
             old_path: None,
             carrier_id,
             old_carrier_id: None,
-            content_sha256: Some(Sha256::of(b"abc")),
+            content_hash: Some(content_hash_of(b"abc")),
             size_bytes: Some(3),
         },
     )

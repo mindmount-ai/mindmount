@@ -18,6 +18,7 @@ use mindmount_proto::ids::{ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use mindmount_proto::wire::{IDEMPOTENCY_KEY_HEADER, METADATA_HEADER, NOT_STARTED_HEADER};
+use mindmount_server::ingest::content_hash_of;
 use reqwest::Method;
 use std::time::Duration;
 use uuid::Uuid;
@@ -112,7 +113,7 @@ async fn audited(app: &TestApp, path: &str) -> serde_json::Value {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
-        "SELECT jsonb_agg(jsonb_build_array(op, acl_node_id, encode(content_sha256, 'hex'),
+        "SELECT jsonb_agg(jsonb_build_array(op, acl_node_id, encode(content_hash, 'hex'),
                                             size_bytes, actor) ORDER BY id)
          FROM changes WHERE path = $1",
     )
@@ -2219,7 +2220,7 @@ async fn a_clash_found_late_falls_back_per_item() {
     // it, and the batch's insert then waits on the unique index until the writer commits.
     let mut racer = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content_text, content_sha256, size_bytes, created_by, modified_by)
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content_text, content_hash, size_bytes, created_by, modified_by)
          SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', sha256('x'::bytea), 1, 'racer', 'racer'
          FROM nodes WHERE path = '/'",
     )
@@ -3087,7 +3088,6 @@ fn assert_written_item(
     body: &str,
     what: &str,
 ) {
-    use sha2::Digest;
     assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64, "{what}");
     assert_eq!(answer.items.len(), 1, "{what}");
     let item = &answer.items[0];
@@ -3110,8 +3110,8 @@ fn assert_written_item(
     );
     assert!(entry.can_write, "{what}");
     assert_eq!(
-        entry.content_sha256.as_deref(),
-        Some(hex::encode(sha2::Sha256::digest(body.as_bytes())).as_str()),
+        entry.content_hash.as_deref(),
+        Some(content_hash_of(body.as_bytes()).to_hex().as_str()),
         "{what}"
     );
 }

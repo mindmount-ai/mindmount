@@ -18,7 +18,8 @@ use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
+use mindmount_proto::content_hash::ContentHash;
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
 /// visible when its recorded carrier is readable AND the node's current carrier is readable
@@ -28,7 +29,7 @@ use crate::store::ids::{Sha256, TenantId};
 pub const CHANGES_SQL: &str = r#"
 SELECT c.id, c.operation_id, c.node_id, c.op, c.path, c.old_path, c.acl_node_id, c.old_acl_node_id,
        n.acl_node_id AS current_acl,
-       c.content_sha256, c.size_bytes, c.actor, c.context, c.created_at
+       c.content_hash, c.size_bytes, c.actor, c.context, c.created_at
 FROM changes c
 LEFT JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
 WHERE c.tenant_id = $1
@@ -71,7 +72,7 @@ struct ChangeRow {
     #[sqlx(rename = "old_acl_node_id")]
     old_carrier_id: Option<CarrierId>,
     current_acl: Option<CarrierId>,
-    content_sha256: Option<Sha256>,
+    content_hash: Option<ContentHash>,
     size_bytes: Option<i64>,
     actor: String,
     context: Option<Value>,
@@ -215,7 +216,7 @@ fn visible_entry(
         path: show_path.then_some(path),
         old_path: old_path.filter(|_| show_old_path),
         op: row.op,
-        content_sha256: row.content_sha256.map(|sha| sha.to_hex()),
+        content_hash: row.content_hash.map(|sha| sha.to_hex()),
         size_bytes: row.size_bytes,
         actor: row.actor,
         context,
@@ -274,7 +275,7 @@ pub const VERSION_PATHS_SQL: &str =
 /// time come from the start change.
 pub const VERSIONS_SQL: &str = r#"
 SELECT v.change_id, v.kind, c.op, v.path, c.created_at, v.updated_at, c.actor, v.size_bytes,
-       v.content_sha256, (v.content IS NOT NULL OR v.object_key IS NOT NULL) AS has_content
+       v.content_hash, (v.content IS NOT NULL OR v.object_key IS NOT NULL) AS has_content
 FROM versions v
 JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
 WHERE v.tenant_id = $1 AND v.node_id = $2
@@ -375,7 +376,7 @@ struct VersionListRow {
     updated_at: DateTime<Utc>,
     actor: String,
     size_bytes: Option<i64>,
-    content_sha256: Option<Sha256>,
+    content_hash: Option<ContentHash>,
     has_content: bool,
 }
 
@@ -474,7 +475,7 @@ impl From<VersionListRow> for VersionEntry {
             updated_at: row.updated_at,
             actor: row.actor,
             size_bytes: row.size_bytes,
-            content_sha256: row.content_sha256.map(|sha| sha.to_hex()),
+            content_hash: row.content_hash.map(|sha| sha.to_hex()),
             has_content: row.has_content,
         }
     }
@@ -512,7 +513,7 @@ mod tests {
             carrier_id: public,
             old_carrier_id: Some(team),
             current_acl: None,
-            content_sha256: None,
+            content_hash: None,
             size_bytes: None,
             actor: "w".into(),
             context: Some(json!({"note": "from /team"})),

@@ -29,9 +29,10 @@ use crate::auth::Caller;
 use crate::blobs::BlobKey;
 use crate::config::Config;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::{Ingested, Stored};
-use crate::store::ids::{Sha256, TenantId};
+use crate::ingest::{Ingested, Stored, StoredObject};
+use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
+use mindmount_proto::content_hash::{BlockHashes, ContentHash};
 
 /// One file write, as `commit_write` and `write_locked` take it.
 pub struct WriteRequest<'a> {
@@ -435,16 +436,24 @@ async fn reject_implicit_folder(
 }
 
 /// The write's content as the node row stores it: exactly one of `text`, `binary` and
-/// `object_key` is set, and a write sets the other two to NULL in the same statement.
+/// `object` is set, and a write sets the other two to NULL in the same statement.
 struct StoredContent<'a> {
     /// Text kept in Postgres (`content_text`).
     text: Option<&'a str>,
     /// Binary bytes kept in Postgres (`content_bytes`).
     binary: Option<&'a [u8]>,
-    /// This request's own upload, for content in S3.
-    object_key: Option<&'a BlobKey>,
-    sha: Sha256,
+    /// This request's own upload, or the object a restore reuses, for content in S3.
+    object: Option<&'a StoredObject>,
+    /// The object's block hashes, packed as `content_blocks` stores them.
+    blocks: Option<Vec<u8>>,
+    hash: ContentHash,
     size: i64,
+}
+
+impl StoredContent<'_> {
+    fn object_key(&self) -> Option<&BlobKey> {
+        self.object.map(|object| &object.key)
+    }
 }
 
 /// The columns `content` is stored in. An upload is always its own object: identical content
@@ -452,29 +461,30 @@ struct StoredContent<'a> {
 fn stored_content(content: &Ingested) -> AppResult<StoredContent<'_>> {
     let size = i64::try_from(content.size)
         .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
-    Ok(columns(&content.stored, content.sha256, size))
+    Ok(columns(&content.stored, content.hash, size))
 }
 
-fn columns(stored: &Stored, sha: Sha256, size: i64) -> StoredContent<'_> {
-    let (text, binary, object_key) = match stored {
+fn columns(stored: &Stored, hash: ContentHash, size: i64) -> StoredContent<'_> {
+    let (text, binary, object) = match stored {
         Stored::Text(text) => (Some(text.as_str()), None, None),
         Stored::Bytes(bytes) => (None, Some(bytes.as_ref()), None),
-        Stored::Blob(key) => (None, None, Some(key)),
+        Stored::Blob(object) => (None, None, Some(object)),
     };
     StoredContent {
         text,
         binary,
-        object_key,
-        sha,
+        object,
+        blocks: object.map(|object| object.blocks.to_packed()),
+        hash,
         size,
     }
 }
 
-/// A version's content as a restore writes it back: its key, or its inline bytes stored as
-/// the upload rule stores them (text or binary), whatever the current inline limit.
+/// A version's content as a restore writes it back: its object, or its inline bytes stored
+/// as the upload rule stores them (text or binary), whatever the current inline limit.
 struct RestoredContent {
     stored: Stored,
-    sha: Sha256,
+    hash: ContentHash,
     size: i64,
 }
 
@@ -486,15 +496,23 @@ impl RestoredContent {
         change_id: ChangeId,
     ) -> AppResult<Self> {
         let source = lock_source(conn, tenant, change_id).await?;
-        let (Some(sha), Some(size)) = (source.content_sha256, source.size_bytes) else {
+        let (Some(hash), Some(size)) = (source.content_hash, source.size_bytes) else {
             return Err(AppError::internal("a restored version has no hash or size"));
         };
-        let stored = match (source.object_key, source.content) {
-            (Some(key), _) => Stored::Blob(key),
-            (None, Some(bytes)) => Stored::inline(bytes),
-            (None, None) => return Err(AppError::internal("a restored version has no content")),
+        let stored = match (source.object_key, source.content_blocks, source.content) {
+            (Some(key), Some(packed), _) => Stored::Blob(StoredObject {
+                key,
+                size: u64::try_from(size)
+                    .map_err(|_| AppError::internal("a restored version has a negative size"))?,
+                hash,
+                blocks: BlockHashes::from_packed(&packed).map_err(|error| {
+                    AppError::internal(format!("a restored version's block hashes: {error}"))
+                })?,
+            }),
+            (None, None, Some(bytes)) => Stored::inline(bytes),
+            _ => return Err(AppError::internal("a restored version has no content")),
         };
-        Ok(Self { stored, sha, size })
+        Ok(Self { stored, hash, size })
     }
 }
 
@@ -508,7 +526,7 @@ impl Content<'_> {
     fn columns(&self) -> AppResult<StoredContent<'_>> {
         match self {
             Self::Ingested(ingested) => stored_content(ingested),
-            Self::Restored(restored) => Ok(columns(&restored.stored, restored.sha, restored.size)),
+            Self::Restored(restored) => Ok(columns(&restored.stored, restored.hash, restored.size)),
         }
     }
 
@@ -516,9 +534,9 @@ impl Content<'_> {
     fn reused_key(&self) -> Option<&BlobKey> {
         match self {
             Self::Restored(RestoredContent {
-                stored: Stored::Blob(key),
+                stored: Stored::Blob(object),
                 ..
-            }) => Some(key),
+            }) => Some(&object.key),
             _ => None,
         }
     }
@@ -528,23 +546,23 @@ impl Content<'_> {
 /// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
 /// the two agree on the values too.
 pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, external_key, \
-     content_text, content_bytes, object_key, content_sha256, size_bytes, media_type, metadata, \
-     created_by, modified_by";
+     content_text, content_bytes, object_key, content_blocks, content_hash, size_bytes, \
+     media_type, metadata, created_by, modified_by";
 
 /// The columns an existing file's row is updated in, in the order of the values each update
 /// gives (`SET ({REPLACED_FILE_COLUMNS}) = (...)`). The single-file and the batch update both
 /// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
 /// the two agree on the values too.
 pub(crate) const REPLACED_FILE_COLUMNS: &str = "content_text, content_bytes, object_key, \
-     content_sha256, size_bytes, media_type, metadata, external_key, version, modified_by, \
+     content_blocks, content_hash, size_bytes, media_type, metadata, external_key, version, modified_by, \
      modified_at";
 
 /// The update of an existing file's content and attributes; `upsert_node` ends it.
 fn update_file_sql() -> String {
     format!(
         "UPDATE nodes SET ({REPLACED_FILE_COLUMNS})
-             = ($3, $4, $5, $6, $7, coalesce($8, media_type), coalesce($9, metadata),
-                coalesce($10, external_key), version + 1, $11, now())
+             = ($3, $4, $5, $6, $7, $8, coalesce($9, media_type), coalesce($10, metadata),
+                coalesce($11, external_key), version + 1, $12, now())
          WHERE tenant_id = $1 AND id = $2"
     )
 }
@@ -554,14 +572,15 @@ fn update_file_sql() -> String {
 const KEY_NOT_QUEUED: &str = "NOT EXISTS (
      SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = $KEY::text)";
 
-/// Inserts a restored file: with `$13`, the deleted file's own id (an undelete), whose version
+/// Inserts a restored file: with `$14`, the deleted file's own id (an undelete), whose version
 /// number restarts above every one it had (each was set by one of its changes, so the newest
 /// change id bounds them), so a tag from before its delete never names it.
 const INSERT_RESTORED_FILE_SQL: &str = "INSERT INTO nodes (id, version, NEW_FILE_COLUMNS)
-     SELECT coalesce($13::uuid, gen_random_uuid()),
+     SELECT coalesce($14::uuid, gen_random_uuid()),
             coalesce((SELECT max(c.id) + 1 FROM changes c
-                      WHERE c.tenant_id = $1 AND c.node_id = $13::uuid), 1),
-            $1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, $10, coalesce($11, '{}'::jsonb), $12, $12
+                      WHERE c.tenant_id = $1 AND c.node_id = $14::uuid), 1),
+            $1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, $10, $11, coalesce($12, '{}'::jsonb),
+            $13, $13
      WHERE $7::text IS NULL OR KEY_NOT_QUEUED
      RETURNING id";
 
@@ -621,8 +640,9 @@ async fn upsert_node(
             .bind(id)
             .bind(content.text)
             .bind(content.binary)
-            .bind(content.object_key)
-            .bind(content.sha)
+            .bind(content.object_key())
+            .bind(&content.blocks)
+            .bind(content.hash)
             .bind(content.size)
             .bind(&write.media_type)
             .bind(&write.metadata)
@@ -634,8 +654,8 @@ async fn upsert_node(
         None => {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO nodes ({NEW_FILE_COLUMNS})
-                 VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, $10,
-                         coalesce($11, '{{}}'::jsonb), $12, $12)
+                 VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                         coalesce($12, '{{}}'::jsonb), $13, $13)
                  RETURNING id"
             )))
             .bind(tenant)
@@ -644,8 +664,9 @@ async fn upsert_node(
             .bind(&write.external_key)
             .bind(content.text)
             .bind(content.binary)
-            .bind(content.object_key)
-            .bind(content.sha)
+            .bind(content.object_key())
+            .bind(&content.blocks)
+            .bind(content.hash)
             .bind(content.size)
             .bind(&write.media_type)
             .bind(&write.metadata)
@@ -683,8 +704,9 @@ async fn insert_restored(
         .bind(&write.external_key)
         .bind(content.text)
         .bind(content.binary)
-        .bind(content.object_key)
-        .bind(content.sha)
+        .bind(content.object_key())
+        .bind(&content.blocks)
+        .bind(content.hash)
         .bind(content.size)
         .bind(&write.media_type)
         .bind(&write.metadata)
@@ -747,7 +769,7 @@ pub(crate) async fn write_locked(
         }
         (Locks::Own, None) => false,
     };
-    if let (Content::Ingested(ingested), Some(key)) = (&source, content.object_key) {
+    if let (Content::Ingested(ingested), Some(key)) = (&source, content.object_key()) {
         let adopted = adopt_upload(conn, op.tenant, key).await;
         if adopted.is_err()
             && let Some(upload) = &ingested.upload
@@ -777,7 +799,7 @@ pub(crate) async fn write_locked(
             node_id,
             &resolved.physical,
             node.carrier_id,
-            content.sha,
+            content.hash,
             content.size,
         ),
     )
@@ -789,9 +811,9 @@ pub(crate) async fn write_locked(
         same_content: resolved
             .node
             .as_ref()
-            .is_some_and(|old| old.content_sha256 == Some(content.sha)),
-        new_key: content.object_key,
-        sha: content.sha,
+            .is_some_and(|old| old.content_hash == Some(content.hash)),
+        new_key: content.object_key(),
+        hash: content.hash,
         size: content.size,
         kind: write.kind,
         keys_locked,
@@ -815,7 +837,7 @@ struct WrittenFile<'a> {
     same_content: bool,
     /// The write's own upload, or the key a restore reuses, for content in S3.
     new_key: Option<&'a BlobKey>,
-    sha: Sha256,
+    hash: ContentHash,
     size: i64,
     kind: WriteKind,
     /// The folder and key locks were taken before the node write (`lock_ahead_of_reuse`),
@@ -952,7 +974,7 @@ async fn version_write(
         node_id: written.node_id,
         path: &resolved.physical,
         kind,
-        sha: Some(written.sha),
+        hash: Some(written.hash),
         size: Some(written.size),
         policy,
         ends_at_start: false,

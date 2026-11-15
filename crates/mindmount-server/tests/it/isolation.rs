@@ -19,6 +19,7 @@ use mindmount_proto::api::{
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::CarrierId;
 use mindmount_proto::types::{EntryMeta, ListResponse};
+use mindmount_server::ingest::content_hash_of;
 use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
 
@@ -671,9 +672,9 @@ async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
         .unwrap();
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let key = sqlx::query_scalar(
-        "SELECT object_key FROM nodes WHERE content_sha256 = sha256($1) AND object_key IS NOT NULL",
+        "SELECT object_key FROM nodes WHERE content_hash = $1 AND object_key IS NOT NULL",
     )
-    .bind(vec![fill; BLOB_SIZE])
+    .bind(content_hash_of(&vec![fill; BLOB_SIZE]))
     .fetch_one(&mut *tx)
     .await
     .unwrap();

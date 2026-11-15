@@ -124,7 +124,7 @@ async fn versions_follow_renames_newest_first() {
     assert!(
         list.versions
             .iter()
-            .all(|v| v.content_sha256.as_ref().is_some_and(|sha| sha.len() == 64))
+            .all(|v| v.content_hash.as_ref().is_some_and(|sha| sha.len() == 64))
     );
     assert!(
         list.versions
@@ -167,7 +167,7 @@ async fn versions_of_a_deleted_file_by_node_id() {
     assert_eq!(deleted.op, ChangeOp::Delete);
     assert!(!deleted.has_content);
     assert_eq!(
-        (deleted.size_bytes, deleted.content_sha256.as_deref()),
+        (deleted.size_bytes, deleted.content_hash.as_deref()),
         (None, None)
     );
     assert!(list.versions[1].has_content);

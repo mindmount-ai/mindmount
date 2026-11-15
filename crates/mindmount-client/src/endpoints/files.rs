@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use mindmount_proto::api::EditRequest;
+use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
-use mindmount_proto::wire::routes;
+use mindmount_proto::wire::{CONTENT_HASH_HEADER, routes};
 use reqwest::header::HeaderMap;
 use reqwest::{Method, Response, StatusCode};
 use uuid::Uuid;
@@ -48,6 +49,9 @@ pub struct WriteOptions {
     /// The body's length, when the body is a stream: sent as `Content-Length`, and it sets the
     /// upload deadline.
     pub content_length: Option<u64>,
+    /// The content hash the written file must have: sent as `x-mindmount-content-hash`, so
+    /// the server stores nothing (`422 content_mismatch`) when the body arrived changed.
+    pub content_hash: Option<ContentHash>,
 }
 
 impl WriteOptions {
@@ -67,6 +71,9 @@ impl WriteOptions {
         }
         if let Some(length) = self.content_length {
             builder = builder.header(reqwest::header::CONTENT_LENGTH, length);
+        }
+        if let Some(hash) = &self.content_hash {
+            builder = builder.header(CONTENT_HASH_HEADER, hash.to_hex());
         }
         builder
     }

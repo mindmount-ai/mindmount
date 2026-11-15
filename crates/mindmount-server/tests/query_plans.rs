@@ -130,10 +130,12 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         ),
         format!(
             "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text,
-                                object_key, content_sha256, size_bytes, created_by, modified_by)
+                                object_key, content_blocks, content_hash, size_bytes,
+                                created_by, modified_by)
              SELECT st.t, '/kb/f' || (i % {FOLDERS}) || '/doc' || i || '.md', 'file', {root},
                     CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN NULL ELSE 'x' END,
                     CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN 'k' || i END,
+                    CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN sha256('x'::bytea) END,
                     sha256('x'::bytea), 1, 's', 's'
              FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
         ),
@@ -161,12 +163,12 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         ),
         format!(
             "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind,
-                                   content, object_key, content_sha256, size_bytes,
-                                   window_days, policy_node_id, updated_at)
+                                   content, object_key, content_blocks, content_hash,
+                                   size_bytes, window_days, policy_node_id, updated_at)
              SELECT c.tenant_id, c.id, c.node_id, n.path,
                     regexp_replace(n.path, '/[^/]*$', ''), 'create',
                     CASE WHEN n.object_key IS NULL THEN 'x'::bytea END, n.object_key,
-                    sha256('x'::bytea), 1, 30, n.acl_node_id, now() - interval '30 days'
+                    n.content_blocks, sha256('x'::bytea), 1, 30, n.acl_node_id, now() - interval '30 days'
              FROM changes c JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
              WHERE c.tenant_id {in_set} AND c.op = 'create' AND n.kind = 'file'
                AND c.id % 4 = 0"
@@ -1400,7 +1402,7 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
     let app = &seeded.app;
     app.owner_sql(&format!(
         "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               content_sha256, size_bytes, window_days, policy_node_id,
+                               content_hash, size_bytes, window_days, policy_node_id,
                                updated_at)
          SELECT $1, {PAST_CHANGES} + i, gen_random_uuid(),
                 '/docs/sub/d' || (i % {DEEP_VERSION_FOLDERS}) || '/f' || i || '.md',

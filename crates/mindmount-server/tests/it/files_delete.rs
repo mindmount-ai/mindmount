@@ -14,7 +14,7 @@ async fn deletes_a_file_and_audits_it() {
     assert_eq!(
         count(
             &app,
-            "SELECT count(*) FROM changes WHERE op = 'delete' AND content_sha256 IS NOT NULL"
+            "SELECT count(*) FROM changes WHERE op = 'delete' AND content_hash IS NOT NULL"
         )
         .await,
         1

@@ -101,6 +101,7 @@ impl MountCore {
                 Some(0),
                 WriteCondition::IfAbsent,
                 Uuid::new_v4(),
+                None,
             )
             .await
             .map_err(|error| {

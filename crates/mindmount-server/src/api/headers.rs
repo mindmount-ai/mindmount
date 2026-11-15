@@ -3,9 +3,10 @@
 use axum::http::{HeaderMap, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
-use mindmount_proto::wire::CONTEXT_HEADER;
+use mindmount_proto::wire::{CONTENT_HASH_HEADER, CONTEXT_HEADER};
 
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -188,6 +189,17 @@ pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<Sha256>> {
         }
     }
     Ok(None)
+}
+
+/// `x-mindmount-content-hash`: the content hash the written file must have, 64 lowercase hex
+/// characters; anything else is `invalid_request`.
+pub fn content_hash(headers: &HeaderMap) -> AppResult<Option<ContentHash>> {
+    let Some(raw) = text_header(headers, CONTENT_HASH_HEADER)? else {
+        return Ok(None);
+    };
+    ContentHash::from_hex(&raw)
+        .map(Some)
+        .map_err(|error| AppError::invalid_request(format!("{CONTENT_HASH_HEADER}: {error}")))
 }
 
 pub fn content_length(headers: &HeaderMap) -> Option<u64> {

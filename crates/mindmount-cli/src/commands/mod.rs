@@ -18,7 +18,7 @@ pub use files::FileCommand;
 pub use history::HistoryCommand;
 pub use search::SearchCommand;
 
-const STDIN_MARKER: &str = "-";
+pub(crate) const STDIN_MARKER: &str = "-";
 
 /// An API command: sends its requests with `client` and hands its result to `printer`.
 pub trait Respond {

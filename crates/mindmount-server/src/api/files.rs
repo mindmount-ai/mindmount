@@ -13,7 +13,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 
 use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
-    byte_range, check_read_if_match, client_holds, content_digest, content_length,
+    byte_range, check_read_if_match, client_holds, content_digest, content_hash, content_length,
     json_object_header, media_type_for, precondition,
 };
 use super::idempotency::{or_replay, success_status};
@@ -24,9 +24,10 @@ use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
-use crate::ingest::{IngestLimits, Ingested, Stored, ingest, interrupted};
+use crate::ingest::{ExpectedContent, IngestLimits, Ingested, Stored, ingest, interrupted};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, Forbidden, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
+    UnprocessableContent,
 };
 use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
@@ -34,7 +35,7 @@ use crate::store::at::{self as past, VersionRow};
 use crate::store::external_key::validate_external_key;
 use crate::store::files::{InlineContent, delete_file, read_inline_content};
 use crate::store::idempotency::KeyedOperation;
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
 use crate::store::media::guess_media_type;
 use crate::store::node::NodeRow;
 use crate::store::operation::Operation;
@@ -103,7 +104,7 @@ struct WriteFields {
     media_type: Option<String>,
     metadata: Option<serde_json::Value>,
     external_key: Option<String>,
-    expected_digest: Option<Sha256>,
+    expected: ExpectedContent,
 }
 
 impl WriteFields {
@@ -119,14 +120,17 @@ impl WriteFields {
         if let Some(key) = &external_key {
             validate_external_key(key)?;
         }
-        let expected_digest = content_digest(headers)?;
+        let expected = ExpectedContent {
+            digest: content_digest(headers)?,
+            hash: content_hash(headers)?,
+        };
         Ok(Self {
             kind: WriteKind::Replace,
             precondition,
             media_type: media_type_for(headers, path),
             metadata,
             external_key,
-            expected_digest,
+            expected,
         })
     }
 
@@ -144,8 +148,8 @@ impl WriteFields {
         }
     }
 
-    /// The fields of a write not committed, to write its content again. The digest was
-    /// checked when the content was first read, so it is not checked again.
+    /// The fields of a write not committed, to write its content again. The digest and the
+    /// content hash were checked when the content was first read, so not again.
     fn from_request(write: WriteRequest<'_>) -> Self {
         Self {
             kind: write.kind,
@@ -153,7 +157,7 @@ impl WriteFields {
             media_type: write.media_type,
             metadata: write.metadata,
             external_key: write.external_key,
-            expected_digest: None,
+            expected: ExpectedContent::default(),
         }
     }
 
@@ -168,7 +172,7 @@ impl WriteFields {
             media_type: None,
             metadata: None,
             external_key: None,
-            expected_digest: None,
+            expected: ExpectedContent::default(),
         }
     }
 }
@@ -192,7 +196,7 @@ where
         state.blobs.as_ref(),
         op.tenant,
         &ingest_limits(state, inline_max),
-        fields.expected_digest,
+        fields.expected,
         &state.upload_slots,
     )
     .await?;
@@ -223,7 +227,7 @@ where
         state.blobs.as_ref(),
         op.tenant,
         &ingest_limits(state, ceiling),
-        fields.expected_digest,
+        fields.expected,
         &state.upload_slots,
     )
     .await?;
@@ -256,9 +260,9 @@ fn written_response(path: &FsPath, outcome: WriteOutcome) -> Response {
 
 #[utoipa::path(
     put, path = "/v1/files/{path}",
-    params(FilePath, ContextHeader, ("x-mindmount-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-mindmount-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`")),
+    params(FilePath, ContextHeader, ("x-mindmount-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-mindmount-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the file must have (lowercase hex); `422 content_mismatch` otherwise")),
     request_body(content = Vec<u8>, description = "File content", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Replaced", body = mindmount_proto::types::EntryMeta), (status = 201, description = "Created", body = mindmount_proto::types::EntryMeta), BadRequest, Conflict, PreconditionFailed, PayloadTooLarge, Unavailable),
+    responses((status = 200, description = "Replaced", body = mindmount_proto::types::EntryMeta), (status = 201, description = "Created", body = mindmount_proto::types::EntryMeta), BadRequest, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
     tag = "files"
 )]
 pub async fn put_file(
@@ -392,7 +396,7 @@ impl ContentSource {
     /// version (new content, new hash) changes the tag.
     fn from_version(version: &VersionRow) -> Self {
         let sha_hex = version
-            .content_sha256
+            .content_hash
             .map(|sha| sha.to_hex())
             .unwrap_or_default();
         Self {
@@ -685,6 +689,13 @@ struct AppendRequest<'a> {
     suffix_length: Option<u64>,
 }
 
+/// Where the bytes an append extends are: they are only streamed, so text and binary inline
+/// content are alike here.
+enum CurrentContent {
+    Inline(Bytes),
+    Object(BlobKey),
+}
+
 /// Loads the file under the caller's write checks and compares it with their `If-Match`
 /// before any byte is read. The read transaction ends before the caller streams anything.
 async fn load_for_append(
@@ -692,7 +703,7 @@ async fn load_for_append(
     op: &Operation,
     path: &FsPath,
     base: AppendBase,
-) -> AppResult<(NodeRow, Stored, EffectiveSettings)> {
+) -> AppResult<(NodeRow, CurrentContent, EffectiveSettings)> {
     let (mut tx, resolved, mut access) =
         resolve_in_read_tx(state, op.tenant, &op.caller, path).await?;
     let (node, _) = access
@@ -703,10 +714,10 @@ async fn load_for_append(
     }
     let content = match &node.object_key {
         None => match read_inline_content(&mut tx, op.tenant, node.id).await? {
-            InlineContent::Text(text) => Stored::Text(text),
-            InlineContent::Bytes(bytes) => Stored::Bytes(Bytes::from(bytes)),
+            InlineContent::Text(text) => CurrentContent::Inline(Bytes::from(text)),
+            InlineContent::Bytes(bytes) => CurrentContent::Inline(Bytes::from(bytes)),
         },
-        Some(key) => Stored::Blob(key.clone()),
+        Some(key) => CurrentContent::Object(key.clone()),
     };
     let settings =
         settings::effective(&mut tx, op.tenant, &state.config.limits.tenant_defaults).await?;
@@ -718,12 +729,11 @@ async fn load_for_append(
 /// reports it as it is, not as an interrupted upload.
 fn current_content_stream(
     state: &AppState,
-    content: Stored,
+    content: CurrentContent,
 ) -> BoxStream<'static, AppResult<Bytes>> {
     match content {
-        Stored::Text(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
-        Stored::Bytes(bytes) => stream::once(async move { Ok(bytes) }).boxed(),
-        Stored::Blob(key) => {
+        CurrentContent::Inline(bytes) => stream::once(async move { Ok(bytes) }).boxed(),
+        CurrentContent::Object(key) => {
             let blobs = state.blobs.clone();
             stream::once(async move {
                 match blobs.get(&key, None).await.map_err(AppError::from) {
