@@ -2,7 +2,10 @@ use crate::common;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
+use common::{
+    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count, counting_role, reset_statements_of,
+    statements_of,
+};
 use futures::TryStreamExt;
 use mindmount_proto::api::BatchResponse;
 use mindmount_proto::api::{
@@ -10,7 +13,7 @@ use mindmount_proto::api::{
     TenantSettings,
 };
 use mindmount_proto::error::ErrorCode;
-use mindmount_proto::ids::{NodeId, Version};
+use mindmount_proto::ids::{ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use mindmount_proto::wire::{IDEMPOTENCY_KEY_HEADER, METADATA_HEADER, NOT_STARTED_HEADER};
@@ -2712,3 +2715,411 @@ async fn other_etag_header(app: &TestApp) -> String {
     let entry: EntryMeta = app.root().stat("/other.md").await.json().await.unwrap();
     entry.etag.unwrap().as_str().to_owned()
 }
+
+/// What a delete of a link answers (`LINK_AT_PATH_MESSAGE` in the server).
+const LINK_AT_PATH_MESSAGE: &str = "path is a link; use DELETE /v1/links";
+const GUARD_INLINE_LIMIT: usize = 16;
+
+/// A batch of one item (plus its body part, when it is a put), as `actor`.
+async fn one_item(actor: Actor<'_>, item: serde_json::Value, body: Option<&str>) -> BatchResponse {
+    let mut form = BatchForm::new(items_json(vec![item]));
+    if let Some(body) = body {
+        form = form.part("b", body);
+    }
+    batch_answer(send_batch(actor, form).await).await
+}
+
+fn put_item(path: &str) -> serde_json::Value {
+    put_json(path, "b")
+}
+
+fn with_field(mut item: serde_json::Value, field: &str, value: &str) -> serde_json::Value {
+    item[field] = value.into();
+    item
+}
+
+/// The answer to a refused item: its status, code and, when given, message.
+fn assert_refused_item(
+    answer: &BatchResponse,
+    status: u16,
+    code: ErrorCode,
+    message: Option<&str>,
+    what: &str,
+) {
+    assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64, "{what}");
+    assert_eq!(answer.items.len(), 1, "{what}");
+    let item = &answer.items[0];
+    assert_eq!(item.status, status, "{what}: {item:?}");
+    assert!(item.entry.is_none(), "{what}: {item:?}");
+    let error = item.error.as_ref().unwrap_or_else(|| panic!("{what}"));
+    assert_eq!(error.code, code, "{what}: {error:?}");
+    if let Some(message) = message {
+        assert_eq!(error.message, message, "{what}");
+    }
+}
+
+/// The answer to a written item: status and the entry's kind, path, version, etag (which names
+/// its node and version), size, write access and content hash.
+fn assert_written_item(
+    answer: &BatchResponse,
+    status: u16,
+    shown_path: &str,
+    version: i64,
+    body: &str,
+    what: &str,
+) {
+    use sha2::Digest;
+    assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64, "{what}");
+    assert_eq!(answer.items.len(), 1, "{what}");
+    let item = &answer.items[0];
+    assert_eq!(item.status, status, "{what}: {item:?}");
+    assert!(item.error.is_none(), "{what}: {item:?}");
+    let entry = item.entry.as_ref().unwrap_or_else(|| panic!("{what}"));
+    assert_eq!(entry.kind, NodeKind::File, "{what}");
+    assert_eq!(entry.path, FsPath::parse(shown_path).unwrap(), "{what}");
+    assert_eq!(entry.version, Some(Version::new(version)), "{what}");
+    let node_id = entry.node_id.expect("a file has a node id");
+    assert_eq!(
+        entry.etag,
+        Some(ETag::current(node_id, Version::new(version))),
+        "{what}"
+    );
+    assert_eq!(
+        entry.size_bytes,
+        Some(i64::try_from(body.len()).unwrap()),
+        "{what}"
+    );
+    assert!(entry.can_write, "{what}");
+    assert_eq!(
+        entry.content_sha256.as_deref(),
+        Some(hex::encode(sha2::Sha256::digest(body.as_bytes())).as_str()),
+        "{what}"
+    );
+}
+
+fn assert_deleted_item(answer: &BatchResponse, what: &str) {
+    assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64, "{what}");
+    assert_eq!(answer.items.len(), 1, "{what}");
+    let item = &answer.items[0];
+    assert_eq!(item.status, 204, "{what}: {item:?}");
+    assert!(item.entry.is_none() && item.error.is_none(), "{what}");
+}
+
+async fn etag_of_file(app: &TestApp, path: &str) -> String {
+    stat(app, path)
+        .await
+        .etag
+        .expect("a file has an etag")
+        .to_string()
+}
+
+/// The batch's answer for each kind of item, so that a change to how a batch is checked or
+/// written cannot change what it answers.
+#[tokio::test]
+async fn batch_answers_for_each_kind_of_item() {
+    let app = TestApp::spawn().await;
+    set_inline_limit(&app, GUARD_INLINE_LIMIT).await;
+    let root = || app.root();
+
+    // A new file.
+    let answer = one_item(root(), put_item("/new.md"), Some("new")).await;
+    assert_written_item(&answer, 201, "/new.md", 1, "new", "a new file");
+
+    // A new file over an existing file.
+    root().seed_text("/exists.md", "old").await;
+    let answer = one_item(
+        root(),
+        with_field(put_item("/exists.md"), "if_none_match", "*"),
+        Some("x"),
+    )
+    .await;
+    assert_refused_item(
+        &answer,
+        412,
+        ErrorCode::VersionConflict,
+        None,
+        "if-none-match",
+    );
+    assert_eq!(
+        app.root()
+            .get_file("/exists.md")
+            .await
+            .text()
+            .await
+            .unwrap(),
+        "old"
+    );
+
+    // A replace with the right and with a stale `if_match`.
+    root().seed_text("/rep.md", "v1").await;
+    let first_etag = etag_of_file(&app, "/rep.md").await;
+    let answer = one_item(
+        root(),
+        with_field(put_item("/rep.md"), "if_match", &first_etag),
+        Some("v2"),
+    )
+    .await;
+    assert_written_item(&answer, 200, "/rep.md", 2, "v2", "replace, right if-match");
+    let answer = one_item(
+        root(),
+        with_field(put_item("/rep.md"), "if_match", &first_etag),
+        Some("v3"),
+    )
+    .await;
+    assert_refused_item(
+        &answer,
+        412,
+        ErrorCode::VersionConflict,
+        None,
+        "replace, stale",
+    );
+    assert_eq!(stat(&app, "/rep.md").await.version, Some(Version::new(2)));
+
+    // A delete with the right and with a stale `if_match`, and of a missing file.
+    root().seed_text("/del.md", "d").await;
+    let stale = etag_of_file(&app, "/del.md").await;
+    root().seed_text("/del.md", "d2").await;
+    let answer = one_item(
+        root(),
+        with_field(delete_json("/del.md"), "if_match", &stale),
+        None,
+    )
+    .await;
+    assert_refused_item(
+        &answer,
+        412,
+        ErrorCode::VersionConflict,
+        None,
+        "delete, stale",
+    );
+    let current = etag_of_file(&app, "/del.md").await;
+    let answer = one_item(
+        root(),
+        with_field(delete_json("/del.md"), "if_match", &current),
+        None,
+    )
+    .await;
+    assert_deleted_item(&answer, "delete, right if-match");
+    assert_eq!(app.root().get_file("/del.md").await.status(), 404);
+    let answer = one_item(root(), delete_json("/del.md"), None).await;
+    assert_refused_item(&answer, 404, ErrorCode::NotFound, None, "delete, missing");
+
+    // A delete of a link, and a put through a link to a file.
+    root().seed_text("/target.md", "t").await;
+    app.db_insert_link("/lnk", "/target.md", false).await;
+    let answer = one_item(root(), delete_json("/lnk"), None).await;
+    assert_refused_item(
+        &answer,
+        400,
+        ErrorCode::InvalidRequest,
+        Some(LINK_AT_PATH_MESSAGE),
+        "delete of a link",
+    );
+    let answer = one_item(root(), put_item("/lnk"), Some("via")).await;
+    assert_written_item(&answer, 200, "/lnk", 2, "via", "put through a link");
+    assert_eq!(
+        app.root()
+            .get_file("/target.md")
+            .await
+            .text()
+            .await
+            .unwrap(),
+        "via"
+    );
+
+    // A put under a file, and over a folder.
+    root().seed_text("/a.md", "a").await;
+    let answer = one_item(root(), put_item("/a.md/x"), Some("x")).await;
+    assert_refused_item(
+        &answer,
+        409,
+        ErrorCode::NotADirectory,
+        None,
+        "put under a file",
+    );
+    root().seed_text("/dir/x.md", "x").await;
+    let answer = one_item(root(), put_item("/dir"), Some("x")).await;
+    assert_refused_item(
+        &answer,
+        409,
+        ErrorCode::IsADirectory,
+        None,
+        "put over a folder",
+    );
+
+    // A body over the inline limit.
+    let big = "x".repeat(GUARD_INLINE_LIMIT + 1);
+    let answer = one_item(root(), put_item("/big.md"), Some(&big)).await;
+    assert_refused_item(&answer, 413, ErrorCode::TooLarge, None, "over the limit");
+
+    // A keyed put and a keyed delete, each sent twice: the second replays the first answer.
+    let put_key = Uuid::new_v4();
+    let first = one_item(root(), keyed(put_item("/keyed.md"), put_key), Some("k")).await;
+    assert_written_item(&first, 201, "/keyed.md", 1, "k", "keyed put");
+    let again = one_item(root(), keyed(put_item("/keyed.md"), put_key), Some("k")).await;
+    assert_eq!(again, first, "keyed put replayed");
+    assert_eq!(stat(&app, "/keyed.md").await.version, Some(Version::new(1)));
+    root().seed_text("/keyed-del.md", "d").await;
+    let delete_key = Uuid::new_v4();
+    let first = one_item(
+        root(),
+        keyed(delete_json("/keyed-del.md"), delete_key),
+        None,
+    )
+    .await;
+    assert_deleted_item(&first, "keyed delete");
+    let again = one_item(
+        root(),
+        keyed(delete_json("/keyed-del.md"), delete_key),
+        None,
+    )
+    .await;
+    assert_eq!(again, first, "keyed delete replayed");
+
+    // A hidden file, as a user without access.
+    root().seed_text("/hid/f.md", "x").await;
+    app.db_make_carrier("/hid/f.md", &[("user", "bob", true, true)])
+        .await;
+    let answer = one_item(app.user("alice"), put_item("/hid/f.md"), Some("w")).await;
+    assert_refused_item(&answer, 404, ErrorCode::NotFound, None, "hidden file");
+
+    // A mixed batch of a put and a delete.
+    root().seed_text("/mix-old.md", "o").await;
+    let form = BatchForm::new(items_json(vec![
+        put_item("/mix-new.md"),
+        delete_json("/mix-old.md"),
+    ]))
+    .part("b", "mix");
+    let answer = batch_answer(send_batch(app.root(), form).await).await;
+    assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64);
+    assert_eq!(
+        answer
+            .items
+            .iter()
+            .map(|item| item.status)
+            .collect::<Vec<_>>(),
+        [201, 204]
+    );
+    assert_written_item(
+        &BatchResponse {
+            inline_max_bytes: answer.inline_max_bytes,
+            items: vec![answer.items[0].clone()],
+        },
+        201,
+        "/mix-new.md",
+        1,
+        "mix",
+        "mixed batch, put",
+    );
+    assert!(answer.items[1].entry.is_none() && answer.items[1].error.is_none());
+}
+
+/// The statements a batch ran, by the counting rule: every statement the role ran since the
+/// reset, except the opening statement's parts and `COMMIT`. Prints them when `expected` differs.
+async fn batch_statements(app: &TestApp, role: u32, form: BatchForm) -> i64 {
+    reset_statements_of(app, role).await;
+    item_statuses(send_batch(app.root(), form).await).await;
+    let statements = statements_of(app, role).await;
+    statements
+        .iter()
+        .filter(|(query, _)| {
+            !(query.starts_with("BEGIN")
+                || query.starts_with("SELECT set_config")
+                || query.starts_with("SET LOCAL plan_cache_mode")
+                || query == "COMMIT")
+        })
+        .map(|(_, calls)| calls)
+        .sum()
+}
+
+async fn batch_statements_listed(app: &TestApp, role: u32, form: BatchForm) -> (i64, String) {
+    let count = batch_statements(app, role, form).await;
+    let listed = format!("{:#?}", statements_of(app, role).await);
+    (count, listed)
+}
+
+fn three_puts(paths: [&str; 3], conditions: Option<[&str; 3]>) -> BatchForm {
+    let items = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let mut item = keyed(put_json(path, &format!("p{index}")), Uuid::new_v4());
+            if let Some(conditions) = conditions {
+                item["if_match"] = conditions[index].into();
+            }
+            item
+        })
+        .collect();
+    let mut form = BatchForm::new(items_json(items));
+    for index in 0..3 {
+        form = form.part(&format!("p{index}"), format!("body {index}"));
+    }
+    form
+}
+
+fn three_deletes(paths: [&str; 3], etags: [&str; 3]) -> BatchForm {
+    BatchForm::new(items_json(
+        paths
+            .iter()
+            .zip(etags)
+            .map(|(path, etag)| {
+                with_field(keyed(delete_json(path), Uuid::new_v4()), "if_match", etag)
+            })
+            .collect(),
+    ))
+}
+
+const SHAPE_PATHS: [&str; 3] = ["/s/a.md", "/s/b.md", "/s/c.md"];
+
+async fn etags_of(app: &TestApp, paths: [&str; 3]) -> [String; 3] {
+    let mut etags = Vec::new();
+    for path in paths {
+        etags.push(stat(app, path).await.etag.unwrap().to_string());
+    }
+    etags.try_into().unwrap()
+}
+
+/// A batch of three keyed items with no link runs a fixed number of statements, however many
+/// items it holds: new files, replaced files with `if_match`, deleted files with `if_match`.
+#[tokio::test]
+async fn a_batch_without_links_runs_few_statements() {
+    let (database_url, role) = counting_role().await;
+    let app = TestApp::spawn_with(|config| {
+        config.database_url = database_url;
+        // One connection, so the warm-up batches prepare what the counted ones run.
+        config.limits.database.db_max_connections = 1;
+    })
+    .await;
+    let warm_paths = ["/w/a.md", "/w/b.md", "/w/c.md"];
+
+    // Warm-up of each shape: the first run on a connection may look up types first.
+    batch_statements(&app, role, three_puts(warm_paths, None)).await;
+    let warm_etags = etags_of(&app, warm_paths).await;
+    let [w0, w1, w2] = &warm_etags;
+    batch_statements(&app, role, three_puts(warm_paths, Some([w0, w1, w2]))).await;
+    let warm_etags = etags_of(&app, warm_paths).await;
+    let [w0, w1, w2] = &warm_etags;
+    batch_statements(&app, role, three_deletes(warm_paths, [w0, w1, w2])).await;
+
+    let (created, created_listed) =
+        batch_statements_listed(&app, role, three_puts(SHAPE_PATHS, None)).await;
+    let etags = etags_of(&app, SHAPE_PATHS).await;
+    let [e0, e1, e2] = &etags;
+    let (replaced, replaced_listed) =
+        batch_statements_listed(&app, role, three_puts(SHAPE_PATHS, Some([e0, e1, e2]))).await;
+    let etags = etags_of(&app, SHAPE_PATHS).await;
+    let [e0, e1, e2] = &etags;
+    let (deleted, deleted_listed) =
+        batch_statements_listed(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
+
+    // Today: 13 statements for new files, 13 for replaces, 14 for deletes (3 keyed items each).
+    assert_eq!(
+        (created, replaced, deleted),
+        (EXPECTED_CREATED, EXPECTED_REPLACED, EXPECTED_DELETED),
+        "(new files, replaces, deletes)\nnew files:\n{created_listed}\nreplaces:\n{replaced_listed}\ndeletes:\n{deleted_listed}"
+    );
+}
+
+const EXPECTED_CREATED: i64 = 13;
+const EXPECTED_REPLACED: i64 = 13;
+const EXPECTED_DELETED: i64 = 14;

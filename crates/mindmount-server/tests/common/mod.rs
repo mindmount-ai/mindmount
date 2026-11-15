@@ -604,3 +604,48 @@ pub async fn assert_refused(response: reqwest::Response, status: u16, code: Erro
     assert_eq!(error.code, code, "{text}");
     error
 }
+
+/// The statements one role ran since its statistics were reset, with their call counts.
+#[allow(dead_code)] // only some test binaries count statements
+pub async fn statements_of(app: &TestApp, role: u32) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT query, calls FROM pg_stat_statements WHERE userid = $1::oid ORDER BY query",
+    )
+    .bind(i64::from(role))
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap()
+}
+
+#[allow(dead_code)] // only some test binaries count statements
+pub async fn reset_statements_of(app: &TestApp, role: u32) {
+    sqlx::query("SELECT pg_stat_statements_reset($1::oid)")
+        .bind(i64::from(role))
+        .execute(app.owner_pool().await)
+        .await
+        .unwrap();
+}
+
+/// A login role of its own, so that the statement statistics hold only this test's server's
+/// statements. Returns its database URL and its oid.
+#[allow(dead_code)] // only some test binaries count statements
+pub async fn counting_role() -> (String, u32) {
+    let admin = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+    let role = format!("stat_count_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {role} LOGIN IN ROLE mindmount_app"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let oid: i64 = sqlx::query_scalar("SELECT oid::int8 FROM pg_roles WHERE rolname = $1")
+        .bind(&role)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let mut url = reqwest::Url::parse(&env().app_db_url).unwrap();
+    url.set_username(&role).unwrap();
+    url.set_password(None).unwrap();
+    (url.to_string(), u32::try_from(oid).unwrap())
+}
