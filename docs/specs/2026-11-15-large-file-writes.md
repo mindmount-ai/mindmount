@@ -19,16 +19,18 @@ rehashing only the 4 MiB blocks the delta touches.
 ## Done when
 
 The speed benchmark gains five scenarios, each against local disk and against a full upload,
-in the local and cloud-like profiles (the remote-mount profile runs once, at the very end,
-after the cloud-like numbers satisfy the owner):
+in the local and cloud-like profiles. The remote-mount profile runs them once, at the very
+end, after the cloud-like numbers satisfy the owner, and not as part of this work (owner's
+standing rule). The scenarios, named by what they do (the initiative note numbers them; this
+spec does not, since one of the numbers reads as Amazon S3):
 
-| # | Scenario | Case | Today, network |
-|---|---|---|---|
-| S1 | Append 1 KB to a 1 GiB log (read-write handle), `fsync` | append | ~1 GiB |
-| S2 | SQLite: 100 single-row commits on a 1 GiB database | offset writes near byte 0 | ~100 GiB |
-| S3 | Random 4 KB writes across a 1 GiB file, one `fsync` | offset writes, scattered | ~1 GiB |
-| S4 | Rewrite a 200 MB CSV, one line changed in place | rewrite, no shift | 200 MB |
-| S5 | Rewrite a 200 MB CSV, one line inserted near the top | rewrite, shifted tail | 200 MB |
+| Scenario | Case | Today, network |
+|---|---|---|
+| Append 1 KB to a 1 GiB log (read-write handle), `fsync` | append | ~1 GiB |
+| SQLite: 100 single-row commits on a 1 GiB database | offset writes near byte 0 | ~100 GiB |
+| 256 random 4 KiB writes across a 1 GiB file, one `fsync` | offset writes, scattered | ~1 GiB |
+| Rewrite a 200 MB CSV, one line changed in place | rewrite, no shift | 200 MB |
+| Rewrite a 200 MB CSV, one line inserted near the top | rewrite, shifted tail | 200 MB |
 
 - **Hard gate: network bytes** sent by the mount, at most 2× the changed bytes plus 64 KiB per
   save; and opening a file for writing downloads nothing (at most `OPEN_RX_MAX_BYTES` received
@@ -121,22 +123,24 @@ in full. The design decisions below were answered by the owner proxy or set as d
 tech lead or the team lead; the issue's decisions comment lists each with its implications and
 reversibility.
 
-1. **The expected content hash is optional on every delta write** (proxy, question on when the
-   hash is sent). The server checks it when present (`422` on a mismatch) and always computes
-   and stores the content hash itself. The mount sends it whenever every byte of the result is
-   local: always for a rewrite, and for an append or offset write only when the whole file is
-   in the buffer. It never downloads anything to compute it. This restates the initiative's
-   decision 2 ("one write carries … the expected content hash") as "carries it when the client
-   can compute it": the hash of the result needs every 4 MiB block a change touches and the
-   block hashes of the others, which a lazy buffer does not have; computing it would download
-   up to the whole file per save. The hash check exists for the rewrite's untrusted MD4
-   matching, and a rewrite always has it. Appends and offset writes are encoded straight from
-   the written ranges and rely on `If-Match` and the encoder's tests.
-2. **A retry is safe through the idempotency key** (team lead and proxy). `PATCH` is a keyed
-   write like `PUT`: a retry with the same key and `If-Match` gets the first attempt's answer if
-   that attempt committed, so a `412` that survives the replay always means another writer
-   changed the file. A replayed answer the mount cannot check by hash is followed by one more
-   small delta onto the version it answered (re-applying absolute-offset ranges is harmless).
+1. **The expected content hash is optional on a delta write; the mount sends it for a rewrite
+   only** (proxy, question on when the hash is sent, narrowed in its pre-review). The server
+   checks it when present (`422` on a mismatch) and always computes and stores the content hash
+   itself. The mount sends it exactly when the delta comes from `fast_rsync::diff`, and on every
+   full upload (as today, where the body is read once anyway). This restates the initiative's
+   decision 2 ("one write carries … the expected content hash") as "a rewrite's delta carries
+   it": the check exists for the rewrite's untrusted MD4 matching. Appends and offset writes
+   are encoded straight from the written ranges, with no matching; hashing their result would
+   need every block a change touches (downloads) or a full rehash of a file read once (about
+   1 s per save for 1 GiB). They rely on `If-Match` and the encoder's tests.
+2. **A retry is safe through the idempotency key** (team lead and proxy; spec review). `PATCH`
+   is a keyed write like `PUT`: a retry with the same key and `If-Match` gets the first
+   attempt's answer if that attempt committed, so a `412` that survives it always means another
+   writer changed the file. A key is replayed only to the same operation (`store/idempotency.rs`
+   `state`), so a retry resends the same kind of request: a pending `PATCH` as a `PATCH`, a
+   pending `PUT` as a `PUT`. An answer to a retried append or offset-write delta (no hash to
+   check) is followed by one more small delta onto the version it answered, under a new key:
+   those deltas write absolute offsets, so applying them again gives the same bytes.
 3. **A hole read fails once another writer replaced the base** (proxy, question on hole reads;
    reopened at the team lead's request and kept). The read gets `412`, returns `ESTALE` (seen as
    `EIO` through the page cache), and the write state is marked lost, as a failed load is today.
@@ -144,10 +148,13 @@ reversibility.
    version"). It restates decision 5's "once the old version is gone" as "once another writer
    replaced it": no route can read a replaced version of an unversioned file today. Keeping it
    readable would need a new mapping from (node, version) to the old key on every large save.
+   The mount's own save never causes it: a hole read first settles a save whose answer was lost
+   (section 5.2).
 4. **A rewrite's signature is computed at `O_TRUNC` from local content** (proxy, question on
    a rewrite's old content). When every byte of the base is local (content cache, whole or all
-   chunks, or the buffer's present ranges), the mount computes the base's signature in the
-   background and keeps only it; otherwise the save is a full upload. Eviction after that does
+   chunks, or the buffer's present ranges, whose temp file is set aside at the cut), the mount
+   computes the base's signature in the background and keeps only it; otherwise the save is a
+   full upload. Eviction after that does
    not matter.
 5. **The mount diffs a memory-mapped buffer** (proxy): `memmap2` maps the buffer's temp file
    read-only and `fast_rsync::diff` reads it as one slice; the page cache holds it, not the
@@ -156,8 +163,8 @@ reversibility.
 6. **Signature block size** (tech lead, accepted by the proxy): the larger of 4 KiB and the
    file size divided by 1,000,000, rounded up to a power of two (4 KiB up to about 4 GB, 8 KiB at
    5 GiB). A one-line change in a 200 MB file sends one 4 KiB literal; the signature stays under
-   about 8 MB at 5 GiB. The block size is at most 1 MiB, so every block falls inside one cache
-   chunk, and a signature built chunk by chunk equals the one-slice signature.
+   about 8 MB at 5 GiB. Signatures are per block, so one computed over whole-block batches of
+   the base, read in order across cache chunks of any size, equals the one-slice signature.
 7. **Only `O_TRUNC` or a truncate to 0 is a rewrite** (tech lead, accepted). A rewrite in place
    without truncation is an offset write; its delta is over half the file, so it is a full
    upload.
@@ -168,9 +175,21 @@ reversibility.
    follow-up, accepted by the proxy): the harness-only first commit, run before any delta code.
 9. **Error for a hash mismatch** (tech lead): a new error code `content_mismatch` (`422`), used
    by `PATCH` and by `PUT` when the expected content hash does not match. `Content-Digest`
-   keeps its RFC 9530 meaning and its `400 invalid_request` on a mismatch.
+   keeps its RFC 9530 meaning (the plain SHA-256 of the body: the delta, on a `PATCH`) and its
+   `400 invalid_request` on a mismatch.
 10. **Words** (initiative default): delta write, content hash and partial buffer are written into
     the glossary with the code that introduces them.
+11. **One type carries an object and its block hashes** (proxy pre-review): `StoredObject { key,
+    size, hash, blocks }` is what the store functions take and return wherever an `object_key`
+    is read, written or copied, so a key cannot be copied without its blocks.
+12. **No 10,000-part fallback** (proxy pre-review): the server refuses at start-up a
+    configuration whose `max_file_bytes` would allow more than 10,000 parts of 5 MiB (more than
+    about 48.8 GiB). Today's 5 GiB gives at most 1,024. This is the lighter way to meet the
+    note's "fallback when a plan would exceed 10,000 parts": such a plan cannot exist.
+13. **Copy parts follow S3's documented limits** (proxy pre-review): a copy part may be up to
+    5 GiB, so copy spans are never split below `max_file_bytes`; part requests run concurrently
+    up to the existing `large_upload_concurrency` (`config.rs:294`). No constants are tuned on
+    RustFS, whose part copy is a real disk copy.
 
 ## Approaches
 
@@ -189,8 +208,8 @@ uses part copy where the store has it. The alternatives considered and dropped t
   initiative.
 
 Within that, this design chose between: hashing on every delta or only when computable
-(decision 1); failing hole reads at replacement or keeping replaced objects readable for the
-delete grace (decision 3); a signature at `O_TRUNC`, at save time, or a full local copy of the
+(decision 1); failing hole reads at replacement, or keeping replaced objects readable for the
+delete grace through a new table of (node, version, key) rows (decision 3); a signature at `O_TRUNC`, at save time, or a full local copy of the
 old content (decision 4); diffing in windows or through a memory map (decision 5); and measured
 or computed full-upload numbers (decision 8).
 
@@ -206,6 +225,7 @@ or computed full-upload numbers (decision 8).
 | `x-mindmount-content-hash` | Optional: the expected content hash of the result, 64 lowercase hex characters. |
 | `Idempotency-Key` | As on `PUT`; the keyed operation is `patch` (`KeyedOperation::Patch`, which replaces `Append`). |
 | `x-mindmount-context` | As on `PUT`. |
+| `Content-Digest` | Optional, RFC 9530: the SHA-256 of the body (the delta). |
 
 The answer is the `PUT` answer: `200` with the entry and its `ETag`. The change is a `write`
 (audit op and history op as a save). `POST /v1/files/{path}?append` goes, with `AppendQuery`,
@@ -233,27 +253,31 @@ server's.
   `mindmount-proto` (module `content_hash`): a streaming hasher that yields the block hashes
   (32 bytes each) and the final hash, and a function that combines stored block hashes with
   rehashed ones. Server, mount and CLI all use it. Unit tests: empty content, and rclone's `A`
-  vectors at 1, 4,194,304, 4,194,305 and 8,388,608 bytes; Dropbox's own image vector is checked
-  by an ignored test that reads the image from a path given in `MINDMOUNT_CONTENT_HASH_IMAGE`
-  (the image is 9.7 MB, too big for the repo).
-- **Rename:** `content_sha256` becomes `content_hash` everywhere: the columns on `nodes` and
-  `versions`, the API fields (`EntryMeta`, the version and listing types in `mindmount-proto`),
-  the CLI output, the idempotency records' answers. `store::ids::Sha256` becomes `ContentHash`.
-  It no longer equals `sha256sum` for any file.
+  vectors at 1, 4,194,304, 4,194,305 and 8,388,608 bytes (rclone implements Dropbox's
+  published algorithm). Dropbox's own image vector (9.7 MB, too big for the repo) is checked
+  once by hand with `mindmount hash` during the build, and the result goes in the PR.
+- **Rename:** `content_sha256` becomes `content_hash` everywhere: the columns on `nodes`,
+  `versions` and `changes` (`migrations/0001_init.sql:101`, the audit log), the API fields
+  (`EntryMeta`, the change, version and listing types in `mindmount-proto/src/api.rs`), the CLI
+  output, the idempotency records' answers. A new type `store::ids::ContentHash` carries it;
+  `store::ids::Sha256` stays for `Content-Digest` (`api/headers.rs:171`). The content hash no
+  longer equals `sha256sum` for any file.
 - **Block hashes** are stored packed, next to every `object_key`: a new column
   `content_blocks BYTEA` on `nodes` and `versions`, 32 bytes per 4 MiB block in order (40 KiB at
   5 GiB). Inline content stores none (its hash is computed from its bytes). Every code path that
-  copies an `object_key` copies `content_blocks` with it: a new version, a merge, a baseline, a
-  file or folder restore, a move.
-- **Migration** `0009_content_hash.sql`: renames the two columns, adds `content_blocks` to both
-  tables with `CHECK ((object_key IS NULL) = (content_blocks IS NULL))` and
+  copies an `object_key` copies `content_blocks` with it (a new version, a merge, a baseline, a
+  file or folder restore, a move), through `StoredObject` (decision 11).
+- **Migration** `0009_content_hash.sql`: renames the column on `nodes`, `versions` and
+  `changes`, and adds `content_blocks` to `nodes` and `versions` with
+  `CHECK ((object_key IS NULL) = (content_blocks IS NULL))` and
   `CHECK (content_blocks IS NULL OR octet_length(content_blocks) = 32 * ((size_bytes + 4194303) / 4194304))`.
-  The storage checks of migration 0008 that name `content_sha256` are recreated with
-  `content_hash`. No backfill (no live installs); the idempotency rows' recorded bodies change
+  Postgres carries existing checks across a column rename, so the checks of migration 0008
+  need no change. No backfill (no live installs); the idempotency rows' recorded bodies change
   shape, which needs nothing either.
-- **Computed by the server at commit**, synchronously: `ingest` hashes with the streaming hasher
-  instead of SHA-256, so `PUT`, edit and the delta fallback all store the hash and blocks; the
-  batch computes it for inline items with the same function.
+- **Computed by the server at commit**, synchronously: `ingest` hashes with the streaming
+  hasher, so `PUT`, edit and the delta's stream-copy path all store the hash and blocks; it also
+  computes the plain SHA-256 when, and only when, a `Content-Digest` was sent. The batch
+  computes the content hash for inline items with the same function.
 - **Headers:** the mount and the CLI send the expected hash in `x-mindmount-content-hash` on
   `PUT` and `PATCH`; a mismatch is `422 content_mismatch` and nothing is stored (the upload is
   aborted and its key queued, as for any refused write). `Content-Digest` keeps its RFC 9530
@@ -272,13 +296,11 @@ Each backend implements it; the delta, the hash and the API do not depend on whi
 **Which path.** The server uses the part-copy path when the base is in object storage, at least
 16 MiB (`PART_COPY_MIN_BASE_BYTES`), and the backend has part copy (S3 and compatible stores).
 Otherwise (an inline base, a smaller base, a backend without part copy) it uses the stream-copy
-path. With parts of at least 5 MiB and a 5 GiB maximum, a plan never exceeds 1,024 parts, so the
-10,000-part limit cannot be reached; the plan still checks it and falls back, so a later raise
-of `max_file_bytes` cannot break it.
+path. A plan never exceeds the 10,000-part limit (decision 12).
 
 **Stream-copy path** (generic). The result is produced as a byte stream, in order: literals
-from the body, copies read from the base (ranged reads of the object, or the inline bytes), and
-fed to `ingest`. `ingest` already decides inline or object storage by size, registers the
+from the body, copies read from the base (ranged reads of the object, adjacent copies joined
+into one read, or the inline bytes), and fed to `ingest`. `ingest` already decides inline or object storage by size, registers the
 pending upload, uploads in parts, hashes, and enforces `max_file_bytes`. So a result within the
 tenant's inline limit is stored inline, as with `PUT`.
 
@@ -295,9 +317,17 @@ Rules: every part except the last is at least 5 MiB (`S3_MIN_PART_BYTES`). An up
 cut at `upload_part_bytes` (8 MiB), so memory stays bounded. A copy span is sent as a copy part
 only when it is at least 5 MiB after the bytes needed to bring a pending upload part to 5 MiB
 are taken from its front; a shorter span is read from the base into the pending upload part
-(the span is widened into a legal part). A copy part longer than `COPY_PART_MAX_BYTES` is split,
-and copy parts run concurrently, up to `COPY_PARTS_IN_FLIGHT` (named constants, set in the
-plan). Each base byte is read at most once per save.
+(the span is widened into a legal part). Parts run concurrently (decision 13). Each base byte
+is read at most once per save.
+
+**A small result.** The multipart upload starts only once the result passes the tenant's
+inline limit: until then the result's bytes are held in memory, as `ingest` holds a body's
+first bytes, and a delta that ends within the limit (a cut to a few bytes) is stored inline.
+
+**A base that goes meanwhile.** The applier holds no lock. If another writer replaces the base
+during the build, its key is queued, and the delete grace (`OBJECT_DELETE_GRACE`, 1 h) keeps
+the object readable for the build; the commit then fails `412`. A base object missing anyway
+(`NoSuchKey` on a part copy or a read) answers `412`, not `500`.
 
 **Rehash.** The result's block hashes come from the base where a 4 MiB result block is exactly a
 base block (one copy whose source is that whole base block, at the same length): its stored hash
@@ -370,7 +400,10 @@ handle joins the state, as today.
   chunks), else as version-pinned `range_chunk_bytes` ranges (1 MiB, aligned), which also fill
   the content cache. A fetched range is written only into the parts of the file that are not
   present, so a write is never overwritten by base bytes. A `412` is `ESTALE` and marks the
-  state lost (decision 3), as `load_into` does today. A read-only handle on a file this mount
+  state lost (decision 3), as `load_into` does today. A save whose answer was lost is settled
+  first: a hole read on a state with a pending key commits it (under the InodeLock, as
+  `join_write_state` settles a pending append today) and then reads pinned to the version the
+  server answered, so the mount's own committed save never turns into `ESTALE`. A read-only handle on a file this mount
   writes reads through the same buffer (Concurrency model rule 3).
 - **Write:** local, recorded in `present` and `changed`. Past `MAX_FILE_BYTES` is `EFBIG`, as
   today.
@@ -391,12 +424,17 @@ mount picks one of:
     `fast_rsync::diff` as one slice; the delta goes to an unnamed temp file in the buffers
     folder and is sent from it. The diff stops as soon as its output reaches half of `len`
     (a writer that refuses more), and the save becomes a full upload.
+    `x-mindmount-content-hash` is sent, computed from the mapped buffer on the blocking pool.
   - **Append or offset writes** (no signature): the delta is encoded from the range sets with
     the shared encoder, streamed: `COPY` for each kept range of the base not changed, `LITERAL`
     for each changed range read from the buffer. Its size is known before it is sent.
 
-  `x-mindmount-content-hash` is sent when every byte of the result is present (always for a
-  rewrite), computed on the blocking pool from the buffer (decision 1).
+  The client's deadline for a `PATCH` grows with the result's length, not the body's
+  (`transport.rs:312-315`): the server's work (a copy, a rehash of shifted blocks) grows with
+  the file. The body is a stream sent once; the pending key does the retrying.
+- **Full uploads** send `x-mindmount-content-hash`, computed in the pass that today computes the
+  SHA-256 (`buffer.rs` `upload_body`); `Attempt::sent_sha` and the group-commit sender compare
+  the answered `content_hash` with it, for `PUT` and for batch items.
 
 The saved state rebases: `base` becomes the answered version, `kept_base_len` = `len`,
 `changed` and `signature` are cleared, `present` is kept (the answered version holds the same
@@ -407,41 +445,49 @@ a delta write alike.
 
 - `412` (after the server's replay): the save is lost, `ESTALE`, as today.
 - `422 content_mismatch` on a delta: logged as a mount bug (`/.mindmount/errors`, with the
-  base and the expected hash), then one full upload with the same `If-Match`. On a full upload:
+  base and the expected hash), then one full upload with the same `If-Match` and a new key. On a full upload:
   the save failed (kept dirty, tried again at the next save), logged.
-- **Lost answer** (a 5xx or no answer): the key is kept (rule 4). The next commit sends the
-  delta or upload of the buffer as it is then, with the same key and `If-Match`. When the
-  answer is a replay that carries a different content hash than the one sent, or when no hash
-  was sent, the mount treats it as possibly older: it rebases onto the answered version but
-  keeps `changed`, and sends one more delta. Writes at absolute offsets give the same bytes when
-  applied again, so the extra save is harmless; it is sent with `If-Match` on the version the
-  replay answered, so another writer since then still gets `412`.
+- **Lost answer** (a 5xx or no answer): the key is kept (rule 4), with the kind of request it
+  was sent with. The next commit resends that kind (decision 2): a pending `PATCH` as a
+  `PATCH` of the buffer as it is then (a rewrite diffs again; the half-file rule does not apply
+  to a retry), a pending `PUT` as a `PUT`, each with the same key and `If-Match`. Only once it
+  is settled does the next save choose freely. The mount cannot tell a recorded answer from a
+  fresh one: when the answer to a retried key carries another content hash than the one sent,
+  or none was sent (an append or offset-write delta), it rebases onto the answered version but
+  keeps `changed`, and sends one more delta under a new key. Those deltas write absolute
+  offsets, so applying them again gives the same bytes; the extra save carries `If-Match` on
+  the answered version, so another writer since then still gets `412`.
 
 #### 5.4 A rewrite's signature
 
 When a handle opens with `O_TRUNC`, or the open buffer is cut to 0, and the base is over the
 inline limit, the mount checks whether every byte of the base is local: in the content cache
-(the whole version, or every 1 MiB chunk) or in the buffer's `present` ranges before the cut.
-If so, a background task on the blocking pool computes the signature with the block size of
-decision 6, reading one chunk at a time; chunk signatures are joined into one (one header, the
-blocks in order). Only the signature is kept (about 12 bytes per block). A chunk evicted before
+(the whole version, or every chunk of it) or in the buffer's `present` ranges before the cut
+(with cache chunks for the rest). A cut of an open buffer sets its temp file aside and starts a
+new one, so those bytes survive the cut until the signature is computed; then the old file is
+dropped. If every byte is local, a background task on the blocking pool computes the signature
+with the block size of decision 6: one reader yields the base in order across the sources
+(chunk files of any `range_chunk_bytes`, the set-aside file), the signature is computed over
+batches of whole blocks, and the batches are joined (one header, the blocks in order). Only the
+signature is kept (about 12 bytes per block). A chunk evicted before
 it is read cancels the signature: the save will be a full upload. A save waits for a task still
 running. Without a signature a rewrite is a full upload; the mount never downloads a base to
 diff it.
 
 The plan's first mount task is a spike that checks, with a parity test against
-`Signature::calculate` on one slice, that chunk-by-chunk signatures join into the same bytes.
-If they do not, the chunks are copied into one temp file and mapped, for the signature only.
+`Signature::calculate` on one slice, that batch signatures join into the same bytes. If they do
+not, the base is copied into one temp file and mapped, for the signature only.
 
 ### 6. Client
 
-`mindmount-client` gets `patch(path, body, if_match, expected_hash, key)` and the content hash
-header on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
+`mindmount-client` gets `patch(path, body, result_len, if_match, expected_hash, key)` (its upload
+deadline from `result_len`, as `append` did with the result's size) and the content hash header
+on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
 
 ### 7. Benchmark harness
 
 - **Group `large`** in `suite/steps.mjs`, five steps named by what they do: "append 1 KB to a
-  1 GiB log", "100 SQLite commits on a 1 GiB database", "random 4 KB writes across 1 GiB",
+  1 GiB log", "100 SQLite commits on a 1 GiB database", "256 random 4 KiB writes across 1 GiB",
   "rewrite a 200 MB CSV, one line changed", "rewrite a 200 MB CSV, one line inserted". The
   steps are small Node scripts in the runner (`node:24-bookworm-slim`, no Python); SQLite
   through Node's built-in `node:sqlite`. The plan checks that `node:sqlite` runs without a
@@ -450,22 +496,37 @@ header on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha25
 - **Set-up, untimed, before the counters are read:** the step's file is created through the
   mount (a 1 GiB log and file of random bytes, a 1 GiB SQLite database, a 200 MB CSV). The
   rewrites read the file first (`cat > /dev/null`), as an editing agent does, so the content
-  cache holds its chunks. Each script reports the bytes it changed.
+  cache holds its chunks. Each script reports the bytes it changed: known from its own writes,
+  except SQLite's. For SQLite, the changed bytes come from an untimed counting pass on local
+  disk: the same seeded commits on the same starting file, each followed by a comparison of
+  page hashes with the state before, summed over the commits (SQLite writes the same pages for
+  the same file and statements). The scenario keeps SQLite's default rollback journal, as an
+  agent's program would; the journal is a small file created, synced and deleted per commit,
+  so its saves (batch requests) count as saves and its bytes as sent bytes.
 - **Bytes:** `run.sh` reads the mount container's `/sys/class/net/eth0/statistics/{tx,rx}_bytes`
   through the request channel before and after each step, and the open's received bytes around
   the open itself (each script signals the moment through the channel). The step line records
-  `tx_bytes`, `rx_bytes`, `open_rx_bytes`, the changed bytes, the saves (the step's `PATCH` and
-  `PUT` counts from `/metrics`), and `mindmount_object_bytes_written_total` by `how`.
+  `tx_bytes`, `rx_bytes`, `open_rx_bytes`, the changed bytes, the saves (the step's `PATCH`,
+  `PUT` and `/v1/batch` request counts from `/metrics`), and
+  `mindmount_object_bytes_written_total` by `how`. `tx_bytes` includes TCP acknowledgements of
+  bytes the mount receives (hole reads); the README says so.
 - **Gate:** the report marks a step whose `tx_bytes` exceed `2 × changed + 64 KiB × saves`, or
   whose `open_rx_bytes` exceed `OPEN_RX_MAX_BYTES` (64 KiB: a metadata lookup with headers is a
   few KiB; the constant states that reason). This is the only pass/miss column in the report.
   The report also shows the file size per save (a full upload's cost). The README says that the
   full-upload side's wall time comes from the baseline run, not from the report's computation.
 - **Baseline:** the first plan task adds only this group (and the counters). Its commit is run
-  with `--profile local` and `--profile cloud-like`; a step that passes the harness's step
-  limit is recorded as over the limit, with its computed bytes. No scaling or sampling code.
-- **Runs:** at the end, `run.sh --profile cloud-like` on the finished branch, compared with the
-  baseline. No remote-mount run in this work.
+  with `--profile local` and `--profile cloud-like`. No run that takes hours goes ahead without
+  the owner's word (owner, relayed by the team lead). The SQLite step's baseline would send about
+  100 GiB (100 full uploads of 1 GiB), so by default the baseline runs it with its first 3
+  commits only (the script takes a commit count; `BENCH_SQLITE_COMMITS`, 100 by default) and the
+  report gives the measured per-save bytes and time with the computed total for 100. The other
+  four baselines run in full (each about one full upload). The same applies to the "after" run
+  if its SQLite step copies 100 GiB inside RustFS for hours: it is stopped and decided with the
+  owner, not left to the step limit.
+- **Runs:** at the end, `run.sh --profile local` and `--profile cloud-like` on the finished
+  branch, compared with the baseline. The remote-mount profile is not run in this work (see
+  "Done when").
 
 ### 8. Docs
 
@@ -484,7 +545,7 @@ header on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha25
 
 ## Accepted limitations
 
-- **A database-like file writes a full new object per save.** S2's 100 commits copy about
+- **A database-like file writes a full new object per save.** The SQLite scenario's 100 commits copy about
   100 GiB inside object storage, and each replaced object waits out the delete grace. Chunked
   storage (future initiative) is the fix.
 - **A hole read fails once another writer replaced the base** (decision 3), also for a
@@ -531,23 +592,28 @@ All server tests are modules of `crates/mindmount-server/tests/it/`; mount core 
   copies), truncation, a delta into the inline limit (stored inline), an inline base
   (stream-copy), a base under 16 MiB (stream-copy), a base over 16 MiB (part copy, on RustFS):
   in each, the stored bytes equal a local application of the same delta, the stored content
-  hash and blocks equal a full hash of the result, and the reused block hashes are counted
-  (the rehash touches only the expected blocks). Widening: copy spans shorter than 5 MiB between
+  hash and blocks equal a full hash of the result. Widening: copy spans shorter than 5 MiB between
   and around changes. Refusals: each `400`, `412` (changed base, at read and at commit), `413`,
   `422` (no object left: the key is queued). The idempotent retry (a committed key replays its
   answer after a `412`). History: a delta save merges and releases the replaced key like a `PUT`;
   identical content makes no version. The invariant checker of file history runs after each.
 - **Server, content hash:** `PUT`, edit and batch store the Dropbox hash; `content_blocks` is
   copied with every key (version, merge, baseline, restore); `x-mindmount-content-hash` on `PUT`
-  (`422`); `Content-Digest` unchanged.
+  (`422`); `Content-Digest` unchanged on `PUT` and checked over the delta on `PATCH`;
+  `changes.content_hash` in the audit log. A base missing from object storage answers `412`; a
+  small result on the part-copy path is stored inline.
 - **Mount core** (`tests/it/`): opening for writing fetches nothing (request counts); hole reads
   fill only holes and never overwrite writes; a hole read after another writer's save is
   `ESTALE` and marks the state lost; append, offset writes, truncate and regrow (zeros, not base
   bytes), `O_TRUNC` with and without a signature; the save choice (inline limit, half-file
   rule, new file); a parity test: random writes, truncations and saves through the mount equal
   the same operations on a local file, read back from the server; the replay of a lost delta
-  (with and without a hash) and the `422` fallback; rebase after a save; the signature spike's
-  parity test.
+  (with and without a hash) and the `422` fallback; a retry resends the same kind of request
+  (a pending `PATCH` whose next delta would be over half the file is still a `PATCH`); a hole
+  read after a lost answer that committed settles it and reads, never `ESTALE`; rebase after a
+  save; an `O_TRUNC` of a buffer whose present ranges hold the base yields a signature; the
+  signature spike's parity test (also with a `range_chunk_bytes` that is not a multiple of the
+  block size).
 - **Mount e2e** (`docker/mount-e2e/tests/`): `>>` on a large file, `dd conv=notrunc` at an
   offset, a rewrite after a read, a SQLite database over the inline limit with a few commits;
   each checks the server's bytes. pjdfstest and fsx run as today
@@ -555,6 +621,7 @@ All server tests are modules of `crates/mindmount-server/tests/it/`; mount core 
 - **`query_plans`**: no new query shapes beyond the base read of a delta write (the existing
   node lookup).
 - **CLI**: `hash` against the vectors; `put` sends the header.
+- **Server start-up**: a `max_file_bytes` allowing more than 10,000 parts is refused.
 
 ## Out of scope
 
@@ -568,7 +635,6 @@ All server tests are modules of `crates/mindmount-server/tests/it/`; mount core 
 
 ## Left to the plan
 
-- `COPY_PART_MAX_BYTES` and `COPY_PARTS_IN_FLIGHT`, from a measurement on RustFS.
 - The trait signature of the new `BlobStore` operation and how the part-copy and rehash reads
   are shared.
 - The order of tasks after the harness-only first task and the signature spike.
