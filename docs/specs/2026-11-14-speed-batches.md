@@ -73,7 +73,7 @@ load, from about 45 ms to about 30 ms.
   (`rm f; echo x > f`: the put takes the delete's `If-Match`, spec "When uploads happen").
 - **What it does:** the `close` queues the save as today, then sends the queue and waits for
   its answer, as `fsync` does ("Send the queue and wait"), holding no lock. When the batch
-  refuses the save, that `close` returns `ESTALE` (the kept error, taken once by this handle);
+  refuses the save, that `close` returns `ESTALE` (it checks the file's shared write state after the wait, so it reports even if another handle took the file's one kept error);
   the buffer is discarded and the errors file gets its line, as today.
 - **Unchanged:**
   - A new file (`If-None-Match: *`) or a save with no condition still returns from `close`

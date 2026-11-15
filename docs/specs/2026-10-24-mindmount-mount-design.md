@@ -395,7 +395,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   - **Group commit.** A save at `flush` or `release` does not send at once. A whole-file
     buffer within the known inline limit (the tenant's, learned from each batch answer,
     starting at 256 KiB) with no upload of unknown outcome pending joins a **queue**, and
-    `close()` of such a save returns before it. The queue holds at most one entry per path. One sender
+    `close()` of such a save returns before it, except an edit of a server version (below). The queue holds at most one entry per path. One sender
     task per mount starts a window (`group_commit_window_ms`) at the first entry; when it ends,
     or the queue holds a full batch (1,000 entries or 64 MiB of bodies), the sender sends the
     queue as one `POST /v1/batch`, one batch in flight at a time. A file the batch cannot
@@ -450,11 +450,22 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   - **Errors.** A rejected item writes a line to `/.mindmount/errors`, with operation `save`,
     `delete` or `create` (a lost exclusive create). The error is kept per inode and returned
     once, by `close` of a handle opened before the failure; otherwise the next `fsync` of the
-    file reports it. `close` of a queued save returns before the save, so it never waits for
-    it; a file saved directly (over the inline limit, `O_APPEND`, a replay) still waits and
-    returns its own error.
-  - Cost: for `touch` or `: > f`, and for every other queued save, `close()` returns before
-    the save; a file saved directly still waits for its upload. Other mounts and API clients see the created or truncated file a moment after
+    file reports it.
+  - **A close that waits.** `close` (`flush`) of a handle that wrote, whose queue entry
+    carries `If-Match` (an edit of a version this mount saw on the server, including an entry
+    already in the batch in flight), sends the queue and waits for the answer, holding no
+    lock, as `fsync` does. When the save is refused, that `close` returns `ESTALE`: a program
+    that checks `close` learns of a lost edit. It reads the file's shared write state after
+    the wait, so it reports even when another handle took the file's one kept error. A wait
+    that fails on the network (it may be another batch's failure) returns 0: the sender
+    retries, and a later refusal shows only in `/.mindmount/errors`. Unchanged: `close` of a
+    new file (`If-None-Match: *`) or of a save with no condition returns before its save; a
+    save left to the last `release` stays silent; `unlink`'s delete stays silent; a file
+    saved directly (over the inline limit, `O_APPEND`, a replay) waits and returns its own
+    error.
+  - Cost: for `touch` or `: > f`, and for every other queued save without `If-Match`,
+    `close()` returns before the save; a file saved directly still waits for its upload, and
+    an edit of a server version costs one batch per `close`. Other mounts and API clients see the created or truncated file a moment after
     `close()` (within the window and one request), and not at all while another descriptor
     keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
   - `release` still never uploads written data: a mapping written after the last close
@@ -541,9 +552,11 @@ A `412` (or a failed target condition on a move) rejects the save:
   made the other change and when.
 - The buffer is discarded. Nothing is overwritten, and no copy is kept.
 
-A lost save of a queued file reaches the program later than a direct one would: `close`
-returned before it, so only a handle opened before the failure gets `ESTALE` from `close`, and
-the next `fsync` reports it otherwise (see "When uploads happen", Errors).
+The `close` of an edit of a server version waits for its save and returns `ESTALE` (see "When
+uploads happen", "A close that waits"). A lost save of a new file, a save left to `release` or a
+close whose wait failed reaches the program later than a direct one would: `close` returned
+before it, so only a handle opened before the failure gets `ESTALE` from `close`, and the next
+`fsync` reports it otherwise.
 
 `ESTALE` is returned only from `open` (the file changed between its `stat` and the
 version-pinned load of its content; the kernel retries the open once), read (a

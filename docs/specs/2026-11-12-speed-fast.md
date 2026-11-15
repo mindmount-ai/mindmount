@@ -88,7 +88,7 @@ Owner decisions (2026-11-12, from the initiative note; short form, the note has 
 5. Binary content travels without base64.
 6. The mount queues saves and deletes and sends them as one batch within
    `group_commit_window_ms` (10 ms default) or at the cap. `close()` of a queued save returns before the save
-   reaches the server. `fsync`, a rename or move, an append, and unmount send the queue and wait.
+   reaches the server (except an edit of a server version, which waits: speed-batches spec, change 2). `fsync`, a rename or move, an append, and unmount send the queue and wait.
 7. Accepted trade: a crash inside the window loses the queued files; another machine sees a file
    up to the window later.
 8. A failed item goes to `/.mindmount/errors` and is returned as the error of that path's next

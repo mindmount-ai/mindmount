@@ -493,8 +493,8 @@ How it behaves:
 - A `404` from `stat` is kept for 1 s like a found record, so the checks right after a lookup send no second `stat`; a lookup it answers is cached by the kernel only for the time it has left.
 - During `rm -r`, a folder's attributes come from its record (less than 1 s old) through this mount's deletes below it: about one `stat` per folder per second.
 - A recursive read does not start while this mount has a delete queued or in flight at or below its root.
-- Saves are grouped. Written data is queued on `close`, and `close()` of a queued save returns
-  before the save; a file saved directly (see below: over the inline limit, `O_APPEND`, a
+- Saves are grouped. Written data is queued on `close`, and `close()` of a queued new file returns
+  before the save, while `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; a file saved directly (see below: over the inline limit, `O_APPEND`, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see
   below). A closed file waiting in the queue keeps its content in memory, so the files the
   queue holds use no open files in the mount process; that memory is at most about three full
@@ -514,7 +514,7 @@ How it behaves:
   last read or saved for the file (else the version current when it was opened for
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
   problem is listed in `/.mindmount/errors` (operation `save`, `delete`, or `create` for a
-  lost exclusive create). For a queued save, an error reaches `close` only for a descriptor
+  lost exclusive create). For a new file's queued save, an error reaches `close` only for a descriptor
   opened before the failure, and once; otherwise the next `fsync` of the file reports it. There are no conflict
   copies.
 - Within one mount, a reader sees writes that are not saved yet.
