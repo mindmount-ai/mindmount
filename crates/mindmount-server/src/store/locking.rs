@@ -12,10 +12,14 @@ use crate::db::Opening;
 use crate::error::{AppError, AppResult};
 use crate::store::ids::TenantId;
 
-/// The spec's limit on resolving again when a link or ancestor moved between resolve and lock.
-const MAX_RESOLVE_ATTEMPTS: usize = 3;
-/// Retries back off exponentially from this delay, capped by `MAX_RESOLVE_ATTEMPTS`.
-const RESOLVE_RETRY_BASE_DELAY: Duration = Duration::from_millis(10);
+/// Attempts of one locked write: the spec's limit on resolving again when a link or ancestor
+/// moved between resolve and lock, which also bounds the runs again after a deadlock or a
+/// serialization failure.
+const MAX_LOCKED_ATTEMPTS: usize = 3;
+/// Retries back off exponentially from this delay.
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(10);
+/// The longest pause between two attempts.
+const RETRY_MAX_DELAY: Duration = Duration::from_millis(100);
 
 /// The paths a store write locks, and how it resolves and locks them in one transaction.
 pub(crate) trait LockTarget {
@@ -76,9 +80,13 @@ pub(crate) enum TxEnd<T> {
 }
 
 /// Runs `body` in a tenant transaction that holds the locks of `target`, and commits what it
-/// did. A path that changed before its locks were taken starts over in a fresh transaction,
-/// after a growing pause; `op` names the write in the error when every attempt saw a change.
-/// An error from `body` drops the transaction, which rolls it back.
+/// did. Starts over in a fresh transaction, after a growing pause, when a path changed before
+/// its locks were taken, or when the database ended the transaction in a deadlock or a
+/// serialization failure: writers that lock nodes by id and writers that lock them by path
+/// can wait on each other, and the database then cancels one of them. The whole body runs
+/// again, so it must not keep state from an earlier attempt. `op` names the write in the
+/// error when every attempt saw a change; a conflict on the last attempt answers its own
+/// `unavailable` error. An error from `body` drops the transaction, which rolls it back.
 pub(crate) async fn with_locked_retry<'env, L: LockTarget, T: 'env>(
     state: &AppState,
     tenant: TenantId,
@@ -96,7 +104,8 @@ pub(crate) async fn with_locked_retry<'env, L: LockTarget, T: 'env>(
 /// `with_locked_retry` for a body that decides how its transaction ends: it commits on
 /// `TxEnd::Commit` and rolls back on `TxEnd::RollBack`, and returns the body's value either
 /// way. A body that finds it locked the wrong paths rolls back what it read and lets its
-/// caller try again another way. Each transaction opens as `opening` says.
+/// caller try again another way. Each transaction opens as `opening` says, and starts over
+/// on a changed path or a transaction conflict as `with_locked_retry` does.
 pub(crate) async fn with_locked_attempt<'env, L: LockTarget, T>(
     state: &AppState,
     tenant: TenantId,
@@ -106,49 +115,60 @@ pub(crate) async fn with_locked_attempt<'env, L: LockTarget, T>(
     mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<TxEnd<T>>>,
 ) -> AppResult<T> {
     let max_hops = state.config.limits.links.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+    for attempt in 0..MAX_LOCKED_ATTEMPTS {
         wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx_opened(tenant, opening).await?;
-        let Some(locked) = target.resolve_and_lock(&mut tx, tenant, max_hops).await? else {
-            tx.rollback().await?;
-            continue;
-        };
-        let end = body(Locked {
-            tx: &mut tx,
-            resolved: &locked,
-            env: PhantomData,
-        })
-        .await?;
-        return match end {
-            TxEnd::Commit(outcome) => {
-                tx.commit().await?;
-                Ok(outcome)
-            }
-            TxEnd::RollBack(outcome) => {
+        let ran: AppResult<Option<T>> = async {
+            let mut tx = state.db.tenant_tx_opened(tenant, opening).await?;
+            let Some(locked) = target.resolve_and_lock(&mut tx, tenant, max_hops).await? else {
                 tx.rollback().await?;
-                Ok(outcome)
+                return Ok(None);
+            };
+            let end = body(Locked {
+                tx: &mut tx,
+                resolved: &locked,
+                env: PhantomData,
+            })
+            .await?;
+            match end {
+                TxEnd::Commit(outcome) => {
+                    tx.commit().await?;
+                    Ok(Some(outcome))
+                }
+                TxEnd::RollBack(outcome) => {
+                    tx.rollback().await?;
+                    Ok(Some(outcome))
+                }
             }
-        };
+        }
+        .await;
+        match ran {
+            Ok(Some(outcome)) => return Ok(outcome),
+            Ok(None) => {}
+            Err(error) if error.is_transaction_conflict() && attempt + 1 < MAX_LOCKED_ATTEMPTS => {
+                tracing::debug!(error = %error.report(), op, "transaction conflict; running it again");
+            }
+            Err(error) => return Err(error),
+        }
     }
     Err(AppError::unavailable(format!(
         "the path kept changing during {op}; retry"
     )))
 }
 
-/// The pause before resolve attempt `attempt`: none before the first, then doubling from
-/// `RESOLVE_RETRY_BASE_DELAY`.
-fn resolve_retry_delay(attempt: usize) -> Duration {
+/// The pause before attempt `attempt`: none before the first, then doubling from
+/// `RETRY_BASE_DELAY`, never over `RETRY_MAX_DELAY`.
+fn retry_delay(attempt: usize) -> Duration {
     match attempt.checked_sub(1) {
         None => Duration::ZERO,
-        Some(retry) => {
-            RESOLVE_RETRY_BASE_DELAY * 2u32.saturating_pow(u32::try_from(retry).unwrap_or(u32::MAX))
-        }
+        Some(retry) => RETRY_BASE_DELAY
+            .saturating_mul(2u32.saturating_pow(u32::try_from(retry).unwrap_or(u32::MAX)))
+            .min(RETRY_MAX_DELAY),
     }
 }
 
 async fn wait_before_attempt(attempt: usize) {
     if attempt > 0 {
-        tokio::time::sleep(resolve_retry_delay(attempt)).await;
+        tokio::time::sleep(retry_delay(attempt)).await;
     }
 }
 
@@ -157,10 +177,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_retries_back_off_exponentially() {
-        let delays: Vec<u128> = (0..MAX_RESOLVE_ATTEMPTS)
-            .map(|attempt| resolve_retry_delay(attempt).as_millis())
+    fn retries_back_off_exponentially_up_to_the_cap() {
+        let delays: Vec<u128> = (0..MAX_LOCKED_ATTEMPTS)
+            .map(|attempt| retry_delay(attempt).as_millis())
             .collect();
         assert_eq!(delays, vec![0, 10, 20]);
+        assert_eq!(retry_delay(10), RETRY_MAX_DELAY);
+        assert_eq!(retry_delay(usize::MAX), RETRY_MAX_DELAY);
     }
 }

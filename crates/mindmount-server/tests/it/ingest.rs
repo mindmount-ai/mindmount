@@ -9,9 +9,9 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use mindmount_proto::error::ErrorCode;
 use mindmount_server::blobs::{
-    BlobError, BlobKey, BlobKeyStream, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
-    build_blob_store,
+    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, build_blob_store,
 };
+use mindmount_server::db::Db;
 use mindmount_server::error::AppError;
 use mindmount_server::ingest::{IngestLimits, Stored, ingest};
 use mindmount_server::store::ids::{Sha256, TenantId};
@@ -39,6 +39,11 @@ fn chunks(
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect::<Vec<_>>(),
     )
+}
+
+/// A pool on the test database: a large body registers its upload there.
+async fn test_db() -> Db {
+    Db::connect(&common::env().app_db_url, 2).await.unwrap()
 }
 
 fn real_store() -> Arc<dyn BlobStore> {
@@ -122,11 +127,11 @@ impl BlobStore for RecordingStore {
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
         self.inner.delete(key).await
     }
+    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<(), BlobError>)> {
+        self.inner.delete_many(keys).await
+    }
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
         self.inner.presign_get(key, ttl).await
-    }
-    fn list_older_than(&self, prefix: &str, older_than: std::time::SystemTime) -> BlobKeyStream {
-        self.inner.list_older_than(prefix, older_than)
     }
 }
 
@@ -148,6 +153,7 @@ async fn ingest_small(data: &[u8]) -> mindmount_server::ingest::Ingested {
     let slots = Semaphore::new(1);
     ingest(
         chunks(data, 3),
+        &test_db().await,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -231,6 +237,7 @@ async fn a_body_one_byte_over_the_limit_goes_to_s3() {
     let binary = vec![0xff_u8; 1025];
     let result = ingest(
         chunks(&binary, 300),
+        &test_db().await,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -247,6 +254,7 @@ async fn a_body_one_byte_over_the_limit_goes_to_s3() {
     let large = "a".repeat(5000);
     let result = ingest(
         chunks(large.as_bytes(), 700),
+        &test_db().await,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -274,6 +282,7 @@ async fn writes_to_the_blob_store_never_exceed_the_part_size() {
     let one_big_chunk = futures::stream::iter(vec![Ok::<_, AppError>(Bytes::from(data.clone()))]);
     let result = ingest(
         one_big_chunk,
+        &test_db().await,
         &store,
         TenantId::new_v4(),
         &small_parts,
@@ -294,6 +303,7 @@ async fn oversized_upload_is_rejected_while_streaming() {
     let data = vec![b'x'; 10_000];
     let error = ingest(
         chunks(&data, 1000),
+        &test_db().await,
         &store,
         TenantId::new_v4(),
         &limits(100, 5_000),
@@ -312,6 +322,7 @@ async fn digest_mismatch_is_rejected() {
     let slots = Semaphore::new(1);
     let error = ingest(
         chunks(b"abc", 3),
+        &test_db().await,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -330,6 +341,7 @@ async fn digest_mismatch_on_a_blob_completes_no_object() {
     let data = vec![b'x'; 5000];
     let error = ingest(
         chunks(&data, 700),
+        &test_db().await,
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
@@ -351,6 +363,7 @@ async fn a_failed_abort_is_logged() {
     let (_guard, logs) = common::logs::capture();
     let error = ingest(
         chunks(&[b'x'; 2_000], 700),
+        &test_db().await,
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
@@ -380,6 +393,7 @@ async fn interrupted_stream_fails_and_aborts() {
     ]);
     let error = ingest(
         body,
+        &test_db().await,
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
@@ -404,6 +418,7 @@ async fn a_storage_error_in_the_stream_passes_through_unchanged() {
     ]);
     let error = ingest(
         body,
+        &test_db().await,
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
@@ -425,6 +440,7 @@ async fn a_full_upload_queue_answers_unavailable_after_the_slot_wait() {
         Duration::from_secs(5),
         ingest(
             chunks(&[b'x'; 2_000], 500),
+            &test_db().await,
             &store,
             TenantId::new_v4(),
             &limits(100, 1 << 20),

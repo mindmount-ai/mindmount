@@ -10,14 +10,14 @@ use std::collections::BTreeSet;
 
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use mindmount_proto::api::{
-    AclEntry, AclResponse, BatchResponse, ChangesResponse, CreateLinkRequest, DeleteFolderRequest,
-    EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest, LookupRequest,
-    LookupResponse, MoveRequest, PrincipalType, PutAnchorRequest, ReadBatchLine, ReadBatchRequest,
-    ReadableIdsResponse, RestoreRequest, SetAclRequest, SetMetadataRequest, TenantSettings,
-    TreeResponse, VersionsResponse,
+    AclEntry, AclResponse, AnchorsResponse, BatchResponse, ChangesResponse, CreateLinkRequest,
+    DeleteFolderRequest, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
+    HistorySetting, LookupRequest, LookupResponse, MoveRequest, PrincipalType, PurgeResponse,
+    PutAnchorRequest, ReadBatchLine, ReadBatchRequest, ReadableIdsResponse, SetAclRequest,
+    SetMetadataRequest, TenantSettings, TreeResponse, VersionsResponse,
 };
 use mindmount_proto::error::ErrorCode;
-use mindmount_proto::ids::{CarrierId, ChangeId};
+use mindmount_proto::ids::CarrierId;
 use mindmount_proto::types::{EntryMeta, ListResponse};
 use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
@@ -35,9 +35,7 @@ const EXTERNAL_KEY: &str = "src:shared";
 const LINK_PATH: &str = "/me/kept";
 const NEVER_EXISTED: &str = "/never-existed";
 const SETTINGS_A: TenantSettings = TenantSettings {
-    inline_max_bytes: None,
-    snapshot_retention_days: None,
-    snapshot_keep_last: Some(7),
+    inline_max_bytes: Some(4096),
 };
 
 /// Requests as one tenant's token, remembering which routed operations were exercised.
@@ -103,7 +101,6 @@ struct TenantAState {
     secret: EntryMeta,
     keyed: EntryMeta,
     blob: EntryMeta,
-    change_id: ChangeId,
     carrier_ids: Vec<CarrierId>,
     change_count: usize,
 }
@@ -111,7 +108,8 @@ struct TenantAState {
 async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
     let anchor = PutAnchorRequest {
         path: p("/kept"),
-        snapshots: Some(true),
+        history: Some(HistorySetting::On),
+        window_days: Some(30),
     };
     let status = status_of(
         a.request(Method::PUT, "/v1/anchors", "/v1/anchors")
@@ -169,11 +167,6 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
             .json(&SETTINGS_A),
     )
     .await;
-    let versions: VersionsResponse = json_of(
-        a.request(Method::GET, "/v1/versions", "/v1/versions")
-            .query(&[("path", SECRET_PATH)]),
-    )
-    .await;
     let root_acl: AclResponse = json_of(
         a.request(Method::GET, "/v1/acl", "/v1/acl")
             .query(&[("path", "/")]),
@@ -187,10 +180,19 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
             .clone()
             .expect("the keyed put's entry"),
         blob,
-        change_id: versions.versions[0].change_id,
         carrier_ids: vec![acl.carrier_id, root_acl.carrier_id],
         change_count: changes.changes.len(),
     }
+}
+
+fn versions_of(probe: &Probe<'_>, query: &[(&str, String)]) -> RequestBuilder {
+    probe
+        .request(Method::GET, "/v1/versions", "/v1/versions")
+        .query(query)
+}
+
+fn secret_node_query(a: &TenantAState) -> [(&'static str, String); 1] {
+    [("node_id", a.secret.node_id.unwrap().to_string())]
 }
 
 async fn changes_of(probe: &Probe<'_>) -> ChangesResponse {
@@ -226,13 +228,6 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         )
         .await;
     }
-    let snapshot = b.request(
-        Method::GET,
-        "/v1/files/{*path}",
-        &format!("{}?at_change={}", Actor::file_url(SECRET_PATH), a.change_id),
-    );
-    // a snapshot of A's change
-    common::assert_refused(sent(snapshot).await, 404, ErrorCode::NotFound).await;
     let presigned = b.request(
         Method::GET,
         "/v1/files/{*path}",
@@ -398,25 +393,33 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
 
     let changes = changes_of(b).await;
     assert!(changes.changes.is_empty(), "{:?}", changes.changes);
-    let versions_by_path = b
-        .request(Method::GET, "/v1/versions", "/v1/versions")
-        .query(&[("path", SECRET_PATH)]);
-    common::assert_refused(sent(versions_by_path).await, 404, ErrorCode::NotFound).await;
-    let versions_by_node = b
-        .request(Method::GET, "/v1/versions", "/v1/versions")
-        .query(&[("node_id", a.secret.node_id.unwrap().to_string())]);
-    common::assert_refused(sent(versions_by_node).await, 404, ErrorCode::NotFound).await;
-    for path in [Some(p("/stolen.md")), None] {
-        let restore = RestoreRequest {
-            change_id: a.change_id,
-            path,
-            if_version: None,
-        };
-        let restored = b
-            .request(Method::POST, "/v1/restore", "/v1/restore")
-            .json(&restore);
-        common::assert_refused(sent(restored).await, 404, ErrorCode::NotFound).await;
-    }
+
+    // GET /v1/versions, by A's path and by A's node id
+    common::assert_refused(
+        sent(versions_of(b, &[("path", SECRET_PATH.to_owned())])).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        sent(versions_of(b, &secret_node_query(a))).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+
+    // POST /v1/restore of A's path, at any moment
+    let restore = serde_json::json!({"path": SECRET_PATH, "at": i64::MAX.to_string()});
+    common::assert_refused(
+        sent(
+            b.request(Method::POST, "/v1/restore", "/v1/restore")
+                .json(&restore),
+        )
+        .await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 
     let edit = EditRequest {
         path: p(SECRET_PATH),
@@ -522,6 +525,25 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     assert!(!a.carrier_ids.contains(&acl.carrier_id), "{acl:?}");
     assert_eq!(acl.carrier_path, p("/"));
 
+    let anchors: AnchorsResponse = json_of(
+        b.request(Method::GET, "/v1/anchors", "/v1/anchors")
+            .query(&[("path", "/")]),
+    )
+    .await;
+    let paths: Vec<&str> = anchors.anchors.iter().map(|a| a.path.as_str()).collect();
+    assert_eq!(paths, ["/"], "B lists only its own root, never A's /kept");
+
+    let purged: PurgeResponse = json_of(
+        b.request(Method::POST, "/v1/history/purge", "/v1/history/purge")
+            .json(&serde_json::json!({"path": "/"})),
+    )
+    .await;
+    assert_eq!(
+        purged,
+        PurgeResponse::default(),
+        "B's purge of its own root removes none of A's versions"
+    );
+
     let settings: TenantSettings =
         json_of(b.request(Method::GET, "/v1/tenant/settings", "/v1/tenant/settings")).await;
     assert_eq!(settings, TenantSettings::default());
@@ -545,7 +567,8 @@ async fn write_same_names_in_b(b: &Probe<'_>) {
     assert_eq!(status_of(put).await, 201);
     let anchor = PutAnchorRequest {
         path: p("/kept"),
-        snapshots: Some(false),
+        history: None,
+        window_days: None,
     };
     assert_eq!(
         status_of(
@@ -570,8 +593,7 @@ async fn write_same_names_in_b(b: &Probe<'_>) {
         200
     );
     let settings = TenantSettings {
-        snapshot_keep_last: Some(1),
-        ..TenantSettings::default()
+        inline_max_bytes: Some(2048),
     };
     let put_settings = b
         .request(Method::PUT, "/v1/tenant/settings", "/v1/tenant/settings")
@@ -627,22 +649,19 @@ async fn assert_tenant_a_intact(a: &Probe<'_>, before: &TenantAState) {
         1,
         "control: A finds its own node by id"
     );
-    let versions = a
-        .request(Method::GET, "/v1/versions", "/v1/versions")
-        .query(&[("node_id", before.secret.node_id.unwrap().to_string())]);
-    assert_eq!(
-        status_of(versions).await,
-        200,
-        "control: A reads its versions by node id"
-    );
     let settings: TenantSettings =
         json_of(a.request(Method::GET, "/v1/tenant/settings", "/v1/tenant/settings")).await;
     assert_eq!(settings, SETTINGS_A);
     assert!(before.change_count > 0);
     assert_eq!(changes_of(a).await.changes.len(), before.change_count);
+    let versions: VersionsResponse = json_of(versions_of(a, &secret_node_query(before))).await;
+    assert!(
+        !versions.versions.is_empty(),
+        "control: A lists its own file's versions"
+    );
 }
 
-/// The object key of the blob whose content is `fill` repeated, in `tenant`.
+/// The object key of a file whose content is `fill` repeated, in `tenant`.
 async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
     let tenant = app
         .state
@@ -651,11 +670,13 @@ async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
         .await
         .unwrap();
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let key = sqlx::query_scalar("SELECT object_key FROM blobs WHERE sha256 = sha256($1)")
-        .bind(vec![fill; BLOB_SIZE])
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let key = sqlx::query_scalar(
+        "SELECT object_key FROM nodes WHERE content_sha256 = sha256($1) AND object_key IS NOT NULL",
+    )
+    .bind(vec![fill; BLOB_SIZE])
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     tx.rollback().await.unwrap();
     key
 }
@@ -692,30 +713,9 @@ async fn assert_presigned_serves(probe: &Probe<'_>, expected_key: &str, fill: u8
     assert!(body.len() == BLOB_SIZE && body.iter().all(|byte| *byte == fill));
 }
 
-/// Once B owns nodes at A's paths, path resolution succeeds in B: A's change id and A's blob
-/// must still be out of reach, while A keeps reaching both.
-async fn probe_names_b_now_owns(
-    a: &Probe<'_>,
-    b: &Probe<'_>,
-    before: &TenantAState,
-    b_tenant: &str,
-) {
-    let snapshot_url = format!(
-        "{}?at_change={}",
-        Actor::file_url(SECRET_PATH),
-        before.change_id
-    );
-    let stolen = b.request(Method::GET, "/v1/files/{*path}", &snapshot_url);
-    // A's change id is no snapshot of B's file
-    common::assert_refused(sent(stolen).await, 404, ErrorCode::NotFound).await;
-    let own = a
-        .request(Method::GET, "/v1/files/{*path}", &snapshot_url)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(own.status(), 200, "control: A reads its snapshot");
-    assert_eq!(own.text().await.unwrap(), SECRET_TEXT);
-
+/// Once B owns nodes at A's paths, path resolution succeeds in B: A's blob must still be out
+/// of reach, while A keeps reaching it.
+async fn probe_names_b_now_owns(a: &Probe<'_>, b: &Probe<'_>, b_tenant: &str) {
     let put = b
         .file(Method::PUT, BLOB_PATH)
         .body(vec![B_BLOB_FILL; BLOB_SIZE]);
@@ -762,7 +762,7 @@ async fn another_tenant_reaches_nothing_through_any_endpoint() {
         "control: A's reader sees /kept"
     );
     write_same_names_in_b(&b).await;
-    probe_names_b_now_owns(&a, &b, &before, &other_tenant).await;
+    probe_names_b_now_owns(&a, &b, &other_tenant).await;
     assert_tenant_a_intact(&a, &before).await;
 
     let mut covered = b.covered.into_inner();
@@ -786,7 +786,7 @@ async fn the_route_list_is_read_from_the_router() {
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 30, "{operations:?}");
+    assert_eq!(operations.len(), 32, "{operations:?}");
 }
 
 #[tokio::test]

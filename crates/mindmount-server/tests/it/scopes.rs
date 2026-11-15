@@ -100,7 +100,6 @@ fn write_cases() -> Vec<ScopeCase> {
         ScopeCase::file(Method::POST, READ_ONLY)
             .url(format!("{}?append", Actor::file_url(FILE_PATH)))
             .header("if-match", if_match),
-        ScopeCase::new(Method::POST, "/v1/restore", READ_ONLY).json(json!({"change_id": 1})),
         ScopeCase::new(Method::POST, "/v1/edit", READ_ONLY)
             .json(json!({"path": FILE_PATH, "old": "a", "new": "b"})),
         ScopeCase::new(Method::PATCH, "/v1/metadata", READ_ONLY)
@@ -119,8 +118,6 @@ fn read_cases() -> Vec<ScopeCase> {
         ScopeCase::new(Method::GET, "/v1/stat", WRITE_ONLY).query(FILE_QUERY),
         ScopeCase::new(Method::GET, "/v1/list", WRITE_ONLY).query(PATH_QUERY),
         ScopeCase::new(Method::GET, "/v1/tree", WRITE_ONLY).query(PATH_QUERY),
-        ScopeCase::new(Method::GET, "/v1/changes", WRITE_ONLY).query(PATH_QUERY),
-        ScopeCase::new(Method::GET, "/v1/versions", WRITE_ONLY).query(FILE_QUERY),
         ScopeCase::new(Method::POST, "/v1/glob", WRITE_ONLY)
             .json(json!({"path": "/a", "pattern": "*"})),
         ScopeCase::new(Method::POST, "/v1/grep", WRITE_ONLY)
@@ -133,6 +130,22 @@ fn read_cases() -> Vec<ScopeCase> {
     ]
 }
 
+/// The change log and the version list need `fs:history`; `fs:read` alone shows no history.
+fn history_cases() -> Vec<ScopeCase> {
+    vec![
+        ScopeCase::new(Method::GET, "/v1/changes", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::GET, "/v1/versions", READ_WRITE_SCOPES).query(FILE_QUERY),
+    ]
+}
+
+/// A restore writes old content: `fs:write` is not enough without `fs:versions`.
+fn restore_cases() -> Vec<ScopeCase> {
+    vec![
+        ScopeCase::new(Method::POST, "/v1/restore", READ_WRITE_SCOPES)
+            .json(json!({"path": FILE_PATH, "at": "1"})),
+    ]
+}
+
 fn admin_cases() -> Vec<ScopeCase> {
     vec![
         ScopeCase::new(Method::GET, "/v1/tenant/settings", READ_WRITE_SCOPES),
@@ -141,8 +154,15 @@ fn admin_cases() -> Vec<ScopeCase> {
         ScopeCase::new(Method::PUT, "/v1/acl", READ_WRITE_SCOPES)
             .json(json!({"path": "/a", "entries": []})),
         ScopeCase::new(Method::DELETE, "/v1/acl", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::GET, "/v1/anchors", READ_WRITE_SCOPES).query(PATH_QUERY),
         ScopeCase::new(Method::PUT, "/v1/anchors", READ_WRITE_SCOPES).json(json!({"path": "/a"})),
         ScopeCase::new(Method::DELETE, "/v1/anchors", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(
+            Method::POST,
+            "/v1/history/purge",
+            "fs:read fs:write fs:versions",
+        )
+        .json(json!({"path": "/a"})),
         ScopeCase::new(Method::POST, "/v1/links", READ_WRITE_SCOPES)
             .json(json!({"path": "/l", "target": "/a"})),
         ScopeCase::new(Method::DELETE, "/v1/links", READ_WRITE_SCOPES).query(&[("path", "/l")]),
@@ -152,6 +172,8 @@ fn admin_cases() -> Vec<ScopeCase> {
 fn all_cases() -> Vec<ScopeCase> {
     let mut cases = write_cases();
     cases.extend(read_cases());
+    cases.extend(history_cases());
+    cases.extend(restore_cases());
     cases.extend(admin_cases());
     cases
 }
@@ -257,4 +279,42 @@ async fn open_mode_without_identity_is_root() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(app.root().put_text(FILE_PATH, "x").await.status(), 201);
+}
+
+/// The status of each history route for an open-mode caller holding only `scope`, with a
+/// file at `FILE_PATH`.
+async fn history_statuses(app: &TestApp, scope: &str) -> Vec<(String, StatusCode)> {
+    let mut statuses = Vec::new();
+    for case in history_cases() {
+        let request = app
+            .user(SUBJECT)
+            .scope(scope)
+            .request(case.method.clone(), &case.url);
+        let response = case.apply(request).send().await.unwrap();
+        statuses.push((case.operation(), response.status()));
+    }
+    statuses
+}
+
+async fn assert_history_statuses(scope: &str, expected: StatusCode) {
+    let app = TestApp::spawn().await;
+    app.root().seed_text(FILE_PATH, "x").await;
+    for (operation, status) in history_statuses(&app, scope).await {
+        assert_eq!(status, expected, "{scope}: {operation}");
+    }
+}
+
+#[tokio::test]
+async fn fs_read_alone_sees_no_history() {
+    assert_history_statuses(READ_ONLY, StatusCode::FORBIDDEN).await;
+}
+
+#[tokio::test]
+async fn fs_versions_implies_fs_history() {
+    assert_history_statuses("fs:read fs:versions", StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn admin_implies_both() {
+    assert_history_statuses("fs:admin", StatusCode::OK).await;
 }

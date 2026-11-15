@@ -1,10 +1,13 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
-use mindmount_proto::ids::{CarrierId, ETag, NodeId, Version};
+use mindmount_proto::ids::{CarrierId, ChangeId, ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
 
+use crate::blobs::BlobKey;
 use crate::error::{AppResult, DbContext};
 use crate::store::access::Perm;
 use crate::store::ids::{Sha256, TenantId};
@@ -12,48 +15,21 @@ use crate::store::ids::{Sha256, TenantId};
 /// Every node column except `content`, plus the link target's path, carrier and kind.
 /// Content is fetched only when a file body is actually read.
 pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
-     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
-     n.version, n.snapshots, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
+     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.object_key, n.content_sha256, n.size_bytes, n.media_type, \
+     n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
+     n.history, n.history_window_days, n.history_since, n.history_until";
 
 /// `NODE_COLUMNS` for a file row just written by `INSERT INTO nodes AS n` or `UPDATE nodes n`
 /// with `RETURNING`: a file is no link, so the link-target columns are `NULL` of their types,
 /// and `NodeRow`'s `FromRow` reads the row unchanged. It saves the read-back of the rows.
 pub const FILE_RETURNING: &str = "n.id, n.path, n.kind, n.target_id, NULL::text AS target_path, \
      NULL::uuid AS target_carrier, NULL::text AS target_kind, n.traverse, n.acl_node_id, \
-     n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
-     n.version, n.snapshots, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
+     n.external_key, n.object_key, n.content_sha256, n.size_bytes, n.media_type, \
+     n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
+     n.history, n.history_window_days, n.history_since, n.history_until";
 
 pub const NODE_FROM: &str =
     "nodes n LEFT JOIN nodes t ON t.tenant_id = n.tenant_id AND t.id = n.target_id";
-
-/// Whether files below an anchor keep snapshots of their versions. The nearest anchor that
-/// sets it decides; stored in `nodes.snapshots` as `NULL` (inherit), `true` or `false`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnapshotPolicy {
-    Inherit,
-    On,
-    Off,
-}
-
-impl From<Option<bool>> for SnapshotPolicy {
-    fn from(stored: Option<bool>) -> Self {
-        match stored {
-            None => Self::Inherit,
-            Some(true) => Self::On,
-            Some(false) => Self::Off,
-        }
-    }
-}
-
-impl From<SnapshotPolicy> for Option<bool> {
-    fn from(policy: SnapshotPolicy) -> Self {
-        match policy {
-            SnapshotPolicy::Inherit => None,
-            SnapshotPolicy::On => Some(true),
-            SnapshotPolicy::Off => Some(false),
-        }
-    }
-}
 
 /// The node a link points at, as much of it as deciding whether the link may be shown needs.
 #[derive(Debug, Clone)]
@@ -61,6 +37,74 @@ pub struct LinkTarget {
     pub path: FsPath,
     pub carrier_id: CarrierId,
     pub kind: NodeKind,
+}
+
+/// An anchor's own history policy (`nodes.history` and its columns); every other node
+/// inherits. An anchor keeps its history start and end whatever its state, so a point-in-time
+/// view can still refuse a moment before the start or after the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryFlag {
+    Inherit {
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    },
+    On {
+        window_days: u16,
+        since: DateTime<Utc>,
+    },
+    Off {
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    },
+}
+
+impl HistoryFlag {
+    /// Whether the node sets a policy of its own (on or off) rather than inheriting one.
+    pub fn is_set(&self) -> bool {
+        !matches!(self, Self::Inherit { .. })
+    }
+
+    /// The history start and end the anchor keeps (an `on` anchor has no end).
+    pub fn stamps(&self) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        match *self {
+            Self::Inherit { since, until } | Self::Off { since, until } => (since, until),
+            Self::On { since, .. } => (Some(since), None),
+        }
+    }
+}
+
+/// Read from the four history columns of `NODE_COLUMNS`, so a query that reads only those can
+/// flatten it into its row.
+impl<'r> FromRow<'r, PgRow> for HistoryFlag {
+    fn from_row(row: &'r PgRow) -> sqlx::Result<Self> {
+        history_flag(row)
+    }
+}
+
+/// The history columns as stored. A row that breaks the `nodes_history_policy` check cannot
+/// exist, so an `on` row always has its window and start.
+fn history_flag(row: &PgRow) -> sqlx::Result<HistoryFlag> {
+    let history: Option<bool> = row.try_get("history")?;
+    let window_days: Option<i32> = row.try_get("history_window_days")?;
+    let since: Option<DateTime<Utc>> = row.try_get("history_since")?;
+    let until: Option<DateTime<Utc>> = row.try_get("history_until")?;
+    Ok(
+        match (
+            history,
+            window_days.and_then(|days| u16::try_from(days).ok()),
+            since,
+        ) {
+            (Some(true), Some(window_days), Some(since)) => HistoryFlag::On { window_days, since },
+            (Some(true), _, _) => {
+                return Err(sqlx::Error::ColumnDecode {
+                    index: "history".into(),
+                    source: "an anchor with history on has no window or start".into(),
+                });
+            }
+            (Some(false), _, since) => HistoryFlag::Off { since, until },
+            (None, _, since) => HistoryFlag::Inherit { since, until },
+        },
+    )
 }
 
 /// One row of `nodes` as `NODE_COLUMNS` loads it: everything but the content.
@@ -80,8 +124,8 @@ pub struct NodeRow {
     pub carrier_id: CarrierId,
     /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
-    /// For a blob file, the digest naming its blob; `None` for inline content.
-    pub blob_sha256: Option<Sha256>,
+    /// For content in S3, the key of its object; `None` for inline content.
+    pub object_key: Option<BlobKey>,
     /// For a file, the SHA-256 of its content.
     pub content_sha256: Option<Sha256>,
     /// For a file, the content's length in bytes.
@@ -90,14 +134,14 @@ pub struct NodeRow {
     /// Starts at 1 and grows by one on every content or metadata write; with `id` it makes
     /// the ETag.
     pub version: Version,
-    /// For an anchor, its snapshot policy; `Inherit` on every other node.
-    pub snapshots: SnapshotPolicy,
     /// The caller's JSON object for the node.
     pub metadata: serde_json::Value,
     pub created_by: String,
     pub modified_by: String,
     pub created_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
+    /// An anchor's history policy; `Inherit` for every other node.
+    pub history: HistoryFlag,
 }
 
 impl<'r> FromRow<'r, PgRow> for NodeRow {
@@ -111,17 +155,17 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             traverse: row.try_get("traverse")?,
             carrier_id: row.try_get("acl_node_id")?,
             external_key: row.try_get("external_key")?,
-            blob_sha256: row.try_get("blob_sha256")?,
+            object_key: row.try_get("object_key")?,
             content_sha256: row.try_get("content_sha256")?,
             size_bytes: row.try_get("size_bytes")?,
             media_type: row.try_get("media_type")?,
             version: row.try_get("version")?,
-            snapshots: row.try_get::<Option<bool>, _>("snapshots")?.into(),
             metadata: row.try_get("metadata")?,
             created_by: row.try_get("created_by")?,
             modified_by: row.try_get("modified_by")?,
             created_at: row.try_get("created_at")?,
             modified_at: row.try_get("modified_at")?,
+            history: history_flag(row)?,
         })
     }
 }
@@ -192,12 +236,7 @@ impl NodeRow {
 
 /// A node row for unit tests, with placeholder values for everything a test does not set.
 #[cfg(test)]
-pub(crate) fn test_node(
-    path: &str,
-    kind: NodeKind,
-    carrier_id: CarrierId,
-    snapshots: SnapshotPolicy,
-) -> NodeRow {
+pub(crate) fn test_node(path: &str, kind: NodeKind, carrier_id: CarrierId) -> NodeRow {
     NodeRow {
         id: NodeId::new_v4(),
         path: FsPath::parse(path).unwrap(),
@@ -207,17 +246,20 @@ pub(crate) fn test_node(
         traverse: None,
         carrier_id,
         external_key: None,
-        blob_sha256: None,
+        object_key: None,
         content_sha256: None,
         size_bytes: None,
         media_type: None,
         version: Version::new(1),
-        snapshots,
         metadata: serde_json::Value::Null,
         created_by: "t".into(),
         modified_by: "t".into(),
         created_at: Utc::now(),
         modified_at: Utc::now(),
+        history: HistoryFlag::Inherit {
+            since: None,
+            until: None,
+        },
     }
 }
 
@@ -304,17 +346,65 @@ pub async fn has_descendants(
         .db("has_descendants")
 }
 
-/// The node's current version, row-locked (`FOR UPDATE`) so that it cannot change before the
-/// transaction ends. Preconditions compare against it.
-pub(crate) async fn locked_version(
+/// A file row as a writer holds it: locked (`FOR UPDATE`) until the transaction ends, so
+/// none of these can change meanwhile.
+#[derive(Debug, Clone, sqlx::FromRow, serde::Deserialize)]
+pub struct LockedFile {
+    /// The current version; preconditions compare against it.
+    pub version: Version,
+    /// The S3 object the content is in, which a write that replaces or deletes the content
+    /// releases.
+    pub object_key: Option<BlobKey>,
+    /// The file's newest version in its history, if any.
+    pub history_change_id: Option<ChangeId>,
+}
+
+/// Locks the file `id` and reads what a writer needs from it, in the one statement the write
+/// path runs anyway.
+pub(crate) async fn locked_file(
     conn: &mut PgConnection,
     tenant: TenantId,
     id: NodeId,
-) -> AppResult<Version> {
-    sqlx::query_scalar("SELECT version FROM nodes WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
-        .bind(tenant)
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await
-        .db("locked_version")
+) -> AppResult<LockedFile> {
+    sqlx::query_as(
+        "SELECT version, object_key, history_change_id FROM nodes
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await
+    .db("locked_file")
+}
+
+/// A file row `locked_files` locked.
+#[derive(sqlx::FromRow)]
+struct LockedRow {
+    id: NodeId,
+    #[sqlx(flatten)]
+    file: LockedFile,
+}
+
+/// Locks the rows `ids` `FOR UPDATE` as `locked_file` does, in node-id order, in one statement
+/// (the sort runs below the lock, so the rows are locked in that order): a folder restore's
+/// files and the sources of the files it returns. An id with no row is left out. No
+/// statement for no id.
+pub(crate) async fn locked_files(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    ids: &[NodeId],
+) -> AppResult<HashMap<NodeId, LockedFile>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<LockedRow> = sqlx::query_as(
+        "SELECT id, version, object_key, history_change_id FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .db("restore_lock_rows")?;
+    Ok(rows.into_iter().map(|row| (row.id, row.file)).collect())
 }

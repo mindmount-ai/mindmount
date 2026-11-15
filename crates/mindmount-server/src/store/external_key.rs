@@ -4,7 +4,7 @@ use sqlx::PgConnection;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 
-const UNIQUE_VIOLATION: &str = "23505";
+pub(super) const UNIQUE_VIOLATION: &str = "23505";
 /// A violation names the partition's index, whose name Postgres derives from the partition
 /// and its columns (`nodes_p7_tenant_id_external_key_idx`), not the parent's `nodes_external_key`.
 const EXTERNAL_KEY_INDEX_MARKER: &str = "external_key";

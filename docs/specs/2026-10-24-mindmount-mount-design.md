@@ -799,10 +799,11 @@ has no fixed capacity, and tools that check free space before writing then go ah
    `target_if_match` without `overwrite: true` is `400`: it would never be checked.
 3. **Append.** `POST /v1/files/{*path}?append` with `If-Match` (required) and the new
    bytes as the body. Content in Postgres is extended in the database while within the
-   inline limit; otherwise the server writes a new blob (old content streamed from S3,
-   then the new bytes), as for any write. Same audit row, version bump, snapshot and size
-   rules as `PUT`: the result is stored exactly as a `PUT` of the full content would be
-   (in Postgres as text or binary, or a blob, decided from the content). Append costs a full
+   inline limit; otherwise the server writes a new S3 object (old content streamed from S3,
+   then the new bytes), as for any write. Same audit row, version number bump, file history
+   version (where the folder keeps history) and size rules as `PUT`: the result is stored exactly
+   as a `PUT` of the full content would be (in Postgres as text or binary, or in S3, decided
+   from the content). Append costs a full
    rewrite of the file on the server, so the client sizes its deadline on the resulting
    size.
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after

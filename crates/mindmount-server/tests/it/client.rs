@@ -11,17 +11,20 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::IntoResponse;
 use bytes::Bytes;
 use common::{ADMIN_SCOPES, TestApp, p};
+
+use crate::history::invariant;
 use mindmount_client::{
     Auth, BatchRequest, Client, ClientConfig, ClientError, Fetched, RetryPolicy,
-    SETTINGS_UPDATE_ATTEMPTS, Uuid, WriteCondition, WriteOptions,
+    SETTINGS_UPDATE_ATTEMPTS, Uuid, VersionsTarget, WriteCondition, WriteOptions,
 };
 use mindmount_proto::api::{
     BatchDelete, BatchItem, BatchPut, EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest,
-    MoveRequest, ReadBatchRequest,
+    HistorySetting, MoveRequest, PurgeRequest, ReadBatchRequest, RestoreRequest,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
+use mindmount_proto::wire::At;
 use mindmount_proto::wire::NOT_STARTED_HEADER;
 
 fn client(app: &TestApp) -> Client {
@@ -170,6 +173,99 @@ async fn round_trips_every_file_operation() {
     fs.delete(&p("/docs/b.md")).await.unwrap();
     let missing = fs.read(&p("/docs/b.md")).await.unwrap_err();
     assert_eq!(missing.code(), Some(ErrorCode::NotFound));
+}
+
+/// The history calls against a real server: the version list by path and by node id, the
+/// reads at a moment (`get_file_at`, `stat_at`, `list_at`, `list_all_at`), restore, the
+/// anchors listing and purge, each change followed by the content invariant.
+#[tokio::test]
+async fn round_trips_every_history_operation() {
+    let app = TestApp::spawn().await;
+    let fs = client(&app);
+    fs.put_anchor(&p("/docs"), Some(HistorySetting::On), Some(30))
+        .await
+        .unwrap();
+    invariant::check(&app, None).await;
+    let created = fs.put(&p("/docs/a.md"), "one", None).await.unwrap();
+    fs.put(&p("/docs/a.md"), "two!", None).await.unwrap();
+    invariant::check(&app, None).await;
+
+    let by_path = fs
+        .versions(&VersionsTarget::Path(p("/docs/a.md")), None, None)
+        .await
+        .unwrap();
+    assert_eq!(by_path.versions.len(), 2, "the create and the save");
+    let first = At::Change(by_path.versions[1].change_id);
+    assert_eq!(
+        fs.get_file_at(&p("/docs/a.md"), first)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"one"
+    );
+    let entry = fs.stat_at(&p("/docs/a.md"), first).await.unwrap();
+    assert_eq!(entry.size_bytes, Some(3));
+    assert_eq!(entry.change_id, Some(by_path.versions[1].change_id));
+    let page = fs.list_at(&p("/docs"), first, None, None).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.next_cursor, None);
+    let all = fs.list_all_at(&p("/docs"), first).await.unwrap();
+    assert_eq!(all, page.entries);
+
+    let restored = fs
+        .restore(&RestoreRequest {
+            path: p("/docs/a.md"),
+            at: first,
+            to: Some(p("/docs/b.md")),
+            overwrite: false,
+            if_match: None,
+            if_unchanged_since: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.written, [p("/docs/b.md")]);
+    invariant::check(&app, None).await;
+    assert_eq!(fs.read(&p("/docs/b.md")).await.unwrap().as_ref(), b"one");
+
+    fs.delete(&p("/docs/a.md")).await.unwrap();
+    invariant::check(&app, None).await;
+    let node_id = created.node_id.expect("a file has a node id");
+    let by_node = fs
+        .versions(&VersionsTarget::Node(node_id), None, None)
+        .await
+        .unwrap();
+    assert_eq!(by_node.node_id, node_id);
+    assert_eq!(
+        by_node.versions.len(),
+        3,
+        "a deleted file keeps its versions"
+    );
+
+    let anchors = fs.anchors(&p("/"), None, None).await.unwrap();
+    assert!(
+        anchors
+            .anchors
+            .iter()
+            .any(|anchor| anchor.path == p("/docs")),
+        "{anchors:?}"
+    );
+    let dry_run = PurgeRequest {
+        path: p("/docs"),
+        before: None,
+        dry_run: true,
+    };
+    let would = fs.purge(&dry_run).await.unwrap();
+    assert!(would.versions > 0, "{would:?}");
+    invariant::check(&app, None).await;
+    let purged = fs
+        .purge(&PurgeRequest {
+            dry_run: false,
+            ..dry_run
+        })
+        .await
+        .unwrap();
+    assert_eq!(purged, would);
+    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
@@ -1395,7 +1491,7 @@ async fn update_tenant_settings_reapplies_its_change_after_a_conflict() {
             match (method, earlier_of_this_method) {
                 (Method::GET, 0) => ([("etag", "\"settings-1\"")], "{}").into_response(),
                 (Method::GET, _) => {
-                    ([("etag", "\"settings-2\"")], r#"{"snapshot_keep_last":7}"#).into_response()
+                    ([("etag", "\"settings-2\"")], r#"{"inline_max_bytes":7}"#).into_response()
                 }
                 (Method::PUT, 0) => (
                     StatusCode::PRECONDITION_FAILED,
@@ -1418,17 +1514,18 @@ async fn update_tenant_settings_reapplies_its_change_after_a_conflict() {
     });
     let fs = Client::with_config(serve(app).await, open_auth(), fast_config(1)).unwrap();
 
+    // The change is applied again to what the second read returned.
     let settings = fs
-        .update_tenant_settings(|settings| settings.snapshot_retention_days = Some(30))
+        .update_tenant_settings(|settings| {
+            settings.inline_max_bytes = Some(settings.inline_max_bytes.unwrap_or(0) + 1);
+        })
         .await
         .unwrap();
 
     assert_eq!(
         settings,
         mindmount_proto::api::TenantSettings {
-            inline_max_bytes: None,
-            snapshot_retention_days: Some(30),
-            snapshot_keep_last: Some(7),
+            inline_max_bytes: Some(8),
         }
     );
     let methods: Vec<Method> = seen
@@ -1471,7 +1568,7 @@ async fn update_tenant_settings_gives_up_after_its_attempts() {
     let fs = Client::with_config(serve(app).await, open_auth(), fast_config(1)).unwrap();
 
     let error = fs
-        .update_tenant_settings(|settings| settings.snapshot_retention_days = Some(30))
+        .update_tenant_settings(|settings| settings.inline_max_bytes = Some(30))
         .await
         .unwrap_err();
 

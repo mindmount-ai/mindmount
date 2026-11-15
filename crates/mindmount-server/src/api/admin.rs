@@ -3,12 +3,12 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use mindmount_proto::api::{
-    AclResponse, CreateLinkRequest, PutAnchorRequest, ReadableIdsResponse, SetAclRequest,
-    TenantSettings,
+    AclResponse, AnchorsResponse, CreateLinkRequest, PutAnchorRequest, ReadableIdsResponse,
+    SetAclRequest, TenantSettings,
 };
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
-use mindmount_proto::wire::PathQuery;
+use mindmount_proto::wire::{AnchorsQuery, PathQuery};
 
 use super::extract::{
     AdminMutation, AdminScope, ApiJson, ApiQuery, Mutation, ReadScope, Tenant, parse_query_path,
@@ -16,6 +16,7 @@ use super::extract::{
 use super::headers::if_match_passes;
 use crate::app::AppState;
 use crate::auth::Caller;
+use crate::config::bounded;
 use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, Forbidden, NotFound, PreconditionFailed,
@@ -23,9 +24,9 @@ use crate::openapi::error_responses::{
 use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::access::check_requested_path;
 use crate::store::acl::{get_acl, get_readable_ids, remove_acl, set_acl};
-use crate::store::anchors::{delete_anchor, put_anchor};
+use crate::store::anchors::{AnchorsPage, delete_anchor, list_anchors, put_anchor};
+use crate::store::history_policy::PolicySetting;
 use crate::store::links::{create_link, delete_link};
-use crate::store::node::SnapshotPolicy;
 use crate::store::settings as tenant_settings;
 
 /// Settings apply to every path, so they address the root: a token limited to some `paths`
@@ -127,6 +128,35 @@ pub async fn delete_acl(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const DEFAULT_ANCHORS_LIMIT: usize = 100;
+
+/// The anchors at or below `path`, with their history policy and history size.
+#[utoipa::path(
+    get, path = "/v1/anchors",
+    params(QueryPath, ("cursor" = Option<String>, Query, description = "The `next_cursor` of the previous page"), ("limit" = Option<usize>, Query)),
+    responses((status = 200, body = mindmount_proto::api::AnchorsResponse), BadRequest, Forbidden),
+    tag = "admin"
+)]
+pub async fn list_anchors_handler(
+    State(state): State<AppState>,
+    AdminScope(Tenant { id: tenant, caller }): AdminScope,
+    ApiQuery(query): ApiQuery<AnchorsQuery<String>>,
+) -> AppResult<Json<AnchorsResponse>> {
+    let path = parse_query_path(&query.path)?;
+    check_requested_path(&caller, &path)?;
+    let cursor = query.cursor.as_deref().map(parse_query_path).transpose()?;
+    let page = AnchorsPage {
+        path: &path,
+        cursor: cursor.as_ref(),
+        limit: bounded(
+            query.limit,
+            DEFAULT_ANCHORS_LIMIT,
+            state.config.limits.listing.list_max,
+        ),
+    };
+    Ok(Json(list_anchors(&state, tenant, page).await?))
+}
+
 #[utoipa::path(
     put, path = "/v1/anchors",
     params(ContextHeader),
@@ -140,21 +170,14 @@ pub async fn put_anchor_handler(
     ApiJson(body): ApiJson<PutAnchorRequest>,
 ) -> AppResult<Json<EntryMeta>> {
     check_requested_path(&op.caller, &body.path)?;
-    Ok(Json(
-        put_anchor(
-            &state,
-            &op,
-            &body.path,
-            SnapshotPolicy::from(body.snapshots),
-        )
-        .await?,
-    ))
+    let setting = PolicySetting::from_request(body.history, body.window_days)?;
+    Ok(Json(put_anchor(&state, &op, &body.path, setting).await?))
 }
 
 #[utoipa::path(
     delete, path = "/v1/anchors",
     params(QueryPath, ContextHeader),
-    responses((status = 204, description = "Anchor removed"), BadRequest, Forbidden, NotFound),
+    responses((status = 204, description = "Anchor removed; one with a history start or end stays as an inherit anchor, its ACL and policy cleared"), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
 pub async fn delete_anchor_handler(

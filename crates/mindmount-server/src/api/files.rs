@@ -7,7 +7,7 @@ use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use mindmount_proto::ids::{ChangeId, ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::wire::{EXTERNAL_KEY_HEADER, METADATA_HEADER};
+use mindmount_proto::wire::{At, EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use serde::Deserialize;
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -26,24 +26,25 @@ use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
 use crate::ingest::{IngestLimits, Ingested, Stored, ingest, interrupted};
 use crate::openapi::error_responses::{
-    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
+    BadRequest, Conflict, Forbidden, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
 };
 use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
-use crate::store::blob_rows::blob_object_key;
+use crate::store::at::{self as past, VersionRow};
 use crate::store::external_key::validate_external_key;
 use crate::store::files::{InlineContent, delete_file, read_inline_content};
-use crate::store::history::{SnapshotRow, visible_snapshot};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::ids::{Sha256, TenantId};
+use crate::store::media::guess_media_type;
 use crate::store::node::NodeRow;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::settings;
+use crate::store::versions;
 use crate::store::write::{
-    BufferedCommit, WriteKind, WriteOutcome, WriteRequest, commit_buffered_write, commit_write,
-    delete_orphaned_upload,
+    BufferedCommit, WriteContent, WriteKind, WriteOutcome, WriteRequest, commit_buffered_write,
+    commit_write,
 };
 use crate::tenancy::EffectiveSettings;
 
@@ -133,12 +134,13 @@ impl WriteFields {
     fn into_request<'a>(self, path: &'a FsPath, content: &'a Ingested) -> WriteRequest<'a> {
         WriteRequest {
             path,
-            content,
+            content: WriteContent::Ingested(content),
             media_type: self.media_type,
             metadata: self.metadata,
             external_key: self.external_key,
             precondition: self.precondition,
             kind: self.kind,
+            reinsert_node: None,
         }
     }
 
@@ -172,6 +174,7 @@ impl WriteFields {
 }
 
 /// Stores `content` as the file's new content, commits the write and answers with the entry.
+/// An upload whose write does not commit is queued for deletion by its guard.
 async fn ingest_and_commit<S>(
     state: &AppState,
     op: &Operation,
@@ -183,8 +186,9 @@ async fn ingest_and_commit<S>(
 where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
-    let ingested = ingest(
+    let mut ingested = ingest(
         content,
+        &state.db,
         state.blobs.as_ref(),
         op.tenant,
         &ingest_limits(state, inline_max),
@@ -192,11 +196,9 @@ where
         &state.upload_slots,
     )
     .await?;
-    let write = fields.into_request(path, &ingested);
-    match commit_write(state, op, &write).await {
-        Ok(outcome) => Ok(written_response(state, path, outcome)),
-        Err(error) => Err(delete_refused_upload(state, error, &ingested)),
-    }
+    let outcome = commit_write(state, op, &fields.into_request(path, &ingested)).await?;
+    ingested.adopted();
+    Ok(written_response(path, outcome))
 }
 
 /// A `PUT` whose declared length is within the inline-limit ceiling (`max_inline_setting`)
@@ -215,8 +217,9 @@ where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
     let ceiling = state.config.limits.tenant_defaults.max_inline_setting;
-    let buffered = ingest(
+    let mut buffered = ingest(
         content,
+        &state.db,
         state.blobs.as_ref(),
         op.tenant,
         &ingest_limits(state, ceiling),
@@ -225,10 +228,12 @@ where
     )
     .await?;
     let write = fields.into_request(path, &buffered);
-    let inline_max_bytes = match commit_buffered_write(state, op, &write).await {
-        Ok(BufferedCommit::Written(outcome)) => return Ok(written_response(state, path, *outcome)),
-        Ok(BufferedCommit::OverInlineLimit { inline_max_bytes }) => inline_max_bytes,
-        Err(error) => return Err(delete_refused_upload(state, error, &buffered)),
+    let inline_max_bytes = match commit_buffered_write(state, op, &write).await? {
+        BufferedCommit::Written(outcome) => {
+            buffered.adopted();
+            return Ok(written_response(path, *outcome));
+        }
+        BufferedCommit::OverInlineLimit { inline_max_bytes } => inline_max_bytes,
     };
     let fields = WriteFields::from_request(write);
     let bytes = match buffered.stored {
@@ -244,25 +249,9 @@ where
     ingest_and_commit(state, op, path, content, fields, inline_max_bytes).await
 }
 
-/// The answer to a committed write; an upload the commit did not use (an identical blob
-/// already existed) is deleted.
-fn written_response(state: &AppState, path: &FsPath, outcome: WriteOutcome) -> Response {
-    let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
-    if let Some(orphan) = outcome.orphaned_upload {
-        delete_orphaned_upload(state.blobs.clone(), orphan);
-    }
-    response
-}
-
-/// Deletes this request's upload after a refusal (4xx), which rolled the transaction back, so
-/// no row references it. After a 5xx the commit may have succeeded: leave it to the sweep.
-fn delete_refused_upload(state: &AppState, error: AppError, content: &Ingested) -> AppError {
-    if !error.is_system_failure()
-        && let Stored::Blob(key) = &content.stored
-    {
-        delete_orphaned_upload(state.blobs.clone(), key.clone());
-    }
-    error
+/// The answer to a committed write.
+fn written_response(path: &FsPath, outcome: WriteOutcome) -> Response {
+    entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path))
 }
 
 #[utoipa::path(
@@ -322,36 +311,11 @@ pub enum Redirect {
     Direct,
 }
 
+/// The query of a file read: how to deliver it, and the moment to read it at.
 #[derive(Deserialize, Default)]
 pub struct ReadQuery {
     pub redirect: Option<Redirect>,
-    /// Serve the snapshot this change took of the file now at the path.
-    pub at_change: Option<ChangeId>,
-}
-
-/// Which content of the file at a path a read serves.
-enum ReadTarget<'a> {
-    Live(&'a FsPath),
-    /// The snapshot that change `change_id` took of the file now at `path`.
-    Snapshot {
-        path: &'a FsPath,
-        change_id: ChangeId,
-    },
-}
-
-impl<'a> ReadTarget<'a> {
-    fn new(path: &'a FsPath, at_change: Option<ChangeId>) -> Self {
-        match at_change {
-            Some(change_id) => Self::Snapshot { path, change_id },
-            None => Self::Live(path),
-        }
-    }
-
-    fn path(&self) -> &'a FsPath {
-        match self {
-            Self::Live(path) | Self::Snapshot { path, .. } => path,
-        }
-    }
+    pub at: Option<At>,
 }
 
 /// How a read is asked for, apart from what it reads.
@@ -359,6 +323,7 @@ struct ReadOptions<'a> {
     headers: &'a HeaderMap,
     redirect: Option<Redirect>,
     want_body: bool,
+    at: Option<At>,
 }
 
 enum Payload {
@@ -377,24 +342,24 @@ enum FileRead {
 }
 
 struct FileContent {
-    node: NodeRow,
+    media_type: Option<String>,
     payload: Payload,
     /// Bytes in the representation served: the inline content's own length, or the recorded
     /// size for a blob. Headers and ranges use this, never a separately read value.
     size: u64,
     range: Option<ByteRange>,
-    /// The live file's `ETag::current`, or a snapshot's `ETag::snapshot`.
+    /// The file's `ETag::current`, or a version's `ETag::version`.
     etag: ETag,
 }
 
 /// Where the bytes of a read are stored.
 enum StoredBody {
-    /// The live file's content in Postgres, loaded only when the body is served.
-    LiveInline(NodeId),
-    Inline(Bytes),
-    Blob(Sha256),
-    /// A snapshot row that holds neither content nor a blob.
-    Missing,
+    /// The file's content in Postgres, loaded only when the body is served.
+    Inline(NodeId),
+    /// The S3 object of the file's content.
+    Blob(BlobKey),
+    /// A version's own inline bytes, by its start change.
+    VersionInline(ChangeId),
 }
 
 /// What a read serves, known before any content loads, so a conditional request loads none.
@@ -405,46 +370,51 @@ struct ContentSource {
 }
 
 impl ContentSource {
-    /// The live file's bytes by the read rule: `content_bytes` if set, else the S3 blob if
-    /// `blob_sha256` is set, else `content_text`. A file never has both `content_bytes` and a
-    /// blob, so checking the blob first here and the two Postgres columns in
+    /// The live file's bytes by the read rule: `content_bytes` if set, else the S3 object if
+    /// `object_key` is set, else `content_text`. A file never has both `content_bytes` and an
+    /// object, so checking the object first here and the two Postgres columns in
     /// `read_inline_content` follows the same order. `content_text` is the searchable text,
     /// served as the content only when the other two are `NULL`.
     fn from_node(node: &NodeRow) -> Self {
         Self {
             etag: ETag::current(node.id, node.version),
             recorded_size: node.size(),
-            body: match &node.blob_sha256 {
-                None => StoredBody::LiveInline(node.id),
-                Some(sha) => StoredBody::Blob(*sha),
+            body: match &node.object_key {
+                None => StoredBody::Inline(node.id),
+                Some(key) => StoredBody::Blob(key.clone()),
             },
-        }
-    }
-
-    fn from_snapshot(snapshot: SnapshotRow) -> Self {
-        let recorded_size = snapshot.size();
-        let body = match (snapshot.content, snapshot.blob_sha256) {
-            (Some(bytes), _) => StoredBody::Inline(Bytes::from(bytes)),
-            (None, Some(sha)) => StoredBody::Blob(sha),
-            (None, None) => StoredBody::Missing,
-        };
-        Self {
-            etag: ETag::snapshot(snapshot.node_id, snapshot.change_id),
-            recorded_size,
-            body,
         }
     }
 }
 
-/// The body to serve for blob `sha`: the object, or a presigned URL when asked for one.
+impl ContentSource {
+    /// A version's own content: its inline bytes or its key, tagged so that a merge into the
+    /// version (new content, new hash) changes the tag.
+    fn from_version(version: &VersionRow) -> Self {
+        let sha_hex = version
+            .content_sha256
+            .map(|sha| sha.to_hex())
+            .unwrap_or_default();
+        Self {
+            etag: ETag::version(version.node_id, version.change_id, &sha_hex),
+            recorded_size: version
+                .size_bytes
+                .and_then(|size| u64::try_from(size).ok())
+                .unwrap_or(0),
+            body: match &version.object_key {
+                None => StoredBody::VersionInline(version.change_id),
+                Some(key) => StoredBody::Blob(key.clone()),
+            },
+        }
+    }
+}
+
+/// The body to serve for the object `key`: the object, or a presigned URL when asked for one.
 async fn blob_payload(
     state: &AppState,
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    sha: &Sha256,
+    key: BlobKey,
     redirect: Option<Redirect>,
 ) -> AppResult<Payload> {
-    let key = blob_object_key(conn, tenant, sha).await?;
     if redirect != Some(Redirect::Presigned) {
         return Ok(Payload::Blob(key));
     }
@@ -453,43 +423,40 @@ async fn blob_payload(
 }
 
 /// Runs in one read-only snapshot (`tenant_read_tx`), so the version, size and content all
-/// describe the same write even while another request overwrites the file.
+/// describe the same write even while another request overwrites the file. With `at`, reads
+/// the file that was at the path then (spec 8), which needs `fs:versions`.
 async fn read_file(
     state: &AppState,
     tenant: &Tenant,
-    target: ReadTarget<'_>,
+    path: &FsPath,
     options: &ReadOptions<'_>,
 ) -> AppResult<FileRead> {
+    if options.at.is_some() {
+        tenant.caller.require_versions()?;
+    }
     let (mut tx, resolved, mut access) =
-        resolve_in_read_tx(state, tenant.id, &tenant.caller, target.path()).await?;
-    let (node, _) = access
-        .check_existing_file(&mut tx, &resolved, Need::Read)
-        .await?;
-    let source = match target {
-        ReadTarget::Live(_) => ContentSource::from_node(node),
-        ReadTarget::Snapshot { path, change_id } => {
-            snapshot_source(&mut tx, &mut access, node, path, change_id).await?
+        resolve_in_read_tx(state, tenant.id, &tenant.caller, path).await?;
+    let (source, media_type) = match options.at {
+        None => {
+            let (node, _) = access
+                .check_existing_file(&mut tx, &resolved, Need::Read)
+                .await?;
+            (ContentSource::from_node(node), node.media_type.clone())
+        }
+        Some(at) => {
+            access.check_route(&mut tx, &resolved).await?;
+            let readable = access.readable(&mut tx).await?;
+            let n = past::resolve(&mut tx, tenant.id, at).await?;
+            let version = past::file_at(&mut tx, tenant.id, &resolved, n, &readable).await?;
+            (
+                ContentSource::from_version(&version),
+                guess_media_type(&version.path),
+            )
         }
     };
-    let read = build_read(state, &mut tx, tenant.id, node.clone(), source, options).await?;
+    let read = build_read(state, &mut tx, tenant.id, media_type, source, options).await?;
     tx.rollback().await?;
     Ok(read)
-}
-
-/// The snapshot `change_id` of `node`, the file now at `path`. A snapshot of any other node
-/// (an earlier file at the same path) is `not_found`, as is one the caller may not see.
-async fn snapshot_source(
-    conn: &mut PgConnection,
-    access: &mut Access<'_>,
-    node: &NodeRow,
-    path: &FsPath,
-    change_id: ChangeId,
-) -> AppResult<ContentSource> {
-    let snapshot = visible_snapshot(conn, access, change_id)
-        .await?
-        .filter(|snapshot| snapshot.node_id == node.id)
-        .ok_or_else(|| AppError::not_found(path))?;
-    Ok(ContentSource::from_snapshot(snapshot))
 }
 
 /// Applies the conditional headers to `source`, then loads what the read serves.
@@ -497,7 +464,7 @@ async fn build_read(
     state: &AppState,
     conn: &mut PgConnection,
     tenant: TenantId,
-    node: NodeRow,
+    media_type: Option<String>,
     source: ContentSource,
     options: &ReadOptions<'_>,
 ) -> AppResult<FileRead> {
@@ -517,7 +484,7 @@ async fn build_read(
     };
     let range = byte_range(options.headers, size);
     Ok(FileRead::Content(Box::new(FileContent {
-        node,
+        media_type,
         payload,
         size,
         range,
@@ -535,17 +502,18 @@ async fn load_payload(
     redirect: Option<Redirect>,
 ) -> AppResult<(Payload, u64)> {
     let bytes = match body {
-        StoredBody::LiveInline(node_id) => Bytes::from(
+        StoredBody::Inline(node_id) => Bytes::from(
             read_inline_content(conn, tenant, node_id)
                 .await?
                 .into_bytes(),
         ),
-        StoredBody::Inline(bytes) => bytes,
-        StoredBody::Blob(sha) => {
-            let payload = blob_payload(state, conn, tenant, &sha, redirect).await?;
+        StoredBody::VersionInline(change_id) => {
+            Bytes::from(versions::read_inline_content(conn, tenant, change_id).await?)
+        }
+        StoredBody::Blob(key) => {
+            let payload = blob_payload(state, key, redirect).await?;
             return Ok((payload, recorded_size));
         }
-        StoredBody::Missing => return Err(AppError::internal("snapshot has no content")),
     };
     let size = bytes.len() as u64;
     Ok((Payload::Inline(bytes), size))
@@ -563,11 +531,7 @@ fn file_headers(response: &mut Response, content: &FileContent) {
     set(
         headers,
         header::CONTENT_TYPE,
-        content
-            .node
-            .media_type
-            .as_deref()
-            .unwrap_or(DEFAULT_MEDIA_TYPE),
+        content.media_type.as_deref().unwrap_or(DEFAULT_MEDIA_TYPE),
     );
     set(headers, header::ACCEPT_RANGES, "bytes");
     match content.range {
@@ -632,8 +596,8 @@ fn headers_response(mut content: FileContent) -> Response {
 
 #[utoipa::path(
     get, path = "/v1/files/{path}",
-    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
-    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
+    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: read the file that was at the path then (needs fs:versions)"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), BadRequest, Forbidden, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn get_file(
@@ -647,9 +611,9 @@ pub async fn get_file(
         headers: &headers,
         redirect: query.redirect,
         want_body: true,
+        at: query.at,
     };
-    let target = ReadTarget::new(&path, query.at_change);
-    match read_file(&state, &tenant, target, &options).await? {
+    match read_file(&state, &tenant, &path, &options).await? {
         FileRead::Content(content) => body_response(&state, *content).await,
         FileRead::NotModified { etag } => Ok(not_modified_response(&etag)),
     }
@@ -657,8 +621,8 @@ pub async fn get_file(
 
 #[utoipa::path(
     head, path = "/v1/files/{path}",
-    params(FilePath, ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
-    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
+    params(FilePath, ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: the file that was at the path then (needs fs:versions)"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), BadRequest, Forbidden, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn head_file(
@@ -672,9 +636,9 @@ pub async fn head_file(
         headers: &headers,
         redirect: query.redirect,
         want_body: false,
+        at: query.at,
     };
-    let target = ReadTarget::new(&path, query.at_change);
-    match read_file(&state, &tenant, target, &options).await? {
+    match read_file(&state, &tenant, &path, &options).await? {
         FileRead::Content(content) => Ok(headers_response(*content)),
         FileRead::NotModified { etag } => Ok(not_modified_response(&etag)),
     }
@@ -737,12 +701,12 @@ async fn load_for_append(
     if (node.id, node.version) != (base.node_id, base.version) {
         return Err(AppError::changed_since_read());
     }
-    let content = match &node.blob_sha256 {
+    let content = match &node.object_key {
         None => match read_inline_content(&mut tx, op.tenant, node.id).await? {
             InlineContent::Text(text) => Stored::Text(text),
             InlineContent::Bytes(bytes) => Stored::Bytes(Bytes::from(bytes)),
         },
-        Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),
+        Some(key) => Stored::Blob(key.clone()),
     };
     let settings =
         settings::effective(&mut tx, op.tenant, &state.config.limits.tenant_defaults).await?;

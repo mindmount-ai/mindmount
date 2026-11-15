@@ -97,7 +97,7 @@ uuid_id!(
     OperationId
 );
 counter_id!(
-    /// One row of the change log; also names the snapshot that change took.
+    /// One row of the change log.
     ChangeId
 );
 counter_id!(
@@ -121,30 +121,35 @@ impl CarrierId {
 }
 
 /// An entity tag as the server sends it (`ETag`) and takes it (`If-Match`): the quoted
-/// `"<node>:<version>"` of a file's current version, or `"<node>:c<change>"` of a snapshot.
+/// `"<node>:<version>"` of a file's current version.
 /// A client compares tags and never reads them, so any text is a tag; `current_version` is
 /// the one reading, for the server and for the mount's cache keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ETag(String);
 
+/// How many hex digits of a version's content hash its tag carries.
+const VERSION_TAG_HASH_DIGITS: usize = 8;
+
 impl ETag {
     pub fn current(node_id: NodeId, version: Version) -> Self {
         Self(format!("\"{node_id}:{version}\""))
     }
 
-    /// The `c` keeps it distinct from every current tag, so a conditional write never
-    /// accepts it.
-    pub fn snapshot(node_id: NodeId, change_id: ChangeId) -> Self {
-        Self(format!("\"{node_id}:c{change_id}\""))
+    /// The tag of a version of a file read at a moment: `"<node>:c<change>:<hash prefix>"`.
+    /// The version's start change names it, and the first 8 hex digits of its content's hash
+    /// tell its contents apart, since a merge into the version replaces them.
+    pub fn version(node_id: NodeId, change_id: ChangeId, sha_hex: &str) -> Self {
+        let prefix = sha_hex.get(..VERSION_TAG_HASH_DIGITS).unwrap_or(sha_hex);
+        Self(format!("\"{node_id}:c{change_id}:{prefix}\""))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// The node and version a current-version tag names; `None` for a snapshot's tag, a
-    /// weak tag, or text this server did not make.
+    /// The node and version a current-version tag names; `None` for a weak tag, or text
+    /// this server did not make.
     pub fn current_version(&self) -> Option<(NodeId, Version)> {
         let inner = self.0.trim().strip_prefix('"')?.strip_suffix('"')?;
         let (id, version) = inner.split_once(':')?;
@@ -212,6 +217,14 @@ mod tests {
     }
 
     #[test]
+    fn a_version_tag_names_the_change_and_the_hash_prefix() {
+        let id = node();
+        let tag = ETag::version(id, ChangeId::new(12), "abcdef0123456789");
+        assert_eq!(tag.as_str(), format!("\"{id}:c12:abcdef01\""));
+        assert_eq!(tag.current_version(), None, "not a current-version tag");
+    }
+
+    #[test]
     fn etag_round_trips() {
         let id = NodeId::new_v4();
         let tag = ETag::current(id, Version::new(7));
@@ -223,13 +236,5 @@ mod tests {
         );
         assert_eq!(ETag::from("W/\"x\"").current_version(), None);
         assert_eq!(ETag::from("\"not-a-uuid:1\"").current_version(), None);
-    }
-
-    #[test]
-    fn a_snapshot_tag_names_no_current_version() {
-        let id = NodeId::new_v4();
-        let tag = ETag::snapshot(id, ChangeId::new(9));
-        assert_eq!(tag.as_str(), format!("\"{id}:c9\""));
-        assert_eq!(tag.current_version(), None);
     }
 }

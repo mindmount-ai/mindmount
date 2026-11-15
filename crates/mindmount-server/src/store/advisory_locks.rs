@@ -59,6 +59,51 @@ pub async fn lock_paths(
     Ok(())
 }
 
+/// What a two-integer advisory lock (`lock_class`) is taken on. Each class is the first
+/// integer of the lock, so a key and a folder with the same name never share a lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockClass {
+    /// An S3 object key: every transaction that adds or removes a reference to it.
+    Key = 1,
+    /// A folder whose history rows a transaction starts or ends.
+    Folder = 2,
+}
+
+/// Takes one class of exclusive locks in the order of the integers locked: the subquery
+/// hashes each name, drops repeated hashes and sorts them, and the aggregate takes each lock
+/// as its row arrives. A subquery with `DISTINCT` and `ORDER BY` is never merged into the
+/// outer query, so the sort runs before any lock (unlike an `ORDER BY` beside the lock call,
+/// see `LOCK_IN_ORDER_SQL`).
+const LOCK_CLASS_IN_ORDER_SQL: &str = "SELECT count(pg_advisory_xact_lock($1, h.hash))
+     FROM (SELECT DISTINCT hashtext($2 || ':' || t.name) AS hash
+           FROM unnest($3::text[]) AS t(name)
+           ORDER BY hash) h";
+
+/// Takes a transaction-scoped exclusive advisory lock on each of `names` in `class`, in one
+/// statement. The locks are taken in the order of the integer each is taken on (the class and
+/// the name's hash), with each integer once, so every transaction that locks several takes
+/// them in one global order and cannot deadlock on them, even when two names share a hash.
+/// The two-integer form `pg_advisory_xact_lock(class, hash)` is a key space that does not
+/// overlap the single-bigint path locks of `lock_paths`. Nothing to lock runs no statement.
+pub async fn lock_class(
+    conn: &mut PgConnection,
+    class: LockClass,
+    tenant: TenantId,
+    names: &[&str],
+) -> AppResult<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(LOCK_CLASS_IN_ORDER_SQL)
+        .bind(class as i32)
+        .bind(tenant.to_string())
+        .bind(names)
+        .execute(&mut *conn)
+        .await
+        .db("lock_class")?;
+    Ok(())
+}
+
 /// `lock_paths`, and the tenant's stored settings read in the same statement: a write that
 /// needs both saves a round trip.
 pub async fn lock_paths_reading_settings(

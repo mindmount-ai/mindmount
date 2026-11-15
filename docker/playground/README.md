@@ -74,7 +74,7 @@ unmount.sh bob               # SIGTERM: saves pending writes, then detaches
 
 ```
 \i /playground/queries.sql
-:nodes          -- also :tenants :changes :blobs :acl
+:nodes          -- also :tenants :changes :deletes :acl
 \watch 1        -- re-run the last query every second
 ```
 

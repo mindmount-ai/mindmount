@@ -22,6 +22,7 @@ use crate::api::{admin, batch, browse, files, history, search, tree_ops};
         admin::put_acl,
         admin::delete_acl,
         admin::readable_ids,
+        admin::list_anchors_handler,
         admin::put_anchor_handler,
         admin::delete_anchor_handler,
         admin::create_link_handler,
@@ -39,6 +40,7 @@ use crate::api::{admin, batch, browse, files, history, search, tree_ops};
         history::changes_handler,
         history::versions_handler,
         history::restore_handler,
+        history::purge_handler,
     )
 )]
 pub struct ApiDoc;

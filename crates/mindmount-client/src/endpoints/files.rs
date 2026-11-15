@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use mindmount_proto::api::EditRequest;
-use mindmount_proto::ids::{ChangeId, ETag};
+use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use mindmount_proto::wire::routes;
@@ -193,13 +193,6 @@ impl Client {
     /// retried once returned.
     pub async fn read_response(&self, path: &FsPath) -> Result<Download> {
         self.stream_from(&file_url(path)).await
-    }
-
-    /// The snapshot change `change_id` took of the file now at `path`, streamed as
-    /// `read_response` is: chunk by chunk, each within the stall timeout.
-    pub async fn read_at(&self, path: &FsPath, change_id: ChangeId) -> Result<Download> {
-        self.stream_from(&format!("{}?at_change={change_id}", file_url(path)))
-            .await
     }
 
     async fn stream_from(&self, url: &str) -> Result<Download> {

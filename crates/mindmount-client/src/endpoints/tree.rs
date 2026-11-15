@@ -15,9 +15,10 @@ impl Client {
     /// The entry at `path`. Retried on transient failures; `NotFound` when it is missing or
     /// hidden from the caller.
     pub async fn stat(&self, path: &FsPath) -> Result<EntryMeta> {
-        let builder = self
-            .request(Method::GET, routes::STAT)
-            .query(&StatQuery { path: path.clone() });
+        let builder = self.request(Method::GET, routes::STAT).query(&StatQuery {
+            path: path.clone(),
+            at: None,
+        });
         self.json(builder, Call::metadata(Retry::Yes)).await
     }
 
@@ -33,6 +34,7 @@ impl Client {
             path: path.clone(),
             cursor: cursor.map(str::to_owned),
             limit,
+            at: None,
         };
         let builder = self.request(Method::GET, routes::LIST).query(&query);
         self.json(builder, Call::metadata(Retry::Yes)).await

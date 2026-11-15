@@ -104,64 +104,6 @@ async fn lookup_by_id() {
     );
 }
 
-#[tokio::test]
-async fn versions_and_restore() {
-    let fs = Fs::open().await;
-    fs.run(&["anchor", "set", "/n", "--snapshots", "on"])
-        .await
-        .assert_success();
-    fs.run_stdin(&["put", "-", "/n/p.md"], b"first")
-        .await
-        .assert_success();
-    fs.run_stdin(&["put", "-", "/n/p.md"], b"second")
-        .await
-        .assert_success();
-    let versions = fs
-        .run(&["--json", "versions", "/n/p.md"])
-        .await
-        .assert_success()
-        .json();
-    let all = versions["versions"].as_array().unwrap();
-    let oldest = all.last().unwrap()["change_id"].to_string();
-    assert_eq!(
-        fs.run(&["versions", "/n/p.md"])
-            .await
-            .assert_success()
-            .stdout
-            .lines()
-            .count(),
-        all.len()
-    );
-    fs.run(&["restore", &oldest]).await.assert_success();
-    assert_eq!(
-        fs.run(&["cat", "/n/p.md"]).await.assert_success().stdout,
-        "first"
-    );
-}
-
-#[tokio::test]
-async fn versions_with_more_print_a_notice() {
-    let fs = Fs::open().await;
-    fs.run(&["anchor", "set", "/n", "--snapshots", "on"])
-        .await
-        .assert_success();
-    for body in [b"first".as_slice(), b"second"] {
-        fs.run_stdin(&["put", "-", "/n/p.md"], body)
-            .await
-            .assert_success();
-    }
-    let listed = fs
-        .run(&["versions", "/n/p.md", "-n", "1"])
-        .await
-        .assert_success();
-    assert_eq!(listed.stdout.lines().count(), 1);
-    assert!(
-        listed.stderr.contains("more versions exist"),
-        "{}",
-        listed.stderr
-    );
-}
-
 /// A raw HTTP server for one request: it records the request head, reads the body in either
 /// framing (`content-length` bytes or chunks up to the last one), then answers `200` with an
 /// entry's JSON. Returns its URL and the head, once the request has been answered.

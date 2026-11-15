@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::{CarrierId, ChangeId, ETag, NodeId, OperationId, Version};
 use crate::path::FsPath;
-use crate::types::{ChangeOp, EntryMeta, NodeKind};
+use crate::types::{ChangeOp, EntryMeta, NodeKind, VersionKind};
+use crate::wire::At;
 
 /// Stored per-tenant overrides; `None` means "use the server default". A `PUT` replaces
 /// every setting, so an unknown (misspelled) field is rejected rather than silently
@@ -18,8 +19,6 @@ use crate::types::{ChangeOp, EntryMeta, NodeKind};
 #[serde(deny_unknown_fields)]
 pub struct TenantSettings {
     pub inline_max_bytes: Option<usize>,
-    pub snapshot_retention_days: Option<u32>,
-    pub snapshot_keep_last: Option<u32>,
 }
 
 /// Request bodies are strict so that a misspelled optional field (a concurrency guard) is
@@ -29,8 +28,55 @@ pub struct TenantSettings {
 #[serde(deny_unknown_fields)]
 pub struct PutAnchorRequest {
     pub path: FsPath,
-    /// `Some(true|false)` sets the subtree policy; `None` inherits.
-    pub snapshots: Option<bool>,
+    /// The folder's history policy; `null` (or absent) inherits it from the folder above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistorySetting>,
+    /// How many days a version is kept once its state ended: 1 to 365, 30 when absent. Only
+    /// with `"on"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_days: Option<u16>,
+}
+
+/// A folder's own history policy, as `PUT /v1/anchors` sets it.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySetting {
+    /// Every change of a file below keeps a version.
+    On,
+    /// No new versions below, whatever the folders above say.
+    Off,
+}
+
+crate::names::wire_names!(HistorySetting, "history setting", { On => "on", Off => "off" });
+
+/// `GET /v1/anchors`: a page of anchors in path order. `next_cursor` is passed back as
+/// `cursor` for the next page; `None` on the last one.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnchorsResponse {
+    pub anchors: Vec<AnchorEntry>,
+    pub next_cursor: Option<FsPath>,
+}
+
+/// An anchor with its history policy and the size of the history it made: the versions whose
+/// policy is this anchor's, and their content bytes in Postgres and in S3 (a key that several
+/// versions share counts once per version).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnchorEntry {
+    pub path: FsPath,
+    /// The anchor's own policy; `null` inherits it.
+    pub history: Option<HistorySetting>,
+    /// Set with `"on"`.
+    pub window_days: Option<u16>,
+    /// When history last started here.
+    pub history_since: Option<DateTime<Utc>>,
+    /// When history last ended here; `null` while on.
+    pub history_until: Option<DateTime<Utc>>,
+    pub versions: u64,
+    pub bytes_inline: u64,
+    pub bytes_object: u64,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -562,7 +608,6 @@ pub struct ChangeEntry {
     pub actor: String,
     pub context: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
-    pub has_snapshot: bool,
 }
 
 /// Newest first. `next_cursor` is passed back as `cursor` for the next page. A page may be
@@ -576,46 +621,145 @@ pub struct ChangesResponse {
     pub next_cursor: Option<ChangeId>,
 }
 
-/// One snapshot of a file, from `GET /v1/versions`.
+/// One version of a file in `GET /v1/versions`: its start change and the path the file had
+/// then. The op, actor and start time are those of the start change; `updated_at` is its last
+/// merged save. A delete version has no content, size or hash.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionEntry {
     #[cfg_attr(feature = "openapi", schema(value_type = i64))]
     pub change_id: ChangeId,
+    pub kind: VersionKind,
     pub op: ChangeOp,
+    pub path: FsPath,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub actor: String,
-    pub size_bytes: i64,
-    pub content_sha256: String,
+    pub size_bytes: Option<i64>,
+    pub content_sha256: Option<String>,
+    pub has_content: bool,
 }
 
-/// A file's snapshots, newest first. Read one with `GET /v1/files/{path}?at_change={change_id}`.
-/// `next_cursor` is passed back as `cursor` for the next page. A page may be empty while
-/// `next_cursor` is set (its rows were all hidden): keep paging while a cursor is returned.
-/// It defaults to `None` so that a client still reads a server that does not page.
+/// One file's versions, newest first, following its renames. `next_cursor` is passed back as
+/// `cursor` for the next page; `None` on the last one.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionsResponse {
     #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
     pub node_id: NodeId,
     pub versions: Vec<VersionEntry>,
-    #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
     pub next_cursor: Option<ChangeId>,
 }
 
-/// `POST /v1/restore`: writes snapshot `change_id` to `path`, which defaults to the file's
-/// current path and is required once the file is deleted. With `if_version`, the destination
-/// must exist at exactly that version.
+/// `POST /v1/restore`: writes what was at `path` at the moment `at` back as new versions; it
+/// never rewrites history. A file goes to `to` (default `path`); a taken path is refused
+/// unless `overwrite` is set. `if_match` guards the live file at the destination;
+/// `if_unchanged_since` refuses when anything at the destination changed after that change.
+/// The two conditions exclude each other.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreRequest {
-    #[cfg_attr(feature = "openapi", schema(value_type = i64))]
-    pub change_id: ChangeId,
-    pub path: Option<FsPath>,
+    pub path: FsPath,
+    /// A change id or an RFC 3339 time.
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
+    pub at: At,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<FsPath>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<ETag>,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
-    pub if_version: Option<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_unchanged_since: Option<ChangeId>,
+}
+
+/// What a restore did: the paths it wrote new content to, the deleted or moved-out files it
+/// brought back, and the files it deleted.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreResponse {
+    pub written: Vec<FsPath>,
+    pub returned: Vec<FsPath>,
+    pub deleted: Vec<FsPath>,
+}
+
+/// `POST /v1/history/purge`: removes the past versions at or below `path` (and those of the
+/// files now there), and its ended folder rows; `before`, a change id or an RFC 3339 time,
+/// keeps what started at or after it. The present version of a file is never removed.
+/// `dry_run` answers what would go and removes nothing.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeRequest {
+    pub path: FsPath,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<At>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// What a purge removed, or with `dry_run` would remove: the versions and the content they
+/// held (inline bytes, plus each S3 version's size).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeResponse {
+    pub versions: u64,
+    pub bytes: u64,
+}
+
+/// An entry as it was at a moment (`stat` and `list` with `at`): a file through the version
+/// that answers for that moment (its start change, op, actor, size and hash), or a folder,
+/// whose version fields are `null`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PastEntry {
+    pub path: FsPath,
+    pub kind: NodeKind,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<uuid::Uuid>))]
+    pub node_id: Option<NodeId>,
+    /// The change that started the version.
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub change_id: Option<ChangeId>,
+    pub version_kind: Option<VersionKind>,
+    /// The version's last merged save.
+    pub updated_at: Option<DateTime<Utc>>,
+    pub actor: Option<String>,
+    pub op: Option<ChangeOp>,
+    pub size_bytes: Option<i64>,
+    /// Lowercase hex.
+    pub content_sha256: Option<String>,
+}
+
+impl PastEntry {
+    pub fn folder(path: FsPath) -> Self {
+        Self {
+            path,
+            kind: NodeKind::Dir,
+            node_id: None,
+            change_id: None,
+            version_kind: None,
+            updated_at: None,
+            actor: None,
+            op: None,
+            size_bytes: None,
+            content_sha256: None,
+        }
+    }
+}
+
+/// One page of a point-in-time view: the files and folders directly in a folder at a moment,
+/// by name. `next_cursor` is passed back as `cursor`; a page may be short while it is set
+/// (the server stopped scanning), and only `None` means the view is done.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PastListResponse {
+    pub entries: Vec<PastEntry>,
+    pub next_cursor: Option<String>,
 }
 
 #[cfg(test)]
@@ -695,10 +839,6 @@ mod tests {
             (
                 "GrepRequest",
                 misspelled_field_error::<GrepRequest>(json!({"path": "/a", "pattern": "x"})),
-            ),
-            (
-                "RestoreRequest",
-                misspelled_field_error::<RestoreRequest>(json!({"change_id": 1})),
             ),
         ];
         for (name, error) in errors {

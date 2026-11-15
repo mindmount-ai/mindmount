@@ -5,11 +5,10 @@ use crate::common;
 use common::{TestApp, p};
 use mindmount_client::{Auth, Client};
 use mindmount_proto::api::{
-    AclEntry, CreateLinkRequest, LookupRequest, PrincipalType, PutAnchorRequest, RestoreRequest,
-    SetAclRequest, SetMetadataRequest, TenantSettings,
+    AclEntry, CreateLinkRequest, LookupRequest, PrincipalType, SetAclRequest, SetMetadataRequest,
+    TenantSettings,
 };
 use mindmount_proto::error::ErrorCode;
-use mindmount_proto::ids::ChangeId;
 use mindmount_proto::types::NodeKind;
 use mindmount_proto::wire::TreeQuery;
 
@@ -49,16 +48,6 @@ async fn tree_walks_the_folder_breadth_first() {
 }
 
 #[tokio::test]
-async fn versions_names_the_file_even_without_snapshots() {
-    let app = TestApp::spawn().await;
-    let fs = root(&app);
-    let written = fs.put(&p("/v.md"), "one", None).await.unwrap();
-    let versions = fs.versions(&p("/v.md"), None).await.unwrap();
-    assert_eq!(Some(versions.node_id), written.node_id);
-    assert!(versions.versions.is_empty());
-}
-
-#[tokio::test]
 async fn lookup_finds_a_file_by_node_id() {
     let app = TestApp::spawn().await;
     let fs = root(&app);
@@ -71,18 +60,6 @@ async fn lookup_finds_a_file_by_node_id() {
     assert_eq!(found.entries.len(), 1);
     assert_eq!(found.entries[0].path, p("/l.md"));
     assert_eq!(found.entries[0].kind, NodeKind::File);
-}
-
-#[tokio::test]
-async fn read_at_an_unknown_change_is_not_found() {
-    let app = TestApp::spawn().await;
-    let fs = root(&app);
-    fs.put(&p("/s.md"), "now", None).await.unwrap();
-    let error = fs
-        .read_at(&p("/s.md"), ChangeId::new(i64::MAX))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Some(ErrorCode::NotFound), "{error:?}");
 }
 
 #[tokio::test]
@@ -109,44 +86,6 @@ async fn tenant_settings_start_with_no_overrides() {
     let app = TestApp::spawn().await;
     let settings = root(&app).tenant_settings().await.unwrap();
     assert_eq!(settings, mindmount_proto::api::TenantSettings::default());
-}
-
-async fn snapshotted(fs: &Client, folder: &str) {
-    fs.put_anchor(&PutAnchorRequest {
-        path: p(folder),
-        snapshots: Some(true),
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn restore_brings_back_an_old_version_that_read_at_also_serves() {
-    let app = TestApp::spawn().await;
-    let fs = root(&app);
-    snapshotted(&fs, "/n").await;
-    fs.put(&p("/n/plan.md"), "first", None).await.unwrap();
-    fs.put(&p("/n/plan.md"), "second", None).await.unwrap();
-    let versions = fs.versions(&p("/n/plan.md"), None).await.unwrap();
-    let oldest = versions.versions.last().unwrap().change_id;
-
-    let mut old = Vec::new();
-    let mut download = fs.read_at(&p("/n/plan.md"), oldest).await.unwrap();
-    while let Some(chunk) = download.chunk().await.unwrap() {
-        old.extend_from_slice(&chunk);
-    }
-    assert_eq!(old, b"first");
-
-    let restored = fs
-        .restore(&RestoreRequest {
-            change_id: oldest,
-            path: None,
-            if_version: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(restored.path, p("/n/plan.md"));
-    assert_eq!(fs.read(&p("/n/plan.md")).await.unwrap(), "first");
 }
 
 #[tokio::test]
@@ -208,13 +147,7 @@ async fn anchors_and_links_round_trip() {
     let app = TestApp::spawn().await;
     let fs = root(&app);
     fs.put(&p("/target/a.md"), "x", None).await.unwrap();
-    let anchor = fs
-        .put_anchor(&PutAnchorRequest {
-            path: p("/kept"),
-            snapshots: None,
-        })
-        .await
-        .unwrap();
+    let anchor = fs.put_anchor(&p("/kept"), None, None).await.unwrap();
     assert!(!anchor.implicit);
     let link = fs
         .create_link(&CreateLinkRequest {
@@ -244,8 +177,7 @@ async fn set_tenant_settings_replaces_and_returns_them() {
     let app = TestApp::spawn().await;
     let fs = root(&app);
     let wanted = TenantSettings {
-        snapshot_keep_last: Some(5),
-        ..TenantSettings::default()
+        inline_max_bytes: Some(5),
     };
     assert_eq!(fs.set_tenant_settings(&wanted).await.unwrap(), wanted);
     assert_eq!(fs.tenant_settings().await.unwrap(), wanted);

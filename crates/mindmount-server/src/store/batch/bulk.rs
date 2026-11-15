@@ -1,40 +1,45 @@
 //! The bulk run of `POST /v1/batch` under its path locks: every item checked with a few
-//! queries for all of them, then the items that passed written by a few `unnest` statements,
-//! or one by one in the fresh attempt that follows when one of those statements failed.
+//! queries for all of them, then the items that passed written by a few `unnest` statements
+//! and their history recorded, or one by one in the fresh attempt that follows when one of
+//! those statements failed.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use bytes::Bytes;
 use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
-use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, Version};
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::{EntryMeta, NodeKind};
+use mindmount_proto::types::{EntryMeta, NodeKind, VersionKind};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::prefetch::{LinkToFile, PrefetchInput, prefetch_rows};
 use super::run::{ItemDone, WriteMode, if_match_precondition, put_precondition, run_one_by_one};
 use crate::app::AppState;
+use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::Stored;
 use crate::store::access::{Access, Need, Readable, check_requested_path};
-use crate::store::audit::{
-    ChangeRecord, SnapshotRecord, record_changes_and_keys, record_snapshots,
-};
+use crate::store::audit::{ChangeRecord, record_changes_and_keys};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::LINK_AT_PATH_MESSAGE;
+use crate::store::folder_versions::{AffectedFolders, FolderEnds, lock_folders, update_folders};
+use crate::store::history_policy::HistoryPolicy;
 use crate::store::idempotency::{
     KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, to_json,
 };
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::media::guess_media_type;
-use crate::store::node::{FILE_RETURNING, NodeRow};
+use crate::store::node::{FILE_RETURNING, LockedFile, NodeRow};
+use crate::store::object_queue::release_keys;
 use crate::store::operation::Operation;
 use crate::store::resolver::Resolved;
+use crate::store::versions::{HistoryWrites, MergeItem, NewVersion, try_merge_many};
 use crate::store::write::{
-    NEW_FILE_COLUMNS, NodeBelow, REPLACED_FILE_COLUMNS, WriteKind, reject_nodes_below,
+    NEW_FILE_COLUMNS, NodeBelow, REPLACED_FILE_COLUMNS, WriteKind, WriteSettings,
+    reject_nodes_below,
 };
 
 /// The node holding each of the external keys in `$2`.
@@ -82,7 +87,8 @@ struct Prefetched {
     readable: Readable,
     /// For each new physical path with nodes under it, one such node (`nodes_below`).
     below: HashMap<String, NodeBelow>,
-    versions: HashMap<NodeId, Version>,
+    /// Each file the items reached, as it was row-locked.
+    locked: HashMap<NodeId, LockedFile>,
     recorded: RecordedKeys,
     /// The links to the files the deletes reach.
     links: Vec<LinkToFile>,
@@ -97,13 +103,31 @@ impl Prefetched {
             .cloned()
             .collect()
     }
+
+    /// The file a put replaces, as it was locked; `None` for a free path. Anything else at
+    /// the path was refused by the access check.
+    fn existing_file(&self, resolved: &Resolved) -> AppResult<Option<(NodeId, &LockedFile)>> {
+        resolved
+            .node
+            .as_ref()
+            .map(|node| Ok((node.id, self.locked_file(node.id)?)))
+            .transpose()
+    }
+
+    fn locked_file(&self, id: NodeId) -> AppResult<&LockedFile> {
+        self.locked
+            .get(&id)
+            .ok_or_else(|| AppError::internal("a batch file has no locked row"))
+    }
 }
 
 /// Checks the items in bulk under locks the caller holds, then writes the ones that pass as
 /// `mode` says: one result per item, in order. An item that failed to resolve keeps that
 /// error. The inner error is a bulk write statement that failed: a race the checks could not
 /// see, such as an external key another writer took meanwhile. The transaction is aborted, so
-/// the caller rolls it back and runs the batch again with `WriteMode::OneByOne`.
+/// the caller rolls it back and runs the batch again with `WriteMode::OneByOne`. A deadlock or
+/// a serialization failure is the outer error instead: `with_locked_attempt` runs the whole
+/// batch again, in bulk, in a fresh transaction.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn check_and_write(
     conn: &mut PgConnection,
@@ -115,12 +139,12 @@ pub(super) async fn check_and_write(
     inline_max_bytes: usize,
     mode: WriteMode,
 ) -> AppResult<Result<Vec<AppResult<ItemDone>>, AppError>> {
-    let retention = state.config.jobs.idempotency_retention;
+    let settings = WriteSettings::from_config(&state.config);
     let checks = ItemChecks {
         op,
         inline_max_bytes,
         metadata_max_bytes: state.config.limits.metadata.metadata_header_max_bytes,
-        retention,
+        retention: settings.idempotency_retention,
     };
     let checked = checks.check_all(conn, items, resolved, bodies).await?;
     let writes: Vec<&Checked> = checked
@@ -135,10 +159,11 @@ pub(super) async fn check_and_write(
             let bulk = if writes.is_empty() {
                 Ok(Vec::new())
             } else {
-                write_checked(conn, op, &writes, retention).await
+                write_checked(conn, op, &writes, &settings).await
             };
             match bulk {
                 Ok(done) => done.into_iter().map(Ok).collect(),
+                Err(error) if error.is_transaction_conflict() => return Err(error),
                 Err(error) => return Ok(Err(error)),
             }
         }
@@ -197,16 +222,33 @@ struct CheckedPut<'a> {
     item: &'a BatchItem,
     put: &'a BatchPut,
     resolved: &'a Resolved,
-    body: &'a Bytes,
     /// Text or bytes, by the upload rule (`Stored::inline`).
     stored: Stored,
     sha: Sha256,
     size: i64,
     /// The file it replaces; `None` for a new file.
     existing: Option<NodeId>,
+    /// The S3 object of the content it replaces, read under the row lock.
+    replaced_key: Option<BlobKey>,
+    /// The replaced file's newest version, read under the row lock.
+    newest: Option<ChangeId>,
 }
 
 impl CheckedPut<'_> {
+    /// The policy it is versioned under: a create, or a save with new content, in a folder
+    /// versioned now.
+    fn versioned(&self) -> Option<&HistoryPolicy> {
+        let same_content = self
+            .resolved
+            .node
+            .as_ref()
+            .is_some_and(|old| old.content_sha256 == Some(self.sha));
+        self.resolved
+            .history
+            .as_ref()
+            .filter(|_| self.existing.is_none() || !same_content)
+    }
+
     fn media_type(&self) -> Option<String> {
         self.put
             .media_type
@@ -236,6 +278,10 @@ struct CheckedDelete<'a> {
     node: &'a NodeRow,
     /// The links to the file, which the foreign-key cascade removes with it.
     links: Vec<LinkToFile>,
+    /// The S3 object of its content, read under the row lock.
+    object_key: Option<BlobKey>,
+    /// Its newest version, read under the row lock.
+    newest: Option<ChangeId>,
 }
 
 /// The rules every item is checked against.
@@ -298,8 +344,9 @@ impl ItemChecks<'_> {
 
     /// Reads for all items: the caller's permissions on every carrier the items reach (and
     /// the links on the way) and the readable carriers, then in one statement
-    /// (`BATCH_PREFETCH_SQL`) the nodes below new paths, the current versions (row-locked),
-    /// the recorded keys and the links to the files the deletes reach.
+    /// (`BATCH_PREFETCH_SQL`) the nodes below new paths, the reached files (row-locked, with
+    /// what their history needs), the recorded keys and the links to the files the deletes
+    /// reach.
     async fn prefetch(
         &self,
         conn: &mut PgConnection,
@@ -354,7 +401,7 @@ impl ItemChecks<'_> {
         Ok(Prefetched {
             readable,
             below: rows.below,
-            versions: rows.versions,
+            locked: rows.locked,
             recorded: rows.recorded,
             links: rows.links,
         })
@@ -484,9 +531,9 @@ impl ItemCheck<'_, '_, '_> {
         if let Some(done) = self.recorded_answer(put.key, keyed)? {
             return Ok(Checking::Answered(Ok(done)));
         }
-        let existing = self.existing_file(resolved)?;
+        let existing = self.prefetched.existing_file(resolved)?;
         // As `write_locked`: the precondition before the nodes below a new path.
-        precondition.check(existing)?;
+        precondition.check(existing.map(|(id, locked)| (id, locked.version)))?;
         reject_nodes_below(resolved, below, &self.prefetched.readable)?;
         let external_key = put.external_key.as_deref();
         self.ledger.check(
@@ -503,11 +550,12 @@ impl ItemCheck<'_, '_, '_> {
             item,
             put,
             resolved,
-            body,
-            stored: Stored::inline(body.to_vec()),
+            stored: Stored::inline_shared(body),
             sha: Sha256::of(body),
             size,
             existing: existing.map(|(id, _)| id),
+            replaced_key: existing.and_then(|(_, locked)| locked.object_key.clone()),
+            newest: existing.and_then(|(_, locked)| locked.history_change_id),
         })))
     }
 
@@ -542,8 +590,8 @@ impl ItemCheck<'_, '_, '_> {
             .access
             .check_existing_file(conn, resolved, Need::Write)
             .await?;
-        let version = self.locked_version(node.id)?;
-        precondition.check(Some((node.id, version)))?;
+        let locked = self.prefetched.locked_file(node.id)?;
+        precondition.check(Some((node.id, locked.version)))?;
         self.ledger.check(
             &self.prefetched.recorded,
             &self.rules.op.ctx.actor,
@@ -557,6 +605,8 @@ impl ItemCheck<'_, '_, '_> {
             resolved,
             node,
             links: self.prefetched.links_to(node.id),
+            object_key: locked.object_key.clone(),
+            newest: locked.history_change_id,
         })))
     }
 
@@ -577,24 +627,6 @@ impl ItemCheck<'_, '_, '_> {
             KeyState::Recorded(remembered) => replayed(remembered).map(Some),
             KeyState::Free | KeyState::Taken => Ok(None),
         }
-    }
-
-    /// The file a put replaces, with its locked version; `None` for a free path. Anything
-    /// else at the path was refused by the access check.
-    fn existing_file(&self, resolved: &Resolved) -> AppResult<Option<(NodeId, Version)>> {
-        resolved
-            .node
-            .as_ref()
-            .map(|node| Ok((node.id, self.locked_version(node.id)?)))
-            .transpose()
-    }
-
-    fn locked_version(&self, id: NodeId) -> AppResult<Version> {
-        self.prefetched
-            .versions
-            .get(&id)
-            .copied()
-            .ok_or_else(|| AppError::internal("a batch file has no locked version"))
     }
 }
 
@@ -653,12 +685,13 @@ async fn key_holders(
 /// statement aborts the whole transaction, which the caller rolls back and runs again one by
 /// one, so a savepoint here would only cost two statements on every batch. The deletes, the
 /// updates, the inserts (which return their rows), then one insert for the audit rows with
-/// the keys, and one for the snapshots. Each item is its own change, as if sent alone.
+/// the keys, then the history statements (`record_batch_history`), each only when an item
+/// needs it. Each item is its own change, as if sent alone.
 async fn write_checked(
     conn: &mut PgConnection,
     op: &Operation,
     writes: &[&Checked<'_>],
-    retention: Duration,
+    settings: &WriteSettings,
 ) -> AppResult<Vec<ItemDone>> {
     let tenant = op.tenant;
     let deletes: Vec<&CheckedDelete> = writes
@@ -728,13 +761,150 @@ async fn write_checked(
         }
     }
     let keys = item_keys(writes, &done)?;
-    let change_ids: HashMap<NodeId, ChangeId> =
-        record_changes_and_keys(conn, tenant, &op.ctx, &records, &keys, retention)
-            .await?
-            .into_iter()
-            .collect();
-    record_put_snapshots(conn, tenant, &puts, &written, &change_ids).await?;
+    let changes: HashMap<NodeId, ChangeId> = record_changes_and_keys(
+        conn,
+        tenant,
+        &op.ctx,
+        &records,
+        &keys,
+        settings.idempotency_retention,
+    )
+    .await?
+    .into_iter()
+    .collect();
+    let put_ids: Vec<NodeId> = puts
+        .iter()
+        .map(|put| written_node(&written, put).map(|node| node.id))
+        .collect::<AppResult<_>>()?;
+    let links: Vec<&LinkToFile> = deletes.iter().flat_map(|delete| &delete.links).collect();
+    let history = BatchHistory {
+        puts: &puts,
+        put_ids: &put_ids,
+        deletes: &deletes,
+        links: &links,
+        changes: &changes,
+    };
+    record_batch_history(conn, op, settings.delete_grace, &history).await?;
     Ok(done)
+}
+
+/// A batch as its history step needs it, once its rows are written and audited.
+struct BatchHistory<'b, 'a> {
+    puts: &'b [&'b CheckedPut<'a>],
+    /// Each put's node, in the order of `puts`.
+    put_ids: &'b [NodeId],
+    deletes: &'b [&'b CheckedDelete<'a>],
+    /// The links the deletes removed with their targets.
+    links: &'b [&'b LinkToFile],
+    changes: &'b HashMap<NodeId, ChangeId>,
+}
+
+/// The history statements of a batch (spec 5), each item by the rules of its single request,
+/// each statement run only when an item needs it: the folder locks, one merge statement for
+/// the saves that may merge, one insert for the new versions (creates, saves that did not
+/// merge, delete versions), one statement to end the newest version of the items not
+/// versioned now, one for the folders a create or a delete starts or ends, and last one
+/// release of the keys that lost a reference. A batch's content is inline, so it adds no key
+/// reference and takes no key lock up front: the release locks its own keys. A batch outside
+/// every versioned folder, whose files hold no S3 object and no version, runs none of them.
+async fn record_batch_history(
+    conn: &mut PgConnection,
+    op: &Operation,
+    delete_grace: Duration,
+    history: &BatchHistory<'_, '_>,
+) -> AppResult<()> {
+    let tenant = op.tenant;
+    let BatchHistory {
+        puts,
+        put_ids,
+        deletes,
+        links,
+        changes,
+    } = *history;
+    let change_of = |node: NodeId| {
+        changes
+            .get(&node)
+            .copied()
+            .ok_or_else(|| AppError::internal("a batch item has no change"))
+    };
+
+    let mut folders = AffectedFolders::default();
+    for put in puts.iter().filter(|put| put.existing.is_none()) {
+        folders.add(&put.resolved.policies, &[&put.resolved.physical]);
+    }
+    for delete in deletes {
+        folders.add(&delete.resolved.policies, &[&delete.resolved.physical]);
+    }
+    let link_paths: Vec<&FsPath> = links.iter().map(|link| &link.path).collect();
+    folders.add_removed_links(conn, tenant, &link_paths).await?;
+    let folders = folders.into_vec();
+    lock_folders(conn, tenant, &folders).await?;
+
+    let merges: Vec<MergeItem<'_>> = puts
+        .iter()
+        .zip(put_ids)
+        .filter(|(put, _)| put.versioned().is_some())
+        .filter_map(|(put, id)| {
+            Some(MergeItem {
+                node: *id,
+                newest: put.newest?,
+                actor: &op.ctx.actor,
+            })
+        })
+        .collect();
+    let merged = try_merge_many(conn, tenant, &merges).await?;
+
+    let mut history = HistoryWrites::default();
+    for (put, id) in puts.iter().zip(put_ids) {
+        let change_id = change_of(*id)?;
+        match put.versioned() {
+            Some(_) if merged.contains_key(id) => {}
+            Some(policy) => history.versions.push(NewVersion {
+                change_id,
+                node_id: *id,
+                path: &put.resolved.physical,
+                kind: match put.existing {
+                    Some(_) => VersionKind::Save,
+                    None => VersionKind::Create,
+                },
+                sha: Some(put.sha),
+                size: Some(put.size),
+                policy,
+                ends_at_start: false,
+                previous: put.newest,
+            }),
+            None if put.resolved.history.is_none() => history.end(*id, put.newest, change_id),
+            None => {}
+        }
+    }
+    for delete in deletes {
+        let id = delete.node.id;
+        history.delete(
+            change_of(id)?,
+            id,
+            &delete.resolved.physical,
+            delete.resolved.history.as_ref(),
+            delete.newest,
+        );
+    }
+    history.record(conn, tenant).await?;
+    if let Some(last) = changes.values().copied().max() {
+        update_folders(conn, tenant, last, &folders, FolderEnds::NONE_REMOVED).await?;
+    }
+
+    let mut released: Vec<&BlobKey> = deletes
+        .iter()
+        .filter_map(|delete| delete.object_key.as_ref())
+        .chain(puts.iter().filter_map(|put| put.replaced_key.as_ref()))
+        .collect();
+    let mut seen: HashSet<&BlobKey> = released.iter().copied().collect();
+    for key in merged.values().flatten() {
+        if seen.insert(key) {
+            released.push(key);
+        }
+    }
+    release_keys(conn, tenant, &released, delete_grace).await?;
+    Ok(())
 }
 
 fn written_node<'w>(
@@ -848,33 +1018,6 @@ async fn insert_files(
         .fetch_all(&mut *conn)
         .await
         .db("insert_files")
-}
-
-/// One insert for the snapshots of the puts under a snapshot setting.
-async fn record_put_snapshots(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    puts: &[&CheckedPut<'_>],
-    written: &HashMap<String, NodeRow>,
-    change_ids: &HashMap<NodeId, ChangeId>,
-) -> AppResult<()> {
-    let mut snapshots = Vec::new();
-    for put in puts.iter().filter(|put| put.resolved.keeps_snapshots) {
-        let node = written_node(written, put)?;
-        let change_id = *change_ids
-            .get(&node.id)
-            .ok_or_else(|| AppError::internal("a batch change has no id"))?;
-        snapshots.push(SnapshotRecord {
-            change_id,
-            node_id: node.id,
-            carrier_id: node.carrier_id,
-            content: Some(put.body),
-            blob_sha256: None,
-            content_sha256: put.sha,
-            size_bytes: put.size,
-        });
-    }
-    record_snapshots(conn, tenant, &snapshots).await
 }
 
 /// The answers of the keyed items, as `remember` records each.

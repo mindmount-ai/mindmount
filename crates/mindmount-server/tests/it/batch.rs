@@ -1,5 +1,6 @@
 use crate::common;
 
+use crate::faults::{DEADLOCK, Fault};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{
@@ -7,7 +8,6 @@ use common::{
     opens_or_commits, plans_of, reset_statements_of, spawn_counting, spawn_counting_on,
     statements_of, track_planning_of,
 };
-use futures::TryStreamExt;
 use mindmount_proto::api::BatchResponse;
 use mindmount_proto::api::{
     CreateLinkRequest, LookupRequest, LookupResponse, ReadBatchLine, ReadBatchRequest,
@@ -18,7 +18,6 @@ use mindmount_proto::ids::{ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use mindmount_proto::wire::{IDEMPOTENCY_KEY_HEADER, METADATA_HEADER, NOT_STARTED_HEADER};
-use mindmount_server::blobs::tenant_blob_prefix;
 use reqwest::Method;
 use std::time::Duration;
 use uuid::Uuid;
@@ -196,58 +195,8 @@ async fn a_batch_stores_the_same_rows_as_a_put() {
     }
 }
 
-/// The snapshots under `folder`: each file's name below it, its content and sizes, and
-/// whether the row points at the file's node, carrier and audit row.
-async fn snapshotted(app: &TestApp, folder: &str) -> serde_json::Value {
-    let tenant = app.tenant_id().await;
-    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    sqlx::query_scalar(
-        "SELECT jsonb_agg(jsonb_build_array(
-                    substr(c.path, length($1) + 1), convert_from(s.content, 'UTF8'),
-                    s.blob_sha256 IS NULL,
-                    encode(s.content_sha256, 'hex'), s.size_bytes,
-                    s.node_id = c.node_id, s.acl_node_id = n.acl_node_id)
-                ORDER BY c.path)
-         FROM snapshots s
-         JOIN changes c ON c.id = s.change_id
-         JOIN nodes n ON n.id = s.node_id
-         WHERE c.path LIKE $1 || '%'",
-    )
-    .bind(folder)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap()
-}
-
-/// A batch writes its snapshots in one statement; each row must still be the one a `PUT`
-/// stores, and only for the items whose anchor keeps snapshots.
 #[tokio::test]
-async fn a_batch_stores_the_same_snapshots_as_puts() {
-    let app = TestApp::spawn().await;
-    app.anchor("/put", Some(true)).await;
-    app.anchor("/batch", Some(true)).await;
-    app.root().seed_text("/put/a.md", "alpha").await;
-    app.root().seed_text("/put/b.md", "beta").await;
-    let form = BatchForm::new(items_json(vec![
-        put_json("/batch/a.md", "a"),
-        put_json("/plain.md", "plain"),
-        put_json("/batch/b.md", "b"),
-    ]))
-    .part("a", "alpha")
-    .part("plain", "no snapshot")
-    .part("b", "beta");
-    assert_eq!(
-        item_statuses(send_batch(app.root(), form).await).await,
-        [201, 201, 201]
-    );
-    let batched = snapshotted(&app, "/batch/").await;
-    assert_eq!(batched.as_array().map(Vec::len), Some(2), "{batched}");
-    assert_eq!(snapshotted(&app, "/put/").await, batched);
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 4);
-}
-
-#[tokio::test]
-async fn acl_links_and_snapshots_apply_per_item() {
+async fn acl_and_links_apply_per_item() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/projects/p-1").await;
     app.root().seed_text("/projects/p-1/t.md", "x").await;
@@ -264,14 +213,13 @@ async fn acl_links_and_snapshots_apply_per_item() {
         .await
         .unwrap();
     assert!(created.status().is_success());
-    app.anchor("/kept", Some(true)).await;
 
     let form = BatchForm::new(items_json(vec![
         put_json("/team-root/p-1/new.md", "link"),
-        put_json("/kept/s.md", "snap"),
+        put_json("/plain/s.md", "plain"),
     ]))
     .part("link", "via link")
-    .part("snap", "snap");
+    .part("plain", "plain");
     let answer = batch_answer(send_batch(app.root(), form).await).await;
     let shown = answer.items[0].entry.as_ref().expect("a put has its entry");
     assert_eq!(shown.path, FsPath::parse("/team-root/p-1/new.md").unwrap());
@@ -283,7 +231,7 @@ async fn acl_links_and_snapshots_apply_per_item() {
         .await,
         1
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 1);
+    assert_eq!(answer.items[1].status, 201);
 }
 
 #[tokio::test]
@@ -1505,20 +1453,20 @@ async fn a_prefix_read_out_of_time_answers_unavailable() {
 const BATCH_ROUTE: &str = "/v1/batch";
 
 /// A batch request: the raw `items` part (`None` leaves it out) and the body parts, in order.
-struct BatchForm {
+pub(crate) struct BatchForm {
     items: Option<String>,
     parts: Vec<(String, Vec<u8>)>,
 }
 
 impl BatchForm {
-    fn new(items: serde_json::Value) -> Self {
+    pub(crate) fn new(items: serde_json::Value) -> Self {
         Self {
             items: Some(items.to_string()),
             parts: Vec::new(),
         }
     }
 
-    fn part(mut self, name: &str, body: impl Into<Vec<u8>>) -> Self {
+    pub(crate) fn part(mut self, name: &str, body: impl Into<Vec<u8>>) -> Self {
         self.parts.push((name.to_owned(), body.into()));
         self
     }
@@ -1541,7 +1489,7 @@ impl BatchForm {
     }
 }
 
-async fn send_batch(actor: Actor<'_>, form: BatchForm) -> reqwest::Response {
+pub(crate) async fn send_batch(actor: Actor<'_>, form: BatchForm) -> reqwest::Response {
     actor
         .request(Method::POST, BATCH_ROUTE)
         .multipart(form.into_form())
@@ -1558,15 +1506,15 @@ struct ShapeCase {
     code: ErrorCode,
 }
 
-fn put_json(path: &str, body: &str) -> serde_json::Value {
+pub(crate) fn put_json(path: &str, body: &str) -> serde_json::Value {
     serde_json::json!({"op": "put", "path": path, "body": body})
 }
 
-fn delete_json(path: &str) -> serde_json::Value {
+pub(crate) fn delete_json(path: &str) -> serde_json::Value {
     serde_json::json!({"op": "delete", "path": path})
 }
 
-fn items_json(items: Vec<serde_json::Value>) -> serde_json::Value {
+pub(crate) fn items_json(items: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({ "items": items })
 }
 
@@ -1808,14 +1756,14 @@ async fn two_puts_that_nest_through_a_link_refuse_the_later() {
 }
 
 /// A batch's answer, which is a 200 whenever the batch was read.
-async fn batch_answer(response: reqwest::Response) -> BatchResponse {
+pub(crate) async fn batch_answer(response: reqwest::Response) -> BatchResponse {
     let status = response.status();
     let text = response.text().await.unwrap();
     assert_eq!(status, 200, "{text}");
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"))
 }
 
-async fn item_statuses(response: reqwest::Response) -> Vec<u16> {
+pub(crate) async fn item_statuses(response: reqwest::Response) -> Vec<u16> {
     batch_answer(response)
         .await
         .items
@@ -1827,7 +1775,6 @@ async fn item_statuses(response: reqwest::Response) -> Vec<u16> {
 async fn set_inline_limit(app: &TestApp, bytes: usize) {
     let settings = TenantSettings {
         inline_max_bytes: Some(bytes),
-        ..Default::default()
     };
     let saved = app
         .root()
@@ -2364,6 +2311,86 @@ async fn a_clash_found_late_falls_back_per_item() {
     );
 }
 
+/// Fails if the batch took the one-by-one fallback since the statistics were reset: it runs
+/// each item under its own savepoint, through the single-file insert of a new file. Either
+/// sign alone proves the fallback (the bulk insert is `INSERT INTO nodes AS n`), so a
+/// reformatted single-file insert still leaves the savepoint check.
+async fn assert_no_one_by_one(app: &TestApp, role: u32) {
+    let statements = statements_of(app, role).await;
+    let listed = format!("{statements:#?}");
+    for (query, _) in &statements {
+        assert!(
+            !query.starts_with("SAVEPOINT") && !query.starts_with("INSERT INTO nodes ("),
+            "the batch ran item by item: {query}\n{listed}"
+        );
+    }
+}
+
+/// A deadlock in the bulk write reruns the whole batch in bulk in a fresh transaction; it
+/// never sends the items one by one.
+#[tokio::test]
+async fn a_deadlock_in_a_batch_reruns_it_in_bulk() {
+    let (app, role) = spawn_counting().await;
+    let fault = Fault::install(&app, "nodes", "INSERT", DEADLOCK, 1).await;
+
+    reset_statements_of(&app, role).await;
+    let statuses =
+        item_statuses(send_batch(app.root(), three_puts(["/a.md", "/b.md", "/c.md"], None)).await)
+            .await;
+    let fired = fault.fired(&app).await;
+    fault.remove(&app).await;
+
+    assert_eq!(statuses, [201, 201, 201]);
+    assert_eq!(
+        fired, 4,
+        "the deadlocked first row, then the three rows of the rerun"
+    );
+    assert_no_one_by_one(&app, role).await;
+    for (path, body) in [("/a.md", "body 0"), ("/c.md", "body 2")] {
+        assert_eq!(app.root().get_file(path).await.text().await.unwrap(), body);
+    }
+}
+
+/// A deadlock on the batch's history rows reruns the whole batch in bulk, and the rerun
+/// writes each file's version once: nothing of the failed attempt is left or carried over.
+#[tokio::test]
+async fn a_deadlock_in_a_versioned_batch_writes_history_once() {
+    use crate::history::{invariant, policy::history_on, write::versions_at};
+    let (app, role) = spawn_counting().await;
+    history_on(&app, "/docs", 30).await;
+    app.root().seed_text("/docs/gone.md", "g").await;
+    invariant::check(&app, None).await;
+    let before: i64 = count(&app, "SELECT coalesce(max(id), 0) FROM changes").await;
+    let fault = Fault::install(&app, "versions", "INSERT", DEADLOCK, 1).await;
+
+    reset_statements_of(&app, role).await;
+    let form = BatchForm::new(items_json(vec![
+        put_json("/docs/new.md", "n"),
+        delete_json("/docs/gone.md"),
+    ]))
+    .part("n", "new");
+    let outcomes = item_outcomes(send_batch(app.root(), form).await).await;
+    let fired = fault.fired(&app).await;
+    fault.remove(&app).await;
+
+    assert_eq!(outcomes, [(201, None), (204, None)]);
+    assert_eq!(
+        fired, 3,
+        "the deadlocked first version row, then the two of the rerun"
+    );
+    assert_no_one_by_one(&app, role).await;
+    invariant::check(&app, None).await;
+    for (path, kind) in [("/docs/new.md", "create"), ("/docs/gone.md", "delete")] {
+        let from_batch: Vec<String> = versions_at(&app, path)
+            .await
+            .into_iter()
+            .filter(|version| version.change_id > before)
+            .map(|version| version.kind)
+            .collect();
+        assert_eq!(from_batch, [kind], "{path}: one version from the batch");
+    }
+}
+
 /// The audit rows of keyed items, written in one statement with their keys, still take ids in
 /// item order: readers take `changes.id` as the order the changes happened in.
 #[tokio::test]
@@ -2397,12 +2424,10 @@ async fn keyed_items_make_changes_in_item_order() {
 #[tokio::test]
 async fn each_item_is_its_own_change() {
     let app = TestApp::spawn().await;
-    app.anchor("/kept", Some(true)).await;
     app.root().seed_text("/kept/w.md", "w1").await;
     app.root().seed_text("/d.md", "d").await;
     app.db_insert_link("/to-d", "/d.md", false).await;
     let changes_before = count(&app, "SELECT count(*) FROM changes").await;
-    let snapshots_before = count(&app, "SELECT count(*) FROM snapshots").await;
     let form = BatchForm::new(items_json(vec![
         put_json("/kept/c.md", "c"),
         put_json("/kept/w.md", "w"),
@@ -2435,16 +2460,6 @@ async fn each_item_is_its_own_change() {
             ("/plain.md", "create"),
         ]
     );
-    drop(tx);
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM snapshots").await - snapshots_before,
-        2,
-        "one snapshot for each put under the snapshot anchor"
-    );
-    assert_eq!(
-        snapshotted(&app, "/kept/").await.as_array().map(Vec::len),
-        Some(3)
-    );
 }
 
 #[tokio::test]
@@ -2472,27 +2487,15 @@ async fn a_batch_touches_no_s3() {
         item_statuses(send_batch(app.root(), form).await).await,
         [201, 201, 204]
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM blobs").await, 0);
     assert_eq!(
         count(
             &app,
-            "SELECT count(*) FROM nodes WHERE blob_sha256 IS NOT NULL"
+            "SELECT count(*) FROM nodes WHERE object_key IS NOT NULL"
         )
         .await,
         0
     );
-    let tenant = app.tenant_id().await;
-    let any_age = std::time::SystemTime::now() + Duration::from_secs(3_600);
-    let objects: Vec<_> = app
-        .state
-        .blobs
-        .list_older_than(
-            &tenant_blob_prefix(&app.state.config.blobs.prefix, tenant),
-            any_age,
-        )
-        .try_collect()
-        .await
-        .unwrap();
+    let objects = common::bucket::objects(&app).await;
     assert!(objects.is_empty(), "{objects:?}");
 }
 
@@ -2829,6 +2832,207 @@ async fn a_precondition_answers_before_hidden_nodes_below() {
 async fn other_etag_header(app: &TestApp) -> String {
     let entry: EntryMeta = app.root().stat("/other.md").await.json().await.unwrap();
     entry.etag.unwrap().as_str().to_owned()
+}
+
+/// A file's versions as a batch and single requests must leave them: kind, content, ended.
+async fn version_story(app: &TestApp, path: &str) -> Vec<(String, Option<Vec<u8>>, bool)> {
+    crate::history::write::versions_at(app, path)
+        .await
+        .into_iter()
+        .map(|version| {
+            (
+                version.kind,
+                version.content,
+                version.superseded_by.is_some(),
+            )
+        })
+        .collect()
+}
+
+/// The rows of every folder and the versions of every file under `root`, by path below it.
+async fn history_under(app: &TestApp, root: &str) -> Vec<String> {
+    let mut story = Vec::new();
+    for relative in ["/g", "/new.md", "/over.md", "/g/gone.md"] {
+        let path = format!("{root}{relative}");
+        let folders = crate::history::policy::folder_rows(app, &path).await;
+        let ended: Vec<bool> = folders.iter().map(|(_, ended)| *ended).collect();
+        story.push(format!(
+            "{relative}: folders {ended:?}, versions {:?}",
+            version_story(app, &path).await
+        ));
+    }
+    story
+}
+
+#[tokio::test]
+async fn batches_follow_the_single_write_rules() {
+    use crate::history::{invariant, policy::history_on, write::same_minute};
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    for root in ["/docs/b", "/docs/s"] {
+        app.root().seed_text(&format!("{root}/over.md"), "v0").await;
+        app.root()
+            .seed_text(&format!("{root}/g/gone.md"), "g")
+            .await;
+        invariant::check(&app, None).await;
+    }
+
+    same_minute(&app).await;
+    // Each pair must share a minute: the invariant is checked after it, not between.
+    let first = BatchForm::new(items_json(vec![
+        put_json("/docs/b/new.md", "n"),
+        put_json("/docs/b/over.md", "o1"),
+        delete_json("/docs/b/g/gone.md"),
+    ]))
+    .part("n", "new")
+    .part("o1", "v1");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), first).await).await,
+        [(201, None), (200, None), (204, None)]
+    );
+    let second =
+        BatchForm::new(items_json(vec![put_json("/docs/b/over.md", "o2")])).part("o2", "v2");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), second).await).await,
+        [(200, None)]
+    );
+    invariant::check(&app, None).await;
+
+    same_minute(&app).await;
+    app.root().seed_text("/docs/s/new.md", "new").await;
+    app.root().seed_text("/docs/s/over.md", "v1").await;
+    assert_eq!(
+        app.root().delete_file("/docs/s/g/gone.md").await.status(),
+        204
+    );
+    app.root().seed_text("/docs/s/over.md", "v2").await;
+    invariant::check(&app, None).await;
+
+    let batched = history_under(&app, "/docs/b").await;
+    assert_eq!(batched, history_under(&app, "/docs/s").await);
+    assert!(
+        batched[2].contains("\"save\""),
+        "the second batch merged: {batched:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_in_an_unversioned_folder_writes_no_versions() {
+    use crate::history::{invariant, policy::history_on, policy::version_count};
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    app.root().seed_text("/plain/over.md", "v0").await;
+    invariant::check(&app, None).await;
+    app.root().seed_text("/plain/g/gone.md", "g").await;
+    invariant::check(&app, None).await;
+    let form = BatchForm::new(items_json(vec![
+        put_json("/plain/new.md", "n"),
+        put_json("/plain/over.md", "o"),
+        delete_json("/plain/g/gone.md"),
+    ]))
+    .part("n", "new")
+    .part("o", "v1");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), form).await).await,
+        [(201, None), (200, None), (204, None)]
+    );
+    invariant::check(&app, None).await;
+    assert_eq!(version_count(&app).await, 0);
+    assert!(
+        crate::history::policy::folder_rows(&app, "/plain/g")
+            .await
+            .is_empty()
+    );
+}
+
+/// The newest change at `path`, and the versions there: (change id, superseded by).
+async fn ended_by(app: &TestApp, path: &str) -> (i64, Vec<(i64, Option<i64>)>) {
+    let tenant = app.tenant_id().await;
+    let newest: i64 =
+        sqlx::query_scalar("SELECT max(id) FROM changes WHERE tenant_id = $1 AND path = $2")
+            .bind(tenant)
+            .bind(path)
+            .fetch_one(app.owner_pool().await)
+            .await
+            .unwrap();
+    let versions = crate::history::write::versions_at(app, path)
+        .await
+        .into_iter()
+        .map(|version| (version.change_id, version.superseded_by))
+        .collect();
+    (newest, versions)
+}
+
+#[tokio::test]
+async fn a_batch_outside_history_ends_the_newest_versions_like_single_requests() {
+    use crate::history::invariant;
+    use crate::history::policy::{history_off, history_on};
+    use crate::history::write::pointer;
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    for root in ["/docs/b", "/docs/s"] {
+        for name in ["saved.md", "gone.md", "out.md"] {
+            app.root().seed_text(&format!("{root}/{name}"), "v0").await;
+            invariant::check(&app, None).await;
+        }
+        let request = mindmount_proto::api::MoveRequest {
+            from: common::p(&format!("{root}/out.md")),
+            to: common::p(&format!("/plain{root}/out.md")),
+            overwrite: false,
+            target_if_match: None,
+        };
+        assert_eq!(app.root().move_path(&request).await.status(), 200);
+        invariant::check(&app, None).await;
+    }
+    history_off(&app, "/docs").await;
+
+    let form = BatchForm::new(items_json(vec![
+        put_json("/docs/b/saved.md", "s"),
+        delete_json("/docs/b/gone.md"),
+        put_json("/plain/docs/b/out.md", "o"),
+    ]))
+    .part("s", "v1")
+    .part("o", "v1");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), form).await).await,
+        [(200, None), (204, None), (200, None)]
+    );
+    invariant::check(&app, None).await;
+    app.root().seed_text("/docs/s/saved.md", "v1").await;
+    invariant::check(&app, None).await;
+    assert_eq!(
+        app.root().delete_file("/docs/s/gone.md").await.status(),
+        204
+    );
+    invariant::check(&app, None).await;
+    app.root().seed_text("/plain/docs/s/out.md", "v1").await;
+    invariant::check(&app, None).await;
+
+    for root in ["/docs/b", "/docs/s"] {
+        for name in ["saved.md", "gone.md"] {
+            let path = format!("{root}/{name}");
+            let (newest, versions) = ended_by(&app, &path).await;
+            assert_eq!(versions.len(), 1, "{path}: no new version outside history");
+            assert_eq!(
+                versions[0].1,
+                Some(newest),
+                "{path}: ended by the item's change"
+            );
+        }
+        assert_eq!(pointer(&app, &format!("{root}/saved.md")).await, None);
+        let moved = format!("/plain{root}/out.md");
+        let (_, versions) = ended_by(&app, &moved).await;
+        assert_eq!(
+            versions[0].1,
+            Some(versions[0].0),
+            "{moved}: the move out stays ended by its own change"
+        );
+        assert_eq!(
+            pointer(&app, &moved).await,
+            None,
+            "{moved}: the pointer is cleared"
+        );
+    }
 }
 
 /// What a delete of a link answers (`LINK_AT_PATH_MESSAGE` in the server).
@@ -3227,6 +3431,74 @@ async fn a_batch_without_links_runs_few_statements() {
 const EXPECTED_CREATED: i64 = 5;
 const EXPECTED_REPLACED: i64 = 5;
 const EXPECTED_DELETED: i64 = 5;
+
+/// A keyed batch with no link that creates the files at `new` and replaces the files at
+/// `replaced`, each with `if_match` on its etag.
+fn creates_and_replaces(new: [&str; 3], replaced: [(&str, &str); 2]) -> BatchForm {
+    let creates = new
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (format!("n{index}"), put_json(path, &format!("n{index}"))));
+    let replaces = replaced.iter().enumerate().map(|(index, (path, etag))| {
+        let part = format!("r{index}");
+        (
+            part.clone(),
+            with_field(put_json(path, &part), "if_match", etag),
+        )
+    });
+    let (parts, items): (Vec<String>, Vec<serde_json::Value>) = creates
+        .chain(replaces)
+        .map(|(part, item)| (part, keyed(item, Uuid::new_v4())))
+        .unzip();
+    let mut form = BatchForm::new(items_json(items));
+    for part in parts {
+        form = form.part(&part, format!("body {part}"));
+    }
+    form
+}
+
+/// An unversioned batch that both creates and replaces files runs the statements it ran
+/// before file history, and none of them names a history table.
+#[tokio::test]
+async fn an_unversioned_batch_that_creates_and_replaces_runs_few_statements() {
+    let (app, role) = spawn_counting().await;
+    let mut etags = Vec::new();
+    for path in ["/w/x.md", "/w/y.md", "/s/x.md", "/s/y.md"] {
+        etags.push(
+            app.root()
+                .seed_text(path, "old")
+                .await
+                .etag
+                .unwrap()
+                .to_string(),
+        );
+    }
+    // Warm-up of the shape: the first run on a connection may look up types first.
+    let warm = creates_and_replaces(
+        ["/w/a.md", "/w/b.md", "/w/c.md"],
+        [("/w/x.md", &etags[0]), ("/w/y.md", &etags[1])],
+    );
+    batch_statements(&app, role, warm).await;
+
+    reset_statements_of(&app, role).await;
+    let form = creates_and_replaces(
+        SHAPE_PATHS,
+        [("/s/x.md", &etags[2]), ("/s/y.md", &etags[3])],
+    );
+    let statuses = item_statuses(send_batch(app.root(), form).await).await;
+    let counted = crate::statement_counts::counted_without_history(&app, role).await;
+
+    assert_eq!(statuses, [201, 201, 201, 200, 200]);
+    assert_eq!(
+        counted,
+        EXPECTED_CREATED_AND_REPLACED,
+        "{:#?}",
+        statements_of(&app, role).await
+    );
+}
+
+/// Measured on speed-fast, 8aeac70, before file history, with the same counting rule.
+const EXPECTED_CREATED_AND_REPLACED: i64 = 6;
 
 /// Once a connection has run a batch of puts of a shape, the next batch of that shape plans
 /// none of its statements again: each reuses its prepared statement's generic plan. A batch

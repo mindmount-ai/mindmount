@@ -50,9 +50,9 @@ mod tests {
     use serde::Serialize;
     use serde::de::DeserializeOwned;
 
-    use crate::api::{PrincipalType, TruncatedReason};
+    use crate::api::{HistorySetting, PrincipalType, TruncatedReason};
     use crate::error::ErrorCode;
-    use crate::types::{ChangeOp, NodeKind};
+    use crate::types::{ChangeOp, NodeKind, VersionKind};
 
     fn agrees_with_serde<T>(variants: &[T])
     where
@@ -115,7 +115,17 @@ mod tests {
             ChangeOp::Policy,
             ChangeOp::Restore,
             ChangeOp::Metadata,
+            ChangeOp::Purge,
         ]);
+        agrees_with_serde(&[
+            VersionKind::Save,
+            VersionKind::Create,
+            VersionKind::Restore,
+            VersionKind::Move,
+            VersionKind::Delete,
+            VersionKind::Baseline,
+        ]);
+        agrees_with_serde(&[HistorySetting::On, HistorySetting::Off]);
     }
 
     #[test]

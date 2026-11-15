@@ -717,7 +717,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::store::node::{SnapshotPolicy, test_node};
+    use crate::store::history_policy::ChainPolicies;
+    use crate::store::node::test_node;
 
     const READ_WRITE: Perm = Perm {
         read: true,
@@ -733,10 +734,11 @@ mod tests {
         Resolved {
             requested: FsPath::parse(path).unwrap(),
             physical: FsPath::parse(path).unwrap(),
-            node: node.map(|kind| test_node(path, kind, carrier_id, SnapshotPolicy::Inherit)),
+            node: node.map(|kind| test_node(path, kind, carrier_id)),
             carrier_id,
-            keeps_snapshots: false,
             traversed_links: Vec::new(),
+            policies: ChainPolicies::default(),
+            history: None,
         }
     }
 

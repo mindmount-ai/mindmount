@@ -15,12 +15,18 @@ pub const MAX_TENANT_ID_BYTES: usize = 255;
 const SCOPE_READ: &str = "fs:read";
 const SCOPE_WRITE: &str = "fs:write";
 const SCOPE_ADMIN: &str = "fs:admin";
+const SCOPE_HISTORY: &str = "fs:history";
+const SCOPE_VERSIONS: &str = "fs:versions";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Scopes {
     pub read: bool,
     pub write: bool,
     pub admin: bool,
+    /// The change log and version lists: who, when, what, path, size and hash, no content.
+    pub history: bool,
+    /// Old content (`?at=` reads, point-in-time views, restore); implies `history`.
+    pub versions: bool,
 }
 
 impl Scopes {
@@ -31,6 +37,8 @@ impl Scopes {
                 SCOPE_READ => scopes.read = true,
                 SCOPE_WRITE => scopes.write = true,
                 SCOPE_ADMIN => scopes.admin = true,
+                SCOPE_HISTORY => scopes.history = true,
+                SCOPE_VERSIONS => scopes.versions = true,
                 _ => {}
             }
         }
@@ -42,6 +50,8 @@ impl Scopes {
             read: true,
             write: true,
             admin: true,
+            history: true,
+            versions: true,
         }
     }
 }
@@ -105,6 +115,23 @@ impl Caller {
             Err(AppError::forbidden("token lacks fs:admin"))
         }
     }
+
+    /// `fs:read` alone shows no history; `fs:versions` and `fs:admin` imply this scope.
+    pub fn require_history(&self) -> AppResult<()> {
+        if self.scopes.history || self.scopes.versions || self.bypasses_acl() {
+            Ok(())
+        } else {
+            Err(AppError::forbidden("token lacks fs:history"))
+        }
+    }
+
+    pub fn require_versions(&self) -> AppResult<()> {
+        if self.scopes.versions || self.bypasses_acl() {
+            Ok(())
+        } else {
+            Err(AppError::forbidden("token lacks fs:versions"))
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -126,5 +153,34 @@ pub async fn build_authenticator(config: &AuthConfig) -> anyhow::Result<Arc<dyn 
             Ok(Arc::new(open::OpenAuthenticator))
         }
         AuthMode::Jwt => Ok(Arc::new(jwt::JwtAuthenticator::from_config(config).await?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caller(scope: &str) -> Caller {
+        Caller {
+            principal: "p".into(),
+            groups: Vec::new(),
+            scopes: Scopes::parse(scope),
+            paths: None,
+        }
+    }
+
+    /// (scope, may read history, may read old content)
+    #[test]
+    fn fs_versions_implies_fs_history_and_fs_admin_implies_both() {
+        for (scope, history, versions) in [
+            ("fs:read fs:write", false, false),
+            ("fs:read fs:history", true, false),
+            ("fs:versions", true, true),
+            ("fs:admin", true, true),
+        ] {
+            let caller = caller(scope);
+            assert_eq!(caller.require_history().is_ok(), history, "{scope}");
+            assert_eq!(caller.require_versions().is_ok(), versions, "{scope}");
+        }
     }
 }

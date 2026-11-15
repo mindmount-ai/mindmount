@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use commands::Respond;
-use output::{Printer, Reported, StdoutClosed};
+use output::{Differs, Printer, Reported, StdoutClosed};
 
 mod commands;
 mod logging;
@@ -57,6 +57,9 @@ async fn main() -> ExitCode {
     }
 }
 
+/// `diff` exits 0 when the files are the same and 1 when they differ, so a failure is 2.
+const DIFF_ERROR_EXIT: u8 = 2;
+
 /// An API command. Only this path builds a client: building one needs CA certificates, and
 /// `mount` builds its own.
 async fn respond(
@@ -65,6 +68,11 @@ async fn respond(
     json: bool,
 ) -> ExitCode {
     let printer = Printer::new(json);
+    let failure_code = if command.uses_diff_exit_codes() {
+        DIFF_ERROR_EXIT
+    } else {
+        1
+    };
     let outcome = match connection.client() {
         Ok(client) => command.respond(&client, &printer).await,
         Err(error) => Err(error),
@@ -73,11 +81,12 @@ async fn respond(
         Ok(()) => ExitCode::SUCCESS,
         // The reader of stdout took what it wanted (`| head`): not a failure.
         Err(error) if error.is::<StdoutClosed>() => ExitCode::SUCCESS,
+        Err(error) if error.is::<Differs>() => ExitCode::FAILURE,
         Err(error) => {
             if !error.is::<Reported>() {
                 printer.error(&error);
             }
-            ExitCode::FAILURE
+            ExitCode::from(failure_code)
         }
     }
 }

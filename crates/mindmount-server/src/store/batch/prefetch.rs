@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use mindmount_proto::ids::{CarrierId, NodeId, Version};
+use mindmount_proto::ids::{CarrierId, NodeId};
 use mindmount_proto::path::FsPath;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -15,19 +15,21 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::Readable;
 use crate::store::idempotency::{RecordedKeys, RecordedRow};
 use crate::store::ids::TenantId;
+use crate::store::node::LockedFile;
 use crate::store::write::{
     NodeBelow, NodeBelowRow, below_bounds, nodes_below_sql, preferred_carriers,
 };
 
 const BELOW: &str = "below";
-const VERSION: &str = "version";
+const LOCKED: &str = "locked";
 const KEY: &str = "key";
 const LINK: &str = "link";
 
 /// The batch's reads, one CTE each, every row tagged with its kind and carried as `jsonb`:
 /// - `below`: the `nodes_below_sql!` statement unchanged (`$1` to `$5`);
-/// - `locked`: the current version of each file in `$6`, row-locked as `locked_version`
-///   locks one. The final `SELECT` reads the CTE, so its rows are locked;
+/// - `locked`: each file in `$6` as `locked_file` reads one (its version, S3 object and
+///   newest version in its history), row-locked as `locked_file` locks one. The final
+///   `SELECT` reads the CTE, so its rows are locked;
 /// - `recalled`: the keys in `$7` recorded within the retention `$8`. The cutoff is a scalar
 ///   sub-select, so under row-level security the `idempotency_keys` index still applies; a
 ///   key recorded for another caller, operation or paths is returned too, since it is taken;
@@ -39,7 +41,8 @@ pub const BATCH_PREFETCH_SQL: &str = concat!(
     nodes_below_sql!(),
     "),
      locked AS (
-         SELECT id, version FROM nodes WHERE tenant_id = $1 AND id = ANY($6::uuid[]) FOR UPDATE
+         SELECT id, version, object_key, history_change_id FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($6::uuid[]) FOR UPDATE
      ),
      recalled AS (
          SELECT key, actor, operation, paths, status AS outcome, body FROM idempotency_keys
@@ -51,7 +54,7 @@ pub const BATCH_PREFETCH_SQL: &str = concat!(
          WHERE tenant_id = $1 AND target_id = ANY($9::uuid[])
      )
      SELECT 'below' AS kind, to_jsonb(below) AS payload FROM below
-     UNION ALL SELECT 'version', to_jsonb(locked) FROM locked
+     UNION ALL SELECT 'locked', to_jsonb(locked) FROM locked
      UNION ALL SELECT 'key', to_jsonb(recalled) FROM recalled
      UNION ALL SELECT 'link', to_jsonb(links) FROM links"
 );
@@ -62,7 +65,7 @@ pub(super) struct PrefetchInput<'a> {
     pub new_paths: &'a [&'a FsPath],
     /// The caller's readable carriers: a node below they can read is preferred.
     pub readable: &'a Readable,
-    /// The files whose versions are read and row-locked.
+    /// The files that are read and row-locked.
     pub lock_ids: &'a [NodeId],
     /// The idempotency keys the items carry.
     pub keys: &'a [Uuid],
@@ -76,7 +79,8 @@ pub(super) struct PrefetchInput<'a> {
 pub(super) struct PrefetchRows {
     /// For each new physical path with nodes under it, one such node.
     pub below: HashMap<String, NodeBelow>,
-    pub versions: HashMap<NodeId, Version>,
+    /// Each file in `lock_ids`, as it was locked.
+    pub locked: HashMap<NodeId, LockedFile>,
     pub recorded: RecordedKeys,
     pub links: Vec<LinkToFile>,
 }
@@ -92,9 +96,10 @@ pub(super) struct LinkToFile {
 
 /// A row of the `locked` CTE.
 #[derive(Deserialize)]
-struct VersionRow {
+struct LockedRow {
     id: NodeId,
-    version: Version,
+    #[serde(flatten)]
+    file: LockedFile,
 }
 
 /// Runs `BATCH_PREFETCH_SQL` once and sorts its rows by kind.
@@ -119,7 +124,7 @@ pub(super) async fn prefetch_rows(
         .db("batch_prefetch")?;
 
     let mut below = HashMap::new();
-    let mut versions = HashMap::new();
+    let mut locked = HashMap::new();
     let mut recorded = Vec::new();
     let mut links = Vec::new();
     for (kind, payload) in rows {
@@ -128,9 +133,9 @@ pub(super) async fn prefetch_rows(
                 let (new_path, node) = decode::<NodeBelowRow>(payload)?.into_entry();
                 below.insert(new_path, node);
             }
-            VERSION => {
-                let row: VersionRow = decode(payload)?;
-                versions.insert(row.id, row.version);
+            LOCKED => {
+                let row: LockedRow = decode(payload)?;
+                locked.insert(row.id, row.file);
             }
             KEY => recorded.push(decode::<RecordedRow>(payload)?),
             LINK => links.push(decode(payload)?),
@@ -143,7 +148,7 @@ pub(super) async fn prefetch_rows(
     }
     Ok(PrefetchRows {
         below,
-        versions,
+        locked,
         recorded: RecordedKeys::from_rows(recorded),
         links,
     })
@@ -161,7 +166,7 @@ mod tests {
     /// The tags in the statement are the ones the rows are sorted by.
     #[test]
     fn the_statement_tags_rows_with_the_decoded_kinds() {
-        for kind in [BELOW, VERSION, KEY, LINK] {
+        for kind in [BELOW, LOCKED, KEY, LINK] {
             assert!(
                 BATCH_PREFETCH_SQL.contains(&format!("SELECT '{kind}'")),
                 "{kind}"

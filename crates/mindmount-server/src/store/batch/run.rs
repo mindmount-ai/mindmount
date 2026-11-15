@@ -29,7 +29,9 @@ use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve_targets};
 use crate::store::settings;
-use crate::store::write::{WriteKind, WriteRequest, write_and_remember};
+use crate::store::write::{
+    WriteContent, WriteKind, WriteRequest, WriteSettings, write_and_remember,
+};
 use crate::tenancy::EffectiveSettings;
 
 /// The only `if_none_match` a put takes: the file must not exist.
@@ -340,6 +342,14 @@ fn follow_mode(item: &BatchItem) -> FollowFinal {
 /// key: one result per item, an item's error its result. An item that failed to resolve
 /// keeps that error. The outer error is a failure of the transaction itself, which ends the
 /// batch.
+///
+/// The checks before this ran the prefetch statement, which already row-locked every file the
+/// items reach. What the single-file code still takes item by item, in list order, not in the
+/// one sorted pass of the bulk run, is its folder locks, key locks and version rows, so two
+/// batches (or a batch and a restore, a purge or a history change) can deadlock here. An
+/// item's deadlock or serialization failure is therefore the outer error, not the item's: it
+/// ends the batch, and `with_locked_attempt` runs the whole batch again in a fresh
+/// transaction.
 pub(super) async fn run_one_by_one(
     conn: &mut PgConnection,
     state: &AppState,
@@ -395,10 +405,20 @@ pub(super) async fn run_one_by_one(
                 .await
             }
         };
-        match outcome {
-            Ok(_) => savepoint.commit().await?,
-            Err(_) => savepoint.rollback().await?,
-        }
+        let outcome = match outcome {
+            Ok(done) => {
+                savepoint.commit().await?;
+                Ok(done)
+            }
+            Err(error) if error.is_transaction_conflict() => {
+                savepoint.rollback().await?;
+                return Err(error);
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                Err(error)
+            }
+        };
         results.push(outcome);
     }
     Ok(results)
@@ -436,7 +456,7 @@ async fn run_put(
     let content = inline_content(body);
     let write = WriteRequest {
         path: &put.path,
-        content: &content,
+        content: WriteContent::Ingested(&content),
         media_type: put
             .media_type
             .clone()
@@ -445,9 +465,10 @@ async fn run_put(
         external_key: put.external_key.clone(),
         precondition,
         kind: WriteKind::Replace,
+        reinsert_node: None,
     };
-    let retention = state.config.jobs.idempotency_retention;
-    let outcome = write_and_remember(conn, op, &write, resolved, retention).await?;
+    let settings = WriteSettings::from_config(&state.config);
+    let outcome = write_and_remember(conn, op, &write, resolved, &settings).await?;
     let entry = outcome.entry(&put.path);
     Ok(if outcome.created {
         ItemDone::Created(entry)
@@ -465,8 +486,8 @@ async fn run_delete(
     resolved: &Resolved,
 ) -> AppResult<ItemDone> {
     let precondition = if_match_precondition(delete.if_match.as_ref())?;
-    let retention = state.config.jobs.idempotency_retention;
-    delete_and_remember(conn, op, access, resolved, precondition, retention).await?;
+    let settings = WriteSettings::from_config(&state.config);
+    delete_and_remember(conn, op, access, resolved, precondition, &settings).await?;
     Ok(ItemDone::Deleted)
 }
 
@@ -495,9 +516,10 @@ pub(super) fn if_match_precondition(
 /// A put body held in memory, stored in Postgres by the upload rule (`Stored::inline`).
 fn inline_content(body: &Bytes) -> Ingested {
     Ingested {
-        stored: Stored::inline(body.to_vec()),
+        stored: Stored::inline_shared(body),
         sha256: Sha256::of(body),
         size: body.len() as u64,
+        upload: None,
     }
 }
 

@@ -44,9 +44,13 @@ impl ApiCommand {
     pub fn check_usage(&self) -> Result<(), String> {
         match self {
             Self::Admin(command) => command.check_usage(),
-            Self::File(command) => command.check_usage(),
-            Self::Search(_) | Self::History(_) => Ok(()),
+            Self::File(_) | Self::Search(_) | Self::History(_) => Ok(()),
         }
+    }
+
+    /// Only `diff` separates "different" (exit 1) from "failed" (exit 2).
+    pub fn uses_diff_exit_codes(&self) -> bool {
+        matches!(self, Self::History(HistoryCommand::Diff { .. }))
     }
 }
 

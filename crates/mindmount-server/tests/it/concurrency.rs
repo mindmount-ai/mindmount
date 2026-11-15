@@ -1,4 +1,4 @@
-//! Concurrency: writers racing each other, moves, ACL changes and the blob sweep.
+//! Concurrency: writers racing each other, moves and ACL changes.
 //!
 //! Where an interleaving can be forced, the test holds the advisory path lock the operations
 //! need, waits in `pg_locks` until each one is queued behind it, and then releases it. Postgres
@@ -10,18 +10,14 @@ use crate::common;
 use mindmount_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::future::Future;
 
-use chrono::{DateTime, Utc};
 use common::{Actor, TestApp, assert_carrier_invariant, etag_of, p};
 use futures::future::join_all;
 use mindmount_proto::api::{
-    AclEntry, BatchResponse, EditRequest, MoveRequest, PrincipalType, RestoreRequest,
-    SetAclRequest, VersionsResponse,
+    AclEntry, BatchResponse, EditRequest, MoveRequest, PrincipalType, SetAclRequest,
 };
 use mindmount_proto::error::ErrorCode;
-use mindmount_proto::ids::{ChangeId, ETag, Version};
+use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::path::FsPath;
-use mindmount_server::blobs::BlobKey;
-use mindmount_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
 use mindmount_server::store::advisory_locks::{lock_key, lock_paths};
 use reqwest::Method;
 use sqlx::{Postgres, Transaction};
@@ -32,9 +28,6 @@ const WRITERS: usize = 8;
 /// other operation and the poll, they stay within the test pool of 8 connections.
 const QUEUED_WRITERS: usize = 4;
 const RACE_ROUNDS: usize = 12;
-const BLOB_SIZE: usize = 300_000;
-const AGE_BLOBS_SQL: &str =
-    "UPDATE blobs SET last_used_at = now() - interval '2 hours' WHERE tenant_id = $1";
 
 async fn paths(app: &TestApp) -> Vec<String> {
     let tenant = app.tenant_id().await;
@@ -61,30 +54,6 @@ async fn assert_no_file_ancestors(app: &TestApp) {
                 .any(|a| files.iter().any(|f| f == a.as_str())),
             "{path} sits under a file"
         );
-    }
-}
-
-/// Invariant 7: every blob a committed node or snapshot references has its object.
-async fn assert_referenced_blobs_have_objects(app: &TestApp) {
-    let tenant = app.tenant_id().await;
-    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let keys: Vec<String> = sqlx::query_scalar(
-        "SELECT b.object_key FROM blobs b
-         WHERE EXISTS (SELECT 1 FROM nodes n WHERE n.blob_sha256 = b.sha256)
-            OR EXISTS (SELECT 1 FROM snapshots s WHERE s.blob_sha256 = b.sha256)",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
-    assert!(!keys.is_empty());
-    for key in keys {
-        let object = app
-            .state
-            .blobs
-            .head(&BlobKey::from_stored(key.clone()))
-            .await
-            .unwrap();
-        assert!(object.is_some(), "{key} is referenced but has no object");
     }
 }
 
@@ -469,188 +438,6 @@ async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
         .filter(|p| p.starts_with("/kb/"))
         .collect();
     assert_eq!(keyed.len(), RACE_ROUNDS, "{keyed:?}");
-}
-
-/// A blob file whose first version lives only in a snapshot, aged past the sweep's grace.
-/// Returns the snapshot's change id.
-async fn blob_only_in_a_snapshot(app: &TestApp) -> ChangeId {
-    app.anchor("/kept", Some(true)).await;
-    for fill in [5u8, 6] {
-        let response = app
-            .root()
-            .request(Method::PUT, &Actor::file_url("/kept/r.bin"))
-            .body(vec![fill; BLOB_SIZE])
-            .send()
-            .await
-            .unwrap();
-        assert!(response.status().is_success(), "{}", response.status());
-    }
-    let versions: VersionsResponse = app
-        .root()
-        .request(Method::GET, "/v1/versions")
-        .query(&[("path", "/kept/r.bin")])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    app.owner_sql(AGE_BLOBS_SQL).await;
-    versions.versions.last().unwrap().change_id
-}
-
-async fn restore_in_place(app: &TestApp, change_id: ChangeId) -> reqwest::Response {
-    let body = RestoreRequest {
-        change_id,
-        path: None,
-        if_version: None,
-    };
-    app.root()
-        .request(Method::POST, "/v1/restore")
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
-}
-
-/// Restore reads the snapshot first and writes in a second transaction. Holding the file's
-/// path lock parks restore between the two, after it refreshed the blob's `last_used_at`;
-/// retention and the sweep then run, and the blob survives until restore references it.
-#[tokio::test]
-async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
-    let app = TestApp::spawn().await;
-    let change_id = blob_only_in_a_snapshot(&app).await;
-    let tenant = app.tenant_id().await;
-    let grace = app.state.config.jobs.unreferenced_grace;
-
-    let held = hold_path_lock(&app, "/kept/r.bin").await;
-    let sweep_while_parked = async {
-        wait_for_lock_waiters(&app, "/kept/r.bin", 1).await;
-        app.owner_sql("DELETE FROM snapshots WHERE tenant_id = $1")
-            .await;
-        let swept = sweep_unreferenced_blobs(&app.state, tenant, grace)
-            .await
-            .unwrap();
-        held.rollback().await.unwrap();
-        swept
-    };
-    let (restored, swept) = tokio::join!(restore_in_place(&app, change_id), sweep_while_parked);
-    assert_eq!(
-        swept, 0,
-        "the blob restore touched is inside the grace period"
-    );
-    assert_eq!(restored.status(), 200);
-    let body = app
-        .root()
-        .get_file("/kept/r.bin")
-        .await
-        .bytes()
-        .await
-        .unwrap();
-    assert_eq!(body.as_ref(), vec![5u8; BLOB_SIZE].as_slice());
-    assert_referenced_blobs_have_objects(&app).await;
-}
-
-/// The sweep, run by hand so that it can pause holding its row locks: retention has pruned the
-/// snapshot, and the sweep has locked the now-unreferenced blob row when restore, which read
-/// the snapshot before the prune committed, tries to refresh it. The sweep deletes the row and
-/// the object; restore must then fail without committing a node that references them.
-#[tokio::test]
-async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
-    let app = TestApp::spawn().await;
-    let change_id = blob_only_in_a_snapshot(&app).await;
-    let tenant = app.tenant_id().await;
-    let grace = app.state.config.jobs.unreferenced_grace;
-
-    let mut sweep = app.state.db.tenant_tx(tenant).await.unwrap();
-    sqlx::query("DELETE FROM snapshots WHERE tenant_id = $1")
-        .bind(tenant)
-        .execute(&mut *sweep)
-        .await
-        .unwrap();
-    let cutoff: DateTime<Utc> = sqlx::query_scalar("SELECT now() - make_interval(secs => $1)")
-        .bind(grace.as_secs_f64())
-        .fetch_one(&mut *sweep)
-        .await
-        .unwrap();
-    let locked: Vec<Vec<u8>> = sqlx::query_scalar(LOCK_UNREFERENCED_SQL)
-        .bind(tenant)
-        .bind(cutoff)
-        .bind(10_i64)
-        .fetch_all(&mut *sweep)
-        .await
-        .unwrap();
-    assert_eq!(locked.len(), 1);
-
-    let finish_sweep = async {
-        common::wait_for_lock_waiter(&app, "UPDATE blobs SET last_used_at").await;
-        let keys: Vec<String> = sqlx::query_scalar(DELETE_LOCKED_SQL)
-            .bind(tenant)
-            .bind(&locked)
-            .bind(cutoff)
-            .fetch_all(&mut *sweep)
-            .await
-            .unwrap();
-        sweep.commit().await.unwrap();
-        for key in &keys {
-            app.state
-                .blobs
-                .delete(&BlobKey::from_stored(key.clone()))
-                .await
-                .unwrap();
-        }
-        keys.len()
-    };
-    let (restored, swept) = tokio::join!(restore_in_place(&app, change_id), finish_sweep);
-    assert_eq!(swept, 1);
-    // the snapshot was pruned under the restore
-    common::assert_refused(restored, 404, ErrorCode::NotFound).await;
-    let body = app
-        .root()
-        .get_file("/kept/r.bin")
-        .await
-        .bytes()
-        .await
-        .unwrap();
-    assert_eq!(body.as_ref(), vec![6u8; BLOB_SIZE].as_slice());
-    assert_referenced_blobs_have_objects(&app).await;
-}
-
-/// Restore in place finds the file's path in its first transaction and writes in a second.
-/// If another file took that path in between, the restore must not overwrite it: the write
-/// is bound to the node (and version) the first transaction read.
-#[tokio::test]
-async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
-    let app = TestApp::spawn().await;
-    let change_id = blob_only_in_a_snapshot(&app).await;
-    app.root().seed_text("/kept/other.md", "another file").await;
-
-    let mut held = hold_path_lock(&app, "/kept/r.bin").await;
-    let swap_while_parked = async {
-        wait_for_lock_waiters(&app, "/kept/r.bin", 1).await;
-        for (from, to) in [
-            ("/kept/r.bin", "/kept/aside.bin"),
-            ("/kept/other.md", "/kept/r.bin"),
-        ] {
-            sqlx::query("UPDATE nodes SET path = $2 WHERE path = $1")
-                .bind(from)
-                .bind(to)
-                .execute(&mut *held)
-                .await
-                .unwrap();
-        }
-        held.commit().await.unwrap();
-    };
-    let (restored, ()) = tokio::join!(restore_in_place(&app, change_id), swap_while_parked);
-    common::assert_refused(restored, 412, ErrorCode::VersionConflict).await;
-    let body = app
-        .root()
-        .get_file("/kept/r.bin")
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert_eq!(body, "another file");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

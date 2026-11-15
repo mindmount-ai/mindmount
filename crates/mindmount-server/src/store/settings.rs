@@ -14,7 +14,6 @@ use crate::tenancy::EffectiveSettings;
 
 use super::idempotency::to_json;
 
-const MIN_KEEP_LAST: u32 = 1;
 /// Bytes of the SHA-256 a settings tag keeps: enough to tell one admin's change from another's.
 const ETAG_DIGEST_BYTES: usize = 8;
 
@@ -33,14 +32,6 @@ impl ValidateSettings for TenantSettings {
             return Err(AppError::invalid_request(format!(
                 "inline_max_bytes must be at most {}",
                 defaults.max_inline_setting
-            )));
-        }
-        if self
-            .snapshot_keep_last
-            .is_some_and(|keep| keep < MIN_KEEP_LAST)
-        {
-            return Err(AppError::invalid_request(format!(
-                "snapshot_keep_last must be at least {MIN_KEEP_LAST}"
             )));
         }
         Ok(())

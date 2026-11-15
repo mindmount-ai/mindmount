@@ -7,7 +7,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use mindmount_client::reqwest::header::{CONTENT_TYPE, ETAG};
 use mindmount_client::{Client, Download};
-use mindmount_proto::ids::ChangeId;
 use mindmount_proto::path::FsPath;
 use serde::Serialize;
 
@@ -68,21 +67,12 @@ impl CatFile {
     }
 }
 
-pub async fn cat(
-    client: &Client,
-    printer: &Printer,
-    paths: Vec<FsPath>,
-    at: Option<i64>,
-) -> anyhow::Result<()> {
+pub async fn cat(client: &Client, printer: &Printer, paths: Vec<FsPath>) -> anyhow::Result<()> {
     let requested = paths.len();
     let mut read = Vec::new();
     let mut failed = false;
     for path in paths {
-        let download = match at {
-            Some(change_id) => client.read_at(&path, ChangeId::new(change_id)).await,
-            None => client.read_response(&path).await,
-        };
-        let download = match download {
+        let download = match client.read_response(&path).await {
             Ok(download) => download,
             Err(error) => {
                 printer.error(&error.into());

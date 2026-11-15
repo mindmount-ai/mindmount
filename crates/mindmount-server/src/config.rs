@@ -18,10 +18,8 @@ pub enum ConfigError {
     #[error("limits.{0} must be at least 1")]
     NotPositive(&'static str),
     /// A zero period makes the job due at every check, so it would run back to back.
-    #[error("jobs.maintenance_interval_secs must be at least 1")]
-    ZeroJobInterval,
-    #[error("jobs.orphan_sweep_interval_secs must be at least 1")]
-    ZeroOrphanSweepInterval,
+    #[error("jobs.{0} must be at least 1")]
+    ZeroJobInterval(&'static str),
     /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
     /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
     /// and every `PUT` body read into memory.
@@ -213,7 +211,8 @@ const MIB: usize = 1024 * KIB;
 const GIB: u64 = 1024 * MIB as u64;
 
 /// The `limits` table. Its keys are flat (`limits.list_max`, not `limits.listing.list_max`);
-/// the groups only organise them in code. A field is named after its key, except that a
+/// the groups only organise them in code, except `history`, which is its own table
+/// (`limits.history.max_restore_files`). A field is named after its key, except that a
 /// `Duration` drops the key's unit suffix.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -234,6 +233,7 @@ pub struct Limits {
     pub tenant_defaults: TenantDefaults,
     #[serde(flatten)]
     pub database: DatabaseLimits,
+    pub history: HistoryLimits,
 }
 
 impl Limits {
@@ -245,7 +245,8 @@ impl Limits {
         self.links.validate()?;
         self.metadata.validate()?;
         self.tenant_defaults.validate()?;
-        self.database.validate()
+        self.database.validate()?;
+        self.history.validate()
     }
 }
 
@@ -488,6 +489,36 @@ impl SearchLimits {
     }
 }
 
+/// Restoring the past: the `limits.history` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HistoryLimits {
+    /// Files one folder restore may write, return and delete in its one transaction.
+    pub max_restore_files: usize,
+}
+
+/// Every file a folder restore touches is written in one transaction, with its row and key
+/// locks held to the end; a larger folder is restored a subfolder at a time.
+const MAX_RESTORE_FILES: usize = 1_000;
+
+impl Default for HistoryLimits {
+    fn default() -> Self {
+        Self {
+            max_restore_files: MAX_RESTORE_FILES,
+        }
+    }
+}
+
+impl HistoryLimits {
+    fn positive_limits(&self) -> [NamedLimit; 1] {
+        [("history.max_restore_files", widen(self.max_restore_files))]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LinkLimits {
@@ -546,8 +577,6 @@ impl MetadataLimits {
 #[serde(default)]
 pub struct TenantDefaults {
     pub inline_max_bytes: usize,
-    pub snapshot_retention_days: u32,
-    pub snapshot_keep_last: u32,
     pub max_inline_setting: usize,
 }
 
@@ -555,19 +584,14 @@ impl Default for TenantDefaults {
     fn default() -> Self {
         Self {
             inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
-            snapshot_retention_days: 90,
-            snapshot_keep_last: 20,
             max_inline_setting: MIB,
         }
     }
 }
 
 impl TenantDefaults {
-    fn positive_limits(&self) -> [NamedLimit; 2] {
-        [
-            ("snapshot_keep_last", u64::from(self.snapshot_keep_last)),
-            ("max_inline_setting", widen(self.max_inline_setting)),
-        ]
+    fn positive_limits(&self) -> [NamedLimit; 1] {
+        [("max_inline_setting", widen(self.max_inline_setting))]
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -617,43 +641,33 @@ pub struct JobsConfig {
         deserialize_with = "duration_from_secs"
     )]
     pub maintenance_interval: Duration,
-    #[serde(
-        rename = "unreferenced_grace_secs",
-        deserialize_with = "duration_from_secs"
-    )]
-    pub unreferenced_grace: Duration,
-    #[serde(rename = "orphan_grace_secs", deserialize_with = "duration_from_secs")]
-    pub orphan_grace: Duration,
-    /// The least time between two orphan-object sweeps: each one lists the tenant's whole
-    /// blob prefix, which costs more than maintenance, so it runs less often.
-    #[serde(
-        rename = "orphan_sweep_interval_secs",
-        deserialize_with = "duration_from_secs"
-    )]
-    pub orphan_sweep_interval: Duration,
     /// How long a keyed write's result is replayed to a retry.
     #[serde(
         rename = "idempotency_retention_secs",
         deserialize_with = "duration_from_secs"
     )]
     pub idempotency_retention: Duration,
+    /// The least time between two runs of the delete worker (`object_deletes`).
+    #[serde(
+        rename = "object_delete_interval_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub object_delete_interval: Duration,
 }
 
-/// Each of the two jobs holds one connection for its whole run (its job lock), and they can run
-/// at the same time; a run needs one more for its queries.
+/// Each of the two jobs (maintenance and object deletes) holds one connection for its whole
+/// run (its job lock), and they can run at the same time; a run needs one more for its queries.
 const MIN_DB_CONNECTIONS_WITH_JOBS: u32 = 3;
 const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(86_400);
-const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(21_600);
+const OBJECT_DELETE_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Default for JobsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             maintenance_interval: Duration::from_secs(300),
-            unreferenced_grace: Duration::from_secs(3_600),
-            orphan_grace: Duration::from_secs(86_400),
-            orphan_sweep_interval: ORPHAN_SWEEP_INTERVAL,
             idempotency_retention: IDEMPOTENCY_RETENTION,
+            object_delete_interval: OBJECT_DELETE_INTERVAL,
         }
     }
 }
@@ -661,11 +675,14 @@ impl Default for JobsConfig {
 impl JobsConfig {
     /// A zero period would make a job due at every check.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.maintenance_interval.is_zero() {
-            return Err(ConfigError::ZeroJobInterval);
-        }
-        if self.orphan_sweep_interval.is_zero() {
-            return Err(ConfigError::ZeroOrphanSweepInterval);
+        let intervals = [
+            ("maintenance_interval_secs", self.maintenance_interval),
+            ("object_delete_interval_secs", self.object_delete_interval),
+        ];
+        for (name, interval) in intervals {
+            if interval.is_zero() {
+                return Err(ConfigError::ZeroJobInterval(name));
+            }
         }
         Ok(())
     }
@@ -747,8 +764,8 @@ impl BlobConfig {
         })
     }
 
-    /// Object keys are `{prefix}/tenants/…`. The orphan sweep matches listed keys against
-    /// stored ones, so the prefix must already be in object storage's canonical form: no
+    /// Object keys are `{prefix}/tenants/…`. A stored key must name its object exactly as
+    /// object storage does, so the prefix must already be in its canonical form: no
     /// empty segments (leading, trailing or doubled `/`), no `.` or `..`, and nothing the
     /// store would percent-encode.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -792,6 +809,11 @@ mod tests {
         }
     }
 
+    /// The env var suffix of a `limits` key: a nested table's dot becomes `__`.
+    fn env_key(key: &str) -> String {
+        key.replace('.', "__").to_uppercase()
+    }
+
     const MINIMAL: &str = r#"
         database_url = "postgres://localhost/mindmount"
         [blobs]
@@ -807,6 +829,7 @@ mod tests {
             assert_eq!(config.auth.mode, AuthMode::Jwt);
             assert_eq!(config.limits.tenant_defaults.inline_max_bytes, 262_144);
             assert_eq!(config.limits.upload.max_file_bytes, 5 * 1024 * 1024 * 1024);
+            assert_eq!(config.limits.history.max_restore_files, 1_000);
             assert_eq!(config.blobs.prefix, "mindmount");
             assert_eq!(config.listen_addr.port(), 7070);
             assert_eq!(config.metrics_listen_addr.port(), 9464);
@@ -847,7 +870,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 37] = [
+        const KEYS: [&str; 36] = [
             "max_file_bytes",
             "inline_max_bytes",
             "edit_blob_max_bytes",
@@ -860,8 +883,6 @@ mod tests {
             "metadata_header_max_bytes",
             "context_header_max_bytes",
             "presign_ttl_secs",
-            "snapshot_retention_days",
-            "snapshot_keep_last",
             "max_inline_setting",
             "metadata_max_bytes",
             "batch_max_paths",
@@ -885,13 +906,14 @@ mod tests {
             "buffered_body_concurrency",
             "buffered_body_wait_secs",
             "max_subtree_nodes",
+            "history.max_restore_files",
         ];
         const FIRST_VALUE: usize = 101;
         Jail::expect_with(|jail| {
             jail.create_file("mindmount.toml", MINIMAL)?;
             for (offset, key) in KEYS.iter().enumerate() {
                 let value = FIRST_VALUE + offset;
-                jail.set_env(format!("MINDMOUNT_LIMITS__{}", key.to_uppercase()), value);
+                jail.set_env(format!("MINDMOUNT_LIMITS__{}", env_key(key)), value);
             }
             let limits = Config::load(Some(Path::new("mindmount.toml")))?.limits;
             assert_eq!(limits.upload.max_file_bytes, 101);
@@ -906,31 +928,30 @@ mod tests {
             assert_eq!(limits.metadata.metadata_header_max_bytes, 110);
             assert_eq!(limits.metadata.context_header_max_bytes, 111);
             assert_eq!(limits.upload.presign_ttl, Duration::from_secs(112));
-            assert_eq!(limits.tenant_defaults.snapshot_retention_days, 113);
-            assert_eq!(limits.tenant_defaults.snapshot_keep_last, 114);
-            assert_eq!(limits.tenant_defaults.max_inline_setting, 115);
-            assert_eq!(limits.metadata.metadata_max_bytes, 116);
-            assert_eq!(limits.batch.batch_max_paths, 117);
-            assert_eq!(limits.search.search_link_depth, 118);
-            assert_eq!(limits.search.search_max_scopes, 119);
-            assert_eq!(limits.search.glob_max, 120);
-            assert_eq!(limits.search.glob_default, 121);
-            assert_eq!(limits.search.search_time_budget, Duration::from_millis(122));
-            assert_eq!(limits.search.grep_max, 123);
-            assert_eq!(limits.search.grep_default, 124);
-            assert_eq!(limits.search.grep_max_scan_bytes, 125);
-            assert_eq!(limits.search.grep_max_context, 126);
-            assert_eq!(limits.search.regex_size_limit, 127);
-            assert_eq!(limits.listing.tree_default_depth, 128);
-            assert_eq!(limits.listing.tree_max_depth, 129);
-            assert_eq!(limits.listing.tree_per_dir, 130);
-            assert_eq!(limits.listing.tree_max_entries, 131);
-            assert_eq!(limits.database.db_max_connections, 132);
-            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(133));
-            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(134));
-            assert_eq!(limits.batch.buffered_body_concurrency, 135);
-            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(136));
-            assert_eq!(limits.listing.max_subtree_nodes, 137);
+            assert_eq!(limits.tenant_defaults.max_inline_setting, 113);
+            assert_eq!(limits.metadata.metadata_max_bytes, 114);
+            assert_eq!(limits.batch.batch_max_paths, 115);
+            assert_eq!(limits.search.search_link_depth, 116);
+            assert_eq!(limits.search.search_max_scopes, 117);
+            assert_eq!(limits.search.glob_max, 118);
+            assert_eq!(limits.search.glob_default, 119);
+            assert_eq!(limits.search.search_time_budget, Duration::from_millis(120));
+            assert_eq!(limits.search.grep_max, 121);
+            assert_eq!(limits.search.grep_default, 122);
+            assert_eq!(limits.search.grep_max_scan_bytes, 123);
+            assert_eq!(limits.search.grep_max_context, 124);
+            assert_eq!(limits.search.regex_size_limit, 125);
+            assert_eq!(limits.listing.tree_default_depth, 126);
+            assert_eq!(limits.listing.tree_max_depth, 127);
+            assert_eq!(limits.listing.tree_per_dir, 128);
+            assert_eq!(limits.listing.tree_max_entries, 129);
+            assert_eq!(limits.database.db_max_connections, 130);
+            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(131));
+            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(132));
+            assert_eq!(limits.batch.buffered_body_concurrency, 133);
+            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(134));
+            assert_eq!(limits.listing.max_subtree_nodes, 135);
+            assert_eq!(limits.history.max_restore_files, 136);
             Ok(())
         });
     }
@@ -942,7 +963,7 @@ mod tests {
             jail.create_file(
                 "mindmount.toml",
                 &format!(
-                    "{MINIMAL}\n[limits]\nmax_link_hops = 3\nsearch_time_budget_ms = 250\npresign_ttl_secs = 60\ndb_max_connections = 7\n"
+                    "{MINIMAL}\n[limits]\nmax_link_hops = 3\nsearch_time_budget_ms = 250\npresign_ttl_secs = 60\ndb_max_connections = 7\n[limits.history]\nmax_restore_files = 5\n"
                 ),
             )?;
             let limits = Config::load(Some(Path::new("mindmount.toml")))?.limits;
@@ -950,6 +971,7 @@ mod tests {
             assert_eq!(limits.search.search_time_budget, Duration::from_millis(250));
             assert_eq!(limits.upload.presign_ttl, Duration::from_secs(60));
             assert_eq!(limits.database.db_max_connections, 7);
+            assert_eq!(limits.history.max_restore_files, 5);
             Ok(())
         });
     }
@@ -980,14 +1002,14 @@ mod tests {
             "regex_size_limit",
             "grep_max_scan_bytes",
             "metadata_max_bytes",
-            "snapshot_keep_last",
             "max_inline_setting",
             "db_max_connections",
+            "history.max_restore_files",
         ];
         for limit in POSITIVE {
             Jail::expect_with(|jail| {
                 jail.create_file("mindmount.toml", MINIMAL)?;
-                jail.set_env(format!("MINDMOUNT_LIMITS__{}", limit.to_uppercase()), "0");
+                jail.set_env(format!("MINDMOUNT_LIMITS__{}", env_key(limit)), "0");
                 let error = Config::load(Some(Path::new("mindmount.toml")))
                     .expect_err("a zero limit is rejected");
                 assert!(error.to_string().contains(limit), "{limit}: {error}");
@@ -1058,18 +1080,20 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_maintenance_interval_is_rejected() {
-        Jail::expect_with(|jail| {
-            jail.create_file("mindmount.toml", MINIMAL)?;
-            jail.set_env("MINDMOUNT_JOBS__MAINTENANCE_INTERVAL_SECS", "0");
-            let error = Config::load(Some(Path::new("mindmount.toml")))
-                .expect_err("a zero interval is rejected");
-            assert!(
-                error.to_string().contains("jobs.maintenance_interval_secs"),
-                "{error}"
-            );
-            Ok(())
-        });
+    fn a_zero_job_interval_is_rejected() {
+        for key in ["maintenance_interval_secs", "object_delete_interval_secs"] {
+            Jail::expect_with(|jail| {
+                jail.create_file("mindmount.toml", MINIMAL)?;
+                jail.set_env(format!("MINDMOUNT_JOBS__{}", key.to_uppercase()), "0");
+                let error = Config::load(Some(Path::new("mindmount.toml")))
+                    .expect_err("a zero interval is rejected");
+                assert!(
+                    error.to_string().contains(&format!("jobs.{key}")),
+                    "{error}"
+                );
+                Ok(())
+            });
+        }
         assert!(JobsConfig::default().validate().is_ok());
     }
 
@@ -1092,23 +1116,6 @@ mod tests {
         assert!(message.contains("jobs.enabled"), "{message}");
         assert!(load("2", "false").is_ok());
         assert!(load("3", "true").is_ok());
-    }
-
-    #[test]
-    fn a_zero_orphan_sweep_interval_is_rejected() {
-        Jail::expect_with(|jail| {
-            jail.create_file("mindmount.toml", MINIMAL)?;
-            jail.set_env("MINDMOUNT_JOBS__ORPHAN_SWEEP_INTERVAL_SECS", "0");
-            let error = Config::load(Some(Path::new("mindmount.toml")))
-                .expect_err("a zero orphan sweep interval is rejected");
-            assert!(
-                error
-                    .to_string()
-                    .contains("jobs.orphan_sweep_interval_secs"),
-                "{error}"
-            );
-            Ok(())
-        });
     }
 
     #[test]
@@ -1161,10 +1168,8 @@ mod tests {
                     [jobs]
                     enabled = false
                     maintenance_interval_secs = 7
-                    unreferenced_grace_secs = 8
-                    orphan_grace_secs = 9
                     idempotency_retention_secs = 10
-                    orphan_sweep_interval_secs = 11
+                    object_delete_interval_secs = 20
                     "#
                 ),
             )?;
@@ -1172,10 +1177,8 @@ mod tests {
             assert_eq!(config.auth.issuers.len(), 3);
             assert!(!config.jobs.enabled);
             assert_eq!(config.jobs.maintenance_interval, Duration::from_secs(7));
-            assert_eq!(config.jobs.unreferenced_grace, Duration::from_secs(8));
-            assert_eq!(config.jobs.orphan_grace, Duration::from_secs(9));
             assert_eq!(config.jobs.idempotency_retention, Duration::from_secs(10));
-            assert_eq!(config.jobs.orphan_sweep_interval, Duration::from_secs(11));
+            assert_eq!(config.jobs.object_delete_interval, Duration::from_secs(20));
             assert!(matches!(
                 config.auth.issuers[0].keys,
                 IssuerKeys::PublicKeyFile(_)

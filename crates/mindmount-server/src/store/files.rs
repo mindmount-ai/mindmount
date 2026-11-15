@@ -1,20 +1,24 @@
 use std::time::Duration;
 
 use futures::TryStreamExt;
-use mindmount_proto::ids::NodeId;
+use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
 use super::access::{Access, Need};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
-use super::blob_rows::blob_object_key;
+use super::folder_versions::{AffectedFolders, FolderEnds, lock_folders, update_folders};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{LinkRow, NodeRow, delete_node, locked_version};
+use super::node::{LinkRow, LockedFile, NodeRow, delete_node, locked_file};
+use super::object_queue::{release_keys, release_keys_locked};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
+use super::versions::{HistoryWrites, end_newest, record_version};
+use super::write::{Locks, WriteSettings};
 use crate::app::AppState;
+use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
@@ -26,11 +30,11 @@ pub const READ_CONTENT_SQL: &str =
     "SELECT content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
 
 /// The file's content when it is text, as opposed to its searchable text: by the read rule,
-/// `content_text` is the content only when `content_bytes` and `blob_sha256` are both `NULL`.
+/// `content_text` is the content only when `content_bytes` and `object_key` are both `NULL`.
 /// `NULL` for any other row, so text extracted from a document never passes as its content.
 /// Reads `n`, the `nodes` row.
 pub const TEXT_CONTENT_SQL: &str =
-    "CASE WHEN n.content_bytes IS NULL AND n.blob_sha256 IS NULL THEN n.content_text END";
+    "CASE WHEN n.content_bytes IS NULL AND n.object_key IS NULL THEN n.content_text END";
 
 /// A file's content kept in Postgres: the original bytes of a binary file, or the text of a
 /// text file.
@@ -49,11 +53,11 @@ impl InlineContent {
     }
 }
 
-/// The content of a file kept in Postgres (`blob_sha256` is `NULL`), by the read rule: a
-/// file's bytes are `content_bytes` if set, else the S3 blob if `blob_sha256` is set, else
+/// The content of a file kept in Postgres (`object_key` is `NULL`), by the read rule: a
+/// file's bytes are `content_bytes` if set, else the S3 object if `object_key` is set, else
 /// `content_text`. `content_text` is the file's searchable text, which is its content only
 /// when the other two are `NULL`; text extracted from a document never reaches a reader
-/// through here, because such a file always has `content_bytes` or a blob.
+/// through here, because such a file always has `content_bytes` or an object.
 pub async fn read_inline_content(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -81,7 +85,7 @@ pub async fn read_text(
     node: &NodeRow,
     max_blob_bytes: u64,
 ) -> AppResult<String> {
-    let Some(sha) = &node.blob_sha256 else {
+    let Some(key) = &node.object_key else {
         return match read_inline_content(conn, tenant, node.id).await? {
             InlineContent::Text(text) => Ok(text),
             InlineContent::Bytes(_) => Err(AppError::invalid_request("file is not UTF-8 text")),
@@ -92,10 +96,9 @@ pub async fn read_text(
             "files above {max_blob_bytes} bytes cannot be edited"
         )));
     }
-    let key = blob_object_key(conn, tenant, sha).await?;
     let bytes: Vec<u8> = state
         .blobs
-        .get(&key, None)
+        .get(key, None)
         .await?
         .map_ok(|chunk| chunk.to_vec())
         .try_concat()
@@ -112,7 +115,7 @@ pub async fn delete_file(
     path: &FsPath,
     precondition: Precondition,
 ) -> AppResult<()> {
-    let retention = state.config.jobs.idempotency_retention;
+    let settings = WriteSettings::from_config(&state.config);
     let target = LockPath {
         path,
         follow: FollowFinal::No,
@@ -125,7 +128,7 @@ pub async fn delete_file(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 let mut access = op.access();
-                delete_and_remember(tx, op, &mut access, resolved, precondition, retention).await
+                delete_and_remember(tx, op, &mut access, resolved, precondition, &settings).await
             })
         },
     )
@@ -141,7 +144,7 @@ pub(crate) async fn delete_and_remember(
     access: &mut Access<'_>,
     resolved: &Resolved,
     precondition: Precondition,
-    retention: Duration,
+    settings: &WriteSettings,
 ) -> AppResult<()> {
     if resolved
         .node
@@ -154,9 +157,22 @@ pub(crate) async fn delete_and_remember(
     let (node, _) = access
         .check_existing_file(conn, resolved, Need::Write)
         .await?;
-    let version = locked_version(conn, op.tenant, node.id).await?;
-    precondition.check(Some((node.id, version)))?;
-    delete_file_locked(conn, op.tenant, &op.ctx, node, &resolved.physical).await?;
+    let locked = locked_file(conn, op.tenant, node.id).await?;
+    precondition.check(Some((node.id, locked.version)))?;
+    let deleted = DeletedFile {
+        node,
+        resolved,
+        locked: &locked,
+    };
+    delete_file_locked(
+        conn,
+        op.tenant,
+        &op.ctx,
+        &deleted,
+        settings.delete_grace,
+        Locks::Own,
+    )
+    .await?;
     remember(
         conn,
         op.tenant,
@@ -164,21 +180,44 @@ pub(crate) async fn delete_and_remember(
         KeyedOperation::Delete(&resolved.requested),
         KeyedOutcome::Deleted,
         None,
-        retention,
+        settings.idempotency_retention,
     )
     .await
 }
 
+/// A file a delete removes, as its caller locked it (`locked_file`).
+pub struct DeletedFile<'a> {
+    pub node: &'a NodeRow,
+    /// Where the file is stored (`physical`, which the audit row names), with the history
+    /// policy there.
+    pub resolved: &'a Resolved,
+    /// The row as the caller locked it: its S3 key and its newest version.
+    pub locked: &'a LockedFile,
+}
+
+/// What `delete_file_rows` removed: the file's `delete` change, and the links that targeted
+/// it, which the foreign-key cascade removed with it.
+pub(crate) struct DeletedRows {
+    pub change_id: ChangeId,
+    pub links: Vec<LinkRow>,
+}
+
+impl DeletedRows {
+    pub fn link_paths(&self) -> Vec<&FsPath> {
+        self.links.iter().map(|link| &link.path).collect()
+    }
+}
+
 /// Deletes one file row and audits `delete`, plus `unlink` for every link that targeted it
-/// (the foreign-key cascade removes those links). The caller holds the path locks and has
-/// checked access and preconditions.
-pub async fn delete_file_locked(
+/// (the foreign-key cascade removes those links). No history statement: the caller runs
+/// those after its other row writes.
+pub(crate) async fn delete_file_rows(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
     node: &NodeRow,
     physical: &FsPath,
-) -> AppResult<()> {
+) -> AppResult<DeletedRows> {
     let links: Vec<LinkRow> = sqlx::query_as(
         "SELECT id, path, acl_node_id FROM nodes WHERE tenant_id = $1 AND target_id = $2",
     )
@@ -186,9 +225,9 @@ pub async fn delete_file_locked(
     .bind(node.id)
     .fetch_all(&mut *conn)
     .await
-    .db("delete_file_locked")?;
+    .db("delete_file_rows")?;
     delete_node(conn, tenant, node.id).await?;
-    let deleted = ChangeRecord::delete(
+    let delete = ChangeRecord::delete(
         node.id,
         physical,
         node.carrier_id,
@@ -198,7 +237,89 @@ pub async fn delete_file_locked(
     let unlinked = links
         .iter()
         .map(|link| ChangeRecord::unlink(link.id, &link.path, link.carrier_id));
-    let records: Vec<ChangeRecord<'_>> = std::iter::once(deleted).chain(unlinked).collect();
-    record_changes(conn, tenant, request, &records).await?;
-    Ok(())
+    let records: Vec<ChangeRecord<'_>> = std::iter::once(delete).chain(unlinked).collect();
+    let changes = record_changes(conn, tenant, request, &records).await?;
+    let change_id = changes
+        .iter()
+        .find(|(id, _)| *id == node.id)
+        .map(|(_, change)| *change)
+        .ok_or_else(|| AppError::internal("the delete recorded no change for its file"))?;
+    Ok(DeletedRows { change_id, links })
+}
+
+/// Deletes one file (`delete_file_rows`). In a folder versioned now a delete version is
+/// recorded, elsewhere the file's newest version is ended; the folders the file or a removed
+/// link was the last entry of end. Content in S3 is released last, queued after
+/// `delete_grace` once nothing references it: the delete adds no reference, so it takes no
+/// key lock up front. The caller holds the path locks and the row lock, and has checked
+/// access and preconditions. Under `Locks::Held` (a folder restore) the caller holds the
+/// folder and key locks too and updates the folder rows itself, those of removed links
+/// included. Returns the file's `delete` change.
+pub(crate) async fn delete_file_locked(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    request: &RequestContext,
+    deleted: &DeletedFile<'_>,
+    delete_grace: Duration,
+    locks: Locks,
+) -> AppResult<ChangeId> {
+    let DeletedFile {
+        node,
+        resolved,
+        locked,
+    } = *deleted;
+    let rows = delete_file_rows(conn, tenant, request, node, &resolved.physical).await?;
+    record_delete_history(conn, tenant, deleted, &rows, locks).await?;
+    let released: Vec<&BlobKey> = locked.object_key.iter().collect();
+    match locks {
+        Locks::Own => release_keys(conn, tenant, &released, delete_grace).await?,
+        Locks::Held => release_keys_locked(conn, tenant, &released, delete_grace).await?,
+    };
+    Ok(rows.change_id)
+}
+
+/// The history statements of a file delete, after its change rows: a delete version in a
+/// folder versioned now, else the end of the file's newest version; and the end of the
+/// folders the file or a removed link was the last entry of, under their locks.
+async fn record_delete_history(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    deleted: &DeletedFile<'_>,
+    rows: &DeletedRows,
+    locks: Locks,
+) -> AppResult<()> {
+    let DeletedFile {
+        node,
+        resolved,
+        locked,
+    } = *deleted;
+    let mut folders = AffectedFolders::default();
+    if locks == Locks::Own {
+        folders.add(&resolved.policies, &[&resolved.physical]);
+        folders
+            .add_removed_links(conn, tenant, &rows.link_paths())
+            .await?;
+    }
+    let folders = folders.into_vec();
+    lock_folders(conn, tenant, &folders).await?;
+    let mut history = HistoryWrites::default();
+    history.delete(
+        rows.change_id,
+        node.id,
+        &resolved.physical,
+        resolved.history.as_ref(),
+        locked.history_change_id,
+    );
+    match history.versions.first() {
+        Some(version) => record_version(conn, tenant, version).await?,
+        None => end_newest(conn, tenant, node.id, locked, rows.change_id).await?,
+    }
+    update_folders(
+        conn,
+        tenant,
+        rows.change_id,
+        &folders,
+        FolderEnds::NONE_REMOVED,
+    )
+    .await
 }

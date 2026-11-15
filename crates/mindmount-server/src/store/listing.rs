@@ -14,7 +14,7 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::sql_count;
 
-const DEFAULT_LIST_LIMIT: usize = 100;
+pub const DEFAULT_LIST_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ListedChild {

@@ -20,8 +20,16 @@ From the repo root, on a Linux host with bash, docker and flock:
 docker/mount-bench/run.sh            # every group, every benchmark profile
 docker/mount-bench/run.sh --smoke    # the small fixtures; ends with a compare of the run against itself
 docker/mount-bench/run.sh --profile cloud-like   # the local-disk passes, then only that profile
+docker/mount-bench/run.sh --versioned            # history on (30 days) for the tenant
 docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR
 ```
+
+`--versioned` turns file history on for the tenant, at its root (`/`), after each profile's
+database reset and before the suite, so the steps run with history on. It is set at the root, not
+on the measured folder: an anchor there would create the folder, and the suite stops when its
+folder already exists. The report header says `History: on (30 days) for the tenant` (the window
+the run set, from the header's `history_window_days`) or `History: off`, and `compare` prints
+both runs' history lines.
 
 `--profile NAME` and `--smoke` combine in any order. `NAME` is one of `local`, `cloud-like`,
 `remote-mount`, or `real-s3` (which needs `BENCH_S3_BUCKET`); another name exits 2 and prints the

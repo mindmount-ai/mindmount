@@ -1,4 +1,8 @@
+use crate::blobs::{object_key, queued};
 use crate::common;
+use crate::object_queue::{WrappedApp, pending};
+
+use std::collections::BTreeSet;
 
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
 use mindmount_proto::api::{EditRequest, SetMetadataRequest, TenantSettings};
@@ -98,11 +102,10 @@ async fn new_text_may_not_contain_nul() {
 }
 
 #[tokio::test]
-async fn edits_blob_stored_text_and_audits_with_snapshot() {
+async fn edits_blob_stored_text_and_audits() {
     let app = TestApp::spawn().await;
     let settings = TenantSettings {
         inline_max_bytes: Some(8),
-        ..Default::default()
     };
     app.root()
         .request(Method::PUT, "/v1/tenant/settings")
@@ -110,7 +113,6 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
         .send()
         .await
         .unwrap();
-    app.anchor("/kept", Some(true)).await;
     app.root()
         .seed_text("/kept/long.md", "a fairly long line of text")
         .await;
@@ -137,7 +139,6 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
         count(&app, "SELECT count(*) FROM changes WHERE op = 'edit'").await,
         1
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 2);
 }
 
 async fn put_bytes(app: &TestApp, path: &str, body: Vec<u8>) {
@@ -488,4 +489,101 @@ async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
         .await
         .unwrap();
     assert_eq!(untouched.version, Some(Version::new(1)));
+}
+
+/// Lowers the tenant's inline limit so a short text file is stored in S3.
+async fn lower_inline_limit(app: &TestApp, inline_max_bytes: usize) {
+    let settings = TenantSettings {
+        inline_max_bytes: Some(inline_max_bytes),
+    };
+    let saved = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+}
+
+/// Whether another transaction could take the path lock of `path` now.
+async fn path_lock_is_free(app: &TestApp, path: &str) -> bool {
+    let tenant = app.tenant_id().await;
+    let key = mindmount_server::store::advisory_locks::lock_key(tenant, path);
+    let mut tx = app.owner_pool().await.begin().await.unwrap();
+    let free: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    tx.rollback().await.unwrap();
+    free
+}
+
+const LONG_TEXT: &str = "a fairly long line of text";
+const LOW_INLINE_LIMIT: usize = 8;
+
+#[tokio::test]
+async fn editing_a_large_text_file_uploads_outside_the_lock() {
+    let wrapped = WrappedApp::spawn().await;
+    let app = &wrapped.app;
+    lower_inline_limit(app, LOW_INLINE_LIMIT).await;
+    app.root().seed_text("/long.md", LONG_TEXT).await;
+    let old_key = object_key(app, "/long.md").await;
+
+    wrapped.gate.arm();
+    let request = edit("/long.md", "long", "short", false, None);
+    let edited = tokio::spawn({
+        let request = app.root().request(Method::POST, "/v1/edit").json(&request);
+        async move { request.send().await.unwrap().status().as_u16() }
+    });
+    wrapped.gate.reached().await;
+    assert!(
+        path_lock_is_free(app, "/long.md").await,
+        "the upload runs with no path lock held"
+    );
+    assert_eq!(pending(app).await.len(), 1, "the upload is registered");
+    wrapped.gate.release();
+
+    assert_eq!(edited.await.unwrap(), 200);
+    assert_eq!(
+        app.root().get_file("/long.md").await.text().await.unwrap(),
+        "a fairly short line of text"
+    );
+    assert_ne!(object_key(app, "/long.md").await, old_key);
+    assert_eq!(pending(app).await, BTreeSet::new());
+    assert_eq!(queued(app).await, BTreeSet::from([old_key]));
+    common::bucket::assert_every_object_has_one_owner(app).await;
+}
+
+#[tokio::test]
+async fn a_large_edit_racing_a_write_answers_version_conflict() {
+    let wrapped = WrappedApp::spawn().await;
+    let app = &wrapped.app;
+    lower_inline_limit(app, LOW_INLINE_LIMIT).await;
+    app.root().seed_text("/long.md", LONG_TEXT).await;
+
+    wrapped.gate.arm();
+    let request = edit("/long.md", "long", "short", false, None);
+    let edited = tokio::spawn({
+        let request = app.root().request(Method::POST, "/v1/edit").json(&request);
+        async move { request.send().await.unwrap() }
+    });
+    wrapped.gate.reached().await;
+    let upload = pending(app).await;
+    assert_eq!(app.root().put_text("/long.md", "x").await.status(), 200);
+    wrapped.gate.release();
+
+    common::assert_refused(edited.await.unwrap(), 412, ErrorCode::VersionConflict).await;
+    assert_eq!(
+        app.root().get_file("/long.md").await.text().await.unwrap(),
+        "x"
+    );
+    common::wait_until("the edit's upload is queued", async || {
+        queued(app).await.is_superset(&upload).then_some(())
+    })
+    .await;
+    assert_eq!(pending(app).await, BTreeSet::new());
+    common::bucket::assert_every_object_has_one_owner(app).await;
 }

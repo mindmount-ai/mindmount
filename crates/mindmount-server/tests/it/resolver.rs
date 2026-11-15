@@ -30,7 +30,6 @@ async fn plain_path_resolves_to_itself_with_root_carrier() {
     assert_eq!(resolved.physical, p("/a/b.md"));
     assert!(resolved.node.is_none());
     assert_eq!(resolved.carrier_id, root);
-    assert!(!resolved.keeps_snapshots);
     assert!(resolved.traversed_links.is_empty());
 }
 
@@ -150,16 +149,11 @@ async fn self_referencing_link_is_a_loop() {
 }
 
 #[tokio::test]
-async fn nearest_carrier_and_snapshot_policy_win() {
+async fn the_nearest_carrier_wins() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/team", &[("group", "team_a", true, true)])
         .await;
     let team = node_id(&app, "/team").await.as_carrier();
-    app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/team'")
-        .await;
-    app.db_insert_anchor("/team/raw").await;
-    app.owner_sql("UPDATE nodes SET snapshots = false WHERE tenant_id = $1 AND path = '/team/raw'")
-        .await;
 
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
@@ -167,17 +161,6 @@ async fn nearest_carrier_and_snapshot_policy_win() {
         .await
         .unwrap();
     assert_eq!(inside.carrier_id, team);
-    assert!(inside.keeps_snapshots);
-    let raw = resolve(
-        &mut tx,
-        tenant,
-        &p("/team/raw/z.md"),
-        FollowFinal::Yes,
-        HOPS,
-    )
-    .await
-    .unwrap();
-    assert!(!raw.keeps_snapshots);
 }
 
 #[tokio::test]

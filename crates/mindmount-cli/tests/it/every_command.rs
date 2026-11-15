@@ -15,11 +15,15 @@ enum TextOut {
 /// tree acts on its own paths in each mode.
 const MODE: &str = "{m}";
 
-/// One command of the table: its arguments, its stdin and its text output.
+/// `diff`'s exit status when the two moments differ.
+const DIFFER: i32 = 1;
+
+/// One command of the table: its arguments, its stdin, its text output and its exit status.
 struct Case {
     args: Vec<String>,
     stdin: &'static [u8],
     text: TextOut,
+    code: i32,
 }
 
 fn case(args: &[&str], text: TextOut) -> Case {
@@ -27,6 +31,14 @@ fn case(args: &[&str], text: TextOut) -> Case {
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         stdin: b"",
         text,
+        code: 0,
+    }
+}
+
+fn exiting(code: i32, args: &[&str]) -> Case {
+    Case {
+        code,
+        ..case(args, TextOut::Records)
     }
 }
 
@@ -40,7 +52,7 @@ fn with_stdin(args: &[&str], stdin: &'static [u8]) -> Case {
 #[tokio::test]
 async fn every_command_runs_in_text_and_json() {
     let fs = Fs::open().await;
-    fs.run(&["anchor", "set", "/w", "--snapshots", "on"])
+    fs.run(&["anchor", "set", "/w", "--history", "on"])
         .await
         .assert_success();
     fs.run_stdin(&["put", "-", "/w/a.md"], b"needle one\n")
@@ -53,11 +65,16 @@ async fn every_command_runs_in_text_and_json() {
         .json();
     let node_id = put["node_id"].as_str().unwrap().to_owned();
     let versions = fs
-        .run(&["--json", "versions", "/w/a.md"])
+        .run(&["--json", "history", "/w/a.md"])
         .await
         .assert_success()
         .json();
-    let oldest = versions["versions"].as_array().unwrap().last().unwrap()["change_id"].to_string();
+    let first = versions["versions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .expect("the create's version")["change_id"]
+        .to_string();
 
     use TextOut::{Empty, Records};
     let cases = [
@@ -74,9 +91,22 @@ async fn every_command_runs_in_text_and_json() {
         case(&["lookup", "--id", &node_id], Records),
         case(&["grep", "needle", "/w"], Records),
         case(&["glob", "**/*.md", "/w"], Records),
-        case(&["log", "-r", "/w"], Records),
-        case(&["versions", "/w/a.md"], Records),
-        case(&["restore", &oldest, "--to", "/w/restored-{m}.md"], Records),
+        case(&["history", "-r", "/w"], Records),
+        case(&["history", "/w/a.md"], Records),
+        case(&["show", "/w/a.md", "--at", &first], Records),
+        case(&["show", "/w", "--at", &first], Records),
+        exiting(DIFFER, &["diff", "/w/a.md", "--at", &first]),
+        case(
+            &[
+                "restore",
+                "/w/a.md",
+                "--at",
+                &first,
+                "--to",
+                "/w/restored-{m}.md",
+            ],
+            Records,
+        ),
         case(&["mv", "/w/{m}.md", "/w/{m}-moved.md"], Records),
         case(&["rm", "/w/{m}-moved.md"], Empty),
         with_stdin(&["put", "-", "/rr-{m}/a.md"], b"x"),
@@ -87,13 +117,14 @@ async fn every_command_runs_in_text_and_json() {
         case(&["acl", "get", "/w/acl-{m}"], Records),
         case(&["acl", "clear", "/w/acl-{m}"], Empty),
         case(&["acl", "readable"], Records),
-        case(&["anchor", "set", "/w/inherit-{m}"], Records),
         case(
-            &["anchor", "set", "/w/off-{m}", "--snapshots", "off"],
+            &["anchor", "set", "/w/inherit-{m}", "--history", "inherit"],
             Records,
         ),
         case(&["anchor", "rm", "/w/inherit-{m}"], Empty),
-        case(&["settings", "set", "snapshot_keep_last=5"], Records),
+        case(&["anchor", "ls", "/w"], Records),
+        case(&["anchor", "purge", "/w/restored-{m}.md", "--yes"], Records),
+        case(&["settings", "set", "inline_max_bytes=4096"], Records),
         case(&["settings", "get"], Records),
     ];
     for case in &cases {
@@ -108,7 +139,7 @@ async fn every_command_runs_in_text_and_json() {
             }
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let ran = fs.run_stdin(&args, case.stdin).await;
-            assert_eq!(ran.code, 0, "{args:?}\nstderr: {}", ran.stderr);
+            assert_eq!(ran.code, case.code, "{args:?}\nstderr: {}", ran.stderr);
             if mode == "json" {
                 ran.json();
             } else {
@@ -121,37 +152,6 @@ async fn every_command_runs_in_text_and_json() {
             }
         }
     }
-
-    let restored = fs
-        .run(&["cat", "/w/restored-text.md"])
-        .await
-        .assert_success();
-    assert_eq!(
-        restored.stdout, "needle one\n",
-        "restore --to wrote the snapshot"
-    );
-    fs.run(&["anchor", "set", "/w/kept"]).await.assert_success();
-    assert!(
-        snapshot_count(&fs, "/w/kept/f.md").await > 0,
-        "an anchor without --snapshots inherits /w's \"on\""
-    );
-    assert_eq!(snapshot_count(&fs, "/w/off-text/f.md").await, 0);
-}
-
-/// Writes `path` twice and counts its snapshots.
-async fn snapshot_count(fs: &Fs, path: &str) -> usize {
-    fs.run_stdin(&["put", "-", path], b"1")
-        .await
-        .assert_success();
-    fs.run_stdin(&["put", "-", path], b"2")
-        .await
-        .assert_success();
-    let versions = fs
-        .run(&["--json", "versions", path])
-        .await
-        .assert_success()
-        .json();
-    versions["versions"].as_array().unwrap().len()
 }
 
 #[tokio::test]

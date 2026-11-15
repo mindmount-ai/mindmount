@@ -7,7 +7,7 @@ use mindmount_proto::api::{
 use mindmount_proto::error::ErrorCode;
 use reqwest::Method;
 
-async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
+pub(crate) async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
         .request(Method::POST, "/v1/delete-folder")
         .json(&DeleteFolderRequest { path: p(path) })
@@ -61,7 +61,7 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
     let app = TestApp::spawn().await;
     app.root().seed_text("/d/a.md", "x").await;
     app.root().seed_text("/real/r.md", "x").await;
-    app.anchor("/d/kept", Some(true)).await;
+    app.anchor("/d/kept", None).await;
     app.link("/d/ref", "/real", false).await;
 
     assert_eq!(delete_folder(app.user("alice"), "/d").await.status(), 200);

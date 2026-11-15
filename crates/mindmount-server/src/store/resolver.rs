@@ -5,7 +5,8 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
-use super::node::{NodeRow, SnapshotPolicy, fetch_nodes_at};
+use super::history_policy::{ChainPolicies, HistoryPolicy};
+use super::node::{NodeRow, fetch_nodes_at};
 use crate::error::{AppError, AppResult, Obstruction};
 use crate::store::ids::TenantId;
 
@@ -36,11 +37,13 @@ pub struct Resolved {
     /// The carrier of the deepest existing node on `physical`'s chain (the node itself when
     /// it exists): its ACL governs the path, and a new node there inherits it.
     pub carrier_id: CarrierId,
-    /// Whether a write at `physical` records a snapshot: the nearest anchor with a set policy
-    /// decides, and it is false when no anchor sets one.
-    pub keeps_snapshots: bool,
     /// The links followed on the way, in order.
     pub traversed_links: Vec<TraversedLink>,
+    /// The anchors on `physical`'s chain that set a history policy: the policy of any path
+    /// on the chain, the folders above included.
+    pub policies: ChainPolicies,
+    /// The effective history policy at `physical` when it is on: the folder is versioned now.
+    pub history: Option<HistoryPolicy>,
 }
 
 impl Resolved {
@@ -108,14 +111,11 @@ enum ChainOutcome {
     /// A link on the way (or at the end, when followed): continue at its target.
     Follow { link: TraversedLink, target: FsPath },
     /// The path's own row, if any, is the caller's to take from the rows.
-    Done {
-        carrier_id: CarrierId,
-        keeps_snapshots: bool,
-    },
+    Done { carrier_id: CarrierId },
 }
 
 /// One hop of resolution: follow the first link on the way down, reject file ancestors, and
-/// otherwise pick the nearest carrier and snapshot policy. A file ancestor's error is
+/// otherwise pick the nearest carrier. A file ancestor's error is
 /// obstructed by that file, so callers who cannot see it get `not_found`.
 fn evaluate_chain(
     requested: &FsPath,
@@ -166,15 +166,8 @@ fn evaluate_chain(
         .rev()
         .find_map(|step| rows.get(step))
         .ok_or_else(|| AppError::internal("tenant has no root anchor"))?;
-    let keeps_snapshots = chain
-        .iter()
-        .rev()
-        .filter_map(|step| rows.get(step))
-        .find(|row| row.kind == NodeKind::Dir && row.snapshots != SnapshotPolicy::Inherit)
-        .is_some_and(|row| row.snapshots == SnapshotPolicy::On);
     Ok(ChainOutcome::Done {
         carrier_id: deepest.carrier_id,
-        keeps_snapshots,
     })
 }
 
@@ -188,22 +181,23 @@ pub fn resolve_loaded(
 ) -> AppResult<Option<Resolved>> {
     match evaluate_chain(requested, requested, &[], &rows, follow_final)? {
         ChainOutcome::Follow { .. } => Ok(None),
-        ChainOutcome::Done {
-            carrier_id,
-            keeps_snapshots,
-        } => Ok(Some(Resolved {
-            requested: requested.clone(),
-            physical: requested.clone(),
-            node: rows.remove(requested),
-            carrier_id,
-            keeps_snapshots,
-            traversed_links: Vec::new(),
-        })),
+        ChainOutcome::Done { carrier_id } => {
+            let policies = ChainPolicies::from_chain(&rows, requested);
+            Ok(Some(Resolved {
+                requested: requested.clone(),
+                physical: requested.clone(),
+                node: rows.remove(requested),
+                carrier_id,
+                traversed_links: Vec::new(),
+                history: policies.at(requested),
+                policies,
+            }))
+        }
     }
 }
 
 /// One query per hop: load every ancestor row, follow the first link on the way down,
-/// reject file ancestors, and pick the nearest carrier and snapshot policy.
+/// reject file ancestors, and pick the nearest carrier.
 pub async fn resolve(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -223,16 +217,15 @@ pub async fn resolve(
                     .map_err(AppError::invalid_path)?;
                 traversed_links.push(link);
             }
-            ChainOutcome::Done {
-                carrier_id,
-                keeps_snapshots,
-            } => {
+            ChainOutcome::Done { carrier_id } => {
+                let policies = ChainPolicies::from_chain(&rows, &physical);
                 return Ok(Resolved {
                     requested: requested.clone(),
                     node: rows.remove(&physical),
+                    history: policies.at(&physical),
+                    policies,
                     physical,
                     carrier_id,
-                    keeps_snapshots,
                     traversed_links,
                 });
             }
@@ -287,17 +280,18 @@ pub async fn resolve_targets(
     let mut resolved = Vec::with_capacity(targets.len());
     for &(path, follow) in targets {
         let item = match evaluate_chain(path, path, &[], &rows, follow) {
-            Ok(ChainOutcome::Done {
-                carrier_id,
-                keeps_snapshots,
-            }) => Ok(Resolved {
-                requested: path.clone(),
-                physical: path.clone(),
-                node: rows.get(path).cloned(),
-                carrier_id,
-                keeps_snapshots,
-                traversed_links: Vec::new(),
-            }),
+            Ok(ChainOutcome::Done { carrier_id }) => {
+                let policies = ChainPolicies::from_chain(&rows, path);
+                Ok(Resolved {
+                    requested: path.clone(),
+                    physical: path.clone(),
+                    node: rows.get(path).cloned(),
+                    carrier_id,
+                    traversed_links: Vec::new(),
+                    history: policies.at(path),
+                    policies,
+                })
+            }
             Ok(ChainOutcome::Follow { .. }) => {
                 match resolve(conn, tenant, path, follow, max_hops).await {
                     Err(error) if error.is_system_failure() => return Err(error),
@@ -316,7 +310,7 @@ mod tests {
     use mindmount_proto::error::ErrorCode;
 
     use super::*;
-    use crate::store::node::{LinkTarget, test_node as node};
+    use crate::store::node::{HistoryFlag, LinkTarget, test_node as node};
 
     fn p(raw: &str) -> FsPath {
         FsPath::parse(raw).unwrap()
@@ -341,8 +335,8 @@ mod tests {
     fn a_file_on_the_way_is_not_a_directory_obstructed_by_that_file() {
         let root = CarrierId::new_v4();
         let rows = rows(vec![
-            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
-            node("/f.md", NodeKind::File, root, SnapshotPolicy::Inherit),
+            node("/", NodeKind::Dir, root),
+            node("/f.md", NodeKind::File, root),
         ]);
         let Err(error) = evaluate("/f.md/x", &rows, FollowFinal::Yes) else {
             panic!("a file ancestor is refused");
@@ -354,16 +348,13 @@ mod tests {
     #[test]
     fn links_are_followed_on_the_way_and_at_the_end_only_when_asked() {
         let root = CarrierId::new_v4();
-        let mut link = node("/l", NodeKind::Link, root, SnapshotPolicy::Inherit);
+        let mut link = node("/l", NodeKind::Link, root);
         link.target = Some(LinkTarget {
             path: p("/t"),
             carrier_id: root,
             kind: NodeKind::Dir,
         });
-        let rows = rows(vec![
-            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
-            link,
-        ]);
+        let rows = rows(vec![node("/", NodeKind::Dir, root), link]);
 
         let Ok(ChainOutcome::Follow { link, target }) = evaluate("/l/x", &rows, FollowFinal::No)
         else {
@@ -381,43 +372,40 @@ mod tests {
     }
 
     #[test]
-    fn the_nearest_carrier_and_the_nearest_set_snapshot_policy_win() {
+    fn the_nearest_carrier_wins() {
         let (root, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let rows = rows(vec![
-            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
-            node("/team", NodeKind::Dir, team, SnapshotPolicy::On),
-            node("/team/raw", NodeKind::Dir, team, SnapshotPolicy::Off),
+            node("/", NodeKind::Dir, root),
+            node("/team", NodeKind::Dir, team),
         ]);
-        let Ok(ChainOutcome::Done {
-            carrier_id,
-            keeps_snapshots,
-        }) = evaluate("/team/a/b.md", &rows, FollowFinal::Yes)
+        let Ok(ChainOutcome::Done { carrier_id }) =
+            evaluate("/team/a/b.md", &rows, FollowFinal::Yes)
         else {
             panic!("no link, no file: done");
         };
-        assert_eq!((carrier_id, keeps_snapshots), (team, true));
-        let Ok(ChainOutcome::Done {
-            keeps_snapshots, ..
-        }) = evaluate("/team/raw/c.md", &rows, FollowFinal::Yes)
-        else {
-            panic!("no link, no file: done");
+        assert_eq!(carrier_id, team);
+    }
+
+    /// A folder with history on, the anchor of its own policy.
+    fn versioned_folder(path: &str, carrier_id: CarrierId) -> NodeRow {
+        let mut folder = node(path, NodeKind::Dir, carrier_id);
+        folder.history = HistoryFlag::On {
+            window_days: 30,
+            since: chrono::Utc::now(),
         };
-        assert!(!keeps_snapshots, "the nearest set policy is Off");
+        folder
     }
 
     #[test]
     fn loaded_rows_with_a_link_on_the_way_are_left_to_resolve() {
         let root = CarrierId::new_v4();
-        let mut link = node("/l", NodeKind::Link, root, SnapshotPolicy::Inherit);
+        let mut link = node("/l", NodeKind::Link, root);
         link.target = Some(LinkTarget {
             path: p("/t"),
             carrier_id: root,
             kind: NodeKind::Dir,
         });
-        let rows = rows(vec![
-            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
-            link,
-        ]);
+        let rows = rows(vec![node("/", NodeKind::Dir, root), link]);
         assert!(matches!(
             resolve_loaded(&p("/l/x"), rows, FollowFinal::No),
             Ok(None)
@@ -428,9 +416,9 @@ mod tests {
     fn loaded_rows_give_the_same_resolved_as_one_hop() {
         let (root, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let rows = rows(vec![
-            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
-            node("/team", NodeKind::Dir, team, SnapshotPolicy::On),
-            node("/team/f.md", NodeKind::File, team, SnapshotPolicy::Inherit),
+            node("/", NodeKind::Dir, root),
+            versioned_folder("/team", team),
+            node("/team/f.md", NodeKind::File, team),
         ]);
         let file = rows[&p("/team/f.md")].id;
 
@@ -439,9 +427,11 @@ mod tests {
             .expect("no link: resolved");
         assert_eq!(resolved.physical, p("/team/f.md"));
         assert_eq!(resolved.node.map(|node| node.id), Some(file));
+        let team_id = rows[&p("/team")].id;
+        assert_eq!(resolved.carrier_id, team);
         assert_eq!(
-            (resolved.carrier_id, resolved.keeps_snapshots),
-            (team, true)
+            resolved.history.map(|policy| policy.anchor_id),
+            Some(team_id)
         );
 
         let missing = resolve_loaded(&p("/team/new.md"), rows.clone(), FollowFinal::No)
@@ -449,7 +439,11 @@ mod tests {
             .expect("no link: resolved");
         assert_eq!(missing.physical, p("/team/new.md"));
         assert!(missing.node.is_none());
-        assert_eq!((missing.carrier_id, missing.keeps_snapshots), (team, true));
+        assert_eq!(missing.carrier_id, team);
+        assert_eq!(
+            missing.history.map(|policy| policy.anchor_id),
+            Some(team_id)
+        );
 
         let Err(error) = resolve_loaded(&p("/team/f.md/x"), rows.clone(), FollowFinal::No) else {
             panic!("a file on the way is refused");

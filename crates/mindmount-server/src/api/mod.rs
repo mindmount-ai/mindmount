@@ -14,7 +14,7 @@ pub mod tree_ops;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::{get, patch, post, put};
+use axum::routing::{get, patch, post};
 use mindmount_proto::limits::{BATCH_MAX_BYTES, BATCH_OVERHEAD_BYTES};
 use mindmount_proto::path::MAX_PATH_BYTES;
 use mindmount_proto::wire::routes;
@@ -66,6 +66,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route(routes::CHANGES, get(history::changes_handler))
         .route(routes::VERSIONS, get(history::versions_handler))
         .route(routes::RESTORE, post(history::restore_handler))
+        .route(routes::HISTORY_PURGE, post(history::purge_handler))
         .route(
             routes::TENANT_SETTINGS,
             get(admin::get_settings).put(admin::put_settings),
@@ -79,7 +80,9 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route(routes::READABLE_IDS, get(admin::readable_ids))
         .route(
             routes::ANCHORS,
-            put(admin::put_anchor_handler).delete(admin::delete_anchor_handler),
+            get(admin::list_anchors_handler)
+                .put(admin::put_anchor_handler)
+                .delete(admin::delete_anchor_handler),
         )
         .route(
             routes::LINKS,

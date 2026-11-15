@@ -43,44 +43,6 @@ async fn a_missing_path_is_reported_and_the_others_still_print() {
 }
 
 #[tokio::test]
-async fn at_reads_a_snapshot() {
-    let fs = Fs::open().await;
-    fs.run(&["anchor", "set", "/n", "--snapshots", "on"])
-        .await
-        .assert_success();
-    fs.run_stdin(&["put", "-", "/n/plan.md"], b"first\n")
-        .await
-        .assert_success();
-    fs.run_stdin(&["put", "-", "/n/plan.md"], b"second\n")
-        .await
-        .assert_success();
-    let versions = fs
-        .server
-        .client()
-        .versions(&mindmount_testkit::p("/n/plan.md"), None)
-        .await
-        .unwrap();
-    let oldest = versions.versions.last().unwrap().change_id.to_string();
-    let text = fs
-        .run(&["cat", "--at", &oldest, "/n/plan.md"])
-        .await
-        .assert_success();
-    assert_eq!(text.stdout, "first\n");
-    let json = fs
-        .run(&["--json", "cat", "--at", &oldest, "/n/plan.md"])
-        .await
-        .assert_success();
-    assert_eq!(json.json()["content"], "first\n");
-}
-
-#[tokio::test]
-async fn at_with_two_paths_is_a_usage_error() {
-    let fs = Fs::open().await;
-    let ran = fs.run(&["cat", "--at", "1", "/a.md", "/b.md"]).await;
-    assert_eq!(ran.code, 2);
-}
-
-#[tokio::test]
 async fn binary_content_is_base64_in_json() {
     let fs = Fs::open().await;
     fs.run_stdin(&["put", "-", "/bin.dat"], &[0xff, 0x00, 0x10])

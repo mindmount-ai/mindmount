@@ -24,7 +24,7 @@ In scope:
 Out of scope:
 
 - `POST /v1/write-batch` and `POST /v1/read-batch`: bulk routes for programs. `put` and
-  `cat` cover a shell. `read-batch` cannot read a snapshot and returns no content for
+  `cat` cover a shell. `read-batch` cannot read a past version and returns no content for
   blob files, so `cat` on top of it would need special cases. A bulk subtree read
   (`cat -r <prefix>`) can be a later feature.
 - Splitting `mindmount` into separate server, mount and CLI binaries (a later task).
@@ -48,7 +48,6 @@ and `--json`. `--token-file` (`MINDMOUNT_TOKEN_FILE`) conflicts with `--token` /
 | `stat <path>` | `GET /v1/stat` | The entry's metadata, including its `metadata` JSON. |
 | `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | |
 | `cat <path>...`\* | `GET /v1/files/{path}` | One request per path, in order (see "cat"). |
-| `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A snapshot of the file. Exactly one path: a change id names a version of one file. |
 | `put <local\|-> <path>`\* | `PUT /v1/files/{path}` | |
 | `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replaces `old` once, or every occurrence with `--all`. |
 | `mv [--overwrite] <from> <to>`\* | `POST /v1/move` | |
@@ -63,9 +62,19 @@ and `--json`. `--token-file` (`MINDMOUNT_TOKEN_FILE`) conflicts with `--token` /
 |---|---|
 | `grep`\* (flags unchanged) | `POST /v1/grep` |
 | `glob <pattern> <path>`\* | `POST /v1/glob` |
-| `log [-r] [-n <limit>] <path>`\* | `GET /v1/changes` |
-| `versions <path>` | `GET /v1/versions` |
-| `restore <change_id> [--to <path>] [--if-version <v>]` | `POST /v1/restore` |
+| `history [-r] [-n <limit>] <path>` | `GET /v1/versions`, or `GET /v1/changes` |
+| `show <path> --at <rev>` | `GET /v1/files/{path}?at=`, or `GET /v1/list?at=` |
+| `diff <path> --at <rev> [--to <rev>]` | two reads |
+| `restore <path> --at <rev> [--to <path>] [--overwrite] [--if-match <etag> \| --if-unchanged-since <change>]` | `POST /v1/restore` |
+
+`<rev>` is a change id or an RFC 3339 timestamp (`at`). `history` follows the file now at the
+path through its versions (renames included); for a folder, or with `-r`, it prints the change
+log, and one notice on stderr when the log is empty. `show` prints a file's content as it was (to
+stdout, bypassing `Output` like `cat`) or a folder's listing in `ls` columns. `diff` prints a
+unified line diff for text and "binary files differ" otherwise; the second moment defaults to the
+file now; exit 0 when the same, 1 when they differ, 2 on an error. `restore` prints what was
+written, returned and deleted; `--overwrite` is for a file only. Needs `fs:history` (`history`)
+or `fs:versions` (`show`, `diff`, `restore`, with `fs:write` for `restore`).
 
 ### Administration
 
@@ -79,7 +88,9 @@ All of these need `fs:admin`, except `acl readable`, which needs only `fs:read`.
 | `acl set <path> [<entry>...]` | `PUT /v1/acl` | Replaces the path's entries. No entries: admin only. |
 | `acl clear <path>` | `DELETE /v1/acl` | The path inherits its parent's ACL again. |
 | `acl readable` | `GET /v1/acl/readable-ids` | The ACL carriers the caller can read. |
-| `anchor set <path> [--snapshots on\|off\|inherit]` | `PUT /v1/anchors` | Default `inherit`. |
+| `anchor set <path> --history on\|off\|inherit [--window-days <n>]` | `PUT /v1/anchors` | `--history` is required. `inherit` takes the policy of the folder above, which also turns off an `on`. `--window-days` (1 to 365, 30 if not given) only with `on`. |
+| `anchor ls <path>` | `GET /v1/anchors` | Each anchor at or below the path: policy, window, start, versions, bytes. |
+| `anchor purge <path> [--before <rev>] [--yes]` | `POST /v1/history/purge` | Shows the `dry_run` count and asks `y/N`; `--yes` skips; a non-terminal stdin without `--yes` refuses. |
 | `anchor rm <path>` | `DELETE /v1/anchors` | |
 | `settings get` | `GET /v1/tenant/settings` | |
 | `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` with `If-Match` | Changes only the named keys (see "settings set"). |
@@ -100,8 +111,7 @@ path first), so write-only would only produce `not_found`.
 
 A `PUT` of `TenantSettings` replaces every setting: an omitted key reverts to the server
 default. Sending only the named keys would silently reset the others, and resetting
-`snapshot_keep_last` or `snapshot_retention_days` can make the next pruning delete
-snapshots. So `settings set`:
+`inline_max_bytes` would change where new files are stored. So `settings set`:
 
 1. reads the current settings and their `ETag` (`GET`);
 2. changes only the named keys; `<key>=default` clears that override;
@@ -142,20 +152,19 @@ Rules:
 - **Commands whose route returns no body** (`rm`, `acl clear`, `ln -d`, `anchor rm`)
   return a small CLI struct naming what happened, for example `{"deleted": "/a.txt"}`,
   so `--json` always prints a JSON document.
-- **Text form:** one record per line, tab-separated fields, as `ls` and `log` print
+- **Text form:** one record per line, tab-separated fields, as `ls` and `history` print
   today. Existing commands keep their current text output. Text output prints a control
   character in a name as its escape (`\n`, `\u{1b}`), so one record stays one line;
   `--json` has the exact names.
-- **Truncated results** (`grep`, `glob`, `tree`, `log`): the JSON carries the server's
+- **Truncated results** (`grep`, `glob`, `tree`, `history`): the JSON carries the server's
   `truncated_reason` / `complete` / `next_cursor` fields. The text form prints the records
-  on stdout and one note on stderr, as `grep` and `log` do today.
+  on stdout and one note on stderr, as `grep` and `history` do today.
 - **`--json` changes only the printing, never the request.** A command sends the same
   requests with and without it.
 
 ### cat
 
-`cat` sends one `GET /v1/files/{path}` per path, in the order given (with `--at`, the
-`at_change` snapshot of its single path).
+`cat` sends one `GET /v1/files/{path}` per path, in the order given.
 
 - **Text mode** streams each file's bytes to stdout, one after the other, as Unix `cat`
   does. File content is not a response and may be binary, so it bypasses `Output`.
@@ -233,8 +242,8 @@ does, so `cat` can stream it and read its headers.
   - every `--json` output parses as JSON, and request errors with `--json` parse too;
   - exit codes 0, 1, and 2 for usage errors (clap text, also with `--json`);
   - `cat`: two paths print both in order; one missing path prints the other, its error
-    on stderr, and exits 1; `--at` reads the snapshot (text and `--json`); a non-UTF-8
-    file gives `content_base64`; `--at` with two paths is a usage error;
+    on stderr, and exits 1; a non-UTF-8
+    file gives `content_base64`;
   - `settings set` of one key keeps the other keys' values; `key=default` clears one;
   - the ACL flow: `acl set /secret` with no entries hides it from a non-admin token,
     `acl set /secret user:bob=r` lets bob read but not write, `acl clear` restores

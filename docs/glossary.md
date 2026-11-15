@@ -11,10 +11,14 @@ English. A new internal term is added here first.
 - **Actor**: who made a change, as recorded in the audit log. It is the principal of the
   request that made it.
 - **Admin**: a caller whose token has the `fs:admin` scope. Admins manage links, anchors,
-  ACLs, snapshot settings and tenant settings, and are not limited by ACLs, but are still
-  limited by the token's paths.
+  ACLs, history policies, history purges and tenant settings, and are not limited by ACLs,
+  but are still limited by the token's paths.
 - **Anchor**: a stored folder row. Folders are normally implicit; an anchor exists only
-  where a folder needs to carry an ACL or a snapshot setting, or to be a link target.
+  where a folder needs to carry an ACL, a history policy or history stamps (when its history
+  started or ended), or to be a link target.
+- **Baseline**: the version a file gets when a policy change makes its folder versioned (on,
+  or `inherit` or removal of an `off` anchor under an `on` one): a copy of its content as it
+  is then, keyed by the file's newest change. A save never merges into it.
 - **Batch**: one `POST /v1/batch` request: an ordered list of puts and deletes of small files,
   run in one transaction, with one result per item. A rejected item is rolled back alone; the
   others are written.
@@ -22,25 +26,39 @@ English. A new internal term is added here first.
   exist: local (no delay), cloud-like (about 1 ms to Postgres and 20 ms to S3) and remote mount
   (cloud-like plus 50 ms between the mount and the server). The real-S3 run is the cloud-like
   profile with a real bucket in place of the S3 container and its 20 ms delay.
-- **Blob**: file content stored in S3 storage instead of in Postgres. A blob is named by the
-  SHA-256 of its bytes, so files with the same content in one tenant share one blob. A blob
-  no file or snapshot uses is removed by a sweep.
+- **Blob**: file content stored in S3 storage instead of in Postgres. Every upload is its own
+  object, named by a random key; content is never shared by hash, so two files with the same
+  bytes are two objects. The file that stored it references it by key (`object_key`), and
+  later its versions do too. Once no file and no version references a key, the object is
+  queued for deletion (the `object_deletes` table) and deleted after a grace period.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
-- **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`. Its
-  number (the change id) also names the snapshot taken with it.
+- **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
 - **Content cache**: the mount's copy of file content on local disk, kept under
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.
+- **Delete queue**: S3 keys that no file and no version references any more (the
+  `object_deletes` table), deleted by a background job after a grace period.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
   yet. Example: after `write()` and before `close()`. After `close()` a new file's save, a save left to the last
   release, or a save whose close wait failed may still wait in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
+- **Folder version**: the record of when a folder existed while its parent was versioned,
+  from its first entry (a file, a link or an anchor) to its last (`folder_versions`). A
+  point-in-time view of a folder reads its subfolders from these rows.
 - **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
   within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
 - **Group commit**: the mount's way of saving: saves and deletes wait in a queue for up to
   `group_commit_window_ms` (10 ms by default) and go to the server together, as one batch.
+- **History policy**: whether the changes of the files below a folder keep versions: `on`
+  (with a history window), `off`, or inherited from the nearest anchor above that sets one.
+  The root sets none, which counts as off. A folder is versioned now when its policy is on.
+- **History start**: when history last turned on for a folder (`history_since` on its
+  anchor). An anchor that overrides an on policy above it, say to change the window, keeps
+  the start it inherited. History end (`history_until`) is when it last turned off.
+- **History window**: how many days (1 to 365, 30 by default) a version is kept once its state
+  ended, copied onto each version when it is made.
 - **Immediate-claim list**: the mount's list of name patterns (default `*.lock`) whose exclusive
   create claims the name on the server at once, so lock files stay exclusive across machines.
   Other exclusive creates are checked when their first save reaches the server.
@@ -76,13 +94,22 @@ English. A new internal term is added here first.
   runs as root (an admin that ACLs do not limit).
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
+- **Pending upload**: an S3 upload in progress, registered (the `object_uploads` table)
+  before its first byte, so an upload whose write never commits is found and deleted
+  without listing the bucket.
+- **Point-in-time view**: a folder as it was at a change or a time (`list?at=`), one level:
+  the files and folders directly in it then. It is refused where history did not cover that
+  moment (before a history start under it, after history was turned off there, or where
+  history was never on).
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
-  blob, else `content_text`. So `content_text` is the file's content only when the other
+  blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
-- **Restore**: making an old snapshot of a file its current content again, as a new
-  version. It needs read access to the snapshot and write access at the destination.
-- **Retention**: how long snapshots are kept, a tenant setting: keep snapshots for N days,
-  and always keep the last M of each file. A background job removes the rest.
+- **Restore**: writing a file's or folder's content as it was at a moment back as new
+  versions (`POST /v1/restore`); it never rewrites history, so a restore can be undone. A
+  restored file reuses the version's S3 key or copies its inline bytes, so no S3 call runs. A
+  deleted file comes back with its own node id (an undelete), and its history continues.
+- **Resumed version**: an ended version made current again when history turns back on for
+  its file and nothing changed the file since; no baseline is needed then.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
   released. `close` of an edited file waits for its save; a new file's save may wait in the group commit
@@ -93,21 +120,18 @@ English. A new internal term is added here first.
   be text extracted from a binary document (a docx turned into markdown). By the read rule
   it is served as the file's content only when the file has neither `content_bytes` nor a
   blob.
-- **Snapshot**: a stored copy of a file's content at one change. Snapshots are taken only
-  under anchors whose snapshot setting is on, and they are what `/v1/versions` lists and
-  `restore` uses.
 - **Status folder**: the read-only virtual folder `/.mindmount/` at the mount root. Its
   `status` file reports the mount's health and its `errors` file lists recent problems,
   such as saves that failed.
-- **Sweep**: a background job that removes stored data nothing uses any more. The
-  unreferenced-blob sweep removes blobs no file or snapshot uses; the orphan-object sweep
-  removes S3 objects left by uploads that never finished saving.
 - **Tenant settings**: per-tenant options set by an admin through `/v1/tenant/settings`,
-  such as the inline limit and snapshot retention.
+  such as the inline limit.
 - **Upload rule**: where a written body is stored. A body that ends within the tenant's
   inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
-  `content_bytes`. A larger body goes to S3 as a blob. Restore applies it again to a
-  snapshot's bytes.
-- **Version**: a file's state after one change. The version number goes up on every write,
-  edit or metadata change of the file, and the ETag names it. Example: a conditional save
-  with `If-Match` on version 3 fails if someone already wrote version 4.
+  `content_bytes`. A larger body goes to S3 as a blob.
+- **Version**: a stored state of a file in its history, made by each change of the file in a
+  folder whose history is on (a save, create, delete, move or restore; saves by one actor in
+  one minute merge into one version). Each version keeps its own copy of inline content, and
+  shares the S3 key with the live file and other versions; a delete version has no content.
+- **Version number**: the counter of a file's changes. It goes up on every write, edit or
+  metadata change of the file, and the ETag names it. Example: a conditional save with
+  `If-Match` on version number 3 fails if someone already wrote version number 4.

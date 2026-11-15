@@ -1,3 +1,7 @@
+#[allow(dead_code)] // only the it binary lists the bucket
+pub mod bucket;
+#[allow(dead_code)] // only the it binary ages recorded times
+pub mod clock;
 #[allow(dead_code)] // only some test binaries capture logs
 pub mod logs;
 
@@ -11,6 +15,7 @@ use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use mindmount_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
+use mindmount_server::app::AppState;
 use mindmount_server::config::Config;
 use mindmount_server::store::ids::TenantId;
 use reqwest::Method;
@@ -54,6 +59,11 @@ impl TestApp {
 
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
         Self::from_server(TestServer::spawn_with(customize).await)
+    }
+
+    /// A server whose state `customize` changes before it serves (a wrapped blob store).
+    pub async fn spawn_with_state(customize: impl FnOnce(&mut AppState)) -> Self {
+        Self::from_server(TestServer::spawn_with_state(customize).await)
     }
 
     /// A second instance on the same database and tenant, as a scaled-out deployment has.
@@ -431,7 +441,7 @@ pub async fn stored_content(app: &TestApp, path: &str) -> StoredContent {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let (text, bytes, in_object_storage) = sqlx::query_as(
-        "SELECT content_text, content_bytes, blob_sha256 IS NOT NULL FROM nodes WHERE path = $1",
+        "SELECT content_text, content_bytes, object_key IS NOT NULL FROM nodes WHERE path = $1",
     )
     .bind(path)
     .fetch_one(&mut *tx)
@@ -556,32 +566,17 @@ pub async fn wait_until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>
     }
 }
 
-/// Waits until a statement that starts with `statement_prefix` waits on a lock. The probe
-/// connects as the app role, which sees the query text of the server's sessions.
-pub async fn wait_for_lock_waiter(app: &TestApp, statement_prefix: &str) {
-    let what = format!("a `{statement_prefix}` statement waiting on a lock");
-    wait_until(&what, async || {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock' AND starts_with(ltrim(query), $1)",
-        )
-        .bind(statement_prefix)
-        .fetch_one(app.state.db.pool())
-        .await
-        .unwrap();
-        (waiting > 0).then_some(())
-    })
-    .await;
-}
-
-/// Waits until some backend waits on a lock held by `blocker_pid`, the test's own blocking
-/// transaction. Unlike a statement-text probe, this cannot see a waiter of another test that
-/// runs at the same time (`pg_stat_activity` lists every session of the role).
+/// Waits until a server backend (a session of the app role, which this probe uses too) waits
+/// on a lock held by `blocker_pid`, the test's own blocking transaction. Unlike a
+/// statement-text probe, this cannot see a waiter of another test that runs at the same time
+/// (`pg_stat_activity` lists every session), and an owner session queued behind the blocker
+/// does not count.
 pub async fn wait_until_blocked_by(app: &TestApp, blocker_pid: i32) {
     let what = format!("a statement blocked by backend {blocker_pid}");
     wait_until(&what, async || {
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE usename = session_user AND $1 = ANY(pg_blocking_pids(pid))",
         )
         .bind(blocker_pid)
         .fetch_one(app.state.db.pool())

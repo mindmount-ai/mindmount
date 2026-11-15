@@ -186,6 +186,18 @@ impl std::fmt::Display for Reported {
 
 impl std::error::Error for Reported {}
 
+/// `diff` found a difference: exit 1, nothing more to print.
+#[derive(Debug)]
+pub struct Differs;
+
+impl std::fmt::Display for Differs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the files differ")
+    }
+}
+
+impl std::error::Error for Differs {}
+
 /// Stdout was closed by its reader (`mindmount ls / | head -1`). Like Unix tools, the command
 /// stops there and exits 0 without a message. Only stdout counts: a failed stderr write stays
 /// an error.
@@ -225,7 +237,7 @@ impl Text for Done {
     }
 }
 
-/// A write's resulting entry (`put`, `edit`, `meta set`, `restore`): the full entry in
+/// A write's resulting entry (`put`, `edit`, `meta set`): the full entry in
 /// JSON, `<path> (version N)` in text.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
@@ -429,7 +441,7 @@ pub(crate) mod tests {
         assert_eq!(
             printed_json(&Written(entry)),
             entry_wire(),
-            "put, edit, meta set and restore print the whole entry"
+            "put, edit and meta set print the whole entry"
         );
     }
 

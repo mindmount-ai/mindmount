@@ -10,3 +10,4 @@ mod tree;
 pub use admin::SETTINGS_UPDATE_ATTEMPTS;
 pub use batch::{BatchRequest, ReadBatchPage};
 pub use files::{Download, Fetched, WriteCondition, WriteOptions};
+pub use history::VersionsTarget;
