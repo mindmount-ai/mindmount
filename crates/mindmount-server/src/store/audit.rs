@@ -327,9 +327,9 @@ pub static CHANGES_AND_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Writes the audit rows of one request and the idempotency keys of its items in one
-/// statement, which saves a round trip over `record_changes` then `remember_keys`. Returns
+/// statement, which saves a round trip over `record_changes` then a separate write of the keys. Returns
 /// each row's `(node_id, change id)`. A key recorded within `retention` is left as it is, and
-/// then the request is refused, as `remember_keys` refuses it; the statement computes the
+/// then the request is refused, as `remember` refuses it; the statement computes the
 /// cutoff itself (`REMEMBER_KEYS_SQL`). With no keys it is `record_changes`.
 pub async fn record_changes_and_keys(
     conn: &mut PgConnection,

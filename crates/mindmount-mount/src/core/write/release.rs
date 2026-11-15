@@ -113,7 +113,7 @@ impl MountCore {
                     // batch) keeps its error before it lets go of the file's lock.
                     drop(self.lock_inode(ino).await);
                     // The kept error is one per file, and another handle may have taken it
-                    // during the wait: a refused buffer still answers this close.
+                    // during the wait: a lost buffer still answers this close.
                     return state.lock().await.ensure_live();
                 }
                 AfterQueue::WaitForRoom(path, body_len) => {

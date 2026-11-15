@@ -27,9 +27,10 @@ macro_rules! lock_in_order_sql {
 const LOCK_IN_ORDER_SQL: &str = lock_in_order_sql!();
 
 /// `LOCK_IN_ORDER_SQL` and the tenant's stored settings in one round trip. The lock count is
-/// one row whatever the arrays hold, so the join returns the tenant's row once its locks are
-/// taken; the settings are read under the locks, as `settings::effective` would read them
-/// after `lock_paths`.
+/// one row whatever the arrays hold, so the join returns one row. The settings row is read
+/// before the statement waits on the locks, not under them. That is fine: `settings::put`
+/// takes no path lock, so waiting never protected the settings, and the read is still in the
+/// batch's transaction.
 pub const LOCK_PATHS_READING_SETTINGS_SQL: &str = concat!(
     "SELECT tenant.settings FROM (",
     lock_in_order_sql!(),

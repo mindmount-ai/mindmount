@@ -190,42 +190,12 @@ pub async fn remember(
     Ok(())
 }
 
-/// One keyed operation of a batch, as `remember_keys` records it: an operation on one path.
+/// One keyed operation of a batch, as `record_changes_and_keys` records it: an operation on one path.
 pub struct KeyRecord<'a> {
     pub key: Uuid,
     pub keyed: KeyedOperation<'a>,
     pub outcome: KeyedOutcome,
     pub body: Option<serde_json::Value>,
-}
-
-/// `remember` for many keyed operations of one request in one statement. A key recorded
-/// within `retention` (by another request meanwhile) refuses them all, as `remember` refuses
-/// one; the caller then records them one by one.
-pub async fn remember_keys(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    request: &RequestContext,
-    records: &[KeyRecord<'_>],
-    retention: Duration,
-) -> AppResult<()> {
-    if records.is_empty() {
-        return Ok(());
-    }
-    let columns = KeyColumns::new(records)?;
-    let recorded = sqlx::query(REMEMBER_KEYS_SQL)
-        .bind(tenant)
-        .bind(&columns.keys)
-        .bind(&request.actor)
-        .bind(&columns.operations)
-        .bind(&columns.paths)
-        .bind(&columns.outcomes)
-        .bind(&columns.bodies)
-        .bind(retention)
-        .execute(&mut *conn)
-        .await
-        .db("remember_keys")?
-        .rows_affected();
-    check_keys_recorded(recorded, records.len())
 }
 
 /// The columns of `REMEMBER_KEYS_SQL`'s `unnest`, one entry per key.
