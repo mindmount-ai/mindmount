@@ -92,18 +92,11 @@ impl Prefetched {
     }
 }
 
-/// How a write in bulk ended.
-pub(super) enum BulkWrite<T> {
-    Written(T),
-    /// A write statement failed: a race the checks could not see, such as an external key
-    /// another writer took meanwhile. The transaction is aborted, so the caller rolls it back
-    /// and runs the batch again with `WriteMode::OneByOne`.
-    Failed(AppError),
-}
-
 /// Checks the items in bulk under locks the caller holds, then writes the ones that pass as
 /// `mode` says: one result per item, in order. An item that failed to resolve keeps that
-/// error.
+/// error. The inner error is a bulk write statement that failed: a race the checks could not
+/// see, such as an external key another writer took meanwhile. The transaction is aborted, so
+/// the caller rolls it back and runs the batch again with `WriteMode::OneByOne`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn check_and_write(
     conn: &mut PgConnection,
@@ -114,7 +107,7 @@ pub(super) async fn check_and_write(
     bodies: &HashMap<String, Bytes>,
     inline_max_bytes: usize,
     mode: WriteMode,
-) -> AppResult<BulkWrite<Vec<AppResult<ItemDone>>>> {
+) -> AppResult<Result<Vec<AppResult<ItemDone>>, AppError>> {
     let retention = state.config.jobs.idempotency_retention;
     let checks = ItemChecks {
         op,
@@ -131,10 +124,17 @@ pub(super) async fn check_and_write(
         })
         .collect();
     let written: Vec<AppResult<ItemDone>> = match mode {
-        WriteMode::Bulk => match write_in_bulk(conn, op, &writes, retention).await {
-            BulkWrite::Written(done) => done.into_iter().map(Ok).collect(),
-            BulkWrite::Failed(error) => return Ok(BulkWrite::Failed(error)),
-        },
+        WriteMode::Bulk => {
+            let bulk = if writes.is_empty() {
+                Ok(Vec::new())
+            } else {
+                write_checked(conn, op, &writes, retention).await
+            };
+            match bulk {
+                Ok(done) => done.into_iter().map(Ok).collect(),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
         WriteMode::OneByOne => {
             let pending: Vec<(&BatchItem, AppResult<&Resolved>)> = writes
                 .iter()
@@ -153,25 +153,7 @@ pub(super) async fn check_and_write(
                 .ok_or_else(|| AppError::internal("a checked batch item has no result")),
         })
         .collect::<AppResult<_>>()?;
-    Ok(BulkWrite::Written(answers))
-}
-
-/// Writes the checked items with a few statements for all of them, with no savepoint: a
-/// failed statement aborts the whole transaction, which the caller rolls back and runs again
-/// one by one, so a savepoint here would only cost two statements on every batch.
-async fn write_in_bulk(
-    conn: &mut PgConnection,
-    op: &Operation,
-    writes: &[&Checked<'_>],
-    retention: Duration,
-) -> BulkWrite<Vec<ItemDone>> {
-    if writes.is_empty() {
-        return BulkWrite::Written(Vec::new());
-    }
-    match write_checked(conn, op, writes, retention).await {
-        Ok(done) => BulkWrite::Written(done),
-        Err(error) => BulkWrite::Failed(error),
-    }
+    Ok(Ok(answers))
 }
 
 /// Where its checks left an item.
@@ -660,9 +642,11 @@ async fn key_holders(
     Ok(rows.into_iter().collect())
 }
 
-/// Step 3 of the run: the deletes, the updates, the inserts (which return their rows), then
-/// one insert for the audit rows with the keys, and one for the snapshots. Each item is its
-/// own change, as if sent alone.
+/// Step 3 of the run, with a few statements for all of the items and no savepoint: a failed
+/// statement aborts the whole transaction, which the caller rolls back and runs again one by
+/// one, so a savepoint here would only cost two statements on every batch. The deletes, the
+/// updates, the inserts (which return their rows), then one insert for the audit rows with
+/// the keys, and one for the snapshots. Each item is its own change, as if sent alone.
 async fn write_checked(
     conn: &mut PgConnection,
     op: &Operation,
@@ -689,46 +673,22 @@ async fn write_checked(
         puts.iter().partition(|put| put.existing.is_some());
     let updated = update_files(conn, tenant, &op.ctx.actor, &updates).await?;
     let inserted = insert_files(conn, tenant, &op.ctx.actor, &inserts).await?;
-    let inserted_ids: HashMap<String, NodeId> = inserted
-        .iter()
-        .map(|node| (node.path.as_str().to_owned(), node.id))
-        .collect();
-    let put_ids: Vec<NodeId> = puts
-        .iter()
-        .map(|put| match put.existing {
-            Some(id) => Ok(id),
-            None => inserted_ids
-                .get(put.resolved.physical.as_str())
-                .copied()
-                .ok_or_else(|| AppError::internal("an inserted batch file has no id")),
-        })
-        .collect::<AppResult<_>>()?;
-    let nodes: HashMap<NodeId, NodeRow> = updated
+    let written: HashMap<String, NodeRow> = updated
         .into_iter()
         .chain(inserted)
-        .map(|node| (node.id, node))
+        .map(|node| (node.path.as_str().to_owned(), node))
         .collect();
-    let written: HashMap<&str, (NodeId, &NodeRow)> = puts
-        .iter()
-        .zip(&put_ids)
-        .map(|(put, id)| {
-            let node = nodes
-                .get(id)
-                .ok_or_else(|| AppError::internal("a batch file is missing after its write"))?;
-            Ok((put.resolved.physical.as_str(), (*id, node)))
-        })
-        .collect::<AppResult<_>>()?;
 
     let mut records = Vec::with_capacity(writes.len());
     let mut done = Vec::with_capacity(writes.len());
     for write in writes {
         match write {
             Checked::Put(put) => {
-                let (id, node) = written_node(&written, put)?;
+                let node = written_node(&written, put)?;
                 let created = put.existing.is_none();
                 records.push(ChangeRecord::content(
                     WriteKind::Replace.change_op(created),
-                    id,
+                    node.id,
                     &put.resolved.physical,
                     node.carrier_id,
                     put.sha,
@@ -770,13 +730,12 @@ async fn write_checked(
     Ok(done)
 }
 
-fn written_node<'n>(
-    written: &HashMap<&str, (NodeId, &'n NodeRow)>,
+fn written_node<'w>(
+    written: &'w HashMap<String, NodeRow>,
     put: &CheckedPut<'_>,
-) -> AppResult<(NodeId, &'n NodeRow)> {
+) -> AppResult<&'w NodeRow> {
     written
         .get(put.resolved.physical.as_str())
-        .copied()
         .ok_or_else(|| AppError::internal("a batch file is missing after its write"))
 }
 
@@ -889,18 +848,18 @@ async fn record_put_snapshots(
     conn: &mut PgConnection,
     tenant: TenantId,
     puts: &[&CheckedPut<'_>],
-    written: &HashMap<&str, (NodeId, &NodeRow)>,
+    written: &HashMap<String, NodeRow>,
     change_ids: &HashMap<NodeId, ChangeId>,
 ) -> AppResult<()> {
     let mut snapshots = Vec::new();
     for put in puts.iter().filter(|put| put.resolved.keeps_snapshots) {
-        let (id, node) = written_node(written, put)?;
+        let node = written_node(written, put)?;
         let change_id = *change_ids
-            .get(&id)
+            .get(&node.id)
             .ok_or_else(|| AppError::internal("a batch change has no id"))?;
         snapshots.push(SnapshotRecord {
             change_id,
-            node_id: id,
+            node_id: node.id,
             carrier_id: node.carrier_id,
             content: Some(put.body),
             blob_sha256: None,

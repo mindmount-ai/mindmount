@@ -10,7 +10,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use sqlx::{Connection, PgConnection};
 
-use super::bulk::{BulkWrite, check_and_write};
+use super::bulk::check_and_write;
 use super::first_nesting_ancestor;
 use crate::app::AppState;
 use crate::config::TenantDefaults;
@@ -323,11 +323,11 @@ impl Batch<'_> {
         )
         .await?;
         Ok(match written {
-            BulkWrite::Written(results) => TxEnd::Commit(Attempt::Done(BatchRun {
+            Ok(results) => TxEnd::Commit(Attempt::Done(BatchRun {
                 inline_max_bytes: inline_max_bytes as u64,
                 results,
             })),
-            BulkWrite::Failed(error) => TxEnd::RollBack(Attempt::BulkFailed(error)),
+            Err(error) => TxEnd::RollBack(Attempt::BulkFailed(error)),
         })
     }
 }
