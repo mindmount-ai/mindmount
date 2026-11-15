@@ -2824,6 +2824,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "fast_rsync",
  "fuser",
  "futures",
  "globset",

@@ -11,6 +11,7 @@ mindmount-proto = { version = "0.1.0", path = "../mindmount-proto" }
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+fast_rsync = "0.2.0"
 futures.workspace = true
 globset.workspace = true
 hex.workspace = true

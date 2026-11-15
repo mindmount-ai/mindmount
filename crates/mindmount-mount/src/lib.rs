@@ -20,6 +20,11 @@ pub(crate) mod prune_schedule;
 pub mod remote;
 #[cfg(target_os = "linux")]
 pub mod runner;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the rewrite signature task is its first caller")
+)]
+pub(crate) mod signature;
 pub(crate) mod status;
 #[cfg(test)]
 mod test_support;
