@@ -10,6 +10,7 @@ use crate::inodes::Origin;
 use crate::locks::InodeGuard;
 
 use super::group_commit::{Condition, DeleteQueued};
+use super::listings::ListingChange;
 use super::rename_plan::{RenameSource, RenameTarget, ReplacePlan, replace_plan};
 use super::virtual_node::refuse_virtual;
 use super::{MountCore, OwnChange, RecordOnFailure};
@@ -64,7 +65,7 @@ impl MountCore {
         }
         if origin == Some(Origin::LocalFolder) {
             self.inner.inodes.lock().remove_local(&path);
-            self.inner.listings.removed(&path);
+            self.listings_changed(ListingChange::Removed(path.clone()));
             self.note_change_above(&path);
             return Ok(());
         }
@@ -145,8 +146,7 @@ impl MountCore {
             inodes.detach(path);
         }
         self.inner.meta.lock().invalidate(path);
-        self.inner.listings.removed(path);
-        self.inner.recent_listings.forget(path);
+        self.listings_changed(ListingChange::FolderForgotten(path.clone()));
         self.note_change_above(path);
     }
 

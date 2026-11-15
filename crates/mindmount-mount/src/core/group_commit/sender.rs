@@ -21,6 +21,7 @@ use super::queue::{DeleteEnd, Pushed, fitting_byte_cap};
 use super::{Condition, Entry, EntryKind, Queue};
 use crate::attr::Ino;
 use crate::buffer::{GroupSend, PendingUpload, WriteState};
+use crate::core::listings::ListingChange;
 use crate::core::write::{Attempt, UploadOutcome, outcome_unknown};
 use crate::core::{Binding, Inner, MountCore, log_failure_records};
 use crate::errno::{Errno, LoggedOp, Op, errno_for, is_not_found};
@@ -1132,7 +1133,7 @@ impl MountCore {
         }
         self.inner.meta.lock().invalidate(path);
         self.inner.inodes.lock().forget_emptied_up_to(path);
-        self.inner.listings.forget_above(path);
+        self.listings_changed(ListingChange::DeleteRefused(path.clone()));
         self.inner.group_commit.show_folders_above(path);
         self.inner.prefetcher.invalidate(path);
         let end = DeleteEnd::Failed(entry.condition.clone());

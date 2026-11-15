@@ -6,6 +6,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 
 use super::MountCore;
+use super::listings::ListingChange;
 use crate::attr::{Ino, Kind};
 use crate::meta::Scope;
 use crate::remote::Fresh;
@@ -22,12 +23,6 @@ pub(crate) enum OwnChange {
     Moved { to: FsPath },
     /// A folder that exists only in this mount was renamed to `to`.
     MovedLocalFolder { to: FsPath },
-}
-
-/// What a change does to the folder listings `rmdir` answers from.
-enum ChangeKind {
-    Added(FsPath),
-    Removed,
 }
 
 impl OwnChange {
@@ -66,11 +61,19 @@ impl MountCore {
             .collect();
         let may_empty_folders = change.may_empty_folders_above();
         let moves_a_folder = destination.is_some() && self.is_folder_here(path);
-        let change_kind = match &change {
-            OwnChange::Removed => ChangeKind::Removed,
-            OwnChange::Created { .. } | OwnChange::Wrote { .. } => ChangeKind::Added(path.clone()),
+        let listing_change = match &change {
+            OwnChange::Removed => ListingChange::Removed(path.clone()),
+            OwnChange::Created { .. } | OwnChange::Wrote { .. } => {
+                ListingChange::Added(path.clone())
+            }
+            OwnChange::Moved { to } | OwnChange::MovedLocalFolder { to } if moves_a_folder => {
+                ListingChange::FolderMoved {
+                    from: path.clone(),
+                    to: to.clone(),
+                }
+            }
             OwnChange::Moved { to } | OwnChange::MovedLocalFolder { to } => {
-                ChangeKind::Added(to.clone())
+                ListingChange::Added(to.clone())
             }
         };
         let orphaned = self.apply_to_inodes(path, &change);
@@ -84,19 +87,9 @@ impl MountCore {
         for changed_path in &changed {
             self.inner.prefetcher.invalidate(changed_path);
         }
-        // Spec "Folder prefetch": what a recent listing said about either folder describes
-        // neither now. Forgotten after the move took effect, so a listing sent before it is
-        // never installed.
-        if moves_a_folder {
-            for changed_path in &changed {
-                self.inner.recent_listings.forget(changed_path);
-            }
-        }
-        // A folder listed before this change may hold an entry its listing never had.
-        match &change_kind {
-            ChangeKind::Added(added) => self.inner.listings.added(added),
-            ChangeKind::Removed => self.inner.listings.removed(path),
-        }
+        // Spec "Folder prefetch": a folder listed before this change may hold an entry its
+        // listing never had, and a moved folder's recent listings describe neither folder.
+        self.listings_changed(listing_change);
         if let Some(ino) = orphaned {
             self.forget_orphaned_file(ino);
         }
