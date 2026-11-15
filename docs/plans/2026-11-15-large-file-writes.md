@@ -231,7 +231,7 @@
 
 **Files:**
 - Create: `crates/mindmount-mount/src/core/write/rewrite.rs`
-- Modify: `buffer.rs` (`signature` slot), `core/write/{open,mod,upload}.rs`, `content.rs` (read a version's chunks in order without changing their recency more than a read does); test seams under `test-seams`: `ContentCache::remove(&ContentKey)`, a hold point `HoldPoint::SignatureChunk(n)` that pauses the signature task before it opens chunk `n`, and `Remote::refuse_next(RequestKind, ApiError)` that answers the next request of that kind with that error without sending it
+- Modify: `buffer.rs` (`signature` slot), `core/write/{open,mod,upload}.rs`, `content.rs` (read a version's chunks in order without changing their recency more than a read does); test seams under `test-seams`: `ContentCache::remove(&ContentKey)`, a signature hold (its own seam in `core/write/rewrite.rs`, not a request `HoldPoint`) that pauses the signature task before it opens chunk `n`, and `Remote::refuse_next(RequestKind, ApiError)` that answers the next request of that kind with that error without sending it
 - Test: `crates/mindmount-mount/tests/it/rewrite.rs` (new)
 
 **Interfaces:**

@@ -496,7 +496,7 @@ on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
 ### 7. Benchmark harness
 
 - **Group `large`** in `suite/steps.mjs`, five steps named by what they do: "append 1 KB to a
-  1 GiB log", "100 SQLite commits on a 512 MB database", "256 random 4 KiB writes across 1 GiB",
+  1 GiB log", "SQLite single-row commits on a 512 MB database", "256 random 4 KiB writes across 1 GiB",
   "rewrite a 200 MB CSV, one line changed", "rewrite a 200 MB CSV, one line inserted". The
   steps are small Node scripts in the runner (`node:24-bookworm-slim`, no Python); SQLite
   through Node's built-in `node:sqlite`. The plan checks that `node:sqlite` runs without a
@@ -604,7 +604,8 @@ All server tests are modules of `crates/mindmount-server/tests/it/`; mount core 
   decoded by ours equals `apply`'s; every refusal of the decoder; a property test (seeded random
   base, random writes, truncations and regrowths) that encodes, decodes and applies.
 - **Content hash** (unit): empty, rclone's vectors, block boundaries, combining stored block
-  hashes with rehashed ones equals hashing the whole; the image vector as an ignored test.
+  hashes with rehashed ones equals hashing the whole; Dropbox's image vector checked once by
+  hand (section 2).
 - **Server, delta writes** (`tests/it/files_patch.rs`): append, change in place, insert (shifted
   copies), truncation, a delta into the inline limit (stored inline), an inline base
   (stream-copy), a base under 16 MiB (stream-copy), a base over 16 MiB (part copy, on RustFS):
