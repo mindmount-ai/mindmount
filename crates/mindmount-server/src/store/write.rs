@@ -838,8 +838,7 @@ async fn lock_ahead_of_reuse(
 ) -> AppResult<()> {
     if created {
         let folders = affected_folders(resolved, &[&resolved.physical]);
-        let paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
-        lock_folders(conn, tenant, &paths).await?;
+        lock_folders(conn, tenant, &folders).await?;
     }
     let keys: Vec<&BlobKey> = std::iter::once(reused).chain(old_key).collect();
     lock_keys(conn, tenant, &keys).await
@@ -881,8 +880,7 @@ async fn record_history(
     };
 
     if !written.keys_locked {
-        let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
-        lock_folders(conn, tenant, &folder_paths).await?;
+        lock_folders(conn, tenant, &folders).await?;
     }
     if adds_key && !written.keys_locked {
         let touched: Vec<&BlobKey> = written

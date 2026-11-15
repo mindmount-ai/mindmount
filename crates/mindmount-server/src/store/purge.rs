@@ -8,7 +8,6 @@ use mindmount_proto::api::{PurgeRequest, PurgeResponse};
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::wire::At;
-use serde::Serialize;
 use sqlx::PgConnection;
 
 use super::at;
@@ -17,6 +16,7 @@ use super::locking::{LockPath, Locked, with_locked_retry};
 use super::object_queue::delete_grace;
 use super::operation::Operation;
 use super::resolver::{FollowFinal, Resolved, resolve};
+use super::sql_count;
 use super::versions::release;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
@@ -83,14 +83,8 @@ const NEAREST_NODE_SQL: &str = "SELECT id FROM nodes
      WHERE tenant_id = $1 AND path = ANY($2::text[])
      ORDER BY path DESC LIMIT 1";
 
-/// What a purge's audit row records, beside the caller's own context.
-#[derive(Serialize)]
-struct PurgeAuditFields {
-    versions: u64,
-    bytes: u64,
-}
-
-impl AuditFields for PurgeAuditFields {}
+/// What a purge's audit row records, beside the caller's own context: what it removed.
+impl AuditFields for PurgeResponse {}
 
 #[derive(sqlx::FromRow)]
 struct Candidate {
@@ -115,14 +109,13 @@ impl Selection<'_> {
         cap: usize,
     ) -> AppResult<Vec<Candidate>> {
         let (lower, upper) = self.path.descendant_bounds();
-        let limit = i64::try_from(cap).unwrap_or(i64::MAX).saturating_add(1);
         let candidates: Vec<Candidate> = sqlx::query_as(PURGE_CANDIDATES_SQL)
             .bind(tenant)
             .bind(self.path.as_str())
             .bind(&lower)
             .bind(&upper)
             .bind(self.before)
-            .bind(limit)
+            .bind(sql_count(cap.saturating_add(1)))
             .fetch_all(&mut *conn)
             .await
             .db("purge_candidates")?;
@@ -291,11 +284,7 @@ async fn audit(
         Some(node) => node.id,
         None => nearest_node(conn, op.tenant, &resolved.physical).await?,
     };
-    let fields = PurgeAuditFields {
-        versions: purged.versions,
-        bytes: purged.bytes,
-    };
-    let ctx = op.ctx.with_audit_fields(&fields)?;
+    let ctx = op.ctx.with_audit_fields(&purged)?;
     let record = ChangeRecord::purge(node_id, &resolved.physical, resolved.carrier_id);
     record_change(conn, op.tenant, &ctx, &record).await?;
     Ok(())

@@ -12,6 +12,7 @@ use sqlx::PgConnection;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::advisory_locks::{LockClass, lock_class};
+use super::sql_count;
 use crate::app::AppState;
 use crate::blobs::{BlobError, BlobKey};
 use crate::config::Config;
@@ -415,7 +416,7 @@ async fn queue_stale_uploads(db: &Db, tenant: TenantId) -> AppResult<usize> {
         let stale: Vec<BlobKey> = sqlx::query_scalar(TAKE_STALE_UPLOADS_SQL)
             .bind(tenant)
             .bind(UPLOAD_STALE_AFTER.as_secs_f64())
-            .bind(batch_limit())
+            .bind(sql_count(DELETE_BATCH))
             .fetch_all(&mut *tx)
             .await
             .db("take_stale_uploads")?;
@@ -429,10 +430,6 @@ async fn queue_stale_uploads(db: &Db, tenant: TenantId) -> AppResult<usize> {
     }
 }
 
-fn batch_limit() -> i64 {
-    i64::try_from(DELETE_BATCH).unwrap_or(i64::MAX)
-}
-
 /// Claims up to `DELETE_BATCH` due rows of the tenant for `DELETE_CLAIM_LEASE`, in a
 /// transaction that commits before any S3 call.
 pub async fn claim_due_deletes(db: &Db, tenant: TenantId) -> AppResult<Vec<BlobKey>> {
@@ -440,7 +437,7 @@ pub async fn claim_due_deletes(db: &Db, tenant: TenantId) -> AppResult<Vec<BlobK
     let claimed = sqlx::query_scalar(CLAIM_DUE_DELETES_SQL)
         .bind(tenant)
         .bind(DELETE_CLAIM_LEASE.as_secs_f64())
-        .bind(batch_limit())
+        .bind(sql_count(DELETE_BATCH))
         .fetch_all(&mut *tx)
         .await
         .db("claim_due_deletes")?;

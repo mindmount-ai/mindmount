@@ -7,7 +7,7 @@
 //! reused (a version's key gains a reference, or its inline bytes are copied), so no S3 call
 //! runs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::time::Duration;
 
@@ -30,13 +30,14 @@ use crate::store::history_policy::{ChainPolicies, PolicyAnchor};
 use crate::store::ids::TenantId;
 use crate::store::locking::{LockPath, Locked, with_locked_retry};
 use crate::store::media::guess_media_type;
-use crate::store::node::{LockedFile, NodeRow, has_descendants, select_nodes};
+use crate::store::node::{NodeRow, has_descendants, locked_files, select_nodes};
 use crate::store::object_queue::lock_keys;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved};
 use crate::store::sql_count;
 use crate::store::subtree::in_subtree;
+use crate::store::versions::source_gone;
 use crate::store::write::{
     Locks, WriteContent, WriteKind, WriteRequest, WriteSettings, write_locked,
 };
@@ -169,14 +170,9 @@ impl<'a> Plan<'a> {
         live: &'a [NodeRow],
         readable: &Readable,
     ) -> AppResult<(Self, Taken)> {
-        let anchors = live
-            .iter()
-            .filter(|node| node.kind == NodeKind::Dir && node.history.is_set())
-            .map(|node| PolicyAnchor {
-                path: node.path.clone(),
-                id: node.id,
-                flag: node.history,
-            });
+        let anchors = live.iter().filter_map(|node| {
+            PolicyAnchor::of_folder(node.kind, node.id, node.history, || node.path.clone())
+        });
         let policies = folder.policies.with(anchors);
         let versioned = |path: &FsPath| policies.at(path).is_some();
         let sees = |node: &NodeRow| {
@@ -326,7 +322,7 @@ impl<'a> Plan<'a> {
         row_ids.extend(self.returns.iter().map(|(file, _)| file.node_id));
         row_ids.sort();
         row_ids.dedup();
-        let rows = lock_rows(conn, tenant, &row_ids).await?;
+        let rows = locked_files(conn, tenant, &row_ids).await?;
         refuse_incoming_links(conn, op, &deleted, readable).await?;
 
         let sources: Vec<ChangeId> = self
@@ -346,8 +342,7 @@ impl<'a> Plan<'a> {
             .collect();
         affected.add(&self.policies, &created_or_removed);
         let folders = affected.into_vec();
-        let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
-        lock_folders(conn, tenant, &folder_paths).await?;
+        lock_folders(conn, tenant, &folders).await?;
 
         let replaced = self
             .deletes
@@ -558,37 +553,6 @@ async fn changed_since(
     Ok(first.is_some())
 }
 
-/// A node row a folder restore locked.
-#[derive(sqlx::FromRow)]
-struct LockedRow {
-    id: NodeId,
-    #[sqlx(flatten)]
-    file: LockedFile,
-}
-
-/// Locks the rows of the files a folder restore writes or deletes and of the sources of the
-/// files it returns, `FOR UPDATE`, in node-id order, in one statement (the sort runs below the
-/// lock, so the rows are locked in that order). A source with no row is gone.
-const LOCK_ROWS_SQL: &str = "SELECT id, version, object_key, history_change_id FROM nodes
-     WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE";
-
-async fn lock_rows(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    ids: &[NodeId],
-) -> AppResult<HashMap<NodeId, LockedFile>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows: Vec<LockedRow> = sqlx::query_as(LOCK_ROWS_SQL)
-        .bind(tenant)
-        .bind(ids)
-        .fetch_all(&mut *conn)
-        .await
-        .db("restore_lock_rows")?;
-    Ok(rows.into_iter().map(|row| (row.id, row.file)).collect())
-}
-
 /// Locks the source versions `FOR SHARE`, in change order, in one statement, so expiry skips
 /// them and purge waits while the restore adds references to their keys.
 const LOCK_SOURCE_VERSIONS_SQL: &str = "SELECT change_id, object_key FROM versions
@@ -612,10 +576,7 @@ async fn lock_source_versions(
         .await
         .db("restore_lock_source_versions")?;
     if rows.len() < changes.len() {
-        return Err(AppError::new(
-            ErrorCode::NotFound,
-            "a version to restore is gone (its window passed or it was purged)",
-        ));
+        return Err(source_gone("a version"));
     }
     Ok(rows.into_iter().filter_map(|(_, key)| key).collect())
 }

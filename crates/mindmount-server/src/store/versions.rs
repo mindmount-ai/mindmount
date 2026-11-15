@@ -41,6 +41,15 @@ fn content_released() -> AppError {
     AppError::unavailable("the file's content was released while its version was written; retry")
 }
 
+/// A restore's source version removed meanwhile (expiry or purge committed first):
+/// `not_found`. `subject` names it: "the version" of a file, "a version" of a folder.
+pub(crate) fn source_gone(subject: &str) -> AppError {
+    AppError::new(
+        ErrorCode::NotFound,
+        format!("{subject} to restore is gone (its window passed or it was purged)"),
+    )
+}
+
 /// Records every version of `rows` in one statement, after their node writes: each ends the
 /// version its file pointed at if still current, copies its node's content from its row
 /// (inline bytes, or the S3 key; none for a delete), and becomes the file's newest (not a
@@ -201,6 +210,58 @@ pub struct Ending {
     pub newest: Option<ChangeId>,
     /// The change that ends it.
     pub ending: ChangeId,
+}
+
+/// The history statements of a change set: the versions it records and the newest versions
+/// it ends. `record` writes each list in one statement, none for an empty one.
+#[derive(Debug, Default)]
+pub struct HistoryWrites<'a> {
+    pub versions: Vec<NewVersion<'a>>,
+    pub endings: Vec<Ending>,
+}
+
+impl<'a> HistoryWrites<'a> {
+    /// A file the change `change_id` deletes (or a move replaces) at `path`: where `policy`
+    /// versions that path now, a delete version, ended by its own change; elsewhere the end
+    /// of the file's newest version (`newest`, as its row lock read it).
+    pub fn delete(
+        &mut self,
+        change_id: ChangeId,
+        node_id: NodeId,
+        path: &'a FsPath,
+        policy: Option<&'a HistoryPolicy>,
+        newest: Option<ChangeId>,
+    ) {
+        match policy {
+            Some(policy) => self.versions.push(NewVersion {
+                change_id,
+                node_id,
+                path,
+                kind: VersionKind::Delete,
+                sha: None,
+                size: None,
+                policy,
+                ends_at_start: true,
+                previous: newest,
+            }),
+            None => self.end(node_id, newest, change_id),
+        }
+    }
+
+    /// The end of a file's newest version (`newest`) by the change `ending`.
+    pub fn end(&mut self, node: NodeId, newest: Option<ChangeId>, ending: ChangeId) {
+        self.endings.push(Ending {
+            node,
+            newest,
+            ending,
+        });
+    }
+
+    /// Records the versions, then ends the newest versions, after the node writes.
+    pub async fn record(&self, conn: &mut PgConnection, tenant: TenantId) -> AppResult<()> {
+        record_versions(conn, tenant, &self.versions).await?;
+        end_newest_many(conn, tenant, &self.endings).await
+    }
 }
 
 /// `end_newest_many`'s statement: `$2` the newest versions, `$3` the changes that end them,
@@ -374,12 +435,7 @@ pub async fn lock_source(
         .fetch_optional(&mut *conn)
         .await
         .db("lock_source_version")?;
-    source.ok_or_else(|| {
-        AppError::new(
-            ErrorCode::NotFound,
-            "the version to restore is gone (its window passed or it was purged)",
-        )
-    })
+    source.ok_or_else(|| source_gone("the version"))
 }
 
 /// A version's own inline bytes, by its start change.

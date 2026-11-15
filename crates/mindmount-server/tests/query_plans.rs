@@ -24,9 +24,8 @@ use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
 use mindmount_server::store::advisory_locks::LOCK_PATHS_READING_SETTINGS_SQL;
 use mindmount_server::store::anchors::LIST_ANCHORS_SQL;
 use mindmount_server::store::at::{
-    CHAIN_ANCHORS_SQL, CHANGE_AT_TIME_SQL, FILE_AT_SQL, FOLDER_AT_SQL, FOLDER_CARRIERS_SQL,
-    FOLDERS_CARRIERS_SQL, LATER_START_BELOW_SQL, MOMENT_TIME_SQL, PAST_FILES_SQL, PAST_FOLDERS_SQL,
-    VIEW_ALL_SQL,
+    CHAIN_ANCHORS_SQL, CHANGE_AT_TIME_SQL, FILE_AT_SQL, FOLDER_AT_SQL, FOLDERS_CARRIERS_SQL,
+    LATER_START_BELOW_SQL, MOMENT_TIME_SQL, PAST_FILES_SQL, PAST_FOLDERS_SQL, VIEW_ALL_SQL,
 };
 use mindmount_server::store::audit::CHANGES_AND_KEYS_SQL;
 use mindmount_server::store::batch::{
@@ -1492,18 +1491,6 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
             q.bind(tenant).bind("/docs").bind("/docs/sub").bind(moment)
         })
         .await;
-    let folder_carriers = planner
-        .check("folder carriers", FOLDER_CARRIERS_SQL, |q| {
-            q.bind(tenant)
-                .bind("/docs")
-                .bind("/docs/sub")
-                .bind("/docs/sub/")
-                .bind("/docs/sub0")
-        })
-        .await;
-    for plan in &folder_carriers {
-        assert_bound_in_index("folder carriers", plan, "nodes", "path");
-    }
     // A folder restore's whole view reads the subtree's versions (one of the deep folders
     // here) by path, and each node's newest version by node.
     let deep = FsPath::parse("/docs/sub/d1").unwrap();
@@ -1544,6 +1531,7 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
         "_pkey",
         None,
     );
+    // One folder (`folder_shown`) or many (a folder restore's gone folders).
     let folders_carriers = planner
         .check("carriers of folders", FOLDERS_CARRIERS_SQL, |q| {
             q.bind(tenant)

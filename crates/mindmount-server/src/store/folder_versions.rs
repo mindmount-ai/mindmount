@@ -133,8 +133,7 @@ pub async fn lock_and_update_folders(
     change: ChangeId,
     folders: &[FolderPolicy],
 ) -> AppResult<()> {
-    let paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
-    lock_folders(conn, tenant, &paths).await?;
+    lock_folders(conn, tenant, folders).await?;
     update_folders(conn, tenant, change, folders, FolderEnds::NONE_REMOVED).await
 }
 
@@ -142,12 +141,15 @@ pub async fn lock_and_update_folders(
 /// folder's last two entries (or a create racing the last delete) see each other's result:
 /// the second probes after the first commits. Taken after the row locks and before the key
 /// locks; nothing to lock runs no statement.
-pub async fn lock_folders(
+pub async fn lock_folders<'f>(
     conn: &mut PgConnection,
     tenant: TenantId,
-    folders: &[&FsPath],
+    folders: impl IntoIterator<Item = &'f FolderPolicy>,
 ) -> AppResult<()> {
-    let names: Vec<&str> = folders.iter().map(|folder| folder.as_str()).collect();
+    let names: Vec<&str> = folders
+        .into_iter()
+        .map(|folder| folder.path.as_str())
+        .collect();
     lock_class(conn, LockClass::Folder, tenant, &names).await
 }
 

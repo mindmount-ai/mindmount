@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use mindmount_proto::ids::{ChangeId, NodeId};
+use mindmount_server::store::advisory_locks::{self, LockClass};
 use mindmount_server::store::folder_versions::{self, FolderPolicy};
 use mindmount_server::store::history_policy::HistoryPolicy;
 use reqwest::Method;
@@ -112,9 +113,15 @@ impl Racer {
                 .fetch_one(&mut *self.owner)
                 .await
                 .unwrap();
-        folder_versions::lock_folders(&mut self.owner, tenant, &[&p(folder)])
-            .await
-            .unwrap();
+        let folder = p(folder);
+        advisory_locks::lock_class(
+            &mut self.owner,
+            LockClass::Folder,
+            tenant,
+            &[folder.as_str()],
+        )
+        .await
+        .unwrap();
         sqlx::query(
             "UPDATE versions SET superseded_by = $3,
                     expires_at = now() + make_interval(days => window_days)

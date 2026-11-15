@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use mindmount_proto::ids::{CarrierId, ChangeId, ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
@@ -373,4 +375,36 @@ pub(crate) async fn locked_file(
     .fetch_one(&mut *conn)
     .await
     .db("locked_file")
+}
+
+/// A file row `locked_files` locked.
+#[derive(sqlx::FromRow)]
+struct LockedRow {
+    id: NodeId,
+    #[sqlx(flatten)]
+    file: LockedFile,
+}
+
+/// Locks the rows `ids` `FOR UPDATE` as `locked_file` does, in node-id order, in one statement
+/// (the sort runs below the lock, so the rows are locked in that order): a folder restore's
+/// files and the sources of the files it returns. An id with no row is left out. No
+/// statement for no id.
+pub(crate) async fn locked_files(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    ids: &[NodeId],
+) -> AppResult<HashMap<NodeId, LockedFile>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<LockedRow> = sqlx::query_as(
+        "SELECT id, version, object_key, history_change_id FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .db("restore_lock_rows")?;
+    Ok(rows.into_iter().map(|row| (row.id, row.file)).collect())
 }

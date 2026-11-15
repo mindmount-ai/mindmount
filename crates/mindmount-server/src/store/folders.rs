@@ -4,7 +4,7 @@ use std::time::Duration;
 use mindmount_proto::api::DeleteFolderResponse;
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::{NodeKind, VersionKind};
+use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
 use super::access::{Access, Need, Target};
@@ -18,7 +18,7 @@ use super::node::LinkRow;
 use super::object_queue::{delete_grace, release_keys};
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, WrittenRow, in_subtree, subtree};
-use super::versions::{Ending, NewVersion, end_newest_many, record_versions};
+use super::versions::HistoryWrites;
 use crate::app::AppState;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
@@ -175,31 +175,16 @@ async fn record_folder_delete_history(
             .ok_or_else(|| AppError::internal("a deleted file has no change"))?;
         planned.push((row, written, change_id, policies.at(&row.path)));
     }
-    let versions: Vec<NewVersion<'_>> = planned
-        .iter()
-        .filter_map(|(row, written, change_id, policy)| {
-            Some(NewVersion {
-                change_id: *change_id,
-                node_id: row.id,
-                path: &row.path,
-                kind: VersionKind::Delete,
-                sha: None,
-                size: None,
-                policy: policy.as_ref()?,
-                ends_at_start: true,
-                previous: written.history_change_id,
-            })
-        })
-        .collect();
-    let endings: Vec<Ending> = planned
-        .iter()
-        .filter(|(.., policy)| policy.is_none())
-        .map(|(row, written, change_id, _)| Ending {
-            node: row.id,
-            newest: written.history_change_id,
-            ending: *change_id,
-        })
-        .collect();
+    let mut history = HistoryWrites::default();
+    for (row, written, change_id, policy) in &planned {
+        history.delete(
+            *change_id,
+            row.id,
+            &row.path,
+            policy.as_ref(),
+            written.history_change_id,
+        );
+    }
 
     let mut folders = AffectedFolders::default();
     let paths: Vec<&FsPath> = rows
@@ -211,10 +196,8 @@ async fn record_folder_delete_history(
     let link_paths: Vec<&FsPath> = outside_links.iter().map(|link| &link.path).collect();
     folders.add_removed_links(conn, tenant, &link_paths).await?;
     let folders = folders.into_vec();
-    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
-    lock_folders(conn, tenant, &folder_paths).await?;
-    record_versions(conn, tenant, &versions).await?;
-    end_newest_many(conn, tenant, &endings).await?;
+    lock_folders(conn, tenant, &folders).await?;
+    history.record(conn, tenant).await?;
     let removed = removed_anchors(rows);
     if let Some(last) = changes.values().copied().max() {
         update_folders(conn, tenant, last, &folders, FolderEnds::Chain(&removed)).await?;

@@ -11,6 +11,7 @@ use crate::error::{AppResult, DbContext};
 use crate::store::folder_versions::remove_expired;
 use crate::store::ids::TenantId;
 use crate::store::object_queue::delete_grace;
+use crate::store::sql_count;
 use crate::store::versions::{Released, release};
 
 /// Versions, and folder rows, removed per transaction.
@@ -85,7 +86,7 @@ pub async fn run_expiry_pass(state: &AppState, tenant: TenantId) -> AppResult<Ex
     let mut folder_rows = 0;
     loop {
         let mut tx = state.db.tenant_tx(tenant).await?;
-        let removed = remove_expired(&mut tx, tenant, batch_limit()).await?;
+        let removed = remove_expired(&mut tx, tenant, sql_count(EXPIRY_BATCH)).await?;
         tx.commit().await?;
         folder_rows += removed;
         if removed < EXPIRY_BATCH as u64 {
@@ -113,7 +114,7 @@ async fn expire_versions_batch(state: &AppState, tenant: TenantId) -> AppResult<
     let mut tx = state.db.tenant_tx(tenant).await?;
     let candidates: Vec<Candidate> = sqlx::query_as(EXPIRED_VERSIONS_SQL)
         .bind(tenant)
-        .bind(batch_limit())
+        .bind(sql_count(EXPIRY_BATCH))
         .fetch_all(&mut *tx)
         .await
         .db("expired_versions")?;
@@ -190,8 +191,4 @@ async fn set_gauges(state: &AppState, tenant: TenantId) -> AppResult<()> {
     tx.commit().await?;
     crate::telemetry::set_history_size(tenant, versions, bytes);
     Ok(())
-}
-
-fn batch_limit() -> i64 {
-    i64::try_from(EXPIRY_BATCH).unwrap_or(i64::MAX)
 }

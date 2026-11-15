@@ -3,7 +3,7 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::{NodeKind, VersionKind};
+use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
 use super::access::{Access, Need};
@@ -15,7 +15,7 @@ use super::node::{LinkRow, LockedFile, NodeRow, delete_node, locked_file};
 use super::object_queue::{release_keys, release_keys_locked};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
-use super::versions::{Ending, NewVersion, end_newest_many, record_versions};
+use super::versions::HistoryWrites;
 use super::write::{Locks, WriteSettings};
 use crate::app::AppState;
 use crate::blobs::BlobKey;
@@ -301,32 +301,16 @@ async fn record_delete_history(
             .await?;
     }
     let folders = folders.into_vec();
-    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
-    lock_folders(conn, tenant, &folder_paths).await?;
-    match &resolved.history {
-        Some(policy) => {
-            let version = NewVersion {
-                change_id: rows.change_id,
-                node_id: node.id,
-                path: &resolved.physical,
-                kind: VersionKind::Delete,
-                sha: None,
-                size: None,
-                policy,
-                ends_at_start: true,
-                previous: locked.history_change_id,
-            };
-            record_versions(conn, tenant, &[version]).await?;
-        }
-        None => {
-            let ending = Ending {
-                node: node.id,
-                newest: locked.history_change_id,
-                ending: rows.change_id,
-            };
-            end_newest_many(conn, tenant, &[ending]).await?;
-        }
-    }
+    lock_folders(conn, tenant, &folders).await?;
+    let mut history = HistoryWrites::default();
+    history.delete(
+        rows.change_id,
+        node.id,
+        &resolved.physical,
+        resolved.history.as_ref(),
+        locked.history_change_id,
+    );
+    history.record(conn, tenant).await?;
     update_folders(
         conn,
         tenant,

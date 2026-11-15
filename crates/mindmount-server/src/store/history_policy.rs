@@ -35,11 +35,29 @@ pub struct HistoryPolicy {
 }
 
 /// An anchor on a resolved path's chain that sets its own policy.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PolicyAnchor {
     pub path: FsPath,
     pub id: NodeId,
+    #[sqlx(flatten)]
     pub flag: HistoryFlag,
+}
+
+impl PolicyAnchor {
+    /// The anchor a node is when it is a folder that sets a policy of its own; `path` gives
+    /// its path, built only then.
+    pub fn of_folder(
+        kind: NodeKind,
+        id: NodeId,
+        flag: HistoryFlag,
+        path: impl FnOnce() -> FsPath,
+    ) -> Option<Self> {
+        (kind == NodeKind::Dir && flag.is_set()).then(|| Self {
+            path: path(),
+            id,
+            flag,
+        })
+    }
 }
 
 /// The anchors on a path's chain that set a policy, from the root down. Every path on the
@@ -55,11 +73,8 @@ impl ChainPolicies {
                 .ancestors_and_self()
                 .iter()
                 .filter_map(|step| rows.get(step))
-                .filter(|row| row.kind == NodeKind::Dir && row.history.is_set())
-                .map(|row| PolicyAnchor {
-                    path: row.path.clone(),
-                    id: row.id,
-                    flag: row.history,
+                .filter_map(|row| {
+                    PolicyAnchor::of_folder(row.kind, row.id, row.history, || row.path.clone())
                 })
                 .collect(),
         )
@@ -106,25 +121,13 @@ pub fn subtree_anchors(
     rebase: Option<(&FsPath, &FsPath)>,
 ) -> Vec<PolicyAnchor> {
     rows.iter()
-        .filter(|row| row.kind == NodeKind::Dir && row.history.is_set())
-        .map(|row| PolicyAnchor {
-            path: match rebase {
+        .filter_map(|row| {
+            PolicyAnchor::of_folder(row.kind, row.id, row.history, || match rebase {
                 Some((from, to)) => row.path.rebase(from, to),
                 None => row.path.clone(),
-            },
-            id: row.id,
-            flag: row.history,
+            })
         })
         .collect()
-}
-
-/// An anchor row as `POLICIES_ABOVE_SQL` reads it.
-#[derive(sqlx::FromRow)]
-struct PolicyAnchorRow {
-    id: NodeId,
-    path: FsPath,
-    #[sqlx(flatten)]
-    flag: HistoryFlag,
 }
 
 /// The anchors that set a policy among the paths `$2`.
@@ -145,19 +148,13 @@ pub async fn policies_above(
     let mut chain: BTreeSet<&str> = BTreeSet::new();
     let ancestors: Vec<FsPath> = paths.iter().flat_map(|path| path.ancestors()).collect();
     chain.extend(ancestors.iter().map(FsPath::as_str));
-    let rows: Vec<PolicyAnchorRow> = sqlx::query_as(POLICIES_ABOVE_SQL)
+    let anchors: Vec<PolicyAnchor> = sqlx::query_as(POLICIES_ABOVE_SQL)
         .bind(tenant)
         .bind(chain.into_iter().collect::<Vec<_>>())
         .fetch_all(&mut *conn)
         .await
         .db("policies_above")?;
-    Ok(
-        ChainPolicies::default().with(rows.into_iter().map(|row| PolicyAnchor {
-            path: row.path,
-            id: row.id,
-            flag: row.flag,
-        })),
-    )
+    Ok(ChainPolicies::default().with(anchors))
 }
 
 /// What `PUT /v1/anchors` asks an anchor's own policy to be.
@@ -352,12 +349,7 @@ pub async fn apply_policy_change(
     let region_folders: &[FolderPolicy] = newly_versioned
         .as_ref()
         .map_or(&[], |region| region.folders.as_slice());
-    let folder_paths: Vec<&FsPath> = entry_folders
-        .iter()
-        .chain(region_folders)
-        .map(|folder| &folder.path)
-        .collect();
-    lock_folders(conn, tenant, &folder_paths).await?;
+    lock_folders(conn, tenant, entry_folders.iter().chain(region_folders)).await?;
     if let Some(region) = &newly_versioned {
         version_files(conn, tenant, region).await?;
     }

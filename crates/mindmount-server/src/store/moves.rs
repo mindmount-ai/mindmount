@@ -23,7 +23,7 @@ use super::object_queue::{lock_keys, release_keys, release_keys_locked};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, WrittenRow, in_subtree, subtree};
-use super::versions::{Ending, NewVersion, end_newest_many, record_versions};
+use super::versions::{HistoryWrites, NewVersion};
 use super::write::WriteSettings;
 use crate::app::AppState;
 use crate::blobs::BlobKey;
@@ -491,8 +491,8 @@ struct PlannedMove {
 /// lock order: the folder locks, then, when a move version copies a key, one lock of every
 /// key the move adds or releases. Then one statement for the versions (a move version per
 /// moved file whose source or destination is versioned now, with a copy of its content, and
-/// a replaced file's delete version), the end of the newest version of a moved file versioned
-/// on neither side and of a replaced file's outside history, one statement for the folders on
+/// a replaced file's delete version), one for the end of the newest version of each moved
+/// file versioned on neither side and of a replaced file's outside history, one for the folders on
 /// both sides, and last the release of the replaced file's key. Each path's policy is
 /// evaluated with the anchors the move takes along.
 async fn record_move_history(
@@ -538,32 +538,26 @@ async fn record_move_history(
             })
         })
         .collect();
+    let mut history = HistoryWrites::default();
     // A file versioned on neither side whose newest version is still current (history was
     // turned off since): its state no longer holds at its path, so that version ends here.
-    let endings: Vec<Ending> = rows
-        .iter()
-        .zip(&new_paths)
-        .filter(|(row, new_path)| {
-            row.kind == NodeKind::File
-                && after.at(new_path).is_none()
-                && before.at(&row.path).is_none()
-        })
-        .map(|(row, _)| {
-            let newest = written
-                .get(&row.id)
-                .ok_or_else(|| AppError::internal("a moved file was not written"))?
-                .history_change_id;
-            let ending = *changes
-                .get(&row.id)
-                .ok_or_else(|| AppError::internal("a moved file has no change"))?;
-            Ok(Ending {
-                node: row.id,
-                newest,
-                ending,
-            })
-        })
-        .collect::<AppResult<_>>()?;
-    let mut versions = Vec::with_capacity(planned.len() + 1);
+    for (row, new_path) in rows.iter().zip(&new_paths) {
+        if row.kind != NodeKind::File
+            || after.at(new_path).is_some()
+            || before.at(&row.path).is_some()
+        {
+            continue;
+        }
+        let newest = written
+            .get(&row.id)
+            .ok_or_else(|| AppError::internal("a moved file was not written"))?
+            .history_change_id;
+        let ending = *changes
+            .get(&row.id)
+            .ok_or_else(|| AppError::internal("a moved file has no change"))?;
+        history.end(row.id, newest, ending);
+    }
+    history.versions.reserve(planned.len() + 1);
     let mut added: Vec<&BlobKey> = Vec::new();
     for plan in &planned {
         let row = &rows[plan.row];
@@ -574,7 +568,7 @@ async fn record_move_history(
             .get(&row.id)
             .ok_or_else(|| AppError::internal("a moved file has no change"))?;
         added.extend(moved.object_key.as_ref());
-        versions.push(NewVersion {
+        history.versions.push(NewVersion {
             change_id,
             node_id: row.id,
             path: &new_paths[plan.row],
@@ -586,18 +580,14 @@ async fn record_move_history(
             previous: moved.history_change_id,
         });
     }
-    if let (Some(replaced), Some(policy)) = (replaced, &destination.history) {
-        versions.push(NewVersion {
-            change_id: replaced.deleted.change_id,
-            node_id: replaced.node.id,
-            path: &destination.physical,
-            kind: VersionKind::Delete,
-            sha: None,
-            size: None,
-            policy,
-            ends_at_start: true,
-            previous: replaced.locked.history_change_id,
-        });
+    if let Some(replaced) = replaced {
+        history.delete(
+            replaced.deleted.change_id,
+            replaced.node.id,
+            &destination.physical,
+            destination.history.as_ref(),
+            replaced.locked.history_change_id,
+        );
     }
 
     let mut folders = AffectedFolders::default();
@@ -620,25 +610,13 @@ async fn record_move_history(
         .into_iter()
         .collect();
 
-    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
-    lock_folders(conn, tenant, &folder_paths).await?;
+    lock_folders(conn, tenant, &folders).await?;
     let adds_key = !added.is_empty();
     if adds_key {
         let touched: Vec<&BlobKey> = added.iter().chain(&released).copied().collect();
         lock_keys(conn, tenant, &touched).await?;
     }
-    record_versions(conn, tenant, &versions).await?;
-    end_newest_many(conn, tenant, &endings).await?;
-    if let Some(replaced) = replaced
-        && destination.history.is_none()
-    {
-        let ending = Ending {
-            node: replaced.node.id,
-            newest: replaced.locked.history_change_id,
-            ending: replaced.deleted.change_id,
-        };
-        end_newest_many(conn, tenant, &[ending]).await?;
-    }
+    history.record(conn, tenant).await?;
     let removed = removed_anchors(rows);
     if let Some(last) = changes
         .values()

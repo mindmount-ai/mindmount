@@ -237,44 +237,33 @@ ORDER BY a.path
 LIMIT $5
 "#;
 
-/// The scalar subquery for one folder's own carrier recorded when its newest folder row ended
-/// (`folder_versions_parent`), while that carrier's node exists; `NULL` otherwise. `$parent`
-/// and `$path` are the SQL expressions of the folder's parent and path; `$1` is the tenant.
-/// A macro, not a function, so the statements that use it stay `const` text. Not used by
-/// `PAST_FOLDERS_SQL`, which reads it only for a folder not live now, in a lateral join.
-macro_rules! ended_carrier_sql {
-    ($parent:literal, $path:literal) => {
-        concat!(
-            "(SELECT newest.ended_carrier
-        FROM (SELECT e.ended_carrier FROM folder_versions e
-              WHERE e.tenant_id = $1 AND e.parent_path = ",
-            $parent,
-            " AND e.path = ",
-            $path,
-            "
-              ORDER BY e.change_id DESC LIMIT 1) newest
-        WHERE EXISTS (SELECT 1 FROM nodes z
-                      WHERE z.tenant_id = $1 AND z.id = newest.ended_carrier))"
-        )
-    };
-}
-
 /// For each folder in `$2` (parents `$3`, descendant bounds `$4`, `$5`): whether it has live
-/// entries now, and its own carrier recorded when its newest folder row ended, while that
-/// carrier's node exists (as `FOLDER_CARRIERS_SQL`, for many folders).
-pub const FOLDERS_CARRIERS_SQL: &str = concat!(
-    "
+/// entries now, and its own carrier recorded when its newest folder row ended
+/// (`ended_carrier`, from `folder_versions_parent`), while that carrier's node exists;
+/// `NULL` otherwise.
+///
+/// "Has live entries" reads the first node path after the lower bound in `nodes_path` order
+/// and compares it with the upper bound. A plain range test with `LIMIT 1` let the planner
+/// pick a scan of the whole table on some `ANALYZE` samples, betting it would stop early.
+/// `PAST_FOLDERS_SQL` tests descendants the same way.
+/// Under row-level security only a leakproof condition may go into an index lookup, and
+/// text `||` is not leakproof: a bound must reach the comparison already built (a
+/// parameter, or a column of a `MATERIALIZED` CTE, as `scanned` in `PAST_FOLDERS_SQL`),
+/// never as `path || '/'` in place: a merged subquery would put the `||` back.
+pub const FOLDERS_CARRIERS_SQL: &str = "
 SELECT f.path,
        EXISTS (SELECT 1 FROM (SELECT n.path FROM nodes n
                               WHERE n.tenant_id = $1 AND n.path > f.lo
                               ORDER BY n.path LIMIT 1) first
                WHERE first.path < f.hi) AS live,
-       ",
-    ended_carrier_sql!("f.parent", "f.path"),
-    " AS ended_carrier
+       (SELECT newest.ended_carrier
+        FROM (SELECT e.ended_carrier FROM folder_versions e
+              WHERE e.tenant_id = $1 AND e.parent_path = f.parent AND e.path = f.path
+              ORDER BY e.change_id DESC LIMIT 1) newest
+        WHERE EXISTS (SELECT 1 FROM nodes z
+                      WHERE z.tenant_id = $1 AND z.id = newest.ended_carrier)) AS ended_carrier
 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS f(path, parent, lo, hi)
-"
-);
+";
 
 /// The point-in-time view of `folder` at moment `n`, its whole subtree (spec 9: a folder
 /// restore), with the files the caller sees: each by `file_visibility` (its current access),
@@ -368,30 +357,6 @@ async fn hidden_gone_folders(
         .collect())
 }
 
-/// For a folder of `$2` at `$3` (`$4`, `$5`: its descendant bounds): whether it has live
-/// entries now, and the folder's own carrier recorded when its newest folder row ended
-/// (`ended_carrier`), when that carrier's node still exists.
-///
-/// "Has live entries" reads the first node path after the lower bound in `nodes_path` order
-/// and compares it with the upper bound. A plain range test with `LIMIT 1` let the planner
-/// pick a scan of the whole table on some `ANALYZE` samples, betting it would stop early.
-/// `FOLDERS_CARRIERS_SQL` and `PAST_FOLDERS_SQL` test descendants the same way.
-/// Under row-level security only a leakproof condition may go into an index lookup, and
-/// text `||` is not leakproof: a bound must reach the comparison already built (a
-/// parameter, or a column of a `MATERIALIZED` CTE, as `scanned` in `PAST_FOLDERS_SQL`),
-/// never as `path || '/'` in place: a merged subquery would put the `||` back.
-pub const FOLDER_CARRIERS_SQL: &str = concat!(
-    "
-SELECT EXISTS (SELECT 1 FROM (SELECT n.path FROM nodes n
-                              WHERE n.tenant_id = $1 AND n.path > $4
-                              ORDER BY n.path LIMIT 1) first
-               WHERE first.path < $5) AS live,
-       ",
-    ended_carrier_sql!("$2", "$3"),
-    " AS ended_carrier
-"
-);
-
 /// Whether the caller sees the folder `resolved` in a point-in-time view (spec 7, team lead,
 /// 2026-11-13): while it is live now, by the current carrier of its path; once it is gone,
 /// by its own carrier recorded when its newest folder row ended while that carrier's node
@@ -412,15 +377,16 @@ pub async fn folder_shown(
         return Ok(readable.allows(resolved.carrier_id));
     }
     let (lower, upper) = folder.descendant_bounds();
-    let (live, ended_carrier): (bool, Option<CarrierId>) = sqlx::query_as(FOLDER_CARRIERS_SQL)
-        .bind(tenant)
-        .bind(parent_path(folder))
-        .bind(folder.as_str())
-        .bind(lower)
-        .bind(upper)
-        .fetch_one(&mut *conn)
-        .await
-        .db("folder_carriers")?;
+    let (_, live, ended_carrier): (FsPath, bool, Option<CarrierId>) =
+        sqlx::query_as(FOLDERS_CARRIERS_SQL)
+            .bind(tenant)
+            .bind([folder.as_str()])
+            .bind([parent_path(folder)])
+            .bind([lower])
+            .bind([upper])
+            .fetch_one(&mut *conn)
+            .await
+            .db("folder_carriers")?;
     Ok(if live {
         readable.allows(resolved.carrier_id)
     } else {
@@ -658,9 +624,11 @@ impl<T> Scan<T> {
         self.wanted.min(self.cap - self.scanned)
     }
 
-    /// Takes a batch of `size` paths; once the scan stops, returns what it found and the last
-    /// path scanned when the folder did not end: the entries are complete only up to it.
-    fn take(&mut self, size: usize, batch: Batch<T>) -> Option<(Vec<T>, Option<FsPath>)> {
+    /// Takes a batch read with the current `size`; once the scan stops, returns what it found
+    /// and the last path scanned when the folder did not end: the entries are complete only up
+    /// to it.
+    fn take(&mut self, batch: Batch<T>) -> Option<(Vec<T>, Option<FsPath>)> {
+        let size = self.size();
         self.scanned += batch.scanned;
         self.found.extend(batch.found);
         let Some(last) = batch.last.filter(|_| batch.scanned == size) else {
@@ -717,7 +685,7 @@ async fn past_files(
             last,
             found,
         };
-        if let Some(done) = scan.take(size, batch) {
+        if let Some(done) = scan.take(batch) {
             return Ok(done);
         }
     }
@@ -757,7 +725,7 @@ async fn past_folders(
                 .map(|(path, _)| path)
                 .collect(),
         };
-        if let Some(done) = scan.take(size, batch) {
+        if let Some(done) = scan.take(batch) {
             return Ok(done);
         }
     }

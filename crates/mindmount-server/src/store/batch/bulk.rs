@@ -36,9 +36,7 @@ use crate::store::node::{FILE_RETURNING, LockedFile, NodeRow};
 use crate::store::object_queue::release_keys;
 use crate::store::operation::Operation;
 use crate::store::resolver::Resolved;
-use crate::store::versions::{
-    Ending, MergeItem, NewVersion, end_newest_many, record_versions, try_merge_many,
-};
+use crate::store::versions::{HistoryWrites, MergeItem, NewVersion, try_merge_many};
 use crate::store::write::{
     NEW_FILE_COLUMNS, NodeBelow, REPLACED_FILE_COLUMNS, WriteKind, WriteSettings,
     reject_nodes_below,
@@ -840,8 +838,7 @@ async fn record_batch_history(
     let link_paths: Vec<&FsPath> = links.iter().map(|link| &link.path).collect();
     folders.add_removed_links(conn, tenant, &link_paths).await?;
     let folders = folders.into_vec();
-    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
-    lock_folders(conn, tenant, &folder_paths).await?;
+    lock_folders(conn, tenant, &folders).await?;
 
     let merges: Vec<MergeItem<'_>> = puts
         .iter()
@@ -857,13 +854,12 @@ async fn record_batch_history(
         .collect();
     let merged = try_merge_many(conn, tenant, &merges).await?;
 
-    let mut versions = Vec::new();
-    let mut endings = Vec::new();
+    let mut history = HistoryWrites::default();
     for (put, id) in puts.iter().zip(put_ids) {
         let change_id = change_of(*id)?;
         match put.versioned() {
             Some(_) if merged.contains_key(id) => {}
-            Some(policy) => versions.push(NewVersion {
+            Some(policy) => history.versions.push(NewVersion {
                 change_id,
                 node_id: *id,
                 path: &put.resolved.physical,
@@ -877,38 +873,21 @@ async fn record_batch_history(
                 ends_at_start: false,
                 previous: put.newest,
             }),
-            None if put.resolved.history.is_none() => endings.push(Ending {
-                node: *id,
-                newest: put.newest,
-                ending: change_id,
-            }),
+            None if put.resolved.history.is_none() => history.end(*id, put.newest, change_id),
             None => {}
         }
     }
     for delete in deletes {
         let id = delete.node.id;
-        let change_id = change_of(id)?;
-        match &delete.resolved.history {
-            Some(policy) => versions.push(NewVersion {
-                change_id,
-                node_id: id,
-                path: &delete.resolved.physical,
-                kind: VersionKind::Delete,
-                sha: None,
-                size: None,
-                policy,
-                ends_at_start: true,
-                previous: delete.newest,
-            }),
-            None => endings.push(Ending {
-                node: id,
-                newest: delete.newest,
-                ending: change_id,
-            }),
-        }
+        history.delete(
+            change_of(id)?,
+            id,
+            &delete.resolved.physical,
+            delete.resolved.history.as_ref(),
+            delete.newest,
+        );
     }
-    record_versions(conn, tenant, &versions).await?;
-    end_newest_many(conn, tenant, &endings).await?;
+    history.record(conn, tenant).await?;
     if let Some(last) = changes.values().copied().max() {
         update_folders(conn, tenant, last, &folders, FolderEnds::NONE_REMOVED).await?;
     }
