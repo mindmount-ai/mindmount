@@ -40,6 +40,10 @@ pub enum DeltaError {
     DataAfterEnd,
     #[error("the delta ends before its END command")]
     Truncated,
+    #[error("the delta would build a result over the allowed size")]
+    TooLarge,
+    #[error("a copy range runs past the largest offset")]
+    CopyOverflow,
 }
 
 /// The smallest width (index into `WIDTHS`) that holds `value`.
@@ -56,26 +60,30 @@ fn push_big_endian(out: &mut Vec<u8>, value: u64, width: usize) {
     out.extend_from_slice(&value.to_be_bytes()[8 - width..]);
 }
 
-/// A `COPY` of `len` bytes (at least 1) from `offset` of the base, in the smallest widths.
-pub fn copy_command(offset: u64, len: u64) -> Vec<u8> {
+/// Appends a `COPY` of `len` bytes (at least 1) from `offset` of the base, in the smallest
+/// widths. Appending into the caller's buffer lets an encoder write one delta without a
+/// temporary allocation per command.
+pub fn put_copy_command(buf: &mut Vec<u8>, offset: u64, len: u64) {
+    debug_assert!(len > 0, "a zero-length COPY is refused by the decoder");
     let (offset_idx, len_idx) = (width_index(offset), width_index(len));
-    let mut out = vec![COPY_BASE + 4 * offset_idx + len_idx];
-    push_big_endian(&mut out, offset, WIDTHS[usize::from(offset_idx)]);
-    push_big_endian(&mut out, len, WIDTHS[usize::from(len_idx)]);
-    out
+    buf.push(COPY_BASE + 4 * offset_idx + len_idx);
+    push_big_endian(buf, offset, WIDTHS[usize::from(offset_idx)]);
+    push_big_endian(buf, len, WIDTHS[usize::from(len_idx)]);
 }
 
-/// The header of a `LITERAL` of `len` bytes (at least 1); the bytes follow it.
-pub fn literal_header(len: u64) -> Vec<u8> {
+/// Appends the header of a `LITERAL` of `len` bytes (at least 1); the caller writes the bytes
+/// after it.
+pub fn put_literal_header(buf: &mut Vec<u8>, len: u64) {
+    debug_assert!(len > 0, "a zero-length LITERAL is refused by the decoder");
     if let Ok(short) = u8::try_from(len)
         && len <= LITERAL_SHORT_MAX
     {
-        return vec![short];
+        buf.push(short);
+        return;
     }
     let idx = width_index(len);
-    let mut out = vec![LITERAL_LONG_BASE + 1 + idx];
-    push_big_endian(&mut out, len, WIDTHS[usize::from(idx)]);
-    out
+    buf.push(LITERAL_LONG_BASE + 1 + idx);
+    push_big_endian(buf, len, WIDTHS[usize::from(idx)]);
 }
 
 /// What the decoder expects next. Only a command header is ever buffered (at most 17 bytes).
@@ -89,13 +97,26 @@ enum State {
 pub struct DeltaDecoder {
     state: State,
     pending: BytesMut,
+    /// Bytes the commands parsed so far would produce.
+    result_len: u64,
+    result_limit: u64,
 }
 
 impl DeltaDecoder {
+    /// A decoder with no limit on the size of the result.
     pub fn new() -> Self {
+        Self::with_result_limit(u64::MAX)
+    }
+
+    /// A decoder that refuses with `TooLarge` the command header that would take the result
+    /// past `limit` bytes. The check is on the declared length, so an oversized literal is
+    /// refused before any of its bytes are read.
+    pub fn with_result_limit(limit: u64) -> Self {
         Self {
             state: State::Magic,
             pending: BytesMut::with_capacity(LONGEST_HEADER),
+            result_len: 0,
+            result_limit: limit,
         }
     }
 
@@ -106,7 +127,7 @@ impl DeltaDecoder {
         loop {
             match self.state {
                 State::Done => {
-                    return if input.is_empty() && self.pending.is_empty() {
+                    return if input.is_empty() {
                         Ok(events)
                     } else {
                         Err(DeltaError::DataAfterEnd)
@@ -147,16 +168,19 @@ impl DeltaDecoder {
                         return Ok(events);
                     }
                     let header = self.pending.split().freeze();
-                    self.state = State::Command;
                     match parse_command(&header)? {
                         Command::End => {
                             events.push(DeltaEvent::End);
                             self.state = State::Done;
                         }
                         Command::Copy { offset, len } => {
+                            self.grow_result(len)?;
                             events.push(DeltaEvent::Copy { offset, len });
                         }
-                        Command::Literal { len } => self.state = State::Literal { remaining: len },
+                        Command::Literal { len } => {
+                            self.grow_result(len)?;
+                            self.state = State::Literal { remaining: len };
+                        }
                     }
                 }
             }
@@ -169,6 +193,15 @@ impl DeltaDecoder {
             State::Done => Ok(()),
             _ => Err(DeltaError::Truncated),
         }
+    }
+
+    fn grow_result(&mut self, len: u64) -> Result<(), DeltaError> {
+        self.result_len = self
+            .result_len
+            .checked_add(len)
+            .filter(|total| *total <= self.result_limit)
+            .ok_or(DeltaError::TooLarge)?;
+        Ok(())
     }
 
     /// Moves bytes from `input` into the header buffer until it holds `want`; false when the
@@ -235,10 +268,11 @@ fn parse_command(header: &[u8]) -> Result<Command, DeltaError> {
         _ => {
             let index = (opcode - COPY_BASE) as usize;
             let (offset, len) = header[1..].split_at(WIDTHS[index / 4]);
-            Command::Copy {
-                offset: read_big_endian(offset),
-                len: read_big_endian(len),
+            let (offset, len) = (read_big_endian(offset), read_big_endian(len));
+            if offset.checked_add(len).is_none() {
+                return Err(DeltaError::CopyOverflow);
             }
+            Command::Copy { offset, len }
         }
     };
     match command {
@@ -254,6 +288,18 @@ mod tests {
     use rand::{RngExt, SeedableRng};
 
     use super::*;
+
+    fn copy_command(offset: u64, len: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_copy_command(&mut out, offset, len);
+        out
+    }
+
+    fn literal_header(len: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_literal_header(&mut out, len);
+        out
+    }
 
     fn to_usize(value: u64) -> usize {
         usize::try_from(value).unwrap()
@@ -344,7 +390,7 @@ mod tests {
             65_536,
             u32::MAX as u64,
             1 << 32,
-            u64::MAX - 1,
+            1 << 62,
         ];
         for offset in widths {
             for len in [1u64, 255, 256, 65_535, 65_536, u32::MAX as u64, 1 << 32] {
@@ -498,38 +544,159 @@ mod tests {
     }
 
     #[test]
+    fn a_header_over_the_result_limit_is_refused_before_its_bytes() {
+        let mut decoder = DeltaDecoder::with_result_limit(1000);
+        let mut header = DELTA_MAGIC.to_vec();
+        header.extend(literal_header(1001));
+        assert_eq!(
+            decoder.feed(Bytes::from(header)).unwrap_err(),
+            DeltaError::TooLarge
+        );
+
+        let mut decoder = DeltaDecoder::with_result_limit(1000);
+        let mut body = DELTA_MAGIC.to_vec();
+        body.extend(copy_command(0, 600));
+        body.extend(copy_command(5, 401));
+        assert_eq!(
+            decoder.feed(Bytes::from(body)).unwrap_err(),
+            DeltaError::TooLarge
+        );
+
+        let mut huge = DELTA_MAGIC.to_vec();
+        huge.extend(literal_header(u64::MAX));
+        assert_eq!(
+            DeltaDecoder::with_result_limit(1000)
+                .feed(Bytes::from(huge))
+                .unwrap_err(),
+            DeltaError::TooLarge
+        );
+    }
+
+    #[test]
+    fn a_result_exactly_at_the_limit_is_accepted() {
+        let data = vec![1u8; 400];
+        let delta = delta_of(&[copy_command(0, 600), literal(&data)]);
+        let mut decoder = DeltaDecoder::with_result_limit(1000);
+        decoder.feed(Bytes::from(delta)).unwrap();
+        decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn a_copy_range_that_overflows_is_refused() {
+        let delta = delta_of(&[copy_command(u64::MAX, 1)]);
+        assert_eq!(decode_all(&delta, 5).unwrap_err(), DeltaError::CopyOverflow);
+        let delta = delta_of(&[copy_command(u64::MAX - 4, 5)]);
+        assert_eq!(decode_all(&delta, 5).unwrap_err(), DeltaError::CopyOverflow);
+        let delta = delta_of(&[copy_command(u64::MAX - 5, 5)]);
+        assert!(decode_all(&delta, 5).is_ok());
+    }
+
+    /// A local file the way the mount sees it: plain writes, cuts and regrowths. `source`
+    /// says for each byte whether it is still the base byte at that offset.
+    struct LocalFile {
+        bytes: Vec<u8>,
+        source: Vec<Option<u64>>,
+    }
+
+    impl LocalFile {
+        fn from_base(base: &[u8]) -> Self {
+            Self {
+                bytes: base.to_vec(),
+                source: (0..base.len() as u64).map(Some).collect(),
+            }
+        }
+
+        fn write(&mut self, offset: usize, data: &[u8]) {
+            self.regrow(offset + data.len());
+            self.bytes[offset..offset + data.len()].copy_from_slice(data);
+            self.source[offset..offset + data.len()].fill(None);
+        }
+
+        fn cut(&mut self, len: usize) {
+            self.bytes.truncate(len);
+            self.source.truncate(len);
+        }
+
+        /// Growing past the end reads as zeros, never as old base bytes.
+        fn regrow(&mut self, len: usize) {
+            if len > self.bytes.len() {
+                self.bytes.resize(len, 0);
+                self.source.resize(len, None);
+            }
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            let mut delta = DELTA_MAGIC.to_vec();
+            let mut at = 0;
+            while at < self.bytes.len() {
+                let mut end = at + 1;
+                match self.source[at] {
+                    Some(first) => {
+                        while end < self.bytes.len()
+                            && self.source[end] == Some(first + (end - at) as u64)
+                        {
+                            end += 1;
+                        }
+                        put_copy_command(&mut delta, first, (end - at) as u64);
+                    }
+                    None => {
+                        while end < self.bytes.len() && self.source[end].is_none() {
+                            end += 1;
+                        }
+                        put_literal_header(&mut delta, (end - at) as u64);
+                        delta.extend_from_slice(&self.bytes[at..end]);
+                    }
+                }
+                at = end;
+            }
+            delta.push(END);
+            delta
+        }
+    }
+
+    #[test]
     fn random_writes_encode_decode_apply() {
         let mut rng = StdRng::seed_from_u64(5);
-        for _ in 0..50 {
+        for round in 0..100 {
             let base_len = rng.random_range(1..20_000);
             let base = random_bytes(&mut rng, base_len);
-            let mut local = base.clone();
-            // Each kept range is (base offset, len) of unchanged bytes; changed ranges are literals.
-            let mut parts: Vec<Vec<u8>> = Vec::new();
-            let mut expected = Vec::new();
-            let mut cursor = 0usize;
-            while cursor < base.len() {
-                let keep = rng.random_range(1..=(base.len() - cursor).min(5000));
-                parts.push(copy_command(cursor as u64, keep as u64));
-                expected.extend_from_slice(&base[cursor..cursor + keep]);
-                cursor += keep;
-                if rng.random_bool(0.6) {
-                    let skipped = rng.random_range(0..=(base.len() - cursor).min(500));
-                    cursor += skipped;
-                    let fresh_len = rng.random_range(1..400);
-                    let fresh = random_bytes(&mut rng, fresh_len);
-                    parts.push(literal(&fresh));
-                    expected.extend_from_slice(&fresh);
+            let mut local = LocalFile::from_base(&base);
+            for _ in 0..rng.random_range(1..12) {
+                match rng.random_range(0..3) {
+                    0 => {
+                        let offset = rng.random_range(0..local.bytes.len() + 500);
+                        let data_len = rng.random_range(1..600);
+                        let data = random_bytes(&mut rng, data_len);
+                        local.write(offset, &data);
+                    }
+                    1 => {
+                        let len = rng.random_range(0..=local.bytes.len());
+                        local.cut(len);
+                    }
+                    _ => {
+                        let len = local.bytes.len() + rng.random_range(0..800);
+                        local.regrow(len);
+                    }
                 }
             }
-            local.clear();
-            local.extend_from_slice(&expected);
-            let delta = delta_of(&parts);
+            let delta = local.encode();
             let events = decode_all(&delta, rng.random_range(1..300)).unwrap();
-            assert_eq!(replay(&base, &events), local);
+            assert_eq!(replay(&base, &events), local.bytes, "round {round}");
             let mut applied = Vec::new();
             fast_rsync::apply(&base, &delta, &mut applied).unwrap();
-            assert_eq!(applied, local);
+            assert_eq!(applied, local.bytes, "fast_rsync, round {round}");
         }
+    }
+
+    #[test]
+    fn cut_then_regrow_gives_zeros_not_base_bytes() {
+        let base = vec![9u8; 100];
+        let mut local = LocalFile::from_base(&base);
+        local.cut(40);
+        local.regrow(100);
+        let events = decode_all(&local.encode(), 7).unwrap();
+        let result = replay(&base, &events);
+        assert_eq!(&result[..40], &base[..40]);
+        assert!(result[40..].iter().all(|byte| *byte == 0));
     }
 }

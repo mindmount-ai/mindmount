@@ -123,6 +123,8 @@ impl BlockHashes {
     }
 }
 
+/// The hash of one whole block's bytes. A streaming caller that cannot hold a block in memory
+/// rehashes it with a `ContentHasher` instead and takes its single block hash.
 pub fn hash_block(bytes: &[u8]) -> [u8; DIGEST_BYTES] {
     Sha256::digest(bytes).into()
 }
