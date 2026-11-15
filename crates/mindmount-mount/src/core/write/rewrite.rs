@@ -8,6 +8,8 @@ use std::io::{self, BufWriter, Write};
 use std::ops::Deref;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use fast_rsync::{DiffError, Signature};
@@ -16,7 +18,7 @@ use mindmount_proto::content_hash::{ContentHash, ContentHasher};
 use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::path::FsPath;
 
-use crate::buffer::{SignatureSlot, WriteBuffer, WriteState, off_runtime};
+use crate::buffer::{SignatureSlot, SignatureTask, WriteBuffer, WriteState, off_runtime};
 use crate::content::ContentKey;
 use crate::core::MountCore;
 use crate::errno::Errno;
@@ -34,6 +36,18 @@ pub(super) struct RewriteDelta {
     pub encoded_len: u64,
     /// The content hash of the file the delta builds: the buffer's.
     pub hash: ContentHash,
+}
+
+/// What a rewrite's save sends.
+pub(super) enum Rewrite {
+    Delta(RewriteDelta),
+    /// The delta reached half the file: a full upload, whose content hash the diff's pass
+    /// computed already.
+    HalfTheFile {
+        hash: ContentHash,
+    },
+    /// The signature was cancelled (a chunk evicted): a full upload.
+    NoSignature,
 }
 
 /// A base version whose bytes are all in the content cache, to sign.
@@ -75,17 +89,19 @@ impl MountCore {
             return;
         };
         let core = self.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
         #[cfg(any(test, feature = "test-seams"))]
         let hold = self.inner.signature_hold.lock().unwrap().take();
-        let task = tokio::task::spawn_blocking(move || {
-            core.sign_cached_base(base, |_index| {
+        let handle = tokio::task::spawn_blocking(move || {
+            core.sign_cached_base(base, &cancelled, |_index| {
                 #[cfg(any(test, feature = "test-seams"))]
                 if let Some(hold) = &hold {
                     hold.pass(_index);
                 }
             })
         });
-        *state.signature_slot() = SignatureSlot::Computing(task);
+        *state.signature_slot() = SignatureSlot::Computing(SignatureTask::new(handle, cancel));
     }
 
     /// The state's base, if it is over the inline limit and wholly cached now.
@@ -109,13 +125,19 @@ impl MountCore {
 
     /// Signs the cached base in order, on the blocking pool: the whole version, else its
     /// chunks one by one. A chunk evicted before it is opened (or of another length) cancels
-    /// the signature: `None`. `before_chunk` runs before each chunk is opened (a test seam's
+    /// the signature: `None`, as does `cancelled` (checked once per piece), set once nobody
+    /// needs the signature. `before_chunk` runs before each chunk is opened (a test seam's
     /// hook). Opening a cached file counts as a read of it for the cache's recency.
-    fn sign_cached_base(&self, base: CachedBase, before_chunk: impl Fn(u64)) -> Option<Signature> {
+    fn sign_cached_base(
+        &self,
+        base: CachedBase,
+        cancelled: &AtomicBool,
+        before_chunk: impl Fn(u64),
+    ) -> Option<Signature> {
         let content = &self.inner.content;
         let mut builder = SignatureBuilder::new(block_size_for(base.size));
         if let Some(file) = content.get(&base.whole_key()) {
-            push_file(&mut builder, &file, base.size).ok()?;
+            push_file(&mut builder, &file, base.size, cancelled).ok()?;
             return Some(builder.finish());
         }
         for (index, key) in base.chunk_keys() {
@@ -127,7 +149,7 @@ impl MountCore {
                 );
                 return None;
             };
-            if let Err(error) = push_file(&mut builder, &file, base.chunk_len(index)) {
+            if let Err(error) = push_file(&mut builder, &file, base.chunk_len(index), cancelled) {
                 tracing::debug!(%error, ?key, "a base chunk could not be signed");
                 return None;
             }
@@ -137,16 +159,17 @@ impl MountCore {
 
     /// The rewrite delta of the buffer against its base's signature, written to an unnamed
     /// temp file, with the buffer's content hash; it waits for a signature still being
-    /// computed. `None` (a full upload) when the signature was cancelled, or when the delta
-    /// reaches half the file, except on a retry of a pending `PATCH` (spec "Lost answer").
-    /// The caller holds the state's lock until the request is answered.
+    /// computed. A full upload when the signature was cancelled, or when the delta reaches
+    /// half the file, except on a retry of a pending `PATCH` (spec "Lost answer"); in the
+    /// second case with the content hash, so the upload does not hash the buffer again. The
+    /// caller holds the state's lock until the request is answered.
     pub(super) async fn rewrite_delta(
         &self,
         state: &mut WriteState,
         path: &FsPath,
-    ) -> Result<Option<RewriteDelta>, Errno> {
+    ) -> Result<Rewrite, Errno> {
         let Some(signature) = take_signature(state).await else {
-            return Ok(None);
+            return Ok(Rewrite::NoSignature);
         };
         let len = state.size();
         let refuse_from = state.pending().is_none().then_some(len);
@@ -167,22 +190,30 @@ impl MountCore {
 }
 
 /// The signature, waiting for it if it is being computed. A cancelled one leaves the slot
-/// empty: every later save of this base is a full upload.
+/// empty: every later save of this base is a full upload. So does a task that panicked: it is
+/// logged, and the save goes on as a full upload instead of failing under the state's lock.
 async fn take_signature(state: &mut WriteState) -> Option<Signature> {
     match std::mem::replace(state.signature_slot(), SignatureSlot::None) {
         SignatureSlot::None => None,
         SignatureSlot::Ready(signature) => Some(signature),
-        SignatureSlot::Computing(task) => match task.await {
+        SignatureSlot::Computing(task) => match task.finish().await {
             Ok(signature) => signature,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => None,
+            Err(error) => {
+                tracing::error!(%error, "a rewrite's signature task failed: the save is a full upload");
+                None
+            }
         },
     }
 }
 
 /// Pushes the `len` bytes of a cached file into `builder`, by position. A file of another
 /// length is not the cached content its key names.
-fn push_file(builder: &mut SignatureBuilder, file: &File, len: u64) -> io::Result<()> {
+fn push_file(
+    builder: &mut SignatureBuilder,
+    file: &File,
+    len: u64,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
     if file.metadata()?.len() != len {
         return Err(io::Error::other(
             "a cached file has another length than its key's",
@@ -191,6 +222,12 @@ fn push_file(builder: &mut SignatureBuilder, file: &File, len: u64) -> io::Resul
     let mut piece = vec![0u8; PIECE_BYTES];
     let mut offset = 0;
     while offset < len {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the signature is no longer needed",
+            ));
+        }
         let want = usize::try_from(len - offset).map_or(PIECE_BYTES, |left| left.min(PIECE_BYTES));
         file.read_exact_at(&mut piece[..want], offset)?;
         builder.push(&piece[..want]);
@@ -199,15 +236,15 @@ fn push_file(builder: &mut SignatureBuilder, file: &File, len: u64) -> io::Resul
     Ok(())
 }
 
-/// Diffs the mapped buffer against `signature` into an unnamed temp file in `dir`, and hashes
-/// it. With `refuse_from` (the file's length), a delta that reaches half of it is given up:
-/// `None`.
+/// Hashes the mapped buffer and diffs it against `signature` into an unnamed temp file in
+/// `dir`. With `refuse_from` (the file's length), a delta that reaches half of it is given up,
+/// and the hash goes to the full upload that replaces it.
 fn diff_buffer(
     buffer: &WriteBuffer,
     signature: &Signature,
     dir: &Path,
     refuse_from: Option<u64>,
-) -> io::Result<Option<RewriteDelta>> {
+) -> io::Result<Rewrite> {
     let content = BufferBytes::of(buffer)?;
     let mut hasher = ContentHasher::new();
     hasher.update(&content);
@@ -221,7 +258,7 @@ fn diff_buffer(
     };
     match fast_rsync::diff(&signature.index(), &content, &mut out) {
         Ok(()) => {}
-        Err(_) if out.refused => return Ok(None),
+        Err(_) if out.refused => return Ok(Rewrite::HalfTheFile { hash }),
         Err(DiffError::Io(error)) => return Err(error),
         Err(error) => return Err(io::Error::other(error.to_string())),
     }
@@ -230,7 +267,7 @@ fn diff_buffer(
         .inner
         .into_inner()
         .map_err(io::IntoInnerError::into_error)?;
-    Ok(Some(RewriteDelta {
+    Ok(Rewrite::Delta(RewriteDelta {
         file,
         encoded_len,
         hash,
@@ -250,10 +287,11 @@ impl BufferBytes {
             return Ok(Self::Memory(buffer.read_all()?));
         };
         let len = usize::try_from(buffer.len()).map_err(io::Error::other)?;
-        // SAFETY: a mapping is undefined behaviour if the file changes under it. The caller
-        // holds the write state's lock until the delta is sent, so no handle of this mount
-        // writes the buffer meanwhile; and the buffer is an unnamed temp file in this mount's
-        // own folder, which no other process can open, so only this mount ever writes it.
+        // SAFETY: a mapping is undefined behaviour if the file changes under it. The map lives
+        // only inside `diff_buffer`, which runs while `rewrite_delta`'s caller holds the write
+        // state's lock, so no handle of this mount writes the buffer while it is mapped; and
+        // the buffer is an unnamed temp file in this mount's own folder, which no other
+        // process can open, so only this mount ever writes it.
         let map = unsafe { memmap2::MmapOptions::new().len(len).map(file)? };
         Ok(Self::Mapped(map))
     }

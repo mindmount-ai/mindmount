@@ -13,7 +13,7 @@ use crate::core::file_table::ServedVersion;
 use crate::core::write::delta::{
     RangeDelta, SaveChoice, choose_save, range_delta, range_delta_body,
 };
-use crate::core::write::rewrite::{RewriteDelta, delta_body};
+use crate::core::write::rewrite::{Rewrite, RewriteDelta, delta_body};
 use crate::core::{Binding, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op, errno_for, is_no_answer};
 use crate::locks::InodeGuard;
@@ -130,20 +130,23 @@ impl MountCore {
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
         let inline_max = Some(self.inner.group_commit.inline_limit());
         let attempt = match choose_save(state, inline_max) {
-            SaveChoice::Full => self.send_full(state, path, key).await?,
+            SaveChoice::Full => self.send_full(state, path, key, None).await?,
             SaveChoice::RangeDelta(delta) => self.send_range_delta(state, path, delta, key).await?,
             SaveChoice::Rewrite => match self.rewrite_delta(state, path).await? {
-                Some(delta) => {
+                Rewrite::Delta(delta) => {
                     let attempt = self.send_rewrite_delta(state, path, delta, key).await?;
                     self.full_upload_if_mismatched(state, path, key, attempt)
                         .await?
                 }
                 // A pending `PATCH` is resent as one: its signature was cancelled meanwhile.
-                None if retrying.is_some() => {
+                Rewrite::NoSignature if retrying.is_some() => {
                     let delta = range_delta(state);
                     self.send_range_delta(state, path, delta, key).await?
                 }
-                None => self.send_full(state, path, key).await?,
+                Rewrite::NoSignature => self.send_full(state, path, key, None).await?,
+                Rewrite::HalfTheFile { hash } => {
+                    self.send_full(state, path, key, Some(hash)).await?
+                }
             },
         };
         // A full upload after a refused delta used a new key: not a retry.
@@ -199,16 +202,19 @@ impl MountCore {
     }
 
     /// A full upload: the holes fetched first, then the whole buffer on the base.
+    /// `known_hash`: the buffer's content hash, when a rewrite's diff computed it already.
     async fn send_full(
         &self,
         state: &mut WriteState,
         path: &FsPath,
         key: Uuid,
+        known_hash: Option<ContentHash>,
     ) -> Result<Attempt, Errno> {
         let len = state.size();
         self.fill_from_base(state, 0..len).await?;
         let condition = state.base().condition();
-        self.send_whole(state, path, condition, key).await
+        self.send_whole(state, path, condition, key, known_hash)
+            .await
     }
 
     /// Sends a rewrite delta onto the base (`If-Match`) with the expected content hash, from
@@ -270,21 +276,24 @@ impl MountCore {
         self.inner
             .errors
             .record(Op::Save.into(), path, Errno::EIO, &detail);
-        self.send_full(state, path, Uuid::new_v4()).await
+        self.send_full(state, path, Uuid::new_v4(), attempt.sent_hash)
+            .await
     }
 
     /// Uploads the whole buffer on `condition` (see `SaveBase::condition`). The key is
     /// recorded as pending before the request, so a lost answer is retried with it (rule 4).
+    /// `known_hash`: as for `send_full`.
     async fn send_whole(
         &self,
         state: &mut WriteState,
         path: &FsPath,
         condition: WriteCondition,
         key: Uuid,
+        known_hash: Option<ContentHash>,
     ) -> Result<Attempt, Errno> {
         let (body, hash) = state
             .buffer()
-            .upload_body()
+            .upload_body(known_hash)
             .await
             .map_err(|error| self.buffer_failure(path, &error))?;
         state.start_upload(PendingUpload {

@@ -157,14 +157,29 @@ impl WriteBuffer {
     /// The upload body and the content hash of exactly what it sends, computed in the one
     /// pass that reads it. In memory (so the client can retry it) up to 64 MiB, else streamed
     /// from the temp file (sent once; a failed upload keeps its buffer for the next
-    /// `flush`/`fsync`).
-    pub async fn upload_body(&self) -> io::Result<(reqwest::Body, ContentHash)> {
+    /// `flush`/`fsync`). `known_hash`, the hash of this content computed already (a rewrite's
+    /// diff hashes the buffer), is not computed again.
+    pub async fn upload_body(
+        &self,
+        known_hash: Option<ContentHash>,
+    ) -> io::Result<(reqwest::Body, ContentHash)> {
         if self.len <= RETRYABLE_BODY_MAX_BYTES {
-            let (bytes, hash) = self.bytes_and_hash().await?;
+            let (bytes, hash) = match known_hash {
+                Some(hash) => {
+                    let content = self.try_clone()?;
+                    (off_runtime(move || content.read_all()).await?, hash)
+                }
+                None => self.bytes_and_hash().await?,
+            };
             return Ok((reqwest::Body::from(bytes), hash));
         }
-        let content = self.try_clone()?;
-        let hash = off_runtime(move || content.content_hash()).await?;
+        let hash = match known_hash {
+            Some(hash) => hash,
+            None => {
+                let content = self.try_clone()?;
+                off_runtime(move || content.content_hash()).await?
+            }
+        };
         Ok((reqwest::Body::wrap_stream(self.streamed_chunks()?), hash))
     }
 
@@ -261,8 +276,37 @@ pub enum SignatureSlot {
     /// No rewrite, or the base was not wholly cached: a rewrite is a full upload.
     None,
     /// Being computed; `None` when a chunk was evicted before it was read.
-    Computing(tokio::task::JoinHandle<Option<fast_rsync::Signature>>),
+    Computing(SignatureTask),
     Ready(fast_rsync::Signature),
+}
+
+/// A signature being computed on the blocking pool. Dropped (the base moved, the slot was
+/// cleared, the state went away), it tells the task to stop at its next piece: blocking work
+/// cannot be aborted, and its result would only be thrown away.
+pub struct SignatureTask {
+    handle: tokio::task::JoinHandle<Option<fast_rsync::Signature>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SignatureTask {
+    /// `cancel` is the flag the task checks between pieces.
+    pub fn new(
+        handle: tokio::task::JoinHandle<Option<fast_rsync::Signature>>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self { handle, cancel }
+    }
+
+    /// Waits for the task's signature.
+    pub async fn finish(mut self) -> Result<Option<fast_rsync::Signature>, tokio::task::JoinError> {
+        (&mut self.handle).await
+    }
+}
+
+impl Drop for SignatureTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 
 /// What a save is conditional on: the version it replaces (spec "The base ETag").
@@ -1049,7 +1093,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut buffer = WriteBuffer::new(dir.path()).unwrap();
         buffer.write_at(0, b"hello").unwrap();
-        let (_, hash) = buffer.upload_body().await.unwrap();
+        let (_, hash) = buffer.upload_body(None).await.unwrap();
         assert_eq!(hash.to_hex(), HELLO_HASH);
     }
 
@@ -1087,7 +1131,7 @@ mod tests {
                     let _ = release.send(());
                 }
             });
-            buffer.upload_body().await.unwrap();
+            buffer.upload_body(None).await.unwrap();
             assert!(
                 ran.load(Ordering::SeqCst),
                 "the other task ran while the body was built"
