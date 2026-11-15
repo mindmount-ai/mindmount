@@ -57,7 +57,7 @@
 - **Mount rule (spec change 2):** only a `flush` that queued (or found already queued) a save whose entry carries `If-Match` waits.
   - New files (`If-None-Match: *`), saves with no condition, saves left to `release`, `unlink` and direct saves are unchanged.
   - A wait whose batch answer is lost (transport error) does not fail the `close`: only the file's kept error does. The sender retries in the background, as today.
-- **Existing tests whose premise was "the close of an edit returns before its save"** (for example `group_commit::a_rejected_put_reaches_the_errors_file_and_the_next_close`): change how the test produces the conflict, never what it asserts. A typical change is to open the handle before the other mount saves, so the edit's own close meets the conflict, or to hold the batch with `hold_requests`. List every such test in the task report with one line each.
+- **Existing tests whose premise was "the close of an edit returns before its save"** (for example `group_commit::a_rejected_put_reaches_the_errors_file_and_the_next_close`): change how the test produces the conflict, never what it asserts. Where a test asserts that a handle opened before the failure gets the kept error later, make the conflict with **new** files: a plain create carries `If-None-Match: *` (`MustNotExist`), its close still returns before the save, and its refusal still logs `save <path> ESTALE`. Do not let the edit's own close meet the conflict: that close would take the kept error first. List every changed test in the task report with one line each.
 - **Words:** glossary terms or plain English; no new term is needed. Never item codes.
 - **Git:**
   - Commits `type(scope): what changed`, ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
@@ -76,7 +76,7 @@
 2. **A bulk write that fails** (a race the checks could not see: `a_clash_found_late_falls_back_per_item`) leaves no partial rows. Its fallback answers item by item as today, a replayed key included. Task 5.
 3. **An idempotency key recorded just before the cutoff** is still replayed, one past it is not, and the recall statement uses the `idempotency_keys` index under row-level security. Task 3: `query_plans`, plus the existing `idempotency::` tests.
 4. **The close of an edit whose batch answer is lost** returns 0, and the save lands after the sender's retry. No false `ESTALE`. Task 7: `close_of_an_edit_with_a_lost_answer_returns_ok`.
-5. **Two handles on one edited file:** the first close waits and reports. The second close, after the refusal, does not report the same error twice. Task 7: `the_refusal_is_reported_once`.
+5. **Several handles on one edited file:** the first write handle's close waits and reports `ESTALE`. A read handle opened before the failure and closed after it gets `Ok`: the kept error is taken once. A second write handle on the same lost buffer gets `ESTALE`, as today. The errors file has exactly one line. Task 7: `the_refusal_is_reported_once`.
 
 ---
 
@@ -121,7 +121,7 @@
   - `insert_files` and `update_files` return `Vec<NodeRow>` via `RETURNING`;
   - `write_checked` drops `fetch_nodes`;
   - `remember_items` and the `record_changes` call become one call.
-- Modify: `crates/mindmount-server/src/store/node.rs` (new `pub const FILE_RETURNING: &str`: the `NODE_COLUMNS` names for a just-written file row, the link-target columns `NULL` with their types, so `NodeRow`'s `FromRow` reads it unchanged)
+- Modify: `crates/mindmount-server/src/store/node.rs` (new `pub const FILE_RETURNING: &str`: the `NODE_COLUMNS` names for a just-written file row, the link-target columns `NULL` with their types, so `NodeRow`'s `FromRow` reads it unchanged; its names are `n.`-qualified, so the insert is written `INSERT INTO nodes AS n …`)
 - Modify: `crates/mindmount-server/src/store/audit.rs` (new `pub async fn record_changes_and_keys(conn, tenant, request: &RequestContext, records: &[ChangeRecord<'_>], keys: &[KeyRecord<'_>], cutoff: DateTime<Utc>) -> AppResult<Vec<(NodeId, ChangeId)>>`:
   - one statement, a data-modifying CTE for `idempotency_keys` (the `REMEMBER_KEYS_SQL` rule) beside the `changes` insert;
   - it returns the change ids and the count of key rows written;
@@ -161,7 +161,7 @@
 
 **Interfaces:**
 - Consumes: Task 2's `record_changes_and_keys`.
-- Produces: `PrefetchRows { below: HashMap<String, NodeBelow>, versions: HashMap<NodeId, Version>, recorded: RecordedKeys, links: Vec<LinkToFile> }`. `RecordedKeys` gets a constructor from rows if it has none.
+- Produces: `PrefetchRows { below: HashMap<String, NodeBelow>, versions: HashMap<NodeId, Version>, recorded: RecordedKeys, links: Vec<LinkToFile> }`. `RecordedRow` is private to `idempotency.rs`: give it a `pub(crate)` constructor from its fields (or make it deserializable from the jsonb payload), and `RecordedKeys` a constructor from those rows.
 
 - [ ] **Step 1:** Lower the expected counts: new files and replaces by 2 (the cutoff, plus `nodes_below` or `locked_versions` merged with the recall), deletes by 3 (cutoff, `locked_versions`, `LINKS_TO`). Run: fails.
 - [ ] **Step 2:** Implement.
@@ -188,6 +188,7 @@
   - new `LockRequested` (`LockTarget`): it locks the requested paths exclusive and their ancestors shared, reads the settings, then runs `resolve_targets` once;
   - an item that followed a link (`traversed_links` not empty, or `physical != requested`) makes the attempt `LinkCrossed`;
   - `run_batch` loops over attempts: `LockRequested` first; on `LinkCrossed`, `TxEnd::RollBack` and a fresh attempt with today's `LockItems`, plus `settings::effective`.
+  - `LockRequested::resolve_and_lock` always returns `Some`: `None` means "a path changed, retry the same target" in `with_locked_attempt`, and a crossed link must not loop there (3 retries with backoff, then a 503). Its `Locked` value carries `link_crossed: bool` and the settings; the body sees `link_crossed` and returns `TxEnd::RollBack(LinkCrossed)` before any check.
 - Test: `tests/it/batch.rs`, `tests/query_plans.rs`, unit tests in `locking.rs`
 
 **Interfaces:**
@@ -201,7 +202,7 @@
 
   Run: the count test fails.
 - [ ] **Step 2:** Implement. Ancestors are taken from the requested paths (`FsPath::ancestors`), as `LockItems` takes them from the physical paths.
-- [ ] **Step 3:** `query_plans`: the lock-and-settings statement plans an index scan on `tenants`.
+- [ ] **Step 3:** `query_plans`: add the lock-and-settings statement to the checked statements; `plan_both`'s guard (no sequential scan on a guarded table) is the only assertion. `tenants` is tiny and not guarded, so no index-scan assertion on it.
 - [ ] **Step 4:** Tests: `batch::`, `links::`, `concurrency::`, `moves::`; the whole server `it`; `--test query_plans`.
 - [ ] **Step 5: Commit** `perf(server): a batch without links locks first and resolves once`.
 
@@ -214,7 +215,8 @@
 - Modify: `crates/mindmount-server/src/store/batch/run.rs`:
   - the attempt loop gains `enum WriteMode { Bulk, OneByOne }`;
   - on `Failed`, `TxEnd::RollBack` and a fresh attempt in `OneByOne`, which runs the same checks and then `run_one_by_one` for the items that passed. Those keep their per-item savepoints.
-  - At most three attempts: link, then bulk failure.
+  - Attempt order, at most three: `RequestedFirst/Bulk` → (bulk failed) `RequestedFirst/OneByOne`, or (link crossed) `ResolveTwice/Bulk` → (bulk failed) `ResolveTwice/OneByOne`. A link that appears during a `RequestedFirst/OneByOne` attempt moves it to `ResolveTwice/OneByOne`. Each change of mode happens once, so the loop ends after three attempts; a fourth is an internal error.
+  - Decided (review M8): re-running the checks in the fresh attempt may answer one race differently from today. An idempotency key another request recorded meanwhile is now recalled (replayed, or refused as taken) instead of `idempotency key already used` from the old in-place fallback. This matches the single-file route, which recalls first. Accepted; the task report names it.
 - Test: `tests/it/batch.rs`
 
 **Interfaces:**
@@ -233,11 +235,12 @@
 - Modify: `crates/mindmount-server/src/db.rs` (new `pub async fn tenant_tx_generic_plans(&self, tenant) -> AppResult<Transaction<'static, Postgres>>`: the opening statement of `tenant_tx` plus `SET LOCAL plan_cache_mode = force_generic_plan`, still one round trip; the unit test of `tenant_scope_sql` extended)
 - Modify: `crates/mindmount-server/src/store/locking.rs` (`with_locked_attempt` takes `opening: Opening`, `enum Opening { Plain, GenericPlans }`; `with_locked_retry` passes `Plain`)
 - Modify: `crates/mindmount-server/src/store/batch/run.rs` (every batch attempt opens with `GenericPlans`)
+- Note (review M9): the setting also reaches the foreign-key trigger queries and a JWT caller's `carrier_perms` and `readable_carrier_ids` in the batch's transaction. The permission queries are already checked as generic plans in `query_plans`; Task 9 compares the per-item slope.
 - Test: `tests/it/batch.rs`, `tests/query_plans.rs`
 
-- [ ] **Step 1: Failing test** `a_batch_does_not_plan_its_queries_again`: on `counting_role()` with one connection, after the warm-up batch, `SELECT sum(plans)` from `pg_stat_statements` for the role over a second batch of each shape is 0 (needs `pg_stat_statements.track_planning`). The testkit does not set it: as the admin, `ALTER ROLE <counting role> SET pg_stat_statements.track_planning = on` before the server connects, in this test only. Today: above 0.
+- [ ] **Step 1: Failing test** `a_batch_does_not_plan_its_queries_again`: on `counting_role()` with one connection, after the warm-up batch, after a reset, a second batch of each shape plans none of its statements: every row of `pg_stat_statements` for the role has `plans = 0`, leaving out the opening statement's parts (`BEGIN…`, `SELECT set_config…`, `SET LOCAL…`) and `COMMIT` as the count rule does (a simple-protocol `SELECT set_config` is planned on every call). On failure, print the offending rows. Needs `pg_stat_statements.track_planning`. The testkit does not set it: as the admin, `ALTER ROLE <counting role> SET pg_stat_statements.track_planning = on` before the server connects, in this test only. Today: above 0.
 - [ ] **Step 2:** Implement.
-- [ ] **Step 3:** `query_plans`: run each batch statement (the resolve, the lock-and-settings statement, `BATCH_PREFETCH_SQL`, the insert and update with `RETURNING`, the delete, `record_changes_and_keys`'s statement) through `EXPLAIN (GENERIC_PLAN)`. Each uses its index and prunes partitions at run time (`Subplans Removed` or one partition scanned); no sequential scan on `nodes`.
+- [ ] **Step 3:** `query_plans`: run each batch statement (the resolve, the lock-and-settings statement, `BATCH_PREFETCH_SQL`, the insert and update with `RETURNING`, the delete, `record_changes_and_keys`'s statement) as a real generic plan with bound values: in the planner's tenant transaction, `SET LOCAL plan_cache_mode = force_generic_plan`, then `PREPARE p(<types>) AS <sql>` and `EXPLAIN (FORMAT JSON) EXECUTE p(<values>)`. Each uses its index, with no sequential scan on `nodes`, and shows pruning at executor start (`Subplans Removed`). (`EXPLAIN (GENERIC_PLAN)`, which `plan_both` already uses, skips initial pruning since Postgres 16 and lists every partition, so it cannot show pruning.) If `EXECUTE` still cannot show pruning reliably, drop the pruning assertion, keep the index and sequential-scan checks, and say so in the task report.
 - [ ] **Step 4:** Tests: `batch::`, `browse::` (listings keep custom plans); the whole server `it`; `--test query_plans`.
 - [ ] **Step 5: Commit** `perf(server): a batch plans its queries once per connection`.
 
@@ -248,7 +251,7 @@
   - `AfterQueue` gets `Queued { must_match: bool }`, returned when this flush queued the save, or found its content already queued;
   - `Done` stays for "nothing to save", "left to release" and "refused";
   - `must_match` is read under the InodeLock right after queueing;
-  - in `flush_write`, `Queued { must_match: true }` runs `let _ = self.send_queue_and_wait().await;` (holding no lock), then returns `Ok(())`. `flush` turns that into the kept error through `with_kept_error`, as today.
+  - in `flush_write`, `Queued { must_match: true }` runs `let _ = self.send_queue_and_wait().await;` (holding no lock), then `drop(self.lock_inode(ino).await)` as `fsync_write` does (a save the sender handed to its own task keeps its error before it lets go of the file's lock), then returns `Ok(())`. `flush` turns that into the kept error through `with_kept_error`, as today.
 - Modify: `crates/mindmount-mount/src/core/group_commit/sender.rs` (new `pub fn carries_if_match(&self, path: &FsPath) -> bool`) and `queue.rs` (new `pub fn carries_if_match(&self, path: &FsPath) -> bool`: the entry queued for `path`, or the one waiting there, has `Condition::IfMatch`)
 - Test: `crates/mindmount-mount/tests/it/group_commit.rs`, unit tests in `queue.rs`; e2e `docker/mount-e2e/tests/test_two_mounts.py`
 
@@ -278,16 +281,18 @@
     - `flush` returns `Ok`;
     - after `settle`, the server has the bytes and the errors log has no `ESTALE`.
   - `the_refusal_is_reported_once`:
-    - two write handles on `/f.txt` opened before the second mount's save;
-    - the first `flush` → `Err(ESTALE)`;
-    - the second handle's `flush` after that → `Ok`;
+    - `h.put("/f.txt", "v1")`; open a read handle and two write handles on `/f.txt`, all before the second mount's save;
+    - the second mount writes and settles "theirs";
+    - write "mine" through the first write handle, `flush` → `Err(ESTALE)`;
+    - the read handle's `flush` after that → `Ok` (the kept error was taken once);
+    - the second write handle's `flush` → `Err(ESTALE)` (it shares the lost buffer, `ensure_live`, as today);
     - the errors log has exactly one `save /f.txt ESTALE` line.
 - [ ] **Step 2:** Unit tests in `queue.rs`:
   - `carries_if_match_for_an_edit_and_for_a_put_after_a_queued_delete` (true);
   - `carries_if_match_is_false_for_a_new_file_and_for_no_entry`.
 - [ ] **Step 3:** Run `cargo test -p mindmount-mount --lib group_commit::queue` and `--test it group_commit::close_`, `group_commit::rm_then_create_refused`, `group_commit::a_truncate_left`, `group_commit::the_refusal`: they fail.
 - [ ] **Step 4:** Implement.
-- [ ] **Step 5:** Run the whole mount `it` binary. Adapt the tests whose premise changed, as the Global Constraints say, and list them in the report. Expected among them: `a_rejected_put_reaches_the_errors_file_and_the_next_close`, `a_write_during_a_refused_batch_is_queued_again_at_close`, `back_pressure_blocks_close_at_the_cap`, `a_refused_file_is_not_sent_again_without_a_new_write`.
+- [ ] **Step 5:** Run the whole mount `it` binary. Adapt the tests whose premise changed, as the Global Constraints say, and list them in the report. Expected: `a_rejected_put_reaches_the_errors_file_and_the_next_close` (h writes **new** `/f.txt` and `/g.txt`, queued under `NO_WINDOW_END`, then opens the read handles; the second mount creates the same names and settles; then `h.settle()`; every assertion unchanged). Tests that save only new files (`open_writer`, `/in-flight-*`, `/queued-*`, `/next`) should be unaffected; change one only if it fails, and say why.
 - [ ] **Step 6: e2e** in `test_two_mounts.py`, `test_a_refused_edit_fails_close`:
   - `put(f"{folder}/f", "v1")`;
   - open `f"{MOUNT_A}{folder}/f"` with `"r+"`, read it;
@@ -297,22 +302,24 @@
   - `"save {folder}/f ESTALE"` is in `errors_of(MOUNT_A)`;
   - `get(f"{folder}/f")` is `"theirs"`.
 
-  Check `assert_fsync_and_close_are_estale` and its callers: where an edit's close now reports first, change the setup, never the assertion. Run only this file: `docker/mount-e2e/run.sh tests/test_two_mounts.py`.
+  Check `assert_fsync_and_close_are_estale` and its callers: where an edit's close now reports first, change the setup, never the assertion. Run only these tests: `docker/mount-e2e/run.sh -k test_two_mounts` (pytest is narrowed; the script's later shell stages still run, about a minute).
 - [ ] **Step 7: Commit** `feat(mount): close of a file saved on top of a server version waits and reports a refused save`.
 
-### Task 8: Docs (mount spec, README)
+### Task 8: Docs (mount spec, glossary, README)
 
 **Files:**
 - Modify: `docs/specs/2026-10-24-mindmount-mount-design.md`:
-  - "When uploads happen": the group-commit bullet and "Errors";
+  - "When uploads happen": the group-commit bullet and its "Errors" bullet;
+  - "Errors and failures" (the section, including its error mapping);
   - "Lost saves": the paragraph "A lost save of a queued file reaches the program later…" now covers new files only; an edit's close reports it;
-  - "Error mapping" if it names close.
+- Modify: `docs/glossary.md`: "Save" and "Dirty file" say a save may wait in the queue after `close` returns; that now holds only for new files, saves left to release and a close whose wait failed
 - Modify: `README.md` "Mount" (one or two lines: `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; new files still return at once)
 - Modify: `docs/specs/2026-11-12-speed-fast.md` §5 only if it states that every queued save returns before its save (a one-line pointer to the new rule)
 
 - [ ] **Step 1:** Edit. State the rule, its reason (a program that checks `close` learns of a lost edit), and the limits:
   - a save left to `release` stays silent;
   - a refused delete stays silent;
+  - a close whose wait fails on the network (it may be another batch's failure) returns 0, and a later refusal shows only in the errors file;
   - the cost: one batch per such close.
 - [ ] **Step 2:** `rg -n "returns before" docs/specs README.md` and fix any sentence that now says otherwise.
 - [ ] **Step 3: Commit** `docs(mount): close of an edited file reports a refused save`.
@@ -334,5 +341,5 @@
   - `POST /v1/batch` count and server time, and server time per batch;
   - `GET /v1/stat` and `GET /v1/list` counts.
 
-  Say what `git checkout` and `npm install after the bump` paid for change 2. No remote-mount run, no local-profile run.
+  Say what `git checkout` and `npm install after the bump` paid for change 2. Fit server time per batch against items per batch, as the investigation did, and compare both the fixed cost and the per-item slope: `force_generic_plan` also gives generic plans to the foreign-key trigger queries (the per-item cost) and to a JWT caller's permission queries in the batch's transaction. No remote-mount run, no local-profile run.
 - [ ] **Step 4:** If a fix follows from the run, re-run only what it touches and say so. Nothing else to commit (`target/` is ignored).

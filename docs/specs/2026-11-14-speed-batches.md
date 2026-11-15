@@ -32,8 +32,8 @@ Only the number of statements changes. For a batch whose paths cross no link:
 
 | Today | After |
 |---|---|
-| `BEGIN` + `set_config`; tenant settings; idempotency cutoff (3) | one opening statement: `BEGIN`, `set_config`, the tenant settings, and `plan_cache_mode` (see below) (1) |
-| resolve, lock, resolve again (3) | lock, then resolve once (2) |
+| `BEGIN` + `set_config`; tenant settings; idempotency cutoff (3) | one opening statement: `BEGIN`, `set_config` and `plan_cache_mode` (see below); the cutoff inside the statements that use it (1) |
+| resolve, lock, resolve again (3) | lock with the tenant settings read in the same statement, then resolve once (2) |
 | `nodes_below`, `locked_versions`, `recall_keys`, `LINKS_TO` (2–3) | one statement (1) |
 | `SAVEPOINT`, the write, `RELEASE` (3, 4 for deletes) | the write, returning what the answer needs (1; 2 for a batch with puts and deletes) |
 | `fetch_nodes` after the write (1, run even with no put) | none |
