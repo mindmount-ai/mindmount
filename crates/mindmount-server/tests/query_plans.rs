@@ -2,12 +2,16 @@
 //! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `versions`, `idempotency_keys`
 //! or `folder_versions`. Each query is
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
-//! a prepared statement settles on after a few executions.
+//! a prepared statement settles on after a few executions. A statement of `POST /v1/batch`
+//! that a batch without deletes runs is also planned as that batch runs it: a generic plan
+//! from the first call, pruned at start.
 //!
 //! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
+
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
@@ -17,14 +21,17 @@ use mindmount_server::expiry::{
     LOCK_VERSIONS_SQL as EXPIRY_LOCK_VERSIONS_SQL,
 };
 use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
+use mindmount_server::store::advisory_locks::LOCK_PATHS_READING_SETTINGS_SQL;
 use mindmount_server::store::anchors::LIST_ANCHORS_SQL;
 use mindmount_server::store::at::{
     CHAIN_ANCHORS_SQL, CHANGE_AT_TIME_SQL, FILE_AT_SQL, FOLDER_AT_SQL, FOLDER_CARRIERS_SQL,
     FOLDERS_CARRIERS_SQL, LATER_START_BELOW_SQL, MOMENT_TIME_SQL, PAST_FILES_SQL, PAST_FOLDERS_SQL,
     VIEW_ALL_SQL,
 };
+use mindmount_server::store::audit::CHANGES_AND_KEYS_SQL;
 use mindmount_server::store::batch::{
-    DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_FILES_SQL, UPDATE_FILES_SQL,
+    BATCH_PREFETCH_SQL, DELETE_NODES_SQL, KEY_HOLDERS_SQL, insert_files_returning_sql,
+    update_files_returning_sql,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folder_versions::{REMOVE_EXPIRED_FOLDERS_SQL, UPDATE_FOLDERS_SQL};
@@ -33,7 +40,7 @@ use mindmount_server::store::history::{
     CHANGES_SQL, DELETE_CARRIERS_SQL, LIVE_CARRIERS_SQL, VERSION_PATHS_SQL, VERSIONS_SQL,
 };
 use mindmount_server::store::history_policy::POLICIES_ABOVE_SQL;
-use mindmount_server::store::idempotency::{RECALL_KEYS_SQL, RECALL_SQL, REMEMBER_KEYS_SQL};
+use mindmount_server::store::idempotency::RECALL_SQL;
 use mindmount_server::store::ids::TenantId;
 use mindmount_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
@@ -51,8 +58,12 @@ use mindmount_server::store::restore::FOLDER_CHANGED_SINCE_SQL;
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
-use mindmount_server::store::versions::{READ_VERSION_CONTENT_SQL, RELEASE_VERSIONS_SQL};
-use serde_json::Value;
+use mindmount_server::store::stat::STAT_SQL;
+use mindmount_server::store::versions::{
+    END_NEWEST_MANY_SQL, MERGE_MANY_SQL, READ_VERSION_CONTENT_SQL, RECORD_VERSIONS_SQL,
+    RELEASE_VERSIONS_SQL,
+};
+use serde_json::{Map, Value};
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
 use sqlx::{Postgres, Row, Transaction};
@@ -83,6 +94,19 @@ const CARRIER_INDEX: &str = "acl_node_id_tenant_id_idx";
 /// What the foreign key on `(tenant_id, acl_node_id)` runs when a node is deleted.
 const CARRIER_REFERENCES_SQL: &str =
     "SELECT 1 FROM nodes x WHERE acl_node_id = $1 AND tenant_id = $2 FOR KEY SHARE OF x";
+
+/// The path index of `nodes` on a partition: `nodes_p2_tenant_id_path_acl_node_id_kind_...`.
+const NODES_PATH_INDEX: &str = "tenant_id_path";
+/// Every index of `acl_entries` on a partition starts with the partition's name.
+const ACL_ENTRIES_INDEX: &str = "acl_entries_p";
+/// The `target_id` index on a partition: `nodes_p2_tenant_id_target_id_idx`.
+const TARGET_INDEX_COLUMN: &str = "target_id";
+/// The idempotency retention the batch statements are planned with.
+const RETENTION: Duration = Duration::from_secs(86_400);
+/// The name of the statement a batch query is prepared under to plan it as the batch runs it.
+const BATCH_STATEMENT: &str = "batch_generic";
+/// The caller of the planned stats: no ACL bypass, so the ACL part is planned.
+const STAT_PRINCIPAL: &str = "alice";
 
 /// The tenant under test, as a seeding set.
 const TENANT: &str = "(SELECT $1::uuid AS t)";
@@ -240,25 +264,35 @@ impl Guard {
     /// Full scans of a guarded partition, and index scans that only narrow to the tenant (they
     /// read all of its rows).
     fn violations(&self, plan: &Value, found: &mut Vec<String>) {
-        match plan {
-            Value::Object(node) => {
-                let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
-                let node_type = field("Node Type");
-                let relation = field("Relation Name");
-                let index = field("Index Name");
-                if node_type == "Seq Scan" && self.partitions.iter().any(|p| p == relation) {
-                    found.push(format!("Seq Scan on {relation}"));
-                }
-                if self.is_guarded_index(index) && only_narrows_tenant(field("Index Cond")) {
-                    found.push(format!("{node_type} of all the tenant's rows in {index}"));
-                }
-                node.values()
-                    .for_each(|value| self.violations(value, found));
+        for node in plan_nodes(plan) {
+            let node_type = text_field(node, "Node Type");
+            let relation = text_field(node, "Relation Name");
+            let index = text_field(node, "Index Name");
+            if node_type == "Seq Scan" && self.partitions.iter().any(|p| p == relation) {
+                found.push(format!("Seq Scan on {relation}"));
             }
-            Value::Array(items) => items.iter().for_each(|value| self.violations(value, found)),
-            _ => {}
+            if self.is_guarded_index(index) && only_narrows_tenant(text_field(node, "Index Cond")) {
+                found.push(format!("{node_type} of all the tenant's rows in {index}"));
+            }
         }
     }
+}
+
+/// Every node of `plan`, the plan's own nodes and whatever objects they hold, in document
+/// order.
+fn plan_nodes(plan: &Value) -> Vec<&Map<String, Value>> {
+    match plan {
+        Value::Object(node) => std::iter::once(node)
+            .chain(node.values().flat_map(plan_nodes))
+            .collect(),
+        Value::Array(items) => items.iter().flat_map(plan_nodes).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A node's text field, or `""` when it has none.
+fn text_field<'n>(node: &'n Map<String, Value>, name: &str) -> &'n str {
+    node.get(name).and_then(Value::as_str).unwrap_or("")
 }
 
 /// Whether an index condition compares no column but `tenant_id`, as in
@@ -279,18 +313,55 @@ fn only_narrows_tenant(index_cond: &str) -> bool {
     }) && narrowed
 }
 
+/// Whether some node of `plan` reads `relation_prefix` (a table or one of its partitions)
+/// without an index.
+fn seq_scans(plan: &Value, relation_prefix: &str) -> bool {
+    plan_nodes(plan).into_iter().any(|node| {
+        text_field(node, "Node Type") == "Seq Scan"
+            && text_field(node, "Relation Name").starts_with(relation_prefix)
+    })
+}
+
+/// The unique indexes an `INSERT … ON CONFLICT` plan names as its arbiters.
+fn arbiters(plan: &Value) -> Vec<String> {
+    plan_nodes(plan)
+        .into_iter()
+        .filter_map(|node| node.get("Conflict Arbiter Indexes")?.as_array())
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect()
+}
+
 /// Whether some node of `plan` scans an index whose name contains `fragment`.
 fn uses_index(plan: &Value, fragment: &str) -> bool {
-    match plan {
-        Value::Object(node) => {
-            node.get("Index Name")
-                .and_then(Value::as_str)
-                .is_some_and(|index| index.contains(fragment))
-                || node.values().any(|value| uses_index(value, fragment))
-        }
-        Value::Array(items) => items.iter().any(|value| uses_index(value, fragment)),
-        _ => false,
-    }
+    index_names(plan)
+        .iter()
+        .any(|index| index.contains(fragment))
+}
+
+/// Whether some node of `plan` left out partitions when the executor started: the pruning
+/// on `tenant_id` a generic plan does at run time.
+fn prunes_at_start(plan: &Value) -> bool {
+    plan_nodes(plan).into_iter().any(|node| {
+        node.get("Subplans Removed")
+            .and_then(Value::as_i64)
+            .is_some_and(|removed| removed > 0)
+    })
+}
+
+/// Whether some node of `plan` scans the primary key of a partition of `table`.
+fn uses_primary_key(plan: &Value, table: &str) -> bool {
+    index_names(plan)
+        .iter()
+        .any(|name| name.starts_with(&format!("{table}_p")) && name.ends_with("_pkey"))
+}
+
+/// The names of the indexes `plan` scans.
+fn index_names(plan: &Value) -> Vec<String> {
+    plan_nodes(plan)
+        .into_iter()
+        .filter_map(|node| node.get("Index Name")?.as_str().map(str::to_owned))
+        .collect()
 }
 
 type Explain<'q> = QueryScalar<'q, Postgres, Value, PgArguments>;
@@ -356,6 +427,78 @@ impl Planner {
         [custom, generic]
     }
 
+    /// A statement of `POST /v1/batch`: planned both ways, then as the batch runs it.
+    async fn check_batch(
+        &mut self,
+        label: &str,
+        sql: &str,
+        bind: impl for<'q> Fn(Explain<'q>) -> Explain<'q>,
+    ) -> [Value; 3] {
+        let [custom, generic] = self.plan_both(label, sql, &bind).await;
+        let executed = self.plan_generic_executed(label, sql, &bind).await;
+        [custom, generic, executed]
+    }
+
+    /// Plans `sql` as a batch's transaction runs it (`Opening::GenericPlans`): a prepared
+    /// statement under `plan_cache_mode = force_generic_plan`, executed with `bind`'s values.
+    /// Unlike `EXPLAIN (GENERIC_PLAN)`, which skips the pruning at executor start since
+    /// Postgres 16 and lists every partition, the plan shows the partitions it left out.
+    async fn plan_generic_executed(
+        &mut self,
+        label: &str,
+        sql: &str,
+        bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>,
+    ) -> Value {
+        let label = format!("{label} (generic plan, executed)");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE {BATCH_STATEMENT} AS {sql}"
+        )))
+        .execute(&mut *self.tx)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let types: Vec<String> = sqlx::query_scalar(
+            "SELECT parameter_types::text[] FROM pg_prepared_statements WHERE name = $1",
+        )
+        .bind(BATCH_STATEMENT)
+        .fetch_one(&mut *self.tx)
+        .await
+        .unwrap();
+        // `EXECUTE` takes no bound values: Postgres renders `bind`'s values as literals of
+        // the prepared statement's parameter types first.
+        let literals = types
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                let n = index + 1;
+                format!("quote_nullable(${n}::{kind}) || '::{kind}'")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let literals: Value = bind(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT to_jsonb(ARRAY[{literals}])"
+        ))))
+        .fetch_one(&mut *self.tx)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let literals: Vec<String> = serde_json::from_value(literals).unwrap();
+        let explain = format!(
+            "EXPLAIN (FORMAT JSON) EXECUTE {BATCH_STATEMENT}({})",
+            literals.join(", ")
+        );
+        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
+            .fetch_one(&mut *self.tx)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let plan: Value = row.try_get(0).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DEALLOCATE {BATCH_STATEMENT}")))
+            .execute(&mut *self.tx)
+            .await
+            .unwrap();
+        self.record(&label, &plan);
+        plan
+    }
+
     fn record(&mut self, label: &str, plan: &Value) {
         let mut found = Vec::new();
         self.guard.violations(plan, &mut found);
@@ -400,11 +543,18 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     let no_time = Option::<DateTime<Utc>>::None;
     let long_ago = Utc::now() - chrono::Duration::days(7);
 
-    planner
-        .check("resolve chain", &nodes_at_paths_sql(), |q| {
+    // The resolve, which the batch runs too.
+    let plans = planner
+        .check_batch("resolve chain", &nodes_at_paths_sql(), |q| {
             q.bind(tenant).bind(chain.clone())
         })
         .await;
+    let executed = &plans[2];
+    assert!(
+        uses_index(executed, NODES_PATH_INDEX) && prunes_at_start(executed),
+        "the resolve, as a batch runs it, does not use the nodes path index and prune at \
+         start:\n{executed:#}"
+    );
     planner
         .check("policies above removed links", POLICIES_ABOVE_SQL, |q| {
             q.bind(tenant).bind(chain.clone())
@@ -428,6 +578,40 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(readable.clone())
         })
         .await;
+    let deep_file = folder.join("doc1507.md").unwrap();
+    let missing_name = folder.join("missing.md").unwrap();
+    for (label, path) in [
+        ("stat: a deep file", deep_file),
+        ("stat: a missing name", missing_name),
+    ] {
+        let chain: Vec<String> = path
+            .ancestors_and_self()
+            .iter()
+            .map(|step| step.as_str().to_owned())
+            .collect();
+        let (below_lo, below_hi) = path.descendant_bounds();
+        let plans = planner
+            .check(label, &STAT_SQL, |q| {
+                q.bind(tenant)
+                    .bind(chain)
+                    .bind(STAT_PRINCIPAL)
+                    .bind(Vec::<String>::new())
+                    .bind(below_lo)
+                    .bind(below_hi)
+                    .bind(false)
+            })
+            .await;
+        for plan in &plans {
+            assert!(
+                uses_index(plan, NODES_PATH_INDEX) && uses_index(plan, ACL_ENTRIES_INDEX),
+                "{label} does not use the nodes path index and an acl_entries index:\n{plan:#}"
+            );
+            assert!(
+                !seq_scans(plan, "acl_entries"),
+                "{label} reads acl_entries without an index:\n{plan:#}"
+            );
+        }
+    }
     planner
         .check("list children", LIST_CHILDREN_SQL, |q| {
             q.bind(tenant)
@@ -598,29 +782,88 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
 
-    // The bulk statements of `POST /v1/batch`.
+    // The bulk statements of `POST /v1/batch`, each also as the batch runs it (a generic
+    // plan, pruned at start). The lock statement reads `tenants`, which is tiny and not
+    // guarded: the guard's check is the only one.
     planner
-        .check("batch: lock files", LOCK_FILES_SQL, |q| {
-            q.bind(tenant).bind(vec![doc])
+        .check_batch(
+            "batch: lock and read settings",
+            LOCK_PATHS_READING_SETTINGS_SQL,
+            |q| {
+                q.bind(vec![format!("{tenant}:/kb/doc1.md")])
+                    .bind(vec![true])
+                    .bind(tenant)
+            },
+        )
+        .await;
+    let new_deep = FsPath::parse("/kb/f7/new/deep/file.md").unwrap();
+    let (new_lo, new_hi) = new_deep.descendant_bounds();
+    // The guard refuses a sequential scan on the tenant's partitions of `nodes` and
+    // `idempotency_keys`; each of the four reads must also reach its own index.
+    let plans = planner
+        .check_batch("batch: prefetch", BATCH_PREFETCH_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec![new_deep.as_str().to_owned()])
+                .bind(vec![new_lo.clone()])
+                .bind(vec![new_hi.clone()])
+                .bind(vec![seeded.root])
+                .bind(vec![doc])
+                .bind(vec![Uuid::new_v4(), Uuid::new_v4()])
+                .bind(RETENTION)
+                .bind(vec![doc])
         })
         .await;
+    for plan in &plans {
+        let names = index_names(plan);
+        let uses = |table: &str, suffix: &str| {
+            names
+                .iter()
+                .any(|name| name.starts_with(&format!("{table}_p")) && name.ends_with(suffix))
+        };
+        assert!(
+            uses_index(plan, NODES_PATH_INDEX)
+                && uses("nodes", "_pkey")
+                && uses("idempotency_keys", "_pkey")
+                && uses_index(plan, TARGET_INDEX_COLUMN),
+            "the batch prefetch does not use the nodes path index, the nodes and \
+             idempotency_keys primary keys and the target_id index:\n{plan:#}"
+        );
+    }
+    assert!(
+        prunes_at_start(&plans[2]),
+        "the batch prefetch, as a batch runs it, does not prune at start:\n{:#}",
+        plans[2]
+    );
     planner
         .check("batch: external key holders", KEY_HOLDERS_SQL, |q| {
             q.bind(tenant).bind(vec!["src:1".to_owned()])
         })
         .await;
+    let new_file = "/kb/f7/new.md".to_owned();
     planner
-        .check("batch: links to deleted files", LINKS_TO_SQL, |q| {
-            q.bind(tenant).bind(vec![doc])
+        .check_batch("batch: insert files", &insert_files_returning_sql(), |q| {
+            q.bind(tenant)
+                .bind(vec![new_file.clone()])
+                .bind(vec![seeded.root])
+                .bind(vec![Some("x".to_owned())])
+                .bind(vec![None::<Vec<u8>>])
+                .bind(vec![vec![0_u8; 32]])
+                .bind(vec![1_i64])
+                .bind(vec![None::<String>])
+                .bind(vec![None::<Value>])
+                .bind(vec![None::<String>])
+                .bind("s")
         })
         .await;
+    // A batch with a delete keeps Postgres's own choice of plans (`Batch::opening`), so the
+    // delete is planned both ways, not as a forced generic plan.
     planner
         .check("batch: delete files", DELETE_NODES_SQL, |q| {
             q.bind(tenant).bind(vec![doc])
         })
         .await;
-    planner
-        .check("batch: update files", UPDATE_FILES_SQL, |q| {
+    let update = planner
+        .check_batch("batch: update files", &update_files_returning_sql(), |q| {
             q.bind(tenant)
                 .bind(vec![doc])
                 .bind(vec![Some("x".to_owned())])
@@ -633,26 +876,111 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind("s")
         })
         .await;
-    planner
-        .check("batch: recall idempotency keys", RECALL_KEYS_SQL, |q| {
-            q.bind(tenant).bind(vec![Uuid::new_v4()]).bind(long_ago)
-        })
-        .await;
-    planner
-        .check("batch: remember idempotency keys", REMEMBER_KEYS_SQL, |q| {
+    let plan = &update[2];
+    assert!(
+        uses_primary_key(plan, "nodes") && prunes_at_start(plan) && !seq_scans(plan, "nodes"),
+        "the batch update, as a batch runs it, does not reach nodes by its primary key and \
+         prune at start:\n{plan:#}"
+    );
+    let plans = planner
+        .check_batch("batch: changes and keys", &CHANGES_AND_KEYS_SQL, |q| {
             q.bind(tenant)
-                .bind(vec![Uuid::new_v4()])
+                .bind(Uuid::new_v4())
                 .bind("s")
+                .bind(None::<Value>)
+                .bind(vec![doc])
+                .bind(vec!["write".to_owned()])
+                .bind(vec!["/kb/doc1.md".to_owned()])
+                .bind(vec![None::<String>])
+                .bind(vec![doc])
+                .bind(vec![None::<Uuid>])
+                .bind(vec![None::<Vec<u8>>])
+                .bind(vec![None::<i64>])
+                .bind(vec![Uuid::new_v4()])
                 .bind(vec!["put".to_owned()])
                 .bind(vec!["/kb/doc1.md".to_owned()])
                 .bind(vec![201_i16])
                 .bind(vec![None::<Value>])
-                .bind(long_ago)
+                .bind(RETENTION)
+        })
+        .await;
+    for plan in &plans {
+        assert!(
+            arbiters(plan)
+                .iter()
+                .all(|name| name.starts_with("idempotency_keys_p") && name.ends_with("_pkey"))
+                && !arbiters(plan).is_empty(),
+            "the key insert's arbiter is not the key's primary key:\n{plan:#}"
+        );
+    }
+
+    // The history statements a batch runs when an item needs them (`record_batch_history`):
+    // in a batch without deletes, as generic plans. Each reaches its rows by primary key.
+    let new_file_path = FsPath::parse("/kb/f7/new.md").unwrap();
+    let plans = planner
+        .check_batch("batch: merge saves", MERGE_MANY_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec![1_i64])
+                .bind(vec![doc])
+                .bind(vec!["s".to_owned()])
+        })
+        .await;
+    for plan in &plans {
+        assert!(
+            uses_primary_key(plan, "versions") && uses_primary_key(plan, "nodes"),
+            "the batch merge does not reach versions and nodes by primary key:\n{plan:#}"
+        );
+    }
+    let plans = planner
+        .check_batch("batch: record versions", RECORD_VERSIONS_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec![2_i64])
+                .bind(vec![doc])
+                .bind(vec![new_file_path.as_str().to_owned()])
+                .bind(vec!["/kb/f7".to_owned()])
+                .bind(vec!["save".to_owned()])
+                .bind(vec![Some(vec![0_u8; 32])])
+                .bind(vec![Some(1_i64)])
+                .bind(vec![30_i32])
+                .bind(vec![seeded.root])
+                .bind(vec![false])
+                .bind(vec![Some(1_i64)])
+        })
+        .await;
+    for plan in &plans {
+        assert!(
+            uses_primary_key(plan, "versions") && uses_primary_key(plan, "nodes"),
+            "the batch's versions insert does not reach versions and nodes by primary \
+             key:\n{plan:#}"
+        );
+    }
+    let plans = planner
+        .check_batch("batch: end newest versions", END_NEWEST_MANY_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec![1_i64])
+                .bind(vec![2_i64])
+                .bind(vec![doc])
+        })
+        .await;
+    for plan in &plans {
+        assert!(
+            uses_primary_key(plan, "versions") && uses_primary_key(plan, "nodes"),
+            "the batch's version ends do not reach versions and nodes by primary key:\n{plan:#}"
+        );
+    }
+    planner
+        .plan_generic_executed("batch: release object keys", RELEASE_KEYS_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec!["k10".to_owned(), "k20".to_owned()])
+                .bind(3_600.0_f64)
         })
         .await;
 
     // The foreign-key check a node delete makes: no node may name the deleted one as its
-    // carrier. It must go through the carrier index, not read the tenant's partition.
+    // carrier. It must go through the carrier index, not read the tenant's partition. The
+    // generic plan does here only because the neighbours' carriers share the partition: for
+    // a tenant alone in its partition with one carrier it estimates every row and reads the
+    // partition, which is why a batch with a delete does not force generic plans.
     let [custom, generic] = planner
         .check("carrier foreign-key check", CARRIER_REFERENCES_SQL, |q| {
             q.bind(doc).bind(tenant)
@@ -739,22 +1067,17 @@ async fn delete_worker_claim_uses_the_due_index() {
 /// Whether some node of `plan` scans an index whose name contains `index` with a condition
 /// on `column`, so it reads only the rows that match, not all of the tenant's.
 fn narrows_by(plan: &Value, index: &str, column: &str) -> bool {
-    match plan {
-        Value::Object(node) => {
-            let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
-            (field("Index Name").contains(index) && field("Index Cond").contains(column))
-                || node.values().any(|value| narrows_by(value, index, column))
-        }
-        Value::Array(items) => items.iter().any(|value| narrows_by(value, index, column)),
-        _ => false,
-    }
+    plan_nodes(plan).into_iter().any(|node| {
+        text_field(node, "Index Name").contains(index)
+            && text_field(node, "Index Cond").contains(column)
+    })
 }
 
 /// Open folder rows per tenant: one per seeded folder, and a deep chain under `/kb/f7`.
 const DEEP_FOLDERS: i64 = 2_000;
 /// Partition indexes are named after their table and columns: a `nodes` index led by
 /// `(tenant_id, path)`, and `folder_versions_open` (`folder_versions_p7_tenant_id_path_idx`).
-const NODES_PATH_INDEX: [&str; 2] = ["nodes_p", "_tenant_id_path_"];
+const NODES_PATH_INDEX_PARTS: [&str; 2] = ["nodes_p", "_tenant_id_path_"];
 const FOLDER_ROWS_INDEX: [&str; 2] = ["folder_versions_p", "_tenant_id_path_idx"];
 
 /// A write deep in a versioned folder runs one statement over its ancestor folders. Each
@@ -794,7 +1117,7 @@ async fn a_deep_writes_folder_statement_is_index_only(seeded: &Seeded) {
     let windows = vec![30_i32; folders.len()];
     let policies = vec![Uuid::new_v4(); folders.len()];
     let plans = planner
-        .check("ancestor folders of a write", UPDATE_FOLDERS_SQL, |q| {
+        .check_batch("ancestor folders of a write", UPDATE_FOLDERS_SQL, |q| {
             q.bind(tenant)
                 .bind(1_i64)
                 .bind(paths.clone())
@@ -814,7 +1137,7 @@ async fn a_deep_writes_folder_statement_is_index_only(seeded: &Seeded) {
             "a folder's own carrier reads no changes:\n{plan:#}"
         );
         assert!(
-            narrows_by_index(plan, NODES_PATH_INDEX, "path"),
+            narrows_by_index(plan, NODES_PATH_INDEX_PARTS, "path"),
             "the probe does not narrow the nodes path index by path:\n{plan:#}"
         );
         assert!(
@@ -827,21 +1150,11 @@ async fn a_deep_writes_folder_statement_is_index_only(seeded: &Seeded) {
 
 /// `narrows_by` for an index whose name contains every one of `fragments`.
 fn narrows_by_index(plan: &Value, fragments: [&str; 2], column: &str) -> bool {
-    match plan {
-        Value::Object(node) => {
-            let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
-            let index = field("Index Name");
-            (fragments.iter().all(|fragment| index.contains(fragment))
-                && field("Index Cond").contains(column))
-                || node
-                    .values()
-                    .any(|value| narrows_by_index(value, fragments, column))
-        }
-        Value::Array(items) => items
-            .iter()
-            .any(|value| narrows_by_index(value, fragments, column)),
-        _ => false,
-    }
+    plan_nodes(plan).into_iter().any(|node| {
+        let index = text_field(node, "Index Name");
+        fragments.iter().all(|fragment| index.contains(fragment))
+            && text_field(node, "Index Cond").contains(column)
+    })
 }
 
 /// One in `ENDED_EVERY` seeded versions has ended, and one in `EXPIRED_EVERY` of those has
@@ -974,31 +1287,27 @@ const PATH_INDEX: &str = "_tenant_id_path_change_id_idx";
 const NODE_INDEX: &str = "_tenant_id_node_id_change_id_idx";
 
 /// The scans of an index of `table` whose name ends with `suffix`, with their estimated rows.
-fn index_scans(plan: &Value, table: &str, suffix: &str, found: &mut Vec<f64>) {
-    match plan {
-        Value::Object(node) => {
-            let index = node.get("Index Name").and_then(Value::as_str).unwrap_or("");
-            let of_table = index
-                .strip_prefix(table)
-                .is_some_and(|rest| rest.starts_with("_p"));
-            if of_table && index.ends_with(suffix) {
-                found.push(node.get("Plan Rows").and_then(Value::as_f64).unwrap_or(0.0));
-            }
-            node.values()
-                .for_each(|value| index_scans(value, table, suffix, found));
-        }
-        Value::Array(items) => items
-            .iter()
-            .for_each(|value| index_scans(value, table, suffix, found)),
-        _ => {}
-    }
+fn index_scans(plan: &Value, table: &str, suffix: &str) -> Vec<f64> {
+    plan_nodes(plan)
+        .into_iter()
+        .filter(|node| {
+            let index = text_field(node, "Index Name");
+            is_partition_of(index, table) && index.ends_with(suffix)
+        })
+        .map(|node| node.get("Plan Rows").and_then(Value::as_f64).unwrap_or(0.0))
+        .collect()
+}
+
+/// Whether `name` (an index or a relation) belongs to one of `table`'s partitions.
+fn is_partition_of(name: &str, table: &str) -> bool {
+    name.strip_prefix(table)
+        .is_some_and(|rest| rest.starts_with("_p"))
 }
 
 /// Asserts `plan` scans `table` through the index ending with `suffix`, and, when `bound` is
 /// given, that no such scan expects more rows than it.
 fn assert_scans(label: &str, plan: &Value, table: &str, suffix: &str, bound: Option<f64>) {
-    let mut rows = Vec::new();
-    index_scans(plan, table, suffix, &mut rows);
+    let rows = index_scans(plan, table, suffix);
     assert!(
         !rows.is_empty(),
         "{label} does not use {table}{suffix}:\n{plan:#}"
@@ -1018,9 +1327,7 @@ fn assert_scans(label: &str, plan: &Value, table: &str, suffix: &str, bound: Opt
 /// scan reads all of the tenant's rows. The plan guard misses that when the planner reaches
 /// the rows by another route, so the probe's own index condition is asserted.
 fn assert_bound_in_index(label: &str, plan: &Value, table: &str, column: &str) {
-    let mut conditions = Vec::new();
-    let mut filters = Vec::new();
-    table_conditions(plan, table, &mut conditions, &mut filters);
+    let (conditions, filters) = table_conditions(plan, table);
     let lower = format!("{column} > ");
     assert!(
         conditions
@@ -1038,46 +1345,29 @@ fn assert_bound_in_index(label: &str, plan: &Value, table: &str, column: &str) {
 }
 
 /// The index conditions and filters of the scans of `table`'s partitions under `plan`.
-fn table_conditions(
-    plan: &Value,
-    table: &str,
-    conditions: &mut Vec<String>,
-    filters: &mut Vec<String>,
-) {
-    match plan {
-        Value::Object(node) => {
-            let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
-            let of_table = field("Relation Name")
-                .strip_prefix(table)
-                .is_some_and(|rest| rest.starts_with("_p"));
-            if of_table {
-                conditions.push(field("Index Cond").to_owned());
-                filters.push(field("Filter").to_owned());
-            }
-            node.values()
-                .for_each(|value| table_conditions(value, table, conditions, filters));
-        }
-        Value::Array(items) => items
-            .iter()
-            .for_each(|value| table_conditions(value, table, conditions, filters)),
-        _ => {}
-    }
+fn table_conditions<'p>(plan: &'p Value, table: &str) -> (Vec<&'p str>, Vec<&'p str>) {
+    plan_nodes(plan)
+        .into_iter()
+        .filter(|node| is_partition_of(text_field(node, "Relation Name"), table))
+        .map(|node| (text_field(node, "Index Cond"), text_field(node, "Filter")))
+        .unzip()
 }
 
 const CREATED_INDEX: &str = "_tenant_id_created_at_id_idx";
 
 /// The scans of a relation under `plan`: (index name, scan direction), empty for a scan with
 /// no index.
-fn relation_scans<'a>(plan: &'a Value, found: &mut Vec<(&'a str, &'a str)>) {
-    if plan.get("Relation Name").is_some() {
-        let field = |name: &str| plan.get(name).and_then(Value::as_str).unwrap_or("");
-        found.push((field("Index Name"), field("Scan Direction")));
-    }
-    if let Some(children) = plan.get("Plans").and_then(Value::as_array) {
-        children
-            .iter()
-            .for_each(|child| relation_scans(child, found));
-    }
+fn relation_scans(plan: &Value) -> Vec<(&str, &str)> {
+    plan_nodes(plan)
+        .into_iter()
+        .filter(|node| node.contains_key("Relation Name"))
+        .map(|node| {
+            (
+                text_field(node, "Index Name"),
+                text_field(node, "Scan Direction"),
+            )
+        })
+        .collect()
 }
 
 /// Asserts `plan` is one index probe: a `Limit` of one row whose every scan reads `table`'s
@@ -1087,8 +1377,7 @@ fn assert_one_probe(label: &str, plan: &Value, table: &str, suffix: &str) {
     let top = &plan[0]["Plan"];
     assert_eq!(top["Node Type"], "Limit", "{label}:\n{plan:#}");
     assert_eq!(top["Plan Rows"].as_f64(), Some(1.0), "{label}:\n{plan:#}");
-    let mut scans = Vec::new();
-    relation_scans(top, &mut scans);
+    let scans = relation_scans(top);
     let probes = scans.iter().all(|(index, direction)| {
         index.starts_with(&format!("{table}_p"))
             && index.ends_with(suffix)

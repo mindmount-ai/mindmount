@@ -4,11 +4,15 @@ use mindmount_proto::path::FsPath;
 
 mod bulk;
 mod lookup;
+mod prefetch;
 mod read;
 mod run;
 
-pub use bulk::{DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_FILES_SQL, UPDATE_FILES_SQL};
+pub use bulk::{
+    DELETE_NODES_SQL, KEY_HOLDERS_SQL, insert_files_returning_sql, update_files_returning_sql,
+};
 pub use lookup::lookup;
+pub use prefetch::BATCH_PREFETCH_SQL;
 pub use read::read_batch;
 pub use run::{BatchRun, ItemDone, check_batch_shape, check_item_count, run_batch};
 

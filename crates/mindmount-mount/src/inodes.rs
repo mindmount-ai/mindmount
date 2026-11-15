@@ -260,6 +260,11 @@ impl InodeTable {
         self.by_path.get(path).copied()
     }
 
+    /// The inode bound to `path`.
+    pub fn get_at(&self, path: &FsPath) -> Option<&Inode> {
+        self.find(path).and_then(|ino| self.get(ino))
+    }
+
     pub fn remember_attr(&mut self, attr: Attr) {
         if let Some(inode) = self.by_ino.get_mut(&attr.ino) {
             inode.last_attr = Some(attr);

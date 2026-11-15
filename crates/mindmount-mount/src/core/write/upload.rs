@@ -9,7 +9,7 @@ use crate::buffer::{BufferMode, PendingUpload, WriteState};
 use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
 use crate::content::ContentKey;
 use crate::core::{Binding, MountCore, OwnChange, RecordOnFailure};
-use crate::errno::{Errno, Op, errno_for};
+use crate::errno::{Errno, Op, errno_for, is_no_answer};
 use crate::locks::InodeGuard;
 use crate::remote::Fresh;
 
@@ -23,11 +23,7 @@ const EXCLUSIVE_CREATE_LOST: &str = "exclusive create lost: before its first sav
 /// The response never arrived, so the server may or may not have applied the upload: keep
 /// its key for the next commit (Concurrency model rule 4).
 pub(in crate::core) fn outcome_unknown(error: &ClientError) -> bool {
-    match error {
-        ClientError::Api { status, .. } => *status >= 500,
-        ClientError::Timeout | ClientError::Http(_) => true,
-        _ => false,
-    }
+    matches!(error, ClientError::Api { status, .. } if *status >= 500) || is_no_answer(error)
 }
 
 /// One upload request (a single request or a batch item): what it sent and how the server

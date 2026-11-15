@@ -8,6 +8,7 @@ use sqlx::PgConnection;
 use super::advisory_locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
+use crate::db::Opening;
 use crate::error::{AppError, AppResult};
 use crate::store::ids::TenantId;
 
@@ -72,6 +73,12 @@ pub(crate) struct Locked<'c, 'env: 'c, V> {
     env: PhantomData<&'c &'env ()>,
 }
 
+/// How a body ends its transaction, with what it returns either way.
+pub(crate) enum TxEnd<T> {
+    Commit(T),
+    RollBack(T),
+}
+
 /// Runs `body` in a tenant transaction that holds the locks of `target`, and commits what it
 /// did. Starts over in a fresh transaction, after a growing pause, when a path changed before
 /// its locks were taken, or when the database ended the transaction in a deadlock or a
@@ -80,30 +87,58 @@ pub(crate) struct Locked<'c, 'env: 'c, V> {
 /// again, so it must not keep state from an earlier attempt. `op` names the write in the
 /// error when every attempt saw a change; a conflict on the last attempt answers its own
 /// `unavailable` error. An error from `body` drops the transaction, which rolls it back.
-pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
+pub(crate) async fn with_locked_retry<'env, L: LockTarget, T: 'env>(
     state: &AppState,
     tenant: TenantId,
     target: L,
     op: &'static str,
     mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<T>>,
 ) -> AppResult<T> {
+    with_locked_attempt(state, tenant, target, op, Opening::Plain, |locked| {
+        let outcome = body(locked);
+        Box::pin(async move { outcome.await.map(TxEnd::Commit) })
+    })
+    .await
+}
+
+/// `with_locked_retry` for a body that decides how its transaction ends: it commits on
+/// `TxEnd::Commit` and rolls back on `TxEnd::RollBack`, and returns the body's value either
+/// way. A body that finds it locked the wrong paths rolls back what it read and lets its
+/// caller try again another way. Each transaction opens as `opening` says, and starts over
+/// on a changed path or a transaction conflict as `with_locked_retry` does.
+pub(crate) async fn with_locked_attempt<'env, L: LockTarget, T>(
+    state: &AppState,
+    tenant: TenantId,
+    target: L,
+    op: &'static str,
+    opening: Opening,
+    mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<TxEnd<T>>>,
+) -> AppResult<T> {
     let max_hops = state.config.limits.links.max_link_hops;
     for attempt in 0..MAX_LOCKED_ATTEMPTS {
         wait_before_attempt(attempt).await;
         let ran: AppResult<Option<T>> = async {
-            let mut tx = state.db.tenant_tx(tenant).await?;
+            let mut tx = state.db.tenant_tx_opened(tenant, opening).await?;
             let Some(locked) = target.resolve_and_lock(&mut tx, tenant, max_hops).await? else {
                 tx.rollback().await?;
                 return Ok(None);
             };
-            let outcome = body(Locked {
+            let end = body(Locked {
                 tx: &mut tx,
                 resolved: &locked,
                 env: PhantomData,
             })
             .await?;
-            tx.commit().await?;
-            Ok(Some(outcome))
+            match end {
+                TxEnd::Commit(outcome) => {
+                    tx.commit().await?;
+                    Ok(Some(outcome))
+                }
+                TxEnd::RollBack(outcome) => {
+                    tx.rollback().await?;
+                    Ok(Some(outcome))
+                }
+            }
         }
         .await;
         match ran {

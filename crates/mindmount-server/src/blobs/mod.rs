@@ -14,8 +14,9 @@ use crate::store::ids::TenantId;
 pub use s3::S3BlobStore;
 
 /// An S3 object's key, as `nodes.object_key` and `versions.object_key` store it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, sqlx::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, sqlx::Type, serde::Deserialize)]
 #[sqlx(transparent)]
+#[serde(transparent)]
 pub struct BlobKey(String);
 
 impl BlobKey {

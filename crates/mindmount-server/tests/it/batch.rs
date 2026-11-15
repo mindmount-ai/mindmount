@@ -2,14 +2,18 @@ use crate::common;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
+use common::{
+    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count, counted_statements, counting_role,
+    opens_or_commits, plans_of, reset_statements_of, spawn_counting, spawn_counting_on,
+    statements_of, track_planning_of,
+};
 use mindmount_proto::api::BatchResponse;
 use mindmount_proto::api::{
     CreateLinkRequest, LookupRequest, LookupResponse, ReadBatchLine, ReadBatchRequest,
     TenantSettings,
 };
 use mindmount_proto::error::ErrorCode;
-use mindmount_proto::ids::{NodeId, Version};
+use mindmount_proto::ids::{ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use mindmount_proto::wire::{IDEMPOTENCY_KEY_HEADER, METADATA_HEADER, NOT_STARTED_HEADER};
@@ -2054,6 +2058,72 @@ async fn a_recorded_key_replays_its_item() {
     );
 }
 
+/// The retention window applies in a batch as it does to a single write: a key recorded just
+/// inside it is replayed, one recorded just past it names the new operation and is recorded
+/// again, so a retry of that one replays it.
+#[tokio::test]
+async fn a_batch_replays_a_key_inside_retention_and_frees_one_past_it() {
+    let app = TestApp::spawn().await;
+    let (inside, past) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = batch_answer(
+        send_batch(
+            app.root(),
+            BatchForm::new(items_json(vec![
+                keyed(put_json("/inside.md", "i"), inside),
+                keyed(put_json("/past.md", "p"), past),
+            ]))
+            .part("i", "inside")
+            .part("p", "past"),
+        )
+        .await,
+    )
+    .await;
+    // The default retention is a day.
+    app.owner_sql(&format!(
+        "UPDATE idempotency_keys SET created_at = now() - interval '23 hours 59 minutes'
+         WHERE tenant_id = $1 AND key = '{inside}'"
+    ))
+    .await;
+    app.owner_sql(&format!(
+        "UPDATE idempotency_keys SET created_at = now() - interval '24 hours 1 minute'
+         WHERE tenant_id = $1 AND key = '{past}'"
+    ))
+    .await;
+
+    let retried = || {
+        BatchForm::new(items_json(vec![
+            keyed(put_json("/inside.md", "i"), inside),
+            keyed(put_json("/reused.md", "r"), past),
+        ]))
+        .part("i", "inside")
+        .part("r", "reused")
+    };
+    let again = batch_answer(send_batch(app.root(), retried()).await).await;
+    assert_eq!(again.items[0], first.items[0], "replayed inside retention");
+    assert_eq!(again.items[1].status, 201, "{:?}", again.items[1]);
+    let once_more = batch_answer(send_batch(app.root(), retried()).await).await;
+    assert_eq!(
+        once_more.items, again.items,
+        "the key past retention now names the new put"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE path = '/inside.md'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE path = '/reused.md'"
+        )
+        .await,
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_key_from_a_batch_replays_for_a_single_put() {
     let app = TestApp::spawn().await;
@@ -2220,6 +2290,54 @@ async fn a_clash_found_late_falls_back_per_item() {
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/kb/x.md'").await,
         0
     );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM nodes WHERE path = '/kb/plain.md'"
+        )
+        .await,
+        1,
+        "the failed bulk write left no row behind"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE path IN ('/kb/plain.md', '/kb/after.md', '/kb/x.md')"
+        )
+        .await,
+        2,
+        "one change per written item"
+    );
+}
+
+/// The audit rows of keyed items, written in one statement with their keys, still take ids in
+/// item order: readers take `changes.id` as the order the changes happened in.
+#[tokio::test]
+async fn keyed_items_make_changes_in_item_order() {
+    let app = TestApp::spawn().await;
+    let changes_before = count(&app, "SELECT count(*) FROM changes").await;
+    let paths = ["/o/z.md", "/o/a.md", "/o/m.md", "/o/b.md"];
+    let items = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| keyed(put_json(path, &format!("p{index}")), Uuid::new_v4()))
+        .collect();
+    let mut form = BatchForm::new(items_json(items));
+    for index in 0..paths.len() {
+        form = form.part(&format!("p{index}"), format!("body {index}"));
+    }
+    assert_eq!(
+        item_statuses(send_batch(app.root(), form).await).await,
+        [201; 4]
+    );
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar("SELECT path FROM changes ORDER BY id OFFSET $1")
+        .bind(changes_before)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(rows, paths);
 }
 
 #[tokio::test]
@@ -2835,3 +2953,539 @@ async fn a_batch_outside_history_ends_the_newest_versions_like_single_requests()
         );
     }
 }
+
+/// What a delete of a link answers (`LINK_AT_PATH_MESSAGE` in the server).
+const LINK_AT_PATH_MESSAGE: &str = "path is a link; use DELETE /v1/links";
+const GUARD_INLINE_LIMIT: usize = 16;
+
+/// A batch of one item (plus its body part, when it is a put), as `actor`.
+async fn one_item(actor: Actor<'_>, item: serde_json::Value, body: Option<&str>) -> BatchResponse {
+    let mut form = BatchForm::new(items_json(vec![item]));
+    if let Some(body) = body {
+        form = form.part("b", body);
+    }
+    batch_answer(send_batch(actor, form).await).await
+}
+
+fn put_item(path: &str) -> serde_json::Value {
+    put_json(path, "b")
+}
+
+fn with_field(mut item: serde_json::Value, field: &str, value: &str) -> serde_json::Value {
+    item[field] = value.into();
+    item
+}
+
+/// The answer to a refused item: its status, code and, when given, message.
+fn assert_refused_item(
+    answer: &BatchResponse,
+    status: u16,
+    code: ErrorCode,
+    message: Option<&str>,
+    what: &str,
+) {
+    assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64, "{what}");
+    assert_eq!(answer.items.len(), 1, "{what}");
+    let item = &answer.items[0];
+    assert_eq!(item.status, status, "{what}: {item:?}");
+    assert!(item.entry.is_none(), "{what}: {item:?}");
+    let error = item.error.as_ref().unwrap_or_else(|| panic!("{what}"));
+    assert_eq!(error.code, code, "{what}: {error:?}");
+    if let Some(message) = message {
+        assert_eq!(error.message, message, "{what}");
+    }
+}
+
+/// The answer to a written item: status and the entry's kind, path, version, etag (which names
+/// its node and version), size, write access and content hash.
+fn assert_written_item(
+    answer: &BatchResponse,
+    status: u16,
+    shown_path: &str,
+    version: i64,
+    body: &str,
+    what: &str,
+) {
+    use sha2::Digest;
+    assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64, "{what}");
+    assert_eq!(answer.items.len(), 1, "{what}");
+    let item = &answer.items[0];
+    assert_eq!(item.status, status, "{what}: {item:?}");
+    assert!(item.error.is_none(), "{what}: {item:?}");
+    let entry = item.entry.as_ref().unwrap_or_else(|| panic!("{what}"));
+    assert_eq!(entry.kind, NodeKind::File, "{what}");
+    assert_eq!(entry.path, FsPath::parse(shown_path).unwrap(), "{what}");
+    assert_eq!(entry.version, Some(Version::new(version)), "{what}");
+    let node_id = entry.node_id.expect("a file has a node id");
+    assert_eq!(
+        entry.etag,
+        Some(ETag::current(node_id, Version::new(version))),
+        "{what}"
+    );
+    assert_eq!(
+        entry.size_bytes,
+        Some(i64::try_from(body.len()).unwrap()),
+        "{what}"
+    );
+    assert!(entry.can_write, "{what}");
+    assert_eq!(
+        entry.content_sha256.as_deref(),
+        Some(hex::encode(sha2::Sha256::digest(body.as_bytes())).as_str()),
+        "{what}"
+    );
+}
+
+fn assert_deleted_item(answer: &BatchResponse, what: &str) {
+    assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64, "{what}");
+    assert_eq!(answer.items.len(), 1, "{what}");
+    let item = &answer.items[0];
+    assert_eq!(item.status, 204, "{what}: {item:?}");
+    assert!(item.entry.is_none() && item.error.is_none(), "{what}");
+}
+
+async fn etag_of_file(app: &TestApp, path: &str) -> String {
+    stat(app, path)
+        .await
+        .etag
+        .expect("a file has an etag")
+        .to_string()
+}
+
+/// The batch's answer for each kind of item, so that a change to how a batch is checked or
+/// written cannot change what it answers.
+#[tokio::test]
+async fn batch_answers_for_each_kind_of_item() {
+    let app = TestApp::spawn().await;
+    set_inline_limit(&app, GUARD_INLINE_LIMIT).await;
+    let root = || app.root();
+
+    // A new file.
+    let answer = one_item(root(), put_item("/new.md"), Some("new")).await;
+    assert_written_item(&answer, 201, "/new.md", 1, "new", "a new file");
+
+    // A new file over an existing file.
+    root().seed_text("/exists.md", "old").await;
+    let answer = one_item(
+        root(),
+        with_field(put_item("/exists.md"), "if_none_match", "*"),
+        Some("x"),
+    )
+    .await;
+    assert_refused_item(
+        &answer,
+        412,
+        ErrorCode::VersionConflict,
+        None,
+        "if-none-match",
+    );
+    assert_eq!(
+        app.root()
+            .get_file("/exists.md")
+            .await
+            .text()
+            .await
+            .unwrap(),
+        "old"
+    );
+
+    // A replace with the right and with a stale `if_match`.
+    root().seed_text("/rep.md", "v1").await;
+    let first_etag = etag_of_file(&app, "/rep.md").await;
+    let answer = one_item(
+        root(),
+        with_field(put_item("/rep.md"), "if_match", &first_etag),
+        Some("v2"),
+    )
+    .await;
+    assert_written_item(&answer, 200, "/rep.md", 2, "v2", "replace, right if-match");
+    let answer = one_item(
+        root(),
+        with_field(put_item("/rep.md"), "if_match", &first_etag),
+        Some("v3"),
+    )
+    .await;
+    assert_refused_item(
+        &answer,
+        412,
+        ErrorCode::VersionConflict,
+        None,
+        "replace, stale",
+    );
+    assert_eq!(stat(&app, "/rep.md").await.version, Some(Version::new(2)));
+
+    // A delete with the right and with a stale `if_match`, and of a missing file.
+    root().seed_text("/del.md", "d").await;
+    let stale = etag_of_file(&app, "/del.md").await;
+    root().seed_text("/del.md", "d2").await;
+    let answer = one_item(
+        root(),
+        with_field(delete_json("/del.md"), "if_match", &stale),
+        None,
+    )
+    .await;
+    assert_refused_item(
+        &answer,
+        412,
+        ErrorCode::VersionConflict,
+        None,
+        "delete, stale",
+    );
+    let current = etag_of_file(&app, "/del.md").await;
+    let answer = one_item(
+        root(),
+        with_field(delete_json("/del.md"), "if_match", &current),
+        None,
+    )
+    .await;
+    assert_deleted_item(&answer, "delete, right if-match");
+    assert_eq!(app.root().get_file("/del.md").await.status(), 404);
+    let answer = one_item(root(), delete_json("/del.md"), None).await;
+    assert_refused_item(&answer, 404, ErrorCode::NotFound, None, "delete, missing");
+
+    // A delete of a link, and a put through a link to a file.
+    root().seed_text("/target.md", "t").await;
+    app.db_insert_link("/lnk", "/target.md", false).await;
+    let answer = one_item(root(), delete_json("/lnk"), None).await;
+    assert_refused_item(
+        &answer,
+        400,
+        ErrorCode::InvalidRequest,
+        Some(LINK_AT_PATH_MESSAGE),
+        "delete of a link",
+    );
+    let answer = one_item(root(), put_item("/lnk"), Some("via")).await;
+    assert_written_item(&answer, 200, "/lnk", 2, "via", "put through a link");
+    assert_eq!(
+        app.root()
+            .get_file("/target.md")
+            .await
+            .text()
+            .await
+            .unwrap(),
+        "via"
+    );
+
+    // A put under a file, and over a folder.
+    root().seed_text("/a.md", "a").await;
+    let answer = one_item(root(), put_item("/a.md/x"), Some("x")).await;
+    assert_refused_item(
+        &answer,
+        409,
+        ErrorCode::NotADirectory,
+        None,
+        "put under a file",
+    );
+    root().seed_text("/dir/x.md", "x").await;
+    let answer = one_item(root(), put_item("/dir"), Some("x")).await;
+    assert_refused_item(
+        &answer,
+        409,
+        ErrorCode::IsADirectory,
+        None,
+        "put over a folder",
+    );
+
+    // A body over the inline limit.
+    let big = "x".repeat(GUARD_INLINE_LIMIT + 1);
+    let answer = one_item(root(), put_item("/big.md"), Some(&big)).await;
+    assert_refused_item(&answer, 413, ErrorCode::TooLarge, None, "over the limit");
+
+    // A keyed put and a keyed delete, each sent twice: the second replays the first answer.
+    let put_key = Uuid::new_v4();
+    let first = one_item(root(), keyed(put_item("/keyed.md"), put_key), Some("k")).await;
+    assert_written_item(&first, 201, "/keyed.md", 1, "k", "keyed put");
+    let again = one_item(root(), keyed(put_item("/keyed.md"), put_key), Some("k")).await;
+    assert_eq!(again, first, "keyed put replayed");
+    assert_eq!(stat(&app, "/keyed.md").await.version, Some(Version::new(1)));
+    root().seed_text("/keyed-del.md", "d").await;
+    let delete_key = Uuid::new_v4();
+    let first = one_item(
+        root(),
+        keyed(delete_json("/keyed-del.md"), delete_key),
+        None,
+    )
+    .await;
+    assert_deleted_item(&first, "keyed delete");
+    let again = one_item(
+        root(),
+        keyed(delete_json("/keyed-del.md"), delete_key),
+        None,
+    )
+    .await;
+    assert_eq!(again, first, "keyed delete replayed");
+
+    // A hidden file, as a user without access.
+    root().seed_text("/hid/f.md", "x").await;
+    app.db_make_carrier("/hid/f.md", &[("user", "bob", true, true)])
+        .await;
+    let answer = one_item(app.user("alice"), put_item("/hid/f.md"), Some("w")).await;
+    assert_refused_item(&answer, 404, ErrorCode::NotFound, None, "hidden file");
+
+    // A mixed batch of a put and a delete.
+    root().seed_text("/mix-old.md", "o").await;
+    let form = BatchForm::new(items_json(vec![
+        put_item("/mix-new.md"),
+        delete_json("/mix-old.md"),
+    ]))
+    .part("b", "mix");
+    let answer = batch_answer(send_batch(app.root(), form).await).await;
+    assert_eq!(answer.inline_max_bytes, GUARD_INLINE_LIMIT as u64);
+    assert_eq!(
+        answer
+            .items
+            .iter()
+            .map(|item| item.status)
+            .collect::<Vec<_>>(),
+        [201, 204]
+    );
+    assert_written_item(
+        &BatchResponse {
+            inline_max_bytes: answer.inline_max_bytes,
+            items: vec![answer.items[0].clone()],
+        },
+        201,
+        "/mix-new.md",
+        1,
+        "mix",
+        "mixed batch, put",
+    );
+    assert!(answer.items[1].entry.is_none() && answer.items[1].error.is_none());
+}
+
+/// The statements a batch ran, by the counting rule: every statement the role ran since the
+/// reset, except the opening statement's parts and `COMMIT`.
+async fn batch_statements(app: &TestApp, role: u32, form: BatchForm) -> i64 {
+    reset_statements_of(app, role).await;
+    item_statuses(send_batch(app.root(), form).await).await;
+    counted_statements(app, role).await
+}
+
+async fn batch_statements_listed(app: &TestApp, role: u32, form: BatchForm) -> (i64, String) {
+    batch_statements(app, role, form).await;
+    statements_listed(app, role).await
+}
+
+async fn statements_listed(app: &TestApp, role: u32) -> (i64, String) {
+    let count = counted_statements(app, role).await;
+    let listed = format!("{:#?}", statements_of(app, role).await);
+    (count, listed)
+}
+
+fn three_puts(paths: [&str; 3], conditions: Option<[&str; 3]>) -> BatchForm {
+    let items = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let mut item = keyed(put_json(path, &format!("p{index}")), Uuid::new_v4());
+            if let Some(conditions) = conditions {
+                item["if_match"] = conditions[index].into();
+            }
+            item
+        })
+        .collect();
+    let mut form = BatchForm::new(items_json(items));
+    for index in 0..3 {
+        form = form.part(&format!("p{index}"), format!("body {index}"));
+    }
+    form
+}
+
+fn three_deletes(paths: [&str; 3], etags: [&str; 3]) -> BatchForm {
+    BatchForm::new(items_json(
+        paths
+            .iter()
+            .zip(etags)
+            .map(|(path, etag)| {
+                with_field(keyed(delete_json(path), Uuid::new_v4()), "if_match", etag)
+            })
+            .collect(),
+    ))
+}
+
+const SHAPE_PATHS: [&str; 3] = ["/s/a.md", "/s/b.md", "/s/c.md"];
+
+async fn etags_of(app: &TestApp, paths: [&str; 3]) -> [String; 3] {
+    let mut etags = Vec::new();
+    for path in paths {
+        etags.push(stat(app, path).await.etag.unwrap().to_string());
+    }
+    etags.try_into().unwrap()
+}
+
+/// A batch of three keyed items with no link runs a fixed number of statements, however many
+/// items it holds: new files, replaced files with `if_match`, deleted files with `if_match`.
+#[tokio::test]
+async fn a_batch_without_links_runs_few_statements() {
+    let (app, role) = spawn_counting().await;
+    let warm_paths = ["/w/a.md", "/w/b.md", "/w/c.md"];
+
+    // Warm-up of each shape: the first run on a connection may look up types first.
+    batch_statements(&app, role, three_puts(warm_paths, None)).await;
+    let warm_etags = etags_of(&app, warm_paths).await;
+    let [w0, w1, w2] = &warm_etags;
+    batch_statements(&app, role, three_puts(warm_paths, Some([w0, w1, w2]))).await;
+    let warm_etags = etags_of(&app, warm_paths).await;
+    let [w0, w1, w2] = &warm_etags;
+    batch_statements(&app, role, three_deletes(warm_paths, [w0, w1, w2])).await;
+
+    let (created, created_listed) =
+        batch_statements_listed(&app, role, three_puts(SHAPE_PATHS, None)).await;
+    let etags = etags_of(&app, SHAPE_PATHS).await;
+    let [e0, e1, e2] = &etags;
+    let (replaced, replaced_listed) =
+        batch_statements_listed(&app, role, three_puts(SHAPE_PATHS, Some([e0, e1, e2]))).await;
+    let etags = etags_of(&app, SHAPE_PATHS).await;
+    let [e0, e1, e2] = &etags;
+    let (deleted, deleted_listed) =
+        batch_statements_listed(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
+
+    // 5 statements for new files, 5 for replaces, 5 for deletes (3 keyed items each).
+    assert_eq!(
+        (created, replaced, deleted),
+        (EXPECTED_CREATED, EXPECTED_REPLACED, EXPECTED_DELETED),
+        "(new files, replaces, deletes)\nnew files:\n{created_listed}\nreplaces:\n{replaced_listed}\ndeletes:\n{deleted_listed}"
+    );
+}
+
+const EXPECTED_CREATED: i64 = 5;
+const EXPECTED_REPLACED: i64 = 5;
+const EXPECTED_DELETED: i64 = 5;
+
+/// Once a connection has run a batch of puts of a shape, the next batch of that shape plans
+/// none of its statements again: each reuses its prepared statement's generic plan. A batch
+/// with a delete keeps Postgres's own choice of plans
+/// (`only_a_batch_without_deletes_forces_generic_plans`). The opening statement's parts are
+/// left out, as the counting rule does: a `SELECT set_config` sent as simple text is planned
+/// on every call.
+#[tokio::test]
+async fn a_batch_of_puts_does_not_plan_its_queries_again() {
+    let (database_url, role) = counting_role().await;
+    track_planning_of(&database_url).await;
+    let app = spawn_counting_on(database_url).await;
+
+    let warm = ["/w/a.md", "/w/b.md", "/w/c.md"];
+    let mut planned = planned_again(
+        &app,
+        role,
+        three_puts(warm, None),
+        three_puts(SHAPE_PATHS, None),
+    )
+    .await;
+    let [w0, w1, w2] = &etags_of(&app, warm).await;
+    let [c0, c1, c2] = &etags_of(&app, SHAPE_PATHS).await;
+    planned.extend(
+        planned_again(
+            &app,
+            role,
+            three_puts(warm, Some([w0, w1, w2])),
+            three_puts(SHAPE_PATHS, Some([c0, c1, c2])),
+        )
+        .await,
+    );
+    assert!(
+        planned.is_empty(),
+        "statements planned again:\n{}",
+        planned.join("\n")
+    );
+}
+
+/// A batch that deletes leaves the choice between custom and generic plans to Postgres: the
+/// foreign-key checks of a node delete run under it too, and a generic plan of the carrier
+/// check reads the tenant's whole partition for each deleted node. A batch of puts opens
+/// with generic plans; one with a delete among its puts does not.
+#[tokio::test]
+async fn only_a_batch_without_deletes_forces_generic_plans() {
+    let (database_url, role) = counting_role().await;
+    let app = TestApp::spawn_with(|config| config.database_url = database_url).await;
+    let mixed_put = put_json("/m/new.md", "p0");
+    let puts = three_puts(SHAPE_PATHS, None);
+    let forced_by_puts = forced_generic_plans(&app, role, puts).await;
+    let [e0, e1, e2] = &etags_of(&app, SHAPE_PATHS).await;
+    let forced_by_deletes =
+        forced_generic_plans(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
+    app.root().seed_text("/m/old.md", "o").await;
+    let mixed =
+        BatchForm::new(items_json(vec![mixed_put, delete_json("/m/old.md")])).part("p0", "mixed");
+    let forced_by_mixed = forced_generic_plans(&app, role, mixed).await;
+
+    assert_eq!(
+        (forced_by_puts, forced_by_deletes, forced_by_mixed),
+        (1, 0, 0),
+        "batches that forced generic plans: (puts, deletes, a put and a delete)"
+    );
+}
+
+/// How many transactions `form`'s batch opened with `plan_cache_mode = force_generic_plan`.
+/// Every item must succeed, so the count is of the batch's run, not of a refusal.
+async fn forced_generic_plans(app: &TestApp, role: u32, form: BatchForm) -> i64 {
+    reset_statements_of(app, role).await;
+    let statuses = item_statuses(send_batch(app.root(), form).await).await;
+    assert!(
+        statuses.iter().all(|status| (200..300).contains(status)),
+        "{statuses:?}"
+    );
+    statements_of(app, role)
+        .await
+        .into_iter()
+        .filter(|(query, _)| query.starts_with("SET LOCAL plan_cache_mode"))
+        .map(|(_, calls)| calls)
+        .sum()
+}
+
+/// Runs `warm`, then `checked` of the same shape, and returns the statements `checked`
+/// planned, leaving out the opening statement's parts and `COMMIT`.
+async fn planned_again(
+    app: &TestApp,
+    role: u32,
+    warm: BatchForm,
+    checked: BatchForm,
+) -> Vec<String> {
+    batch_statements(app, role, warm).await;
+    reset_statements_of(app, role).await;
+    let statuses = item_statuses(send_batch(app.root(), checked).await).await;
+    plans_of(app, role)
+        .await
+        .into_iter()
+        .filter(|(query, plans)| *plans > 0 && !opens_or_commits(query))
+        .map(|row| format!("{statuses:?}: {row:?}"))
+        .collect()
+}
+
+/// A batch whose put crosses a link answers as it did before the requested paths were locked
+/// first: the first attempt sees the link and rolls back, and a fresh attempt resolves, locks
+/// the physical paths and resolves again.
+#[tokio::test]
+async fn a_batch_crossing_a_link_takes_the_old_path() {
+    let (app, role) = spawn_counting().await;
+    for (link, target) in [("/wl", "/w.md"), ("/l", "/a.md")] {
+        app.root().seed_text(target, "old").await;
+        app.db_insert_link(link, target, true).await;
+    }
+    let through_link = |link: &str, plain: &str| {
+        BatchForm::new(items_json(vec![put_json(link, "n"), put_json(plain, "p")]))
+            .part("n", "new")
+            .part("p", "plain")
+    };
+    batch_statements(&app, role, through_link("/wl", "/w-plain.md")).await;
+
+    reset_statements_of(&app, role).await;
+    let outcomes =
+        item_outcomes(send_batch(app.root(), through_link("/l", "/plain.md")).await).await;
+    let (counted, listed) = statements_listed(&app, role).await;
+
+    assert_eq!(outcomes, [(200, None), (201, None)]);
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "new"
+    );
+    // The old path's statements, plus the first attempt's: the lock and settings statement,
+    // the chains, one query per hop of the link (two), and its ROLLBACK.
+    assert_eq!(
+        counted,
+        EXPECTED_LINK_OLD_PATH + EXPECTED_LINK_FIRST_ATTEMPT,
+        "{listed}"
+    );
+}
+
+const EXPECTED_LINK_OLD_PATH: i64 = 12;
+const EXPECTED_LINK_FIRST_ATTEMPT: i64 = 5;

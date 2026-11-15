@@ -301,8 +301,9 @@ This part works in every folder, with history on or off.
   overwrite gives the live file a new key, and a version keeps the old one. The write path reads
   `object_key` and `history_change_id` in the `FOR UPDATE` statement it already runs
   (`locked_version`), so an unversioned save of an inline file runs no extra statement, and a
-  delete or overwrite of an S3 file runs two (`release_keys`). In a batch, the deletes and
-  updates release their keys in one call.
+  delete or overwrite of an S3 file runs two (`release_keys`). In a batch, the one prefetch
+  statement that row-locks the files reads both columns, and the deletes and updates release
+  their keys in one call.
 - **Shared keys.** One key can be referenced by one node and any number of versions, and by more
   than one node after a restore to another path. `object_queue::release_keys(conn, tenant,
   keys, grace)` is the only code that queues a key a node or a version referenced, whatever

@@ -221,6 +221,14 @@ async fn start_postgres() -> Result<ContainerAsync<Postgres>, TestcontainersErro
         // the largest single CPU cost of the server tests. The container is local and
         // short-lived.
         .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        // `with_cmd` replaces the module's `-c fsync=off`, so it is repeated. The statement
+        // statistics let a test count the statements one request runs.
+        .with_cmd([
+            "-c",
+            "fsync=off",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ])
         .with_label(OWNER_PID_LABEL, std::process::id().to_string())
         .start()
         .await
@@ -253,6 +261,11 @@ async fn migrate_and_create_app_role(admin_db_url: &str) {
         .run(&admin)
         .await
         .expect("migrations");
+    // Test setup, not a migration: deployments do not need the extension.
+    sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        .execute(&admin)
+        .await
+        .expect("pg_stat_statements");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {APP_ROLE} LOGIN PASSWORD '{APP_ROLE_PASSWORD}' IN ROLE mindmount_app"
     )))

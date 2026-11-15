@@ -154,11 +154,37 @@ impl WriteSettings {
 }
 
 /// A row of the `nodes_below` query: the new path it answers for and the node found below it.
-#[derive(sqlx::FromRow)]
-struct NodeBelowRow {
+/// Decoded from a column set (`nodes_below`) or from the batch prefetch's `jsonb`.
+#[derive(sqlx::FromRow, serde::Deserialize)]
+pub(crate) struct NodeBelowRow {
     new_path: String,
     carrier_id: CarrierId,
     path: FsPath,
+}
+
+impl NodeBelowRow {
+    /// The new path and the node found below it.
+    pub(crate) fn into_entry(self) -> (String, NodeBelow) {
+        (
+            self.new_path,
+            NodeBelow {
+                carrier_id: self.carrier_id,
+                path: self.path,
+            },
+        )
+    }
+}
+
+/// The paths, lower bounds and upper bounds `nodes_below_sql!` takes as `$2`, `$3` and `$4`.
+pub(crate) fn below_bounds<'p>(
+    new_paths: &[&'p FsPath],
+) -> (Vec<&'p str>, Vec<String>, Vec<String>) {
+    let raw = new_paths.iter().map(|path| path.as_str()).collect();
+    let (lowers, uppers) = new_paths
+        .iter()
+        .map(|path| path.descendant_bounds())
+        .unzip();
+    (raw, lowers, uppers)
 }
 
 /// A node under a new file's path, preferring one the caller can read.
@@ -167,9 +193,26 @@ pub struct NodeBelow {
     pub path: FsPath,
 }
 
-/// For each new physical path with nodes under it, one such node. Bounds are computed in
-/// Rust and passed as columns: under row-level security an index condition must compare
-/// against a parameter or column, never an expression like `p || '/'`.
+/// SQL: for each new physical path with nodes under it, one such node, preferring one the
+/// caller can read. `$1` the tenant, `$2` the paths, `$3` and `$4` their descendant bounds,
+/// `$5` the readable carriers. A literal, so the batch's prefetch statement holds it
+/// unchanged (`concat!`). Bounds are computed in Rust and passed as columns: under row-level
+/// security an index condition must compare against a parameter or column, never an
+/// expression like `p || '/'`.
+macro_rules! nodes_below_sql {
+    () => {
+        "SELECT u.p AS new_path, d.acl_node_id AS carrier_id, d.path
+         FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
+         CROSS JOIN LATERAL (
+             SELECT n.acl_node_id, n.path FROM nodes n
+             WHERE n.tenant_id = $1 AND n.path > u.lo AND n.path < u.hi
+             ORDER BY n.acl_node_id = ANY($5::uuid[]) DESC LIMIT 1
+         ) d"
+    };
+}
+pub(crate) use nodes_below_sql;
+
+/// For each new physical path with nodes under it, one such node (`nodes_below_sql!`).
 pub async fn nodes_below(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -179,45 +222,26 @@ pub async fn nodes_below(
     if new_paths.is_empty() {
         return Ok(HashMap::new());
     }
-    let (lowers, uppers): (Vec<String>, Vec<String>) = new_paths
-        .iter()
-        .map(|path| path.descendant_bounds())
-        .unzip();
-    // Only orders the candidates: under `All` every node is readable, so none is preferred.
-    let preferred: &[CarrierId] = match readable {
+    let (raw, lowers, uppers) = below_bounds(new_paths);
+    let rows: Vec<NodeBelowRow> = sqlx::query_as(nodes_below_sql!())
+        .bind(tenant)
+        .bind(&raw)
+        .bind(&lowers)
+        .bind(&uppers)
+        .bind(preferred_carriers(readable))
+        .fetch_all(&mut *conn)
+        .await
+        .db("nodes_below")?;
+    Ok(rows.into_iter().map(NodeBelowRow::into_entry).collect())
+}
+
+/// The carriers `nodes_below_sql!` prefers. Only orders the candidates: under `All` every
+/// node is readable, so none is preferred.
+pub(crate) fn preferred_carriers(readable: &Readable) -> &[CarrierId] {
+    match readable {
         Readable::All => &[],
         Readable::Only(ids) => ids.as_slice(),
-    };
-    let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
-    let rows: Vec<NodeBelowRow> = sqlx::query_as(
-        "SELECT u.p AS new_path, d.acl_node_id AS carrier_id, d.path
-         FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
-         CROSS JOIN LATERAL (
-             SELECT n.acl_node_id, n.path FROM nodes n
-             WHERE n.tenant_id = $1 AND n.path > u.lo AND n.path < u.hi
-             ORDER BY n.acl_node_id = ANY($5::uuid[]) DESC LIMIT 1
-         ) d",
-    )
-    .bind(tenant)
-    .bind(&raw)
-    .bind(&lowers)
-    .bind(&uppers)
-    .bind(preferred)
-    .fetch_all(&mut *conn)
-    .await
-    .db("nodes_below")?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.new_path,
-                NodeBelow {
-                    carrier_id: row.carrier_id,
-                    path: row.path,
-                },
-            )
-        })
-        .collect())
+    }
 }
 
 /// `nodes_below` for one path.
@@ -507,14 +531,23 @@ pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, e
      content_text, content_bytes, object_key, content_sha256, size_bytes, media_type, metadata, \
      created_by, modified_by";
 
+/// The columns an existing file's row is updated in, in the order of the values each update
+/// gives (`SET ({REPLACED_FILE_COLUMNS}) = (...)`). The single-file and the batch update both
+/// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
+/// the two agree on the values too.
+pub(crate) const REPLACED_FILE_COLUMNS: &str = "content_text, content_bytes, object_key, \
+     content_sha256, size_bytes, media_type, metadata, external_key, version, modified_by, \
+     modified_at";
+
 /// The update of an existing file's content and attributes; `upsert_node` ends it.
-const UPDATE_FILE_SQL: &str =
-    "UPDATE nodes SET content_text = $3, content_bytes = $4, object_key = $5,
-        content_sha256 = $6, size_bytes = $7,
-        media_type = coalesce($8, media_type), metadata = coalesce($9, metadata),
-        external_key = coalesce($10, external_key),
-        version = version + 1, modified_by = $11, modified_at = now()
- WHERE tenant_id = $1 AND id = $2";
+fn update_file_sql() -> String {
+    format!(
+        "UPDATE nodes SET ({REPLACED_FILE_COLUMNS})
+             = ($3, $4, $5, $6, $7, coalesce($8, media_type), coalesce($9, metadata),
+                coalesce($10, external_key), version + 1, $11, now())
+         WHERE tenant_id = $1 AND id = $2"
+    )
+}
 
 /// A restore's node write adds a reference to a key other rows hold: under the key lock, it
 /// writes only while the key is not queued.
@@ -581,7 +614,8 @@ async fn upsert_node(
                 String::new()
             };
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "{UPDATE_FILE_SQL}{guard} RETURNING id"
+                "{}{guard} RETURNING id",
+                update_file_sql()
             )))
             .bind(tenant)
             .bind(id)

@@ -9,6 +9,7 @@ mod namespace;
 mod own_changes;
 mod prefetcher;
 mod read;
+mod recent_listings;
 mod rename_gate;
 mod rename_plan;
 mod shutdown;
@@ -23,6 +24,7 @@ use group_commit::GroupCommit;
 use listings::LastListings;
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
+use recent_listings::RecentListings;
 use rename_gate::{PathPass, RenameGate};
 pub use shutdown::ShutdownReport;
 use tables::{HandleTable, Inodes, Metadata};
@@ -97,6 +99,8 @@ pub(crate) struct Inner {
     pub group_commit: GroupCommit,
     /// Spec "The queue in the mount's view": what `rmdir` answers locally from.
     pub listings: LastListings,
+    /// Spec "Folder prefetch": recent folder listings and lookup-miss counts.
+    pub recent_listings: RecentListings,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -181,6 +185,7 @@ impl MountCore {
             renames: RenameGate::default(),
             group_commit: GroupCommit::default(),
             listings: LastListings::default(),
+            recent_listings: RecentListings::new(config.metadata_freshness),
             config,
         };
         Ok(Self {
@@ -261,6 +266,13 @@ impl MountCore {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn lose_answers(&self, kind: RequestKind) -> Arc<Hold> {
         self.inner.remote.lose_answers(kind)
+    }
+
+    /// Test seam (see `remote::Hold`): requests of `kind` are applied and answered with the
+    /// HTTP error `status` until the hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn answer_status(&self, kind: RequestKind, status: u16) -> Arc<Hold> {
+        self.inner.remote.answer_status(kind, status)
     }
 
     /// Spec "Waiting": waits for the batch in flight, sends what is queued at once, and waits
@@ -449,7 +461,8 @@ impl MountCore {
         Binding::is_orphaned_in(&self.inner.inodes.lock(), ino)
     }
 
-    /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` for a real `404`, and
+    /// A fresh record or absence, or `stat` (whose answer is stored). `Ok(None)` for a real
+    /// `404` (kept for the freshness window, spec "A not found answer is kept for 1 s"), and
     /// at once for a path the queue hides (spec "The queue in the mount's view": a queued
     /// delete, or a folder a local `rmdir` removed). An answer older than this mount's own
     /// change of the path is asked for again once. A path the server has needs no keeping
@@ -462,13 +475,37 @@ impl MountCore {
         }
         let meta = self.fetch_record(path).await?;
         if meta.is_some() {
-            self.forget_emptied_unless_deleting(path);
-            let mut inodes = self.inner.inodes.lock();
-            for folder in path.ancestors() {
-                inodes.mark_folder_on_server(&folder);
-            }
+            self.note_on_server(path);
         }
         Ok(meta)
+    }
+
+    /// `fetch_meta` for `unlink`: a file or link record with an ETag is used whatever its age,
+    /// with no stat, because the queued delete carries `IfMatch` on that ETag and the server
+    /// refuses it if the file changed since (spec "`unlink` uses an older record"). A folder
+    /// record, or one without an ETag, is asked for again, so `EISDIR` never comes from an old
+    /// record and no delete goes without a condition.
+    pub(crate) async fn meta_for_unlink(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
+        if self.inner.group_commit.hides(path) {
+            return Ok(None);
+        }
+        let held = self.inner.meta.lock().latest(path).cloned();
+        match held {
+            Some(meta) if Kind::of(&meta) != Kind::Dir && meta.etag.is_some() => {
+                self.note_on_server(path);
+                Ok(Some(meta))
+            }
+            _ => self.fetch_meta(path).await,
+        }
+    }
+
+    /// The server has `path`: what `fetch_meta` notes for a path it found (see there).
+    fn note_on_server(&self, path: &FsPath) {
+        self.forget_emptied_unless_deleting(path);
+        let mut inodes = self.inner.inodes.lock();
+        for folder in path.ancestors() {
+            inodes.mark_folder_on_server(&folder);
+        }
     }
 
     /// The server has `path`, so the folders up to it are not emptied, unless a delete below
@@ -487,8 +524,14 @@ impl MountCore {
     }
 
     async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
-        if let Some(meta) = self.inner.meta.lock().fresh(path).cloned() {
-            return Ok(Some(meta));
+        {
+            let meta = self.inner.meta.lock();
+            if let Some(found) = meta.fresh(path) {
+                return Ok(Some(found.clone()));
+            }
+            if meta.fresh_absent(path).is_some() {
+                return Ok(None);
+            }
         }
         for attempt in 1..=STAT_ATTEMPTS {
             let sent_at = Instant::now();

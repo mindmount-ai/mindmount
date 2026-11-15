@@ -165,11 +165,21 @@ removes its own folder.
 
 ### Metadata
 
+- When this mount changes a path, the records of the folders above it are kept for `getattr`
+  only, while their request is less than 1 s old: `rm -r` sends at most one `stat` per folder
+  per second. Every other use sees no record, so a folder that may have vanished is still asked
+  about.
 - The kernel caches attributes and names for 1 s. `READDIRPLUS` returns attributes
   with each listed name, so `ls -l` costs one list call per 1,000 entries.
-- "Not found" is cached by the kernel for 1 s only after a real `404`, or after a local
-  answer in a new folder (next point). Timeouts and transport errors return an error and are
-  never cached as absence.
+- "Not found" is cached by the kernel for 1 s only after a real `404`, a local answer in a
+  new folder (next point), or a folder prefetch's answer, for the time it has left (see
+  "Folder prefetch"). Timeouts and transport errors return an error and are never cached as
+  absence. The mount keeps a stat's `404` as an absence for `metadata_freshness` (1 s) from
+  its request, so the checks right after a lookup (`mkdir`'s free-name check, `rename`'s
+  target) send no second `stat`. A lookup answered from a kept absence is cached by the
+  kernel only for the time the absence has left (at most `negative_ttl`). A found entry stored
+  for a path drops the older absences of the folders above it; this mount's own changes drop
+  absences as they drop records.
 - **New folders answer "not found" themselves.** `mkdir` notes the folder's creation time.
   For `negative_ttl` from then, a lookup of a name inside it that the mount does not know
   answers not found without a request, cached by the kernel only for the rest of that time;
@@ -217,7 +227,34 @@ removes its own folder.
   first uploads it, which the server refuses). Once no such file is left below (closed,
   saved or removed), the folder is the server's again and the next lookup shows the
   server's file under a new number.
-- A listing never answers "not found" for a name that was not looked up.
+- **Folder prefetch.** The second lookup miss in one folder within `metadata_freshness` (1 s)
+  of the first lists the folder once. A miss is a lookup that would send a `stat`: no fresh
+  record and no local answer (the status folder, a local entry, a new-folder note). The first
+  miss stats as before, except in a folder this mount made, where the first miss lists at
+  once. The listing is one `list` page (at most 1,000 names), stored as an
+  `opendir` listing is (records, hides, own changes, local kinds win); lookups that miss in
+  that folder while it is in flight wait for it instead of sending their own `stat`.
+  - For 1 s from when the listing request was sent, a name in it answers from its record (so
+    `lookup`, `getattr` and `unlink` need no `stat`), and a name not in it answers not found,
+    cached by the kernel only for the time left (at most `negative_ttl`). The listing covers
+    every name when it has no next page; with a next page, the names up to the last one listed
+    in byte order (the server sorts names bytewise). A name past that range stats, without
+    listing again while the page is fresh.
+  - A listing from an `opendir` (every page) or a fresh recursive-read snapshot answers the
+    same way for the same time, for every name of the folder.
+  - This mount's own changes win (see "Newest answer wins"): a name is never answered "not
+    found" from a listing while this mount has an inode at that path, a queue entry at or below
+    it, or changed the path after the listing request was sent. A folder this mount emptied and
+    keeps is still found.
+  - A listing that answers `404` (first page) means the caller can see nothing at or below the
+    folder, so it answers every name in it not found for the same 1 s, like a listing with no
+    names. `mkdir`'s free-name check uses these answers too: a name a recent listing does not
+    have is free, with no `stat`.
+  - A listing that fails never means "not found", and the folder's misses count from zero.
+    One that gets no HTTP answer (a timeout or a transport error) fails the lookup, and every
+    lookup waiting on it, with the error a stat would get, without a stat: against a hung
+    server a stat would only wait for the same timeout again. After any other error
+    status the lookups stat. A rename of the folder or its `rmdir` forgets its listing.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
 
@@ -263,7 +300,10 @@ When the access pattern looks recursive (several `opendir` calls under one subtr
 within a short window), the mount reads that subtree with the resumable `read-batch`
 prefix mode (see "Server and client changes"): metadata for everything below, plus
 inline content for small text files. `find` and the first `grep -r` then cost a few
-calls instead of one per folder and one per file. A plain `ls` never prefetches.
+calls instead of one per folder and one per file. A plain `ls` never prefetches. The read is
+not started while this mount has a delete queued or in flight at or below its root: a delete
+walk (`rm -r`) never reads the content, and the walk lists folder by folder instead. A read
+that is running goes on.
 A later read of the same subtree (or a folder inside it) leaves content out
 (metadata-only pages) while the content cache has evicted nothing since the read with
 content: unchanged files open from the cache, changed ones are fetched at open.
@@ -272,8 +312,12 @@ is used: the folders they touch are listed again, the rest of the read stays usa
 
 ### Freshness across mounts
 
-- New and deleted names: immediate (each `opendir` re-lists), except inside a subtree
-  being read recursively, where the snapshot's names may be up to 1 s old.
+- New and deleted names: **within 1 s** for a lookup (`stat`, `open`, `test -e`): a mount
+  that listed a folder recently (a folder prefetch, or a subtree read) answers from that
+  listing for up to 1 s, so a name another mount or an API client creates there can stay
+  "not found", and a deleted one found, for that long. A listing (`ls`, each `opendir`)
+  re-lists the folder and shows them at once, except inside a subtree being read
+  recursively, where the snapshot's names may be up to 1 s old.
 - Changed content and attributes: within 1 s. A reader sees either the old or the new
   version, never a mix.
 - **Within one mount, a reader sees unsaved writes.** While a file has a write buffer in
@@ -351,7 +395,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   - **Group commit.** A save at `flush` or `release` does not send at once. A whole-file
     buffer within the known inline limit (the tenant's, learned from each batch answer,
     starting at 256 KiB) with no upload of unknown outcome pending joins a **queue**, and
-    `close()` of such a save returns before it. The queue holds at most one entry per path. One sender
+    `close()` of such a save returns before it, except an edit of a server version (below). The queue holds at most one entry per path. One sender
     task per mount starts a window (`group_commit_window_ms`) at the first entry; when it ends,
     or the queue holds a full batch (1,000 entries or 64 MiB of bodies), the sender sends the
     queue as one `POST /v1/batch`, one batch in flight at a time. A file the batch cannot
@@ -359,6 +403,15 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     before, in its own task.
   - An `unlink` of a server file queues a `delete` (with today's `If-Match` base) instead of
     sending one, hides the name (see "The queue in the mount's view") and orphans the inode.
+    It uses the metadata record the mount holds for the name, **whatever its age**, when the
+    record is a file or a link with an ETag: no `stat` first. A record of a folder, one
+    without an ETag, or no record means a `stat`, as before, so an old record never answers
+    `EISDIR`. The delete's `If-Match` makes this safe: when the file changed on another mount
+    since the record, the batch refuses it (`412`, `ESTALE`). The `unlink` had already
+    returned 0, so a line goes to `/.mindmount/errors`, the record is dropped, and the file
+    shows again at its next lookup (with the folders above it that a local `rmdir` hid); open
+    handles on it get the error at their next `fsync` or `close`. A file already deleted
+    elsewhere (`404`) counts as done.
     An `unlink` of a file whose first save is still queued drops that entry: no request.
   - A new entry for a path that has a queued one replaces it and keeps the condition the
     first one was queued with: a put after a delete of a server file is a put with the
@@ -397,11 +450,23 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   - **Errors.** A rejected item writes a line to `/.mindmount/errors`, with operation `save`,
     `delete` or `create` (a lost exclusive create). The error is kept per inode and returned
     once, by `close` of a handle opened before the failure; otherwise the next `fsync` of the
-    file reports it. `close` of a queued save returns before the save, so it never waits for
-    it; a file saved directly (over the inline limit, `O_APPEND`, a replay) still waits and
-    returns its own error.
-  - Cost: for `touch` or `: > f`, and for every other queued save, `close()` returns before
-    the save; a file saved directly still waits for its upload. Other mounts and API clients see the created or truncated file a moment after
+    file reports it.
+  - **A close that waits.** `close` (`flush`) of a handle that wrote, whose queue entry
+    carries `If-Match` (an edit of a version this mount saw on the server, including an entry
+    already in the batch in flight), sends the queue and waits for the answer, holding no
+    lock, as `fsync` does. When the save is refused, that `close` returns `ESTALE`: a program
+    that checks `close` learns of a lost edit. It reads the file's shared write state after
+    the wait, so it reports even when another handle took the file's one kept error. A wait
+    that fails on the network (it may be another batch's failure) returns 0 when the file
+    has no lost buffer and no kept error: the sender retries, and a later refusal shows only
+    in `/.mindmount/errors`. Unchanged: `close` of a
+    new file (`If-None-Match: *`) or of a save with no condition returns before its save; a
+    save left to the last `release` stays silent; `unlink`'s delete stays silent; a file
+    saved directly (over the inline limit, `O_APPEND`, a replay) waits and returns its own
+    error.
+  - Cost: for `touch` or `: > f`, and for every other queued save without `If-Match`,
+    `close()` returns before the save; a file saved directly still waits for its upload, and
+    an edit of a server version costs one batch per `close`. Other mounts and API clients see the created or truncated file a moment after
     `close()` (within the window and one request), and not at all while another descriptor
     keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
   - `release` still never uploads written data: a mapping written after the last close
@@ -488,9 +553,11 @@ A `412` (or a failed target condition on a move) rejects the save:
   made the other change and when.
 - The buffer is discarded. Nothing is overwritten, and no copy is kept.
 
-A lost save of a queued file reaches the program later than a direct one would: `close`
-returned before it, so only a handle opened before the failure gets `ESTALE` from `close`, and
-the next `fsync` reports it otherwise (see "When uploads happen", Errors).
+The `close` of an edit of a server version waits for its save and returns `ESTALE` (see "When
+uploads happen", "A close that waits"). A lost save of a new file, a save left to `release` or a
+close whose wait failed reaches the program later than a direct one would: `close` returned
+before it, so only a handle opened before the failure gets `ESTALE` from `close`, and the next
+`fsync` reports it otherwise.
 
 `ESTALE` is returned only from `open` (the file changed between its `stat` and the
 version-pinned load of its content; the kernel retries the open once), read (a
@@ -681,6 +748,8 @@ has no fixed capacity, and tools that check free space before writing then go ah
 | `5xx`, connection error | `EIO` (+ error line) |
 | timeout | `ETIMEDOUT` (+ error line) |
 
+- **A refused edit:** `close` of an edit of a server version returns `ESTALE` when its save is
+  refused (see "When uploads happen", "A close that waits").
 - **Timeouts:** metadata calls 10 s; downloads fail after 10 s without progress; an
   upload's deadline is computed from its size and a minimum rate (the HTTP client
   cannot detect a stalled upload).

@@ -10,6 +10,7 @@ use crate::inodes::Origin;
 use crate::locks::InodeGuard;
 
 use super::group_commit::{Condition, DeleteQueued};
+use super::listings::ListingChange;
 use super::rename_plan::{RenameSource, RenameTarget, ReplacePlan, replace_plan};
 use super::virtual_node::refuse_virtual;
 use super::{MountCore, OwnChange, RecordOnFailure};
@@ -29,12 +30,14 @@ impl MountCore {
         if self.local_entry(&path).is_some() {
             return Err(Errno::EEXIST);
         }
-        // Inside a new folder the name is known to be free: no `stat`. Free of queued saves
-        // too: `absent_in_new_folder` also checks the queue for an entry at or below it.
-        if self.absent_in_new_folder(&path).is_none()
-            && (self.fetch_meta(&path).await?.is_some()
-                || self.keep_emptied_folder(&path).is_some())
-        {
+        // Inside a new folder, or one a recent listing lacks the name in, the server is known
+        // not to have the name: no `stat`. Free of queued saves too: both check the queue for
+        // an entry at or below it. A folder this mount emptied and keeps still takes the name,
+        // as it does for `lookup`.
+        let known_absent =
+            self.absent_in_new_folder(&path).is_some() || self.not_listed_here(&path).is_some();
+        let on_server = !known_absent && self.fetch_meta(&path).await?.is_some();
+        if on_server || self.keep_emptied_folder(&path).is_some() {
             return Err(Errno::EEXIST);
         }
         let ino = {
@@ -62,7 +65,7 @@ impl MountCore {
         }
         if origin == Some(Origin::LocalFolder) {
             self.inner.inodes.lock().remove_local(&path);
-            self.inner.listings.removed(&path);
+            self.listings_changed(ListingChange::Removed(path.clone()));
             self.note_change_above(&path);
             return Ok(());
         }
@@ -143,7 +146,7 @@ impl MountCore {
             inodes.detach(path);
         }
         self.inner.meta.lock().invalidate(path);
-        self.inner.listings.removed(path);
+        self.listings_changed(ListingChange::FolderForgotten(path.clone()));
         self.note_change_above(path);
     }
 
@@ -218,7 +221,7 @@ impl MountCore {
             Some((inode, Origin::Server)) => self.settle_pending_upload(inode).await?,
             None => {}
         }
-        let Some(meta) = self.fetch_meta(path).await? else {
+        let Some(meta) = self.meta_for_unlink(path).await? else {
             return Err(match self.keep_emptied_folder(path) {
                 Some(_) => Errno::EISDIR,
                 None => Errno::ENOENT,

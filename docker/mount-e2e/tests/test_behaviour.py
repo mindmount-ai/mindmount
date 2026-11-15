@@ -14,7 +14,7 @@ import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
                       delta, editor_save, errors_of, get, put, requests_of, run_bounded, sync_mount,
-                      toxiproxy, wait_until, batch_put)
+                      toxiproxy, wait_until, wait_until_visible, batch_put)
 
 MIB = 1024 * 1024
 
@@ -297,6 +297,7 @@ def test_read_only_mount_shows_read_only_modes(folder):
 def test_links_are_symlinks(folder):
     put(f"{folder}/docs/a.md", "x")
     api("POST", "/v1/links", {"path": f"{folder}/l", "target": f"{folder}/docs", "traverse": False})
+    wait_until_visible(f"{folder}/l", (MOUNT_A,))
     assert os.readlink(f"{MOUNT_A}{folder}/l") == "docs"
     assert open(f"{MOUNT_A}{folder}/l/a.md").read() == "x"
     with pytest.raises(PermissionError):
@@ -305,7 +306,8 @@ def test_links_are_symlinks(folder):
 
 def test_a_link_outside_the_root_dangles_in_the_status_folder(folder):
     put(f"{folder}/target.txt", "host must not see this")
-    put(f"/rooted{folder}/.keep", "")
+    # Only the rooted mount sees it, and the test waits on that mount itself below.
+    put(f"/rooted{folder}/.keep", "", wait=False)
     api("POST", "/v1/links", {"path": f"/rooted{folder}/out", "target": f"{folder}/target.txt"})
     link = f"{MOUNT_ROOTED}{folder}/out"
     expected = f"../.mindmount/outside-root{folder}/target.txt"
@@ -440,6 +442,7 @@ def test_sync_of_a_read_handle_sends_the_queue(folder):
         with open(f"{MOUNT_A}{folder}/{name}", "w") as f:
             f.write(f"content of {name}")
     sh(f"sync {MOUNT_A}{folder}/f0")
+    wait_until_visible(f"{folder}/f19", (MOUNT_B,))
     for name in names:
         assert get(f"{folder}/{name}") == f"content of {name}".encode()
         assert open(f"{MOUNT_B}{folder}/{name}").read() == f"content of {name}"
@@ -502,3 +505,62 @@ def test_rm_rf_right_after_cp_r_removes_the_whole_copy(folder):
             run_bounded(COPY_DEADLINE_SECONDS, ["cp", "-r", f"{source}/node_modules", copy])
             run_bounded(COPY_DEADLINE_SECONDS, ["rm", "-rf", copy])
             run_bounded(COPY_DEADLINE_SECONDS, ["test", "!", "-e", copy])
+
+
+ABSENT_NAMES = 30
+
+
+def test_probing_absent_names_lists_the_folder_once(folder):
+    put(f"{folder}/existing", "x")
+    os.stat(f"{MOUNT_A}{folder}")
+    probes = "; ".join(f"test -e {MOUNT_A}{folder}/absent-{i} || true" for i in range(ABSENT_NAMES))
+    before = requests_of(MOUNT_A)
+    run_bounded(10, ["sh", "-c", probes])
+    used = delta(before, requests_of(MOUNT_A))
+    # The first miss stats, the second lists the folder, the rest answer from the listing.
+    assert used["list"] == 1 and used["stat"] <= 1, used
+
+
+DELETED_FILES = 200
+DELETE_WALK_MAX_STATS = 10
+
+
+def test_rm_r_of_a_big_folder_stats_a_few_times(folder):
+    batch_put([(f"{folder}/tree/f{i}", "x") for i in range(DELETED_FILES)])
+    wait_until_visible(f"{folder}/tree/f{DELETED_FILES - 1}", mounts=(MOUNT_A,))
+    before = requests_of(MOUNT_A)
+    run_bounded(60, ["rm", "-r", f"{MOUNT_A}{folder}/tree"])
+    used = delta(before, requests_of(MOUNT_A))
+    # A folder's record answers getattr through this mount's deletes below it, so the
+    # kernel's per-entry getattr storm sends about one stat per folder per second.
+    assert used["stat"] <= DELETE_WALK_MAX_STATS, used
+
+
+MISSING_NAMES = 50
+MISSING_NAMES_MAX_REQUESTS = 3
+
+
+def test_missing_names_in_a_folder_made_here_send_few_requests(folder):
+    made = f"{MOUNT_A}{folder}/made"
+    os.makedirs(made)
+    time.sleep(PAST_FRESHNESS_SECONDS)  # past the new folder's own "not found" answers
+    before = requests_of(MOUNT_A)
+    probes = "; ".join(f"test -e {made}/absent-{i} || true" for i in range(MISSING_NAMES))
+    run_bounded(10, ["sh", "-c", probes])
+    used = delta(before, requests_of(MOUNT_A))
+    # The first miss lists the folder, which answers every name in it not found for 1 s.
+    assert used["total"] <= MISSING_NAMES_MAX_REQUESTS, used
+
+
+NEW_FOLDERS = 20
+
+
+def test_mkdir_of_new_names_in_a_listed_folder_sends_no_stat(folder):
+    put(f"{folder}/existing", "x")
+    os.listdir(f"{MOUNT_A}{folder}")
+    before = requests_of(MOUNT_A)
+    for i in range(NEW_FOLDERS):
+        os.mkdir(f"{MOUNT_A}{folder}/new-{i}")
+    used = delta(before, requests_of(MOUNT_A))
+    # The listing's answer makes each name free for the kernel's lookup and for mkdir's own check.
+    assert used["stat"] == 0, used

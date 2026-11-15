@@ -2,7 +2,9 @@ use crate::common;
 
 use std::time::{Duration, Instant};
 
-use common::{Harness, PAST_FRESHNESS, p, unreachable_core};
+use common::{
+    Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, is_missing, p, unreachable_core, write_mode,
+};
 use mindmount_mount::attr::{ERRORS_FILE_INO, Kind, ROOT_INO, STATUS_DIR_INO};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
@@ -197,7 +199,12 @@ async fn the_note_ends_after_negative_ttl() {
         h.core.lookup(dir, "x").await.unwrap(),
         Lookup::NotFound { .. }
     ));
-    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (0, 1),
+        "the server is asked: a miss in a folder this mount made lists it"
+    );
 }
 
 #[tokio::test]
@@ -208,7 +215,12 @@ async fn a_listing_ends_the_note() {
     h.core.releasedir(fh);
     let before = h.counts();
     h.core.lookup(dir, "x").await.unwrap();
-    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (0, 1),
+        "the server is asked: a miss in a folder this mount made lists it"
+    );
 }
 
 #[tokio::test]
@@ -270,4 +282,103 @@ async fn mkdir_inside_a_new_folder_sends_no_stat() {
     let inner = h.core.mkdir(dir, "e").await.unwrap().attr.ino;
     h.core.mkdir(inner, "f").await.unwrap();
     assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+}
+
+// Spec "A not found answer is kept for 1 s".
+
+#[tokio::test]
+async fn mkdir_right_after_a_lookup_that_missed_sends_no_second_stat() {
+    let h = Harness::new().await;
+    let before = h.counts();
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "x").await.unwrap()));
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    let after_lookup = h.counts();
+    h.core.mkdir(ROOT_INO, "x").await.unwrap();
+    assert_eq!(
+        h.counts().since(&after_lookup).total(),
+        0,
+        "the free-name check uses the kept 404"
+    );
+}
+
+#[tokio::test]
+async fn rename_onto_a_name_just_looked_up_sends_no_stat_for_the_target() {
+    let h = Harness::new().await;
+    h.put("/src/a", "x").await;
+    let src = h.ino("/src").await;
+    // Past the listing window, so the lookups below stat instead of listing the folder.
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+    assert!(matches!(
+        h.core.lookup(src, "a").await.unwrap(),
+        Lookup::Found(_)
+    ));
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "b").await.unwrap()));
+    let before = h.counts();
+    h.core.rename(src, "a", ROOT_INO, "b", false).await.unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+}
+
+#[tokio::test]
+async fn a_name_created_here_after_a_404_is_found() {
+    let h = Harness::new().await;
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "x").await.unwrap()));
+    let (_, opened) = h.core.create(ROOT_INO, "x", write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, bytes::Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    let answer = h.core.lookup(ROOT_INO, "x").await.unwrap();
+    assert!(matches!(answer, Lookup::Found(_)), "{answer:?}");
+}
+
+#[tokio::test]
+async fn an_absence_ends_after_the_window() {
+    let h = Harness::with_short_freshness().await;
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "x").await.unwrap()));
+    let within = h.counts();
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "x").await.unwrap()));
+    assert_eq!(
+        h.counts().since(&within).total(),
+        0,
+        "kept within the window"
+    );
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    let after = h.counts();
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "x").await.unwrap()));
+    assert!(
+        h.counts().since(&after).total() > 0,
+        "asked again after the window"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_absence_is_cached_by_the_kernel_only_for_the_time_it_has_left() {
+    let h = Harness::new().await;
+    let negative_ttl = Duration::from_secs(1);
+    assert_eq!(
+        h.core.lookup(ROOT_INO, "x").await.unwrap(),
+        Lookup::NotFound {
+            cache_for: negative_ttl
+        },
+        "a 404 answered just now keeps the whole negative_ttl"
+    );
+    let aged = Duration::from_millis(300);
+    tokio::time::sleep(aged).await;
+    let before = h.counts();
+    let Lookup::NotFound { cache_for } = h.core.lookup(ROOT_INO, "x").await.unwrap() else {
+        panic!("the kept absence must answer not found");
+    };
+    assert_eq!(
+        h.counts().since(&before).total(),
+        0,
+        "answered from the kept 404"
+    );
+    assert!(!cache_for.is_zero());
+    assert!(
+        cache_for <= negative_ttl.saturating_sub(aged),
+        "{cache_for:?} must not outlive the kept absence"
+    );
 }

@@ -176,7 +176,7 @@ pub async fn record_versions(
 }
 
 /// `RECORD_VERSION_SQL` over many rows; a delete row copies nothing and sets no pointer.
-const RECORD_VERSIONS_SQL: &str = "WITH r AS (
+pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
          SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[], $5::text[], $6::text[],
                               $7::bytea[], $8::bigint[], $9::int[], $10::uuid[], $11::bool[],
                               $12::bigint[])
@@ -340,6 +340,19 @@ pub struct Ending {
     pub ending: ChangeId,
 }
 
+/// `end_newest_many`'s statement: `$2` the newest versions, `$3` the changes that end them,
+/// `$4` their files.
+pub const END_NEWEST_MANY_SQL: &str = "WITH e AS (
+         SELECT * FROM unnest($2::bigint[], $3::bigint[], $4::uuid[])
+             AS e(newest, ending, node_id)
+     ), ended AS (
+         UPDATE versions v SET superseded_by = e.ending,
+                expires_at = now() + make_interval(days => v.window_days)
+         FROM e WHERE v.tenant_id = $1 AND v.change_id = e.newest AND v.superseded_by IS NULL
+     )
+     UPDATE nodes n SET history_change_id = NULL
+     FROM e WHERE n.tenant_id = $1 AND n.id = e.node_id";
+
 /// `end_newest` for many files in one statement; no statement when none has a pointer. A
 /// deleted file's pointer went with its row.
 pub async fn end_newest_many(
@@ -354,25 +367,14 @@ pub async fn end_newest_many(
     if newest.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "WITH e AS (
-             SELECT * FROM unnest($2::bigint[], $3::bigint[], $4::uuid[])
-                 AS e(newest, ending, node_id)
-         ), ended AS (
-             UPDATE versions v SET superseded_by = e.ending,
-                    expires_at = now() + make_interval(days => v.window_days)
-             FROM e WHERE v.tenant_id = $1 AND v.change_id = e.newest AND v.superseded_by IS NULL
-         )
-         UPDATE nodes n SET history_change_id = NULL
-         FROM e WHERE n.tenant_id = $1 AND n.id = e.node_id",
-    )
-    .bind(tenant)
-    .bind(&newest)
-    .bind(&endings)
-    .bind(&nodes)
-    .execute(&mut *conn)
-    .await
-    .db("end_newest_many")?;
+    sqlx::query(END_NEWEST_MANY_SQL)
+        .bind(tenant)
+        .bind(&newest)
+        .bind(&endings)
+        .bind(&nodes)
+        .execute(&mut *conn)
+        .await
+        .db("end_newest_many")?;
     Ok(())
 }
 

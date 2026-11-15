@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 use mindmount_proto::path::FsPath;
 
+use super::MountCore;
+
 /// Folders whose last listing is remembered; the oldest is forgotten past this. `rm -r`
 /// lists a folder shortly before it empties it, so only recent listings matter.
 const REMEMBERED_LISTINGS: usize = 4_096;
@@ -111,6 +113,47 @@ impl LastListings {
         let mut listings = self.inner.lock().unwrap();
         for folder in path.ancestors() {
             listings.forget(&folder);
+        }
+    }
+}
+
+/// A change that folder listings must follow. Every change reaches both stores through
+/// `MountCore::listings_changed`, so what each store does with each change is in one place.
+pub(crate) enum ListingChange {
+    /// A file or folder now exists at the path.
+    Added(FsPath),
+    /// Nothing exists at the path any more.
+    Removed(FsPath),
+    /// A folder moved: what a recent listing said about either folder describes neither now.
+    FolderMoved { from: FsPath, to: FsPath },
+    /// `rmdir` of a server folder: it is out of the inode table.
+    FolderForgotten(FsPath),
+    /// The server refused a delete: the file shows again, so no folder above it is empty.
+    DeleteRefused(FsPath),
+}
+
+impl MountCore {
+    /// The rmdir store (`listings`) keeps each listed folder's names this mount has not
+    /// removed; the lookup store (`recent_listings`) is checked against this mount's changes
+    /// when read, so only a change that makes a folder's listing describe another folder
+    /// forgets it there. Forgotten after the change took effect, so a listing sent before it
+    /// is never installed.
+    pub(crate) fn listings_changed(&self, change: ListingChange) {
+        let rmdir_store = &self.inner.listings;
+        let lookup_store = &self.inner.recent_listings;
+        match change {
+            ListingChange::Added(path) => rmdir_store.added(&path),
+            ListingChange::Removed(path) => rmdir_store.removed(&path),
+            ListingChange::FolderMoved { from, to } => {
+                lookup_store.forget(&from);
+                lookup_store.forget(&to);
+                rmdir_store.added(&to);
+            }
+            ListingChange::FolderForgotten(path) => {
+                rmdir_store.removed(&path);
+                lookup_store.forget(&path);
+            }
+            ListingChange::DeleteRefused(path) => rmdir_store.forget_above(&path),
         }
     }
 }

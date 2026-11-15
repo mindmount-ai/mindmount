@@ -53,8 +53,12 @@ impl ReleasedWrites {
 
 /// What a flush leaves to do once its locks are gone.
 enum AfterQueue {
-    /// Saved, queued, left to release, or nothing to save.
+    /// Nothing to save, left to release, or refused and unchanged since.
     Done,
+    /// This flush queued the save, or found its content already queued or in flight.
+    /// `must_match`: that entry saves on top of a server version (`If-Match`), read under the
+    /// InodeLock.
+    Queued { must_match: bool },
     /// A save the queue does not take: uploaded directly (`save_now`), after the queue is
     /// sent when `wait_first` (an append, or a file over a name a queued delete hides).
     Direct { wait_first: bool },
@@ -70,8 +74,11 @@ impl MountCore {
     /// before the command writes, and saving at that close would put an empty version on
     /// the server before the real one. A small whole file goes into the group-commit queue
     /// (spec "What enters the queue"); anything else is uploaded now, so its errors reach the
-    /// program. Any handle's close also returns its file's kept error (spec "Failures of one
-    /// item"): a queued save that failed after an earlier close.
+    /// program. A queued save on top of a server version (`If-Match`) is sent and waited for
+    /// before the close returns, so a save another mount made first fails this close with
+    /// `ESTALE`; any other queued save returns first. Any handle's close also returns its
+    /// file's kept error (spec "Failures of one item"): a queued save that failed after an
+    /// earlier close.
     pub async fn flush(&self, fh: Fh) -> Result<(), Errno> {
         match self.handle(fh)? {
             Handle::Write {
@@ -95,7 +102,20 @@ impl MountCore {
     ) -> Result<(), Errno> {
         loop {
             match self.queue_or_defer(ino, state, true).await? {
-                AfterQueue::Done => return Ok(()),
+                AfterQueue::Done | AfterQueue::Queued { must_match: false } => return Ok(()),
+                AfterQueue::Queued { must_match: true } => {
+                    // Spec "When uploads happen": an edit of a server version can be refused
+                    // when another mount saved first; its `close` waits so the program sees
+                    // `ESTALE`. A failed wait (a lost answer, retried in the background) is
+                    // not this file's failure: only its kept error is.
+                    let _ = self.send_queue_and_wait().await;
+                    // A save of this file the sender handed to its own task (too large for a
+                    // batch) keeps its error before it lets go of the file's lock.
+                    drop(self.lock_inode(ino).await);
+                    // The kept error is one per file, and another handle may have taken it
+                    // during the wait: a lost buffer still answers this close.
+                    return state.lock().await.ensure_live();
+                }
                 AfterQueue::WaitForRoom(path, body_len) => {
                     self.inner.group_commit.wait_for_room(&path, body_len).await;
                 }
@@ -202,7 +222,7 @@ impl MountCore {
         // (it may have grown past the inline limit since it was queued), and counts all of
         // it (else it is queued again below, so the byte cap counts what it grew by).
         if !state.has_unqueued_changes() && self.may_queue(&state) && !self.grew_in_queue(&state) {
-            return Ok(AfterQueue::Done);
+            return Ok(self.queued(&state));
         }
         if self.may_queue(&state)
             && let Some(path) = self.room_needed(&state)
@@ -210,7 +230,7 @@ impl MountCore {
             return Ok(AfterQueue::WaitForRoom(path, state.size()));
         }
         if self.queue_save(&inode, &mut state) {
-            return Ok(AfterQueue::Done);
+            return Ok(self.queued(&state));
         }
         // An append goes after the saves queued before it; a file over a name this mount's
         // queued delete hides goes after that delete, or its save meets the old file.
@@ -221,6 +241,16 @@ impl MountCore {
         Ok(AfterQueue::Direct {
             wait_first: state.is_appending() || hidden,
         })
+    }
+
+    /// `AfterQueue::Queued` for a file whose save is queued. Under the file's InodeLock, so the
+    /// entry read is the one this flush queued or found.
+    fn queued(&self, state: &WriteState) -> AfterQueue {
+        let must_match = matches!(
+            self.binding(state.ino()),
+            Binding::Live { path, .. } if self.inner.group_commit.carries_if_match(&path)
+        );
+        AfterQueue::Queued { must_match }
     }
 
     /// A direct upload of whatever is still dirty. A file whose save is queued or in a batch

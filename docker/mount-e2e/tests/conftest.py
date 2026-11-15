@@ -34,9 +34,28 @@ def api(method, route, body=None, headers=None):
         return response.status, response.read()
 
 
-def put(path, content):
+# Folder prefetch and walk snapshots answer from a listing up to 1 s old, so a name created
+# elsewhere shows within that time (mount spec "Freshness across mounts").
+LISTING_WINDOW_SECONDS = 1.1
+
+
+def wait_until_visible(path, mounts=(MOUNT_A, MOUNT_B)):
+    """Waits until `path` (a server path) exists on the mounts: at once when no stale listing
+    answers for it, at most LISTING_WINDOW_SECONDS when one does. A path that never shows is left
+    to the test's own check."""
+    for mount in mounts:
+        try:
+            wait_until(lambda: os.path.exists(f"{mount}{path}"), timeout=LISTING_WINDOW_SECONDS + 0.4)
+        except AssertionError:
+            pass
+
+
+def put(path, content, wait=True):
     data = content if isinstance(content, bytes) else content.encode()
-    return api("PUT", f"/v1/files{path}", data)
+    answer = api("PUT", f"/v1/files{path}", data)
+    if wait:
+        wait_until_visible(path)
+    return answer
 
 
 def get(path):
@@ -71,6 +90,7 @@ def batch_put(files):
         _, answer = api("POST", "/v1/batch", body, {"content-type": content_type})
         failed = [item for item in json.loads(answer)["items"] if item["status"] not in (200, 201)]
         assert not failed, failed[:3]
+    wait_until_visible(files[-1][0])
 
 
 # A file only for `sync_mount`: any descriptor's fsync sends the mount's queue, a read-only one too.

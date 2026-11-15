@@ -1,39 +1,38 @@
 //! The bulk run of `POST /v1/batch` under its path locks: every item checked with a few
 //! queries for all of them, then the items that passed written by a few `unnest` statements
-//! under one savepoint, and one by one only when one of those statements fails.
+//! and their history recorded, or one by one in the fresh attempt that follows when one of
+//! those statements failed.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind, VersionKind};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::run::{ItemDone, if_match_precondition, put_precondition, run_one_by_one};
+use super::prefetch::{LinkToFile, PrefetchInput, prefetch_rows};
+use super::run::{ItemDone, WriteMode, if_match_precondition, put_precondition, run_one_by_one};
 use crate::app::AppState;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::Stored;
-use crate::jobs::database_cutoff;
 use crate::store::access::{Access, Need, Readable, check_requested_path};
-use crate::store::audit::{ChangeRecord, record_changes};
+use crate::store::audit::{ChangeRecord, record_changes_and_keys};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::LINK_AT_PATH_MESSAGE;
 use crate::store::folder_versions::{AffectedFolders, FolderEnds, lock_folders, update_folders};
 use crate::store::history_policy::HistoryPolicy;
 use crate::store::idempotency::{
-    KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, recall_keys,
-    remember_keys, to_json,
+    KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, to_json,
 };
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::media::guess_media_type;
-use crate::store::node::{LockedFile, NodeRow, fetch_nodes};
+use crate::store::node::{FILE_RETURNING, LockedFile, NodeRow};
 use crate::store::object_queue::release_keys;
 use crate::store::operation::Operation;
 use crate::store::resolver::Resolved;
@@ -41,46 +40,98 @@ use crate::store::versions::{
     Ending, MergeItem, NewVersion, end_newest_many, record_versions, try_merge_many,
 };
 use crate::store::write::{
-    NEW_FILE_COLUMNS, NodeBelow, WriteKind, WriteSettings, nodes_below, reject_nodes_below,
+    NEW_FILE_COLUMNS, NodeBelow, REPLACED_FILE_COLUMNS, WriteKind, WriteSettings,
+    reject_nodes_below,
 };
-
-/// The files a batch replaces or deletes, row-locked and read as `locked_file` reads one.
-pub const LOCK_FILES_SQL: &str = "SELECT id, version, object_key, history_change_id FROM nodes
- WHERE tenant_id = $1 AND id = ANY($2) FOR UPDATE";
 
 /// The node holding each of the external keys in `$2`.
 pub const KEY_HOLDERS_SQL: &str =
     "SELECT external_key, path FROM nodes WHERE tenant_id = $1 AND external_key = ANY($2)";
 
-/// The links to the files in `$2`, which the foreign-key cascade removes with them.
-pub const LINKS_TO_SQL: &str = "SELECT id, path, acl_node_id, target_id FROM nodes
- WHERE tenant_id = $1 AND target_id = ANY($2)";
-
 pub const DELETE_NODES_SQL: &str = "DELETE FROM nodes WHERE tenant_id = $1 AND id = ANY($2)";
 
 /// The replaced files, as `upsert_node` updates one: inline content by the upload rule,
-/// `None` attributes kept.
-pub const UPDATE_FILES_SQL: &str = "UPDATE nodes n
- SET content_text = u.text, content_bytes = u.bytes, object_key = NULL,
-     content_sha256 = u.sha, size_bytes = u.size, media_type = coalesce(u.media, n.media_type),
-     metadata = coalesce(u.meta, n.metadata), external_key = coalesce(u.ekey, n.external_key),
-     version = n.version + 1, modified_by = $10, modified_at = now()
- FROM unnest($2::uuid[], $3::text[], $4::bytea[], $5::bytea[], $6::bigint[], $7::text[],
-             $8::jsonb[], $9::text[]) AS u(id, text, bytes, sha, size, media, meta, ekey)
- WHERE n.tenant_id = $1 AND n.id = u.id";
+/// `None` attributes kept. A statement, not a literal, for the columns it shares with
+/// `upsert_node` (`REPLACED_FILE_COLUMNS`).
+fn update_files_sql() -> String {
+    format!(
+        "UPDATE nodes n
+         SET ({REPLACED_FILE_COLUMNS})
+             = (u.text, u.bytes, NULL, u.sha, u.size, coalesce(u.media, n.media_type),
+                coalesce(u.meta, n.metadata), coalesce(u.ekey, n.external_key),
+                n.version + 1, $10, now())
+         FROM unnest($2::uuid[], $3::text[], $4::bytea[], $5::bytea[], $6::bigint[], $7::text[],
+                     $8::jsonb[], $9::text[]) AS u(id, text, bytes, sha, size, media, meta, ekey)
+         WHERE n.tenant_id = $1 AND n.id = u.id"
+    )
+}
+
+/// `update_files_sql` returning the rows as written, the statement `update_files` runs.
+pub fn update_files_returning_sql() -> String {
+    format!("{} RETURNING {FILE_RETURNING}", update_files_sql())
+}
+
+/// The new files, returning the rows as written: the statement `insert_files` runs.
+pub fn insert_files_returning_sql() -> String {
+    format!(
+        "INSERT INTO nodes AS n ({NEW_FILE_COLUMNS})
+         SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::bytea, u.sha, u.size,
+                u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
+         FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bytea[],
+                     $7::bigint[], $8::text[], $9::jsonb[], $10::text[])
+              AS u(path, acl, text, bytes, sha, size, media, meta, ekey)
+         RETURNING {FILE_RETURNING}"
+    )
+}
 
 /// What the batch's checks read once for all items, under the locks.
 struct Prefetched {
     readable: Readable,
     /// For each new physical path with nodes under it, one such node (`nodes_below`).
     below: HashMap<String, NodeBelow>,
+    /// Each file the items reached, as it was row-locked.
     locked: HashMap<NodeId, LockedFile>,
     recorded: RecordedKeys,
+    /// The links to the files the deletes reach.
+    links: Vec<LinkToFile>,
 }
 
-/// Runs the items in bulk under locks the caller holds: one result per item, in order. An
-/// item that failed to resolve keeps that error.
-pub(super) async fn run_in_bulk(
+impl Prefetched {
+    /// The links the foreign-key cascade removes with `file`.
+    fn links_to(&self, file: NodeId) -> Vec<LinkToFile> {
+        self.links
+            .iter()
+            .filter(|link| link.target_id == file)
+            .cloned()
+            .collect()
+    }
+
+    /// The file a put replaces, as it was locked; `None` for a free path. Anything else at
+    /// the path was refused by the access check.
+    fn existing_file(&self, resolved: &Resolved) -> AppResult<Option<(NodeId, &LockedFile)>> {
+        resolved
+            .node
+            .as_ref()
+            .map(|node| Ok((node.id, self.locked_file(node.id)?)))
+            .transpose()
+    }
+
+    fn locked_file(&self, id: NodeId) -> AppResult<&LockedFile> {
+        self.locked
+            .get(&id)
+            .ok_or_else(|| AppError::internal("a batch file has no locked row"))
+    }
+}
+
+/// Checks the items in bulk under locks the caller holds, then writes the ones that pass as
+/// `mode` says: one result per item, in order. An item that failed to resolve keeps that
+/// error. The inner error is a bulk write statement that failed: a race the checks could not
+/// see, such as an external key another writer took meanwhile. The transaction is aborted, so
+/// the caller rolls it back and runs the batch again with `WriteMode::OneByOne`. A deadlock or
+/// a serialization failure is the outer error instead: `with_locked_attempt` runs the whole
+/// batch again, in bulk, in a fresh transaction.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_and_write(
     conn: &mut PgConnection,
     state: &AppState,
     op: &Operation,
@@ -88,22 +139,16 @@ pub(super) async fn run_in_bulk(
     resolved: &[AppResult<Resolved>],
     bodies: &HashMap<String, Bytes>,
     inline_max_bytes: usize,
-) -> AppResult<Vec<AppResult<ItemDone>>> {
+    mode: WriteMode,
+) -> AppResult<Result<Vec<AppResult<ItemDone>>, AppError>> {
     let settings = WriteSettings::from_config(&state.config);
-    let keys: Vec<Uuid> = items.iter().filter_map(BatchItem::key).collect();
-    let cutoff = if keys.is_empty() {
-        None
-    } else {
-        Some(database_cutoff(conn, settings.idempotency_retention).await?)
-    };
     let checks = ItemChecks {
         op,
         inline_max_bytes,
         metadata_max_bytes: state.config.limits.metadata.metadata_header_max_bytes,
+        retention: settings.idempotency_retention,
     };
-    let checked = checks
-        .check_all(conn, items, resolved, bodies, &keys, cutoff)
-        .await?;
+    let checked = checks.check_all(conn, items, resolved, bodies).await?;
     let writes: Vec<&Checked> = checked
         .iter()
         .filter_map(|outcome| match outcome {
@@ -111,15 +156,29 @@ pub(super) async fn run_in_bulk(
             Checking::Answered(_) => None,
         })
         .collect();
-    let bulk = BulkWrite {
-        op,
-        delete_grace: settings.delete_grace,
-        cutoff,
+    let written: Vec<AppResult<ItemDone>> = match mode {
+        WriteMode::Bulk => {
+            let bulk = if writes.is_empty() {
+                Ok(Vec::new())
+            } else {
+                write_checked(conn, op, &writes, &settings).await
+            };
+            match bulk {
+                Ok(done) => done.into_iter().map(Ok).collect(),
+                Err(error) if error.is_transaction_conflict() => return Err(error),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        WriteMode::OneByOne => {
+            let pending: Vec<(&BatchItem, AppResult<&Resolved>)> = writes
+                .iter()
+                .map(|write| (write.item(), Ok(write.resolved())))
+                .collect();
+            run_one_by_one(conn, state, op, &pending, bodies, inline_max_bytes).await?
+        }
     };
-    let mut written = write_or_fall_back(conn, state, &bulk, &writes, bodies, inline_max_bytes)
-        .await?
-        .into_iter();
-    checked
+    let mut written = written.into_iter();
+    let answers = checked
         .into_iter()
         .map(|outcome| match outcome {
             Checking::Answered(answer) => Ok(answer),
@@ -127,58 +186,8 @@ pub(super) async fn run_in_bulk(
                 .next()
                 .ok_or_else(|| AppError::internal("a checked batch item has no result")),
         })
-        .collect()
-}
-
-/// What the bulk write of the checked items needs besides the items.
-struct BulkWrite<'o> {
-    op: &'o Operation,
-    /// How long an object whose last reference the batch removes waits before it is deleted.
-    delete_grace: Duration,
-    /// The idempotency retention cutoff, read when an item carries a key.
-    cutoff: Option<DateTime<Utc>>,
-}
-
-/// Writes the checked items under one savepoint. If a statement fails (a race the checks
-/// could not see, such as an external key another writer took meanwhile), the savepoint is
-/// rolled back and each item runs alone through the single-file code, its error its result.
-/// A deadlock or a serialization failure ends the batch instead: `with_locked_retry` runs
-/// the whole batch again in a fresh transaction.
-async fn write_or_fall_back(
-    conn: &mut PgConnection,
-    state: &AppState,
-    bulk: &BulkWrite<'_>,
-    writes: &[&Checked<'_>],
-    bodies: &HashMap<String, Bytes>,
-    inline_max_bytes: usize,
-) -> AppResult<Vec<AppResult<ItemDone>>> {
-    if writes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let op = bulk.op;
-    let mut savepoint = conn.begin().await?;
-    match write_checked(&mut savepoint, bulk, writes).await {
-        Ok(done) => {
-            savepoint.commit().await?;
-            Ok(done.into_iter().map(Ok).collect())
-        }
-        Err(error) if error.is_transaction_conflict() => {
-            savepoint.rollback().await?;
-            Err(error)
-        }
-        Err(error) => {
-            savepoint.rollback().await?;
-            tracing::info!(
-                error = %error.report(),
-                "a bulk write of a batch failed; writing its items one by one"
-            );
-            let pending: Vec<(&BatchItem, AppResult<&Resolved>)> = writes
-                .iter()
-                .map(|write| (write.item(), Ok(write.resolved())))
-                .collect();
-            run_one_by_one(conn, state, op, &pending, bodies, inline_max_bytes).await
-        }
-    }
+        .collect::<AppResult<_>>()?;
+    Ok(Ok(answers))
 }
 
 /// Where its checks left an item.
@@ -241,9 +250,7 @@ impl CheckedPut<'_> {
             .as_ref()
             .filter(|_| self.existing.is_none() || !same_content)
     }
-}
 
-impl CheckedPut<'_> {
     fn media_type(&self) -> Option<String> {
         self.put
             .media_type
@@ -271,6 +278,8 @@ struct CheckedDelete<'a> {
     delete: &'a BatchDelete,
     resolved: &'a Resolved,
     node: &'a NodeRow,
+    /// The links to the file, which the foreign-key cascade removes with it.
+    links: Vec<LinkToFile>,
     /// The S3 object of its content, read under the row lock.
     object_key: Option<BlobKey>,
     /// Its newest version, read under the row lock.
@@ -282,6 +291,8 @@ struct ItemChecks<'o> {
     op: &'o Operation,
     inline_max_bytes: usize,
     metadata_max_bytes: usize,
+    /// How long a recorded idempotency key is replayed.
+    retention: Duration,
 }
 
 impl ItemChecks<'_> {
@@ -293,8 +304,6 @@ impl ItemChecks<'_> {
         items: &'a [BatchItem],
         resolved: &'a [AppResult<Resolved>],
         bodies: &'a HashMap<String, Bytes>,
-        keys: &[Uuid],
-        cutoff: Option<DateTime<Utc>>,
     ) -> AppResult<Vec<Checking<'a>>> {
         // The token's paths come first, as on the single-file routes, so an item outside
         // them learns nothing from how its path resolved.
@@ -307,9 +316,7 @@ impl ItemChecks<'_> {
             })
             .collect();
         let mut access = self.op.access();
-        let prefetched = self
-            .prefetch(conn, &mut access, items, &routed, keys, cutoff)
-            .await?;
+        let prefetched = self.prefetch(conn, &mut access, items, &routed).await?;
         let mut ledger = Ledger {
             holders: key_holders(conn, self.op.tenant, items).await?,
             claimed: HashSet::new(),
@@ -337,17 +344,17 @@ impl ItemChecks<'_> {
         Ok(checked)
     }
 
-    /// One query each, for all items: the caller's permissions on every carrier the items
-    /// reach (and the links on the way), the readable carriers, the nodes below new paths,
-    /// the current versions (row-locked), and the recorded keys.
+    /// Reads for all items: the caller's permissions on every carrier the items reach (and
+    /// the links on the way) and the readable carriers, then in one statement
+    /// (`BATCH_PREFETCH_SQL`) the nodes below new paths, the reached files (row-locked, with
+    /// what their history needs), the recorded keys and the links to the files the deletes
+    /// reach.
     async fn prefetch(
         &self,
         conn: &mut PgConnection,
         access: &mut Access<'_>,
         items: &[BatchItem],
         routed: &[AppResult<&Resolved>],
-        keys: &[Uuid],
-        cutoff: Option<DateTime<Utc>>,
     ) -> AppResult<Prefetched> {
         let reached: Vec<&Resolved> = routed
             .iter()
@@ -370,36 +377,36 @@ impl ItemChecks<'_> {
                 _ => None,
             })
             .collect();
-        let below = nodes_below(conn, self.op.tenant, &new_paths, &readable).await?;
-        let locked = locked_files(conn, self.op.tenant, &reached).await?;
-        let recorded = match cutoff {
-            Some(cutoff) => recall_keys(conn, self.op.tenant, keys, cutoff).await?,
-            None => RecordedKeys::default(),
-        };
+        let lock_ids: Vec<NodeId> = reached.iter().filter_map(|r| file_id(r)).collect();
+        let deleted_ids: Vec<NodeId> = items
+            .iter()
+            .zip(routed)
+            .filter_map(|(item, r)| match (item, r) {
+                (BatchItem::Delete(_), Ok(r)) => file_id(r),
+                _ => None,
+            })
+            .collect();
+        let keys: Vec<Uuid> = items.iter().filter_map(BatchItem::key).collect();
+        let rows = prefetch_rows(
+            conn,
+            self.op.tenant,
+            &PrefetchInput {
+                new_paths: &new_paths,
+                readable: &readable,
+                lock_ids: &lock_ids,
+                keys: &keys,
+                retention: self.retention,
+                deleted_ids: &deleted_ids,
+            },
+        )
+        .await?;
         Ok(Prefetched {
             readable,
-            below,
-            locked,
-            recorded,
+            below: rows.below,
+            locked: rows.locked,
+            recorded: rows.recorded,
+            links: rows.links,
         })
-    }
-}
-
-impl Prefetched {
-    /// The file a put replaces, as it was locked; `None` for a free path. Anything else at
-    /// the path was refused by the access check.
-    fn existing_file(&self, resolved: &Resolved) -> AppResult<Option<(NodeId, &LockedFile)>> {
-        resolved
-            .node
-            .as_ref()
-            .map(|node| Ok((node.id, self.locked_file(node.id)?)))
-            .transpose()
-    }
-
-    fn locked_file(&self, id: NodeId) -> AppResult<&LockedFile> {
-        self.locked
-            .get(&id)
-            .ok_or_else(|| AppError::internal("a batch file has no locked row"))
     }
 }
 
@@ -599,6 +606,7 @@ impl ItemCheck<'_, '_, '_> {
             delete,
             resolved,
             node,
+            links: self.prefetched.links_to(node.id),
             object_key: locked.object_key.clone(),
             newest: locked.history_change_id,
         })))
@@ -641,36 +649,13 @@ fn replayed(remembered: Remembered) -> AppResult<ItemDone> {
     })
 }
 
-/// A row of `LOCK_FILES_SQL`.
-#[derive(sqlx::FromRow)]
-struct LockedFileRow {
-    id: NodeId,
-    #[sqlx(flatten)]
-    file: LockedFile,
-}
-
-/// Every file the items reached, row-locked (`locked_file` for all of them at once).
-async fn locked_files(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    reached: &[&Resolved],
-) -> AppResult<HashMap<NodeId, LockedFile>> {
-    let ids: Vec<NodeId> = reached
-        .iter()
-        .filter_map(|r| r.node.as_ref())
+/// The file at a resolved path, if a file is there.
+fn file_id(resolved: &Resolved) -> Option<NodeId> {
+    resolved
+        .node
+        .as_ref()
         .filter(|node| node.kind == NodeKind::File)
         .map(|node| node.id)
-        .collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows: Vec<LockedFileRow> = sqlx::query_as(LOCK_FILES_SQL)
-        .bind(tenant)
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await
-        .db("locked_files")?;
-    Ok(rows.into_iter().map(|row| (row.id, row.file)).collect())
 }
 
 /// The physical path of the node holding each external key the puts name.
@@ -698,25 +683,18 @@ async fn key_holders(
     Ok(rows.into_iter().collect())
 }
 
-/// A link removed with the file it targets.
-#[derive(sqlx::FromRow)]
-struct LinkToFile {
-    id: NodeId,
-    path: FsPath,
-    acl_node_id: CarrierId,
-    target_id: NodeId,
-}
-
-/// Step 3 of the run: the deletes, the updates, the inserts, one insert for the audit rows,
-/// the history statements (`record_batch_history`, which ends with the release of the S3
-/// content the batch removed, one call for the batch), then one insert for the keys. Each
-/// item is its own change, as if sent alone.
+/// Step 3 of the run, with a few statements for all of the items and no savepoint: a failed
+/// statement aborts the whole transaction, which the caller rolls back and runs again one by
+/// one, so a savepoint here would only cost two statements on every batch. The deletes, the
+/// updates, the inserts (which return their rows), then one insert for the audit rows with
+/// the keys, then the history statements (`record_batch_history`), each only when an item
+/// needs it. Each item is its own change, as if sent alone.
 async fn write_checked(
     conn: &mut PgConnection,
-    bulk: &BulkWrite<'_>,
+    op: &Operation,
     writes: &[&Checked<'_>],
+    settings: &WriteSettings,
 ) -> AppResult<Vec<ItemDone>> {
-    let op = bulk.op;
     let tenant = op.tenant;
     let deletes: Vec<&CheckedDelete> = writes
         .iter()
@@ -732,47 +710,27 @@ async fn write_checked(
             Checked::Delete(_) => None,
         })
         .collect();
-    let links = delete_files(conn, tenant, &deletes).await?;
+    delete_files(conn, tenant, &deletes).await?;
     let (updates, inserts): (Vec<&CheckedPut>, Vec<&CheckedPut>) =
         puts.iter().partition(|put| put.existing.is_some());
-    update_files(conn, tenant, &op.ctx.actor, &updates).await?;
+    let updated = update_files(conn, tenant, &op.ctx.actor, &updates).await?;
     let inserted = insert_files(conn, tenant, &op.ctx.actor, &inserts).await?;
-    let put_ids: Vec<NodeId> = puts
-        .iter()
-        .map(|put| match put.existing {
-            Some(id) => Ok(id),
-            None => inserted
-                .get(put.resolved.physical.as_str())
-                .copied()
-                .ok_or_else(|| AppError::internal("an inserted batch file has no id")),
-        })
-        .collect::<AppResult<_>>()?;
-    let nodes: HashMap<NodeId, NodeRow> = fetch_nodes(conn, tenant, &put_ids)
-        .await?
+    let written: HashMap<String, NodeRow> = updated
         .into_iter()
-        .map(|node| (node.id, node))
+        .chain(inserted)
+        .map(|node| (node.path.as_str().to_owned(), node))
         .collect();
-    let written: HashMap<&str, (NodeId, &NodeRow)> = puts
-        .iter()
-        .zip(&put_ids)
-        .map(|(put, id)| {
-            let node = nodes
-                .get(id)
-                .ok_or_else(|| AppError::internal("a batch file is missing after its write"))?;
-            Ok((put.resolved.physical.as_str(), (*id, node)))
-        })
-        .collect::<AppResult<_>>()?;
 
     let mut records = Vec::with_capacity(writes.len());
     let mut done = Vec::with_capacity(writes.len());
     for write in writes {
         match write {
             Checked::Put(put) => {
-                let (id, node) = written_node(&written, put)?;
+                let node = written_node(&written, put)?;
                 let created = put.existing.is_none();
                 records.push(ChangeRecord::content(
                     WriteKind::Replace.change_op(created),
-                    id,
+                    node.id,
                     &put.resolved.physical,
                     node.carrier_id,
                     put.sha,
@@ -795,19 +753,32 @@ async fn write_checked(
                     node.size_bytes,
                 ));
                 records.extend(
-                    links
+                    delete
+                        .links
                         .iter()
-                        .filter(|link| link.target_id == node.id)
                         .map(|link| ChangeRecord::unlink(link.id, &link.path, link.acl_node_id)),
                 );
                 done.push(ItemDone::Deleted);
             }
         }
     }
-    let changes: HashMap<NodeId, ChangeId> = record_changes(conn, tenant, &op.ctx, &records)
-        .await?
-        .into_iter()
-        .collect();
+    let keys = item_keys(writes, &done)?;
+    let changes: HashMap<NodeId, ChangeId> = record_changes_and_keys(
+        conn,
+        tenant,
+        &op.ctx,
+        &records,
+        &keys,
+        settings.idempotency_retention,
+    )
+    .await?
+    .into_iter()
+    .collect();
+    let put_ids: Vec<NodeId> = puts
+        .iter()
+        .map(|put| written_node(&written, put).map(|node| node.id))
+        .collect::<AppResult<_>>()?;
+    let links: Vec<&LinkToFile> = deletes.iter().flat_map(|delete| &delete.links).collect();
     let history = BatchHistory {
         puts: &puts,
         put_ids: &put_ids,
@@ -815,8 +786,7 @@ async fn write_checked(
         links: &links,
         changes: &changes,
     };
-    record_batch_history(conn, bulk, &history).await?;
-    remember_items(conn, op, writes, &done, bulk.cutoff).await?;
+    record_batch_history(conn, op, settings.delete_grace, &history).await?;
     Ok(done)
 }
 
@@ -827,7 +797,7 @@ struct BatchHistory<'b, 'a> {
     put_ids: &'b [NodeId],
     deletes: &'b [&'b CheckedDelete<'a>],
     /// The links the deletes removed with their targets.
-    links: &'b [LinkToFile],
+    links: &'b [&'b LinkToFile],
     changes: &'b HashMap<NodeId, ChangeId>,
 }
 
@@ -837,13 +807,14 @@ struct BatchHistory<'b, 'a> {
 /// merge, delete versions), one statement to end the newest version of the items not
 /// versioned now, one for the folders a create or a delete starts or ends, and last one
 /// release of the keys that lost a reference. A batch's content is inline, so it adds no key
-/// reference and takes no key lock up front: the release locks its own keys.
+/// reference and takes no key lock up front: the release locks its own keys. A batch outside
+/// every versioned folder, whose files hold no S3 object and no version, runs none of them.
 async fn record_batch_history(
     conn: &mut PgConnection,
-    bulk: &BulkWrite<'_>,
+    op: &Operation,
+    delete_grace: Duration,
     history: &BatchHistory<'_, '_>,
 ) -> AppResult<()> {
-    let op = bulk.op;
     let tenant = op.tenant;
     let BatchHistory {
         puts,
@@ -952,44 +923,37 @@ async fn record_batch_history(
             released.push(key);
         }
     }
-    release_keys(conn, tenant, &released, bulk.delete_grace).await?;
+    release_keys(conn, tenant, &released, delete_grace).await?;
     Ok(())
 }
 
-fn written_node<'n>(
-    written: &HashMap<&str, (NodeId, &'n NodeRow)>,
+fn written_node<'w>(
+    written: &'w HashMap<String, NodeRow>,
     put: &CheckedPut<'_>,
-) -> AppResult<(NodeId, &'n NodeRow)> {
+) -> AppResult<&'w NodeRow> {
     written
         .get(put.resolved.physical.as_str())
-        .copied()
         .ok_or_else(|| AppError::internal("a batch file is missing after its write"))
 }
 
-/// Deletes the files and returns the links that targeted them, which the foreign-key cascade
-/// removed with them.
+/// Deletes the files; the foreign-key cascade removes the links to them, which the checks
+/// read beforehand (`CheckedDelete::links`).
 async fn delete_files(
     conn: &mut PgConnection,
     tenant: TenantId,
     deletes: &[&CheckedDelete<'_>],
-) -> AppResult<Vec<LinkToFile>> {
+) -> AppResult<()> {
     if deletes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let ids: Vec<NodeId> = deletes.iter().map(|delete| delete.node.id).collect();
-    let links: Vec<LinkToFile> = sqlx::query_as(LINKS_TO_SQL)
-        .bind(tenant)
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await
-        .db("links_to_files")?;
     sqlx::query(DELETE_NODES_SQL)
         .bind(tenant)
         .bind(&ids)
         .execute(&mut *conn)
         .await
         .db("delete_files")?;
-    Ok(links)
+    Ok(())
 }
 
 async fn update_files(
@@ -997,9 +961,9 @@ async fn update_files(
     tenant: TenantId,
     actor: &str,
     updates: &[&CheckedPut<'_>],
-) -> AppResult<()> {
+) -> AppResult<Vec<NodeRow>> {
     if updates.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ids: Vec<NodeId> = updates.iter().filter_map(|put| put.existing).collect();
     let texts: Vec<Option<&str>> = updates.iter().map(|put| put.text()).collect();
@@ -1015,7 +979,7 @@ async fn update_files(
         .iter()
         .map(|put| put.put.external_key.as_deref())
         .collect();
-    sqlx::query(UPDATE_FILES_SQL)
+    sqlx::query_as(sqlx::AssertSqlSafe(update_files_returning_sql()))
         .bind(tenant)
         .bind(&ids)
         .bind(&texts)
@@ -1026,21 +990,20 @@ async fn update_files(
         .bind(&metadata)
         .bind(&keys)
         .bind(actor)
-        .execute(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
-        .db("update_files")?;
-    Ok(())
+        .db("update_files")
 }
 
-/// Inserts every new file; returns its id by physical path.
+/// Inserts every new file; returns the rows as written, in no order.
 async fn insert_files(
     conn: &mut PgConnection,
     tenant: TenantId,
     actor: &str,
     inserts: &[&CheckedPut<'_>],
-) -> AppResult<HashMap<String, NodeId>> {
+) -> AppResult<Vec<NodeRow>> {
     if inserts.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Vec::new());
     }
     let paths: Vec<&str> = inserts
         .iter()
@@ -1060,40 +1023,25 @@ async fn insert_files(
         .iter()
         .map(|put| put.put.external_key.as_deref())
         .collect();
-    let rows: Vec<(String, NodeId)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO nodes ({NEW_FILE_COLUMNS})
-         SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::bytea, u.sha, u.size,
-                u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
-         FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bytea[],
-                     $7::bigint[], $8::text[], $9::jsonb[], $10::text[])
-              AS u(path, acl, text, bytes, sha, size, media, meta, ekey)
-         RETURNING path, id"
-    )))
-    .bind(tenant)
-    .bind(&paths)
-    .bind(&carriers)
-    .bind(&texts)
-    .bind(&bytes)
-    .bind(&shas)
-    .bind(&sizes)
-    .bind(&media)
-    .bind(&metadata)
-    .bind(&keys)
-    .bind(actor)
-    .fetch_all(&mut *conn)
-    .await
-    .db("insert_files")?;
-    Ok(rows.into_iter().collect())
+    sqlx::query_as(sqlx::AssertSqlSafe(insert_files_returning_sql()))
+        .bind(tenant)
+        .bind(&paths)
+        .bind(&carriers)
+        .bind(&texts)
+        .bind(&bytes)
+        .bind(&shas)
+        .bind(&sizes)
+        .bind(&media)
+        .bind(&metadata)
+        .bind(&keys)
+        .bind(actor)
+        .fetch_all(&mut *conn)
+        .await
+        .db("insert_files")
 }
 
-/// One insert for the answers of the keyed items, as `remember` records each.
-async fn remember_items(
-    conn: &mut PgConnection,
-    op: &Operation,
-    writes: &[&Checked<'_>],
-    done: &[ItemDone],
-    cutoff: Option<DateTime<Utc>>,
-) -> AppResult<()> {
+/// The answers of the keyed items, as `remember` records each.
+fn item_keys<'a>(writes: &[&'a Checked<'_>], done: &[ItemDone]) -> AppResult<Vec<KeyRecord<'a>>> {
     let mut records = Vec::new();
     for (write, done) in writes.iter().zip(done) {
         let Some(key) = write.item().key() else {
@@ -1128,9 +1076,5 @@ async fn remember_items(
             body,
         });
     }
-    if records.is_empty() {
-        return Ok(());
-    }
-    let cutoff = cutoff.ok_or_else(|| AppError::internal("keyed items without a cutoff"))?;
-    remember_keys(conn, op.tenant, &op.ctx, &records, cutoff).await
+    Ok(records)
 }

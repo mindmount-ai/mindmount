@@ -10,18 +10,20 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use sqlx::{Connection, PgConnection};
 
-use super::bulk::run_in_bulk;
+use super::bulk::check_and_write;
 use super::first_nesting_ancestor;
 use crate::app::AppState;
+use crate::config::TenantDefaults;
+use crate::db::Opening;
 use crate::error::{AppError, AppResult};
 use crate::ingest::{Ingested, Stored};
 use crate::store::access::{Access, check_requested_path};
-use crate::store::advisory_locks::lock_paths;
+use crate::store::advisory_locks::{lock_paths, lock_paths_reading_settings};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::delete_and_remember;
 use crate::store::ids::{Sha256, TenantId};
-use crate::store::locking::{LockTarget, Locked, with_locked_retry};
+use crate::store::locking::{LockTarget, Locked, TxEnd, with_locked_attempt};
 use crate::store::media::guess_media_type;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
@@ -30,9 +32,14 @@ use crate::store::settings;
 use crate::store::write::{
     WriteContent, WriteKind, WriteRequest, WriteSettings, write_and_remember,
 };
+use crate::tenancy::EffectiveSettings;
 
 /// The only `if_none_match` a put takes: the file must not exist.
 const ANY_ETAG: &str = "*";
+
+/// A batch changes how it locks at most once and how it writes at most once, so it ends
+/// within three attempts.
+const MAX_BATCH_ATTEMPTS: usize = 3;
 
 /// `too_large` for more items than one batch may carry; checked as soon as the item list is
 /// read, before any body part.
@@ -129,8 +136,18 @@ pub struct BatchRun {
 
 /// Runs a batch that passed `check_batch_shape` in one tenant transaction: every path
 /// locked in one sorted pass, every item checked in bulk, and the items that pass written in
-/// bulk under one savepoint (`run_in_bulk`), so a refused item is left out alone and
-/// answered with its error.
+/// bulk with no savepoint, so a refused item is left out alone and answered with its error.
+///
+/// The first attempt locks the requested paths before it resolves them, and resolves once
+/// (`LockRequested`). An item that crosses a link may reach a physical path that attempt did
+/// not lock, so the attempt rolls back and a fresh one resolves, locks the physical paths and
+/// resolves again (`LockItems`), as every batch did before.
+///
+/// A write statement that fails (a race the checks could not see) aborts the transaction, so
+/// the attempt rolls back and a fresh one runs the same checks and writes the items that pass
+/// one by one, each under its own savepoint, its error its result. Its checks see what other
+/// writers committed meanwhile: an idempotency key one of them recorded is recalled, as the
+/// single-file routes recall it.
 pub async fn run_batch(
     state: &AppState,
     op: &Operation,
@@ -141,27 +158,174 @@ pub async fn run_batch(
         .iter()
         .map(|item| (item.path(), follow_mode(item)))
         .collect();
-    with_locked_retry(
+    let batch = Batch {
         state,
-        op.tenant,
-        LockItems { targets: &targets },
-        "the batch",
-        |Locked { tx, resolved, .. }| {
-            Box::pin(async move {
-                let inline_max_bytes =
-                    settings::effective(tx, op.tenant, &state.config.limits.tenant_defaults)
-                        .await?
-                        .inline_max_bytes;
-                let results =
-                    run_in_bulk(tx, state, op, items, resolved, bodies, inline_max_bytes).await?;
-                Ok(BatchRun {
-                    inline_max_bytes: inline_max_bytes as u64,
-                    results,
+        op,
+        items,
+        bodies,
+        targets: &targets,
+    };
+    let (mut lock, mut write) = (LockMode::RequestedFirst, WriteMode::Bulk);
+    for _ in 0..MAX_BATCH_ATTEMPTS {
+        match batch.attempt(lock, write).await? {
+            Attempt::Done(run) => return Ok(run),
+            Attempt::LinkCrossed => lock = LockMode::ResolveTwice,
+            Attempt::BulkFailed(error) => {
+                tracing::info!(
+                    error = %error.report(),
+                    "a bulk write of a batch failed; writing its items one by one"
+                );
+                write = WriteMode::OneByOne;
+            }
+        }
+    }
+    Err(AppError::internal(
+        "a batch changed how it runs more often than it can",
+    ))
+}
+
+/// How an attempt of a batch locks its paths.
+#[derive(Debug, Clone, Copy)]
+enum LockMode {
+    /// Lock the requested paths, then resolve once (`LockRequested`).
+    RequestedFirst,
+    /// Resolve, lock the physical paths, resolve again (`LockItems`).
+    ResolveTwice,
+}
+
+/// How an attempt of a batch writes the items that passed their checks.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum WriteMode {
+    /// A few statements for all of them, with no savepoint.
+    Bulk,
+    /// Through the single-file code one by one, each under its own savepoint, after a bulk
+    /// write failed.
+    OneByOne,
+}
+
+/// How an attempt ended: with the batch's answer, or rolled back to run again another way.
+enum Attempt {
+    Done(BatchRun),
+    /// An item crossed a link: run again with `LockMode::ResolveTwice`.
+    LinkCrossed,
+    /// A bulk write statement failed: run again with `WriteMode::OneByOne`.
+    BulkFailed(AppError),
+}
+
+/// What every attempt of one batch runs with.
+#[derive(Clone, Copy)]
+struct Batch<'a> {
+    state: &'a AppState,
+    op: &'a Operation,
+    items: &'a [BatchItem],
+    bodies: &'a HashMap<String, Bytes>,
+    targets: &'a [(&'a FsPath, FollowFinal)],
+}
+
+impl Batch<'_> {
+    /// How each attempt's transaction plans its statements. A batch of puts runs its
+    /// statements on generic plans, so they are not planned again on every call. A batch
+    /// with a delete leaves the choice to Postgres: the foreign-key checks of a node delete
+    /// run under the same setting, and a generic plan of the carrier check
+    /// (`acl_node_id = $2`) estimates that a typical carrier carries the whole tenant, so it
+    /// reads the tenant's partition for each deleted node (about 7 ms a node in a tenant of
+    /// 20,000 nodes on one carrier). A custom plan reaches the carrier index.
+    fn opening(&self) -> Opening {
+        let deletes = self
+            .items
+            .iter()
+            .any(|item| matches!(item, BatchItem::Delete(_)));
+        if deletes {
+            Opening::Plain
+        } else {
+            Opening::GenericPlans
+        }
+    }
+
+    /// One attempt in its own transaction.
+    async fn attempt(&self, lock: LockMode, write: WriteMode) -> AppResult<Attempt> {
+        let targets = self.targets;
+        let defaults = &self.state.config.limits.tenant_defaults;
+        match lock {
+            LockMode::RequestedFirst => {
+                self.attempt_locking(LockRequested { targets, defaults }, write)
+                    .await
+            }
+            LockMode::ResolveTwice => self.attempt_locking(LockItems { targets }, write).await,
+        }
+    }
+
+    async fn attempt_locking(
+        &self,
+        target: impl LockTarget<Locked = BatchLocked>,
+        write: WriteMode,
+    ) -> AppResult<Attempt> {
+        let batch = *self;
+        let Self { state, op, .. } = batch;
+        let defaults = &state.config.limits.tenant_defaults;
+        with_locked_attempt(
+            state,
+            op.tenant,
+            target,
+            "the batch",
+            batch.opening(),
+            |Locked { tx, resolved, .. }| {
+                Box::pin(async move {
+                    if resolved.link_crossed {
+                        return Ok(TxEnd::RollBack(Attempt::LinkCrossed));
+                    }
+                    let inline_max_bytes = match &resolved.settings {
+                        Some(settings) => settings.inline_max_bytes,
+                        None => {
+                            settings::effective(tx, op.tenant, defaults)
+                                .await?
+                                .inline_max_bytes
+                        }
+                    };
+                    batch
+                        .run_resolved(tx, &resolved.items, inline_max_bytes, write)
+                        .await
                 })
-            })
-        },
-    )
-    .await
+            },
+        )
+        .await
+    }
+
+    /// Checks and writes the items once their paths are locked and resolved. A failed bulk
+    /// write rolls the transaction back, which it has aborted.
+    async fn run_resolved(
+        self,
+        tx: &mut PgConnection,
+        resolved: &[AppResult<Resolved>],
+        inline_max_bytes: usize,
+        write: WriteMode,
+    ) -> AppResult<TxEnd<Attempt>> {
+        let Self {
+            state,
+            op,
+            items,
+            bodies,
+            ..
+        } = self;
+        let written = check_and_write(
+            tx,
+            state,
+            op,
+            items,
+            resolved,
+            bodies,
+            inline_max_bytes,
+            write,
+        )
+        .await?;
+        Ok(match written {
+            Ok(results) => TxEnd::Commit(Attempt::Done(BatchRun {
+                inline_max_bytes: inline_max_bytes as u64,
+                results,
+            })),
+            Err(error) => TxEnd::RollBack(Attempt::BulkFailed(error)),
+        })
+    }
 }
 
 /// A put writes through a link at its path, as `PUT` does; a delete stops at it, as `DELETE`
@@ -182,7 +346,7 @@ fn follow_mode(item: &BatchItem) -> FollowFinal {
 /// The single-file code takes its row locks item by item, in list order, not in the one
 /// sorted pass of the bulk run, so two batches (or a batch and a restore, a purge or a
 /// history change) can deadlock here. An item's deadlock or serialization failure is
-/// therefore the outer error, not the item's: it ends the batch, and `with_locked_retry`
+/// therefore the outer error, not the item's: it ends the batch, and `with_locked_attempt`
 /// runs the whole batch again in a fresh transaction.
 pub(super) async fn run_one_by_one(
     conn: &mut PgConnection,
@@ -357,6 +521,60 @@ fn inline_content(body: &Bytes) -> Ingested {
     }
 }
 
+/// Every item's requested path locked exclusive and its folders shared, in one sorted pass
+/// that also reads the tenant's settings, then every item resolved once. Without a link on
+/// the way the requested paths are the physical paths, so the locks are the ones `LockItems`
+/// takes and nothing can change them before the resolve.
+struct LockRequested<'a> {
+    targets: &'a [(&'a FsPath, FollowFinal)],
+    defaults: &'a TenantDefaults,
+}
+
+/// What a batch's lock target locked and resolved.
+struct BatchLocked {
+    items: Vec<AppResult<Resolved>>,
+    /// The tenant's settings when the lock read them (`LockRequested`); the body reads them
+    /// otherwise.
+    settings: Option<EffectiveSettings>,
+    /// An item followed a link, so its physical path may be unlocked: the attempt must roll
+    /// back and run as `LockItems`.
+    link_crossed: bool,
+}
+
+impl LockTarget for LockRequested<'_> {
+    type Locked = BatchLocked;
+
+    /// Always `Some`: `None` would make `with_locked_attempt` retry this same target, and a
+    /// crossed link would cross again on every retry. The body reads `link_crossed` instead.
+    async fn resolve_and_lock(
+        &self,
+        conn: &mut PgConnection,
+        tenant: TenantId,
+        max_hops: u8,
+    ) -> AppResult<Option<Self::Locked>> {
+        let exclusive: Vec<FsPath> = self
+            .targets
+            .iter()
+            .map(|(path, _)| (*path).clone())
+            .collect();
+        let shared: Vec<FsPath> = exclusive.iter().flat_map(FsPath::ancestors).collect();
+        let stored = lock_paths_reading_settings(conn, tenant, &exclusive, &shared).await?;
+        let settings = settings::effective_from_stored(stored, self.defaults)?;
+        let items = resolve_targets(conn, tenant, self.targets, max_hops).await?;
+        let link_crossed = items.iter().flatten().any(followed_a_link);
+        Ok(Some(BatchLocked {
+            items,
+            settings: Some(settings),
+            link_crossed,
+        }))
+    }
+}
+
+/// Whether resolving the item followed a link, final or on the way.
+fn followed_a_link(resolved: &Resolved) -> bool {
+    !resolved.traversed_links.is_empty() || resolved.physical != resolved.requested
+}
+
 /// Every item's path, each resolved with its own follow mode: exclusive locks on the
 /// physical paths and shared locks on their folders, in one sorted pass. An item that fails
 /// to resolve keeps its error and takes no lock.
@@ -373,7 +591,7 @@ fn physical_paths(resolved: &[AppResult<Resolved>]) -> Vec<Option<&FsPath>> {
 }
 
 impl LockTarget for LockItems<'_> {
-    type Locked = Vec<AppResult<Resolved>>;
+    type Locked = BatchLocked;
 
     async fn resolve_and_lock(
         &self,
@@ -395,7 +613,11 @@ impl LockTarget for LockItems<'_> {
             return Ok(None);
         }
         refuse_link_clashes(&mut locked);
-        Ok(Some(locked))
+        Ok(Some(BatchLocked {
+            items: locked,
+            settings: None,
+            link_crossed: false,
+        }))
     }
 }
 

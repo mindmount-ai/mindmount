@@ -167,6 +167,12 @@ pub fn is_not_found(error: &ClientError) -> bool {
     matches!(error, ClientError::Api { status: 404, .. })
 }
 
+/// The request got no HTTP answer: it timed out, or the connection failed. Any other request
+/// to an unreachable or hung server fails the same way.
+pub fn is_no_answer(error: &ClientError) -> bool {
+    matches!(error, ClientError::Timeout | ClientError::Http(_))
+}
+
 /// A name that cannot become a path: too long is `ENAMETOOLONG`, any other invalid name
 /// (`.`/`..`, NUL, empty, ...) is `EINVAL`. Every variant is listed, so a new one must be
 /// placed here.
@@ -346,6 +352,13 @@ mod tests {
         assert!(is_not_found(&api(404, Some(ErrorCode::NotFound))));
         assert!(!is_not_found(&api(503, None)));
         assert!(!is_not_found(&ClientError::Timeout));
+    }
+
+    #[test]
+    fn only_a_timeout_or_a_transport_error_is_no_answer() {
+        assert!(is_no_answer(&ClientError::Timeout));
+        assert!(!is_no_answer(&api(503, None)));
+        assert!(!is_no_answer(&api(404, Some(ErrorCode::NotFound))));
     }
 
     #[test]

@@ -245,6 +245,8 @@ enum HoldPoint {
     AfterAnswer,
     /// The request is sent and applied, and its answer is lost (a timeout) until released.
     LoseAnswer,
+    /// The request is sent and applied, and answered with this HTTP status until released.
+    AnswerStatus(u16),
 }
 
 /// Test seam: holds requests of one kind until released, so tests can pause a request
@@ -279,6 +281,15 @@ impl Hold {
         // before any request reached the hold again.
         hold.entered.notify_waiters();
         !*hold.open.borrow()
+    }
+
+    /// The HTTP error `hold` answers instead of the server's answer, until released.
+    fn replaced_status(hold: Option<&Hold>) -> Option<u16> {
+        let hold = hold?;
+        let HoldPoint::AnswerStatus(status) = hold.point else {
+            return None;
+        };
+        (!*hold.open.borrow()).then_some(status)
     }
 
     /// Waits for the release when `hold` stops requests at `point`.
@@ -334,6 +345,13 @@ impl Remote {
         self.install_hold(kind, HoldPoint::LoseAnswer)
     }
 
+    /// Test seam: requests of `kind` are sent and applied, and answered with the HTTP error
+    /// `status` until the returned hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn answer_status(&self, kind: RequestKind, status: u16) -> Arc<Hold> {
+        self.install_hold(kind, HoldPoint::AnswerStatus(status))
+    }
+
     #[cfg(any(test, feature = "test-seams"))]
     fn install_hold(&self, kind: RequestKind, point: HoldPoint) -> Arc<Hold> {
         let (open, _) = tokio::sync::watch::channel(false);
@@ -378,6 +396,12 @@ impl Remote {
         #[cfg(any(test, feature = "test-seams"))]
         let result = if Hold::loses_answer(hold.as_deref()) {
             Err(ClientError::Timeout)
+        } else if let Some(status) = Hold::replaced_status(hold.as_deref()) {
+            Err(ClientError::Api {
+                status,
+                error: None,
+                unrecognized: None,
+            })
         } else {
             result
         };

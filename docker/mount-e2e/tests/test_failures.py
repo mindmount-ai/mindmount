@@ -71,19 +71,21 @@ def test_the_status_file_stays_readable_while_the_server_is_down(folder, proxy):
 
 def test_a_hung_server_times_out_and_ctrl_c_ends_at_the_timeout(folder, proxy):
     put(f"{folder}/f", "x")
-    toxiproxy("POST", "/proxies/mindmount/toxics", {"name": "hang", "type": "timeout", "attributes": {"timeout": 0}})
-    started = time.monotonic()
-    with pytest.raises(OSError) as raised:
-        os.stat(f"{MOUNT_A}{folder}/hung")
-    took = time.monotonic() - started
-    assert raised.value.errno == errno.ETIMEDOUT
-    assert took < 40, took  # 3 attempts × 10 s + backoff
-    # fuser 0.18 ignores FUSE_INTERRUPT: SIGINT ends the reader at the request timeout.
-    reader = subprocess.Popen(["cat", f"{MOUNT_A}{folder}/hung2"])
-    time.sleep(0.5)
-    reader.send_signal(signal.SIGINT)
-    assert reader.wait(timeout=45) != 0
-    toxiproxy("DELETE", "/proxies/mindmount/toxics/hang")
+    try:
+        toxiproxy("POST", "/proxies/mindmount/toxics", {"name": "hang", "type": "timeout", "attributes": {"timeout": 0}})
+        started = time.monotonic()
+        with pytest.raises(OSError) as raised:
+            os.stat(f"{MOUNT_A}{folder}/hung")
+        took = time.monotonic() - started
+        assert raised.value.errno == errno.ETIMEDOUT
+        assert took < 40, took  # 3 attempts × 10 s + backoff
+        # fuser 0.18 ignores FUSE_INTERRUPT: SIGINT ends the reader at the request timeout.
+        reader = subprocess.Popen(["cat", f"{MOUNT_A}{folder}/hung2"])
+        time.sleep(0.5)
+        reader.send_signal(signal.SIGINT)
+        assert reader.wait(timeout=45) != 0
+    finally:
+        remove_all_toxics()
     time.sleep(PAST_FRESHNESS_SECONDS)
     assert open(f"{MOUNT_A}{folder}/f").read() == "x"
 

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, append_mode, exclusive_mode, p, write_mode};
+use common::{Harness, append_mode, exclusive_mode, p, truncate_mode, write_mode};
 use mindmount_client::reqwest::StatusCode;
+use mindmount_mount::attr::Kind;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{OpenMode, SetAttr};
@@ -24,6 +25,8 @@ const STATUS_POLL: Duration = Duration::from_millis(10);
 const STATUS_POLLS: usize = 500;
 /// Longer than the server's millisecond times: a change after it has a later time.
 const CLOCK_STEP: Duration = Duration::from_millis(20);
+/// Long enough for a spawned close to queue its save, or find it in flight, and start waiting.
+const A_CLOSE_REACHES_ITS_WAIT: Duration = Duration::from_millis(100);
 
 #[tokio::test]
 async fn a_save_while_its_previous_save_is_in_flight_uses_the_new_etag() {
@@ -399,14 +402,9 @@ async fn a_rejected_put_reaches_the_errors_file_and_the_next_close() {
         config.group_commit_window = NO_WINDOW_END;
     })
     .await;
-    h.put("/f.txt", "v1").await;
-    h.put("/g.txt", "v1").await;
-    let mut before = Vec::new();
-    for name in ["/f.txt", "/g.txt"] {
-        let ino = h.ino(name).await;
-        before.push(h.core.open(ino, OpenMode::read_only()).await.unwrap().fh);
-        h.write_file(name, b"mine").await.unwrap();
-    }
+    // New files: their closes return before the save, so the handles opened before the
+    // failure meet the kept error later.
+    let before = queue_and_open(&h, &["/f.txt", "/g.txt"]).await;
     let other = h.second_mount();
     other.write_file("/f.txt", b"theirs").await.unwrap();
     other.write_file("/g.txt", b"theirs").await.unwrap();
@@ -416,6 +414,8 @@ async fn a_rejected_put_reaches_the_errors_file_and_the_next_close() {
     assert!(errors.contains("save /f.txt ESTALE"), "{errors}");
     assert!(errors.contains("save /g.txt ESTALE"), "{errors}");
 
+    // The root listing taken before the other mount's saves answers no `/f.txt` until it ages.
+    tokio::time::sleep(common::PAST_DEFAULT_FRESHNESS).await;
     let ino = h.ino("/f.txt").await;
     let after = h.core.open(ino, OpenMode::read_only()).await.unwrap().fh;
     assert_eq!(
@@ -435,6 +435,230 @@ async fn a_rejected_put_reaches_the_errors_file_and_the_next_close() {
         h.core.release(fh).await;
     }
     assert_eq!(h.server_bytes("/f.txt").await, b"theirs");
+}
+
+/// Opens the server file `path` for writing without truncating it: the save's base is the
+/// server version, so its entry carries `If-Match`.
+async fn open_edit(h: &Harness, path: &str) -> mindmount_mount::attr::Fh {
+    let ino = h.ino(path).await;
+    h.core.open(ino, write_mode()).await.unwrap().fh
+}
+
+/// The second mount saves `theirs` over `path` and waits for it.
+async fn change_elsewhere(h: &Harness, path: &str) {
+    let other = h.second_mount();
+    other.write_file(path, b"theirs").await.unwrap();
+    other.settle().await;
+}
+
+#[tokio::test]
+async fn close_of_an_edit_waits_for_its_batch() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.txt", "v1").await;
+    let fh = open_edit(&h, "/f.txt").await;
+    h.core
+        .write(fh, 0, Bytes::from_static(b"v2"))
+        .await
+        .unwrap();
+    let before = h.counts();
+    h.core.flush(fh).await.unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 1);
+    assert_eq!(h.server_bytes("/f.txt").await, b"v2");
+    h.core.release(fh).await;
+}
+
+#[tokio::test]
+async fn close_of_a_refused_edit_is_estale() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.txt", "v1").await;
+    let fh = open_edit(&h, "/f.txt").await;
+    change_elsewhere(&h, "/f.txt").await;
+    h.core
+        .write(fh, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    assert_eq!(h.core.flush(fh).await, Err(Errno::ESTALE));
+    let errors = h.core.error_log_text();
+    assert!(errors.contains("save /f.txt ESTALE"), "{errors}");
+    assert_eq!(h.server_bytes("/f.txt").await, b"theirs");
+    h.core.release(fh).await;
+}
+
+#[tokio::test]
+async fn rm_then_create_refused_at_close_is_estale() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f", "old").await;
+    h.ino("/f").await;
+    change_elsewhere(&h, "/f").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    let (_, opened) = h.core.create(root, "f", write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::ESTALE));
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn close_of_a_new_file_returns_before_its_save() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let (root, name) = h.parent_and_name("/n.txt").await;
+    let (_, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    let before = h.counts();
+    h.core.flush(opened.fh).await.unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 0);
+    assert!(h.server_lacks("/n.txt").await);
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 1);
+    assert_eq!(h.server_bytes("/n.txt").await, b"new");
+}
+
+#[tokio::test]
+async fn a_truncate_left_to_release_still_returns_before_its_save() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.txt", "v1").await;
+    let ino = h.ino("/f.txt").await;
+    let before = h.counts();
+    let fh = h.core.open(ino, truncate_mode()).await.unwrap().fh;
+    assert_eq!(h.core.flush(fh).await, Ok(()));
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 0);
+    h.core.release(fh).await;
+    h.settle().await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"");
+}
+
+#[tokio::test]
+async fn close_of_an_edit_with_a_lost_answer_returns_ok() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.txt", "v1").await;
+    let fh = open_edit(&h, "/f.txt").await;
+    h.core
+        .write(fh, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(
+        h.core.flush(fh).await,
+        Ok(()),
+        "a lost answer is no failure"
+    );
+    proxy.set(Mode::Pass);
+    settle_after_failures(&h).await;
+    h.core.release(fh).await;
+    h.settle().await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"mine");
+    let errors = h.core.error_log_text();
+    assert!(!errors.contains("ESTALE"), "{errors}");
+}
+
+#[tokio::test]
+async fn the_refusal_is_reported_once() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.txt", "v1").await;
+    let ino = h.ino("/f.txt").await;
+    let reader = h.core.open(ino, OpenMode::read_only()).await.unwrap().fh;
+    let first = open_edit(&h, "/f.txt").await;
+    let second = open_edit(&h, "/f.txt").await;
+    change_elsewhere(&h, "/f.txt").await;
+    h.core
+        .write(first, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    assert_eq!(h.core.flush(first).await, Err(Errno::ESTALE));
+    assert_eq!(
+        h.core.flush(reader).await,
+        Ok(()),
+        "the kept error is taken once"
+    );
+    assert_eq!(
+        h.core.flush(second).await,
+        Err(Errno::ESTALE),
+        "the second write handle shares the lost buffer"
+    );
+    let errors = h.core.error_log_text();
+    assert_eq!(errors.matches("save /f.txt ESTALE").count(), 1, "{errors}");
+    for fh in [reader, first, second] {
+        h.core.release(fh).await;
+    }
+}
+
+/// Two write handles on one edited file: the second's bytes ride the first's batch, which is
+/// in flight when the second closes. Both closes wait for it, and both answer the refusal: the
+/// one kept error goes to one of them, the lost buffer answers the other. A read handle
+/// closed after them gets nothing: the kept error was taken once.
+#[tokio::test]
+async fn every_close_whose_bytes_ride_a_refused_batch_is_estale() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.txt", "v1").await;
+    let ino = h.ino("/f.txt").await;
+    let reader = h.core.open(ino, OpenMode::read_only()).await.unwrap().fh;
+    let first = open_edit(&h, "/f.txt").await;
+    let second = open_edit(&h, "/f.txt").await;
+    change_elsewhere(&h, "/f.txt").await;
+    h.core
+        .write(first, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    h.core
+        .write(second, 4, Bytes::from_static(b"!"))
+        .await
+        .unwrap();
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    let core = h.core.clone();
+    let first_close = tokio::spawn(async move { core.flush(first).await });
+    hold.entered().await;
+    let core = h.core.clone();
+    let second_close = tokio::spawn(async move { core.flush(second).await });
+    tokio::time::sleep(A_CLOSE_REACHES_ITS_WAIT).await;
+    assert!(
+        !second_close.is_finished(),
+        "the second close waits for the batch in flight"
+    );
+    hold.release();
+    assert_eq!(first_close.await.unwrap(), Err(Errno::ESTALE));
+    assert_eq!(second_close.await.unwrap(), Err(Errno::ESTALE));
+    assert_eq!(
+        h.core.flush(reader).await,
+        Ok(()),
+        "the kept error is taken once"
+    );
+    let errors = h.core.error_log_text();
+    assert_eq!(errors.matches("save /f.txt ESTALE").count(), 1, "{errors}");
+    assert_eq!(h.server_bytes("/f.txt").await, b"theirs");
+    for fh in [reader, first, second] {
+        h.core.release(fh).await;
+    }
 }
 
 #[tokio::test]
@@ -836,8 +1060,9 @@ async fn a_lost_put_retried_as_too_large_replays_its_key() {
     .await;
     h.put("/f.bin", "v1").await;
     let body = vec![b'x'; OVER_LOWERED_LIMIT];
-    h.write_file("/f.bin", &body).await.unwrap();
+    // Before the close: the close of an edit sends its batch, and that answer is lost.
     let lose = h.core.lose_answers(RequestKind::Batch);
+    h.write_file("/f.bin", &body).await.unwrap();
     assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::ETIMEDOUT));
     h.api()
         .update_tenant_settings(|settings| {
@@ -866,8 +1091,9 @@ async fn a_lost_put_grown_past_the_limit_replays_its_key() {
     })
     .await;
     h.put("/f.bin", "v1").await;
-    h.write_file("/f.bin", b"small").await.unwrap();
+    // Before the close: the close of an edit sends its batch, and that answer is lost.
     let lose = h.core.lose_answers(RequestKind::Batch);
+    h.write_file("/f.bin", b"small").await.unwrap();
     assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::ETIMEDOUT));
     let ino = h.ino("/f.bin").await;
     let opened = h.core.open(ino, write_mode()).await.unwrap();
@@ -960,8 +1186,11 @@ async fn unlink_sends_nothing_until_the_batch() {
         config.group_commit_window = NO_WINDOW_END;
     })
     .await;
+    // All on the server before the mount looks: a listing of the root answers for a while.
     for i in 0..FILES_UNLINKED_TOGETHER {
         h.put(&format!("/f{i}"), "x").await;
+    }
+    for i in 0..FILES_UNLINKED_TOGETHER {
         h.ino(&format!("/f{i}")).await;
     }
     let before = h.counts();
@@ -1125,6 +1354,178 @@ async fn a_failed_delete_shows_the_file_and_its_folders_again() {
     );
     assert!(h.try_ino("/d/e").await.unwrap().is_some());
     assert_eq!(h.read_file("/d/e/f").await.unwrap(), b"theirs");
+}
+
+/// A short freshness window that ends long before the test sends its queue.
+fn aged_records(config: &mut mindmount_mount::MountConfig) {
+    common::short_freshness(config);
+    config.group_commit_window = NO_WINDOW_END;
+}
+
+#[tokio::test]
+async fn unlink_after_the_record_aged_sends_no_stat() {
+    let h = Harness::with_config(aged_records).await;
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        h.put(&format!("/d/f{i}"), "x").await;
+    }
+    let d = h.ino("/d").await;
+    let fh = h.core.opendir(d).await.unwrap();
+    h.core.releasedir(fh);
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let before = h.counts();
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        h.core.unlink(d, &format!("f{i}")).await.unwrap();
+    }
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Stat], used[RequestKind::Batch]), (0, 1));
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        assert!(h.server_lacks(&format!("/d/f{i}")).await);
+    }
+}
+
+#[tokio::test]
+async fn unlink_without_a_record_still_stats() {
+    let h = Harness::with_config(aged_records).await;
+    h.put("/f", "x").await;
+    let before = h.counts();
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    h.settle().await;
+    assert!(h.server_lacks("/f").await);
+}
+
+#[tokio::test]
+async fn unlink_with_an_aged_folder_record_stats_and_is_eisdir() {
+    let h = Harness::with_config(aged_records).await;
+    h.put("/d/x", "x").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    listed_child(&h, root, "d").await;
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let before = h.counts();
+    assert_eq!(h.core.unlink(root, "d").await, Err(Errno::EISDIR));
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    assert!(!h.server_lacks("/d/x").await);
+}
+
+/// Lists `/d` holding `count` files, so the mount holds a record of the folder.
+async fn listed_folder_of_files(h: &Harness, count: usize) -> mindmount_mount::attr::Ino {
+    for i in 0..count {
+        h.put(&format!("/d/f{i}"), "x").await;
+    }
+    let d = h.ino("/d").await;
+    let fh = h.core.opendir(d).await.unwrap();
+    h.core.releasedir(fh);
+    d
+}
+
+/// Spec "A folder's attributes survive this mount's changes below it": `rm -r` under
+/// `default_permissions` asks the folder's attributes before each removal.
+#[tokio::test]
+async fn getattr_of_a_folder_after_an_unlink_inside_sends_no_stat() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let d = listed_folder_of_files(&h, 3).await;
+    for name in ["f0", "f1"] {
+        h.core.unlink(d, name).await.unwrap();
+        h.settle().await;
+        let before = h.counts();
+        let attr = h.core.getattr(d).await.unwrap().attr;
+        assert_eq!((attr.ino, attr.kind), (d, Kind::Dir));
+        assert_eq!(
+            h.counts().since(&before)[RequestKind::Stat],
+            0,
+            "after {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn getattr_after_the_window_asks_again() {
+    let h = Harness::with_config(aged_records).await;
+    let d = listed_folder_of_files(&h, 3).await;
+    h.core.unlink(d, "f0").await.unwrap();
+    h.settle().await;
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let before = h.counts();
+    assert_eq!(h.core.getattr(d).await.unwrap().attr.kind, Kind::Dir);
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+}
+
+/// Spec "Folders": a folder this mount emptied is kept, whether its attributes come from
+/// the record kept for them or, once that is old, from the server's `404`.
+#[tokio::test]
+async fn a_folder_this_mount_emptied_still_answers_as_a_folder() {
+    let h = Harness::with_config(aged_records).await;
+    let d = listed_folder_of_files(&h, 2).await;
+    for name in ["f0", "f1"] {
+        h.core.unlink(d, name).await.unwrap();
+    }
+    h.settle().await;
+    assert!(h.server_lacks("/d").await);
+    let attr = h.core.getattr(d).await.unwrap().attr;
+    assert_eq!((attr.ino, attr.kind), (d, Kind::Dir));
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let attr = h.core.getattr(d).await.unwrap().attr;
+    assert_eq!((attr.ino, attr.kind), (d, Kind::Dir));
+    assert_eq!(h.names_at("/d").await, [".", ".."]);
+}
+
+/// The record kept for attributes answers only `getattr`: a lookup of the folder's name
+/// asks the server, since the folder may have vanished with the change.
+#[tokio::test]
+async fn lookup_of_the_folder_still_asks() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let d = listed_folder_of_files(&h, 3).await;
+    h.core.unlink(d, "f0").await.unwrap();
+    h.settle().await;
+    let before = h.counts();
+    assert_eq!(h.ino("/d").await, d);
+    let used = h.counts().since(&before);
+    assert_eq!(used[RequestKind::Stat] + used[RequestKind::List], 1);
+}
+
+#[tokio::test]
+async fn an_aged_record_of_a_file_changed_elsewhere_fails_at_the_batch() {
+    let h = Harness::with_config(aged_records).await;
+    h.put("/f", "mine").await;
+    h.ino("/f").await;
+    let other = h.second_mount();
+    other.write_file("/f", b"theirs").await.unwrap();
+    other.settle().await;
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    h.settle().await;
+    let errors = h.core.error_log_text();
+    assert!(errors.contains("delete /f ESTALE"), "{errors}");
+    assert_eq!(h.read_file("/f").await.unwrap(), b"theirs");
+    assert_eq!(h.server_bytes("/f").await, b"theirs");
+}
+
+#[tokio::test]
+async fn an_aged_record_of_a_file_deleted_elsewhere_counts_as_done() {
+    let h = Harness::with_config(aged_records).await;
+    h.put("/f", "mine").await;
+    h.ino("/f").await;
+    let other = h.second_mount();
+    other.ino("/f").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    other.core.unlink(root, "f").await.unwrap();
+    other.settle().await;
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    h.core.unlink(root, "f").await.unwrap();
+    h.settle().await;
+    let errors = h.core.error_log_text();
+    assert!(!errors.contains("delete /f"), "{errors}");
+    assert!(h.server_lacks("/f").await);
 }
 
 #[tokio::test]

@@ -1,6 +1,9 @@
 use crate::common;
 
-use common::{Actor, JwtIssuer, TestApp};
+use common::{
+    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, reset_statements_of, spawn_counting,
+    statements_of,
+};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, ListResponse, NodeKind};
@@ -327,6 +330,210 @@ async fn stat_reports_files_implicit_folders_and_missing_paths() {
         ErrorCode::NotFound,
     )
     .await;
+}
+
+/// What one `stat` answers: the status and, for a 200, the entry's kind, `implicit` and
+/// `can_write`.
+#[derive(Debug, PartialEq)]
+struct StatAnswer {
+    status: u16,
+    entry: Option<(NodeKind, bool, bool)>,
+}
+
+async fn stat_answer(actor: &Actor<'_>, path: &str) -> StatAnswer {
+    let response = browse(actor, "/v1/stat", path).await;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return refused(status);
+    }
+    let entry: EntryMeta = response.json().await.unwrap();
+    found(entry.kind, entry.implicit, entry.can_write)
+}
+
+fn found(kind: NodeKind, implicit: bool, can_write: bool) -> StatAnswer {
+    StatAnswer {
+        status: 200,
+        entry: Some((kind, implicit, can_write)),
+    }
+}
+
+fn refused(status: u16) -> StatAnswer {
+    StatAnswer {
+        status,
+        entry: None,
+    }
+}
+
+/// Guards the answers of `stat` for every kind of path, whatever the queries behind them.
+#[tokio::test]
+async fn stat_answers_for_each_kind_of_path() {
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    let admin = app.with_token(&issuer.admin_token(&app.tenant));
+    for path in [
+        "/docs/a.md",
+        "/secret.md",
+        "/team/t.md",
+        "/locked/open/x.md",
+    ] {
+        admin.seed_text(path, "x").await;
+    }
+    app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
+        .await;
+    app.db_make_carrier("/team", &[("user", "alice", true, true)])
+        .await;
+    app.db_make_carrier("/locked", &[("user", "bob", true, true)])
+        .await;
+    app.db_make_carrier("/locked/open/x.md", &[("user", "alice", true, true)])
+        .await;
+    app.db_insert_link("/links/team", "/team", true).await;
+
+    let alice_token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, None);
+    let docs_only_token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/docs"]));
+    let alice = app.with_token(&alice_token);
+    let docs_only = app.with_token(&docs_only_token);
+    let cases: [(&str, &Actor<'_>, &str, StatAnswer); 15] = [
+        (
+            "a file",
+            &alice,
+            "/docs/a.md",
+            found(NodeKind::File, false, true),
+        ),
+        (
+            "a file the caller cannot read",
+            &alice,
+            "/secret.md",
+            refused(404),
+        ),
+        (
+            "an anchor",
+            &alice,
+            "/team",
+            found(NodeKind::Dir, false, true),
+        ),
+        (
+            "an unreadable anchor with a readable file below",
+            &alice,
+            "/locked",
+            found(NodeKind::Dir, true, false),
+        ),
+        (
+            "an implicit folder",
+            &alice,
+            "/docs",
+            found(NodeKind::Dir, true, true),
+        ),
+        (
+            "a missing name in a folder",
+            &alice,
+            "/docs/nope.md",
+            refused(404),
+        ),
+        (
+            "a missing name in a missing folder",
+            &alice,
+            "/nope/x.md",
+            refused(404),
+        ),
+        ("a name below a file", &alice, "/docs/a.md/x", refused(409)),
+        (
+            "a name below a file the caller cannot read",
+            &alice,
+            "/secret.md/x",
+            refused(404),
+        ),
+        (
+            "an ancestor of the token's paths",
+            &docs_only,
+            "/",
+            refused(403),
+        ),
+        (
+            "a path outside the token's paths",
+            &docs_only,
+            "/team",
+            refused(403),
+        ),
+        (
+            "a link as the final entry",
+            &alice,
+            "/links/team",
+            found(NodeKind::Link, false, true),
+        ),
+        (
+            "a path through a link",
+            &alice,
+            "/links/team/t.md",
+            found(NodeKind::File, false, true),
+        ),
+        ("the root", &alice, "/", found(NodeKind::Dir, false, true)),
+        (
+            "a file as an fs:admin caller",
+            &admin,
+            "/secret.md",
+            found(NodeKind::File, false, true),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, actor, path, expected) in cases {
+        let actual = stat_answer(actor, path).await;
+        if actual != expected {
+            wrong.push(format!(
+                "{case} ({path}): {actual:?}, expected {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A stat with no link on the path reads the tables in one statement, inside the read
+/// transaction: `BEGIN` with the tenant setting, the statement, `COMMIT`.
+#[tokio::test]
+async fn a_stat_without_links_runs_one_query() {
+    let (app, role) = spawn_counting().await;
+    app.root().seed_text("/f.md", "x").await;
+    app.root().seed_text("/implicit/x.md", "x").await;
+    app.db_make_carrier("/anchor", &[("tenant", "*", true, true)])
+        .await;
+
+    let alice = app.user("alice");
+    let mut wrong = Vec::new();
+    for path in ["/f.md", "/anchor", "/implicit", "/implicit/missing.md"] {
+        // The first run of a statement on a connection may look up types first.
+        browse(&alice, "/v1/stat", path).await;
+        reset_statements_of(&app, role).await;
+        browse(&alice, "/v1/stat", path).await;
+        let statements = statements_of(&app, role).await;
+        let calls_of = |matches: &dyn Fn(&str) -> bool| -> i64 {
+            statements
+                .iter()
+                .filter(|(query, _)| matches(query))
+                .map(|(_, calls)| calls)
+                .sum()
+        };
+        let reads_tables = |query: &str| query.contains("nodes") || query.contains("acl_entries");
+        let begins = |query: &str| query.starts_with("BEGIN");
+        let sets_tenant = |query: &str| query.starts_with("SELECT set_config");
+        let commits = |query: &str| query == "COMMIT";
+        let others = statements
+            .iter()
+            .filter(|(query, _)| {
+                !(reads_tables(query) || begins(query) || sets_tenant(query) || commits(query))
+            })
+            .count();
+        let counts = (
+            calls_of(&reads_tables),
+            calls_of(&begins),
+            calls_of(&sets_tenant),
+            calls_of(&commits),
+            others,
+        );
+        if counts != (1, 1, 1, 1, 0) {
+            wrong.push(format!(
+                "{path}: (table reads, BEGIN, set_config, COMMIT, others) = {counts:?}:\n{statements:#?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
 /// `/shared` is unreadable to alice except for `/shared/d`, so only the descendant fallback

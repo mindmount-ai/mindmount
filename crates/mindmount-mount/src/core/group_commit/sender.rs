@@ -21,6 +21,7 @@ use super::queue::{DeleteEnd, Pushed, fitting_byte_cap};
 use super::{Condition, Entry, EntryKind, Queue};
 use crate::attr::Ino;
 use crate::buffer::{GroupSend, PendingUpload, WriteState};
+use crate::core::listings::ListingChange;
 use crate::core::write::{Attempt, UploadOutcome, outcome_unknown};
 use crate::core::{Binding, Inner, MountCore, log_failure_records};
 use crate::errno::{Errno, LoggedOp, Op, errno_for, is_not_found};
@@ -125,6 +126,9 @@ struct InFlight {
     paths: Vec<FsPath>,
     /// The paths it deletes: hidden until their results are applied.
     deletes: HashSet<FsPath>,
+    /// The paths it saves on top of a server version (`If-Match`): a close that finds its
+    /// bytes in this batch waits for it, as for a queued one (`carries_if_match`).
+    must_match: HashSet<FsPath>,
 }
 
 /// What `GroupCommit::queue_delete` did.
@@ -353,6 +357,17 @@ impl GroupCommit {
             .unwrap()
             .queue
             .queued_smaller_than(path, size)
+    }
+
+    /// A save of `path` on top of a server version (`If-Match`) is queued, waiting, or in the
+    /// batch in flight (see `Queue::carries_if_match`).
+    pub fn carries_if_match(&self, path: &FsPath) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.queue.carries_if_match(path)
+            || state
+                .in_flight
+                .as_ref()
+                .is_some_and(|batch| batch.must_match.contains(path))
     }
 
     /// An entry is queued at `path` or below it.
@@ -584,6 +599,13 @@ impl GroupCommit {
                     .filter(|(_, entry)| entry.is_delete())
                     .map(|(_, entry)| entry.path.clone())
                     .collect(),
+                must_match: batch
+                    .iter()
+                    .filter(|(_, entry)| {
+                        !entry.is_delete() && matches!(entry.condition, Condition::IfMatch(_))
+                    })
+                    .map(|(_, entry)| entry.path.clone())
+                    .collect(),
             });
             batch
         };
@@ -641,6 +663,7 @@ impl GroupCommit {
         if let Some(batch) = state.in_flight.as_mut() {
             batch.paths.retain(|path| *path != entry.path);
             batch.deletes.remove(&entry.path);
+            batch.must_match.remove(&entry.path);
         }
         state.queue.put_back_unsent(seq, entry);
         state.window_started.get_or_insert_with(Instant::now);
@@ -1110,7 +1133,7 @@ impl MountCore {
         }
         self.inner.meta.lock().invalidate(path);
         self.inner.inodes.lock().forget_emptied_up_to(path);
-        self.inner.listings.forget_above(path);
+        self.listings_changed(ListingChange::DeleteRefused(path.clone()));
         self.inner.group_commit.show_folders_above(path);
         self.inner.prefetcher.invalidate(path);
         let end = DeleteEnd::Failed(entry.condition.clone());

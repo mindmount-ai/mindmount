@@ -66,6 +66,15 @@ pub async fn effective(
         .fetch_one(conn)
         .await
         .db("effective")?;
+    effective_from_stored(value, defaults)
+}
+
+/// The effective settings from the stored JSON, for a caller that read it with other work
+/// in one statement (`lock_paths_reading_settings`).
+pub fn effective_from_stored(
+    value: serde_json::Value,
+    defaults: &TenantDefaults,
+) -> AppResult<EffectiveSettings> {
     let stored: TenantSettings = serde_json::from_value(value)
         .map_err(|error| AppError::internal_from("decoding the stored settings", error))?;
     Ok(EffectiveSettings::from_stored(&stored, defaults))

@@ -40,13 +40,15 @@ English. A new internal term is added here first.
 - **Delete queue**: S3 keys that no file and no version references any more (the
   `object_deletes` table), deleted by a background job after a grace period.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
-  yet. Example: after `write()` and before `close()`. After `close()` its save may still wait
-  in the group commit queue.
+  yet. Example: after `write()` and before `close()`. After `close()` a new file's save, a save left to the last
+  release, or a save whose close wait failed may still wait in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
 - **Folder version**: the record of when a folder existed while its parent was versioned,
   from its first entry (a file, a link or an anchor) to its last (`folder_versions`). A
   point-in-time view of a folder reads its subfolders from these rows.
+- **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
+  within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
 - **Group commit**: the mount's way of saving: saves and deletes wait in a queue for up to
   `group_commit_window_ms` (10 ms by default) and go to the server together, as one batch.
 - **History policy**: whether the changes of the files below a folder keep versions: `on`
@@ -110,7 +112,8 @@ English. A new internal term is added here first.
   its file and nothing changed the file since; no baseline is needed then.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
-  released. It may wait in the group commit queue for a few milliseconds after `close` returns.
+  released. `close` of an edited file waits for its save; a new file's save may wait in the group commit
+  queue for a few milliseconds after `close` returns.
   A save succeeds only if the file is still the version the mount last saw.
 - **Searchable text**: the text server grep searches for a file, kept in the file's
   `content_text` column. Today it is the content of a small text file; later it will also

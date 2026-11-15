@@ -548,8 +548,20 @@ How it behaves:
   (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
   reads. The conflict is listed in `/.mindmount/errors`; opening the file again reads the
   new version.
-- Saves are grouped. Written data is queued on `close`, and `close()` of a queued save returns
-  before the save; a file saved directly (see below: over the inline limit, `O_APPEND`, a
+- Folder prefetch: when a program probes names that are not there (a package manager looking for
+  files), the second miss in a folder within 1 s lists the folder once (one page of up to 1,000
+  names) instead of asking the server about each name. For 1 s the listing answers lookups in
+  that folder, found or not found; the mount's own changes always win, and a failed listing is
+  never taken as "not found". A name another mount or an API client creates (or deletes) can take up to 1 s to show to a lookup
+  in a folder this mount just listed; an `ls` of the folder shows it at once, unless a recursive
+  walk is in progress.
+- A listing that answers `404` (nothing visible at or below the folder) answers every name in it "not found" for 1 s.
+- The first miss in a folder this mount made lists it at once, and `mkdir` takes a name a recent listing lacks as free, with no `stat`.
+- A `404` from `stat` is kept for 1 s like a found record, so the checks right after a lookup send no second `stat`; a lookup it answers is cached by the kernel only for the time it has left.
+- During `rm -r`, a folder's attributes come from its record (less than 1 s old) through this mount's deletes below it: about one `stat` per folder per second.
+- A recursive read does not start while this mount has a delete queued or in flight at or below its root.
+- Saves are grouped. Written data is queued on `close`, and `close()` of a queued new file returns
+  before the save, while `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; a file saved directly (see below: over the inline limit, `O_APPEND`, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see
   below). A closed file waiting in the queue keeps its content in memory, so the files the
   queue holds use no open files in the mount process; that memory is at most about three full
@@ -557,8 +569,11 @@ How it behaves:
   holds its own upload body). The mount sends the queue as one batch request (`POST /v1/batch`) once
   `group_commit_window_ms` (10 ms) has passed since the first entry, or when 1,000 entries or
   64 MiB are waiting, with one batch in flight at a time. `unlink` of a file is queued the
-  same way and hides the name at once, so `rm -r` of a large tree sends a few batches, not a
-  request per file, and its `rmdir` answers locally. `fsync` (on any descriptor, so `sync F`
+  same way, from the mount's record of the file whatever its age (no `stat` first), and hides
+  the name at once, so `rm -r` of a large tree sends a few batches, not a
+  request per file, and its `rmdir` answers locally. If the file changed on another mount since the
+  record, the server refuses the delete: a line goes to `/.mindmount/errors` and the file shows
+  again. `fsync` (on any descriptor, so `sync F`
   works) sends the queue, waits, and saves directly what the queue does not take; a rename, an append, a truncate of a closed file and an `rmdir` that cannot answer
   locally first send the queue and wait for the answer. A file the batch cannot carry (over the
   tenant's inline limit, 256 KiB by default, or opened with `O_APPEND`) is saved directly.
@@ -566,7 +581,7 @@ How it behaves:
   last read or saved for the file (else the version current when it was opened for
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
   problem is listed in `/.mindmount/errors` (operation `save`, `delete`, or `create` for a
-  lost exclusive create). For a queued save, an error reaches `close` only for a descriptor
+  lost exclusive create). For a new file's queued save, an error reaches `close` only for a descriptor
   opened before the failure, and once; otherwise the next `fsync` of the file reports it. There are no conflict
   copies.
 - Within one mount, a reader sees writes that are not saved yet.

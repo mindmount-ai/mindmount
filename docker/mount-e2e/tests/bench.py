@@ -48,13 +48,15 @@ def allowed(most, seconds):
 
 
 # 20,000 entries are 20 pages of 1,000; each started second, the path walk (mount root,
-# bench folder, listed folder) is revalidated once. Nothing else may be sent.
+# bench folder, listed folder) is revalidated once. One more listing is the folder prefetch,
+# which lists a folder in place of the stats a second lookup miss would send. Nothing else may be sent.
 LS_LONG_PAGES = 20
+LS_LONG_PREFETCH_LISTINGS = 1
 LS_LONG_REVALIDATIONS = PerStartedSecond(3)
 LS_LONG_LIMITS = {
-    "list": LS_LONG_PAGES,
+    "list": LS_LONG_PAGES + LS_LONG_PREFETCH_LISTINGS,
     "stat": LS_LONG_REVALIDATIONS,
-    "total": PerStartedSecond(LS_LONG_REVALIDATIONS.count, base=LS_LONG_PAGES),
+    "total": PerStartedSecond(LS_LONG_REVALIDATIONS.count, base=LS_LONG_PAGES + LS_LONG_PREFETCH_LISTINGS),
 }
 
 
