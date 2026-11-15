@@ -73,8 +73,8 @@ pub(crate) struct Locked<'c, 'env: 'c, V> {
 pub(crate) enum Opening {
     /// Postgres chooses between custom and generic plans, as by default.
     Plain,
-    /// Generic plans from the first call (`Db::tenant_tx_generic_plans`): for the batch,
-    /// whose statements would otherwise be planned again on every call.
+    /// Generic plans from the first call (`Db::tenant_tx_generic_plans`): for a batch
+    /// without deletes, whose statements would otherwise be planned again on every call.
     GenericPlans,
 }
 

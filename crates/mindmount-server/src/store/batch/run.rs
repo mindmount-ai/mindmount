@@ -220,6 +220,25 @@ struct Batch<'a> {
 }
 
 impl Batch<'_> {
+    /// How each attempt's transaction plans its statements. A batch of puts runs its
+    /// statements on generic plans, so they are not planned again on every call. A batch
+    /// with a delete leaves the choice to Postgres: the foreign-key checks of a node delete
+    /// run under the same setting, and a generic plan of the carrier check
+    /// (`acl_node_id = $2`) estimates that a typical carrier carries the whole tenant, so it
+    /// reads the tenant's partition for each deleted node (about 7 ms a node in a tenant of
+    /// 20,000 nodes on one carrier). A custom plan reaches the carrier index.
+    fn opening(&self) -> Opening {
+        let deletes = self
+            .items
+            .iter()
+            .any(|item| matches!(item, BatchItem::Delete(_)));
+        if deletes {
+            Opening::Plain
+        } else {
+            Opening::GenericPlans
+        }
+    }
+
     /// One attempt in its own transaction.
     async fn attempt(&self, lock: LockMode, write: WriteMode) -> AppResult<Attempt> {
         let batch = *self;
@@ -234,7 +253,7 @@ impl Batch<'_> {
                     op.tenant,
                     LockRequested { targets, defaults },
                     "the batch",
-                    Opening::GenericPlans,
+                    batch.opening(),
                     |Locked { tx, resolved, .. }| {
                         Box::pin(async move {
                             if resolved.link_crossed {
@@ -259,7 +278,7 @@ impl Batch<'_> {
                     op.tenant,
                     LockItems { targets },
                     "the batch",
-                    Opening::GenericPlans,
+                    batch.opening(),
                     |Locked { tx, resolved, .. }| {
                         Box::pin(async move {
                             let inline_max_bytes = settings::effective(tx, op.tenant, defaults)

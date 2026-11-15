@@ -80,7 +80,10 @@ impl Db {
     /// (`SET LOCAL plan_cache_mode = force_generic_plan`, in the same opening statement).
     /// A batch's statements look rows up by key on `tenant_id`'s partition, which a generic
     /// plan prunes at run time, so planning them again for every call's values buys nothing
-    /// and costs about 2 ms a batch. The setting ends with the transaction: other requests on
+    /// and costs about 2 ms a batch. The setting reaches every statement the transaction
+    /// runs, the foreign-key checks Postgres makes among them, so a transaction that deletes
+    /// nodes must not use it: a generic plan of the carrier check reads the tenant's whole
+    /// partition (`Batch::opening`). The setting ends with the transaction: other requests on
     /// the connection, the listings among them, keep their custom plans.
     pub async fn tenant_tx_generic_plans(
         &self,

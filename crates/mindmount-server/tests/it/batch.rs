@@ -3253,12 +3253,14 @@ const EXPECTED_CREATED: i64 = 5;
 const EXPECTED_REPLACED: i64 = 5;
 const EXPECTED_DELETED: i64 = 5;
 
-/// Once a connection has run a batch of a shape, the next batch of that shape plans none of
-/// its statements again: each reuses its prepared statement's generic plan. The opening
-/// statement's parts are left out, as the counting rule does: a `SELECT set_config` sent as
-/// simple text is planned on every call.
+/// Once a connection has run a batch of puts of a shape, the next batch of that shape plans
+/// none of its statements again: each reuses its prepared statement's generic plan. A batch
+/// with a delete keeps Postgres's own choice of plans
+/// (`only_a_batch_without_deletes_forces_generic_plans`). The opening statement's parts are
+/// left out, as the counting rule does: a `SELECT set_config` sent as simple text is planned
+/// on every call.
 #[tokio::test]
-async fn a_batch_does_not_plan_its_queries_again() {
+async fn a_batch_of_puts_does_not_plan_its_queries_again() {
     let (database_url, role) = counting_role().await;
     track_planning_of(&database_url).await;
     let app = TestApp::spawn_with(|config| {
@@ -3287,22 +3289,54 @@ async fn a_batch_does_not_plan_its_queries_again() {
         )
         .await,
     );
-    let [w0, w1, w2] = &etags_of(&app, warm).await;
-    let [c0, c1, c2] = &etags_of(&app, SHAPE_PATHS).await;
-    planned.extend(
-        planned_again(
-            &app,
-            role,
-            three_deletes(warm, [w0, w1, w2]),
-            three_deletes(SHAPE_PATHS, [c0, c1, c2]),
-        )
-        .await,
-    );
     assert!(
         planned.is_empty(),
         "statements planned again:\n{}",
         planned.join("\n")
     );
+}
+
+/// A batch that deletes leaves the choice between custom and generic plans to Postgres: the
+/// foreign-key checks of a node delete run under it too, and a generic plan of the carrier
+/// check reads the tenant's whole partition for each deleted node. A batch of puts opens
+/// with generic plans; one with a delete among its puts does not.
+#[tokio::test]
+async fn only_a_batch_without_deletes_forces_generic_plans() {
+    let (database_url, role) = counting_role().await;
+    let app = TestApp::spawn_with(|config| config.database_url = database_url).await;
+    let mixed_put = put_json("/m/new.md", "p0");
+    let puts = three_puts(SHAPE_PATHS, None);
+    let forced_by_puts = forced_generic_plans(&app, role, puts).await;
+    let [e0, e1, e2] = &etags_of(&app, SHAPE_PATHS).await;
+    let forced_by_deletes =
+        forced_generic_plans(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
+    app.root().seed_text("/m/old.md", "o").await;
+    let mixed =
+        BatchForm::new(items_json(vec![mixed_put, delete_json("/m/old.md")])).part("p0", "mixed");
+    let forced_by_mixed = forced_generic_plans(&app, role, mixed).await;
+
+    assert_eq!(
+        (forced_by_puts, forced_by_deletes, forced_by_mixed),
+        (1, 0, 0),
+        "batches that forced generic plans: (puts, deletes, a put and a delete)"
+    );
+}
+
+/// How many transactions `form`'s batch opened with `plan_cache_mode = force_generic_plan`.
+/// Every item must succeed, so the count is of the batch's run, not of a refusal.
+async fn forced_generic_plans(app: &TestApp, role: u32, form: BatchForm) -> i64 {
+    reset_statements_of(app, role).await;
+    let statuses = item_statuses(send_batch(app.root(), form).await).await;
+    assert!(
+        statuses.iter().all(|status| (200..300).contains(status)),
+        "{statuses:?}"
+    );
+    statements_of(app, role)
+        .await
+        .into_iter()
+        .filter(|(query, _)| query.starts_with("SET LOCAL plan_cache_mode"))
+        .map(|(_, calls)| calls)
+        .sum()
 }
 
 /// Runs `warm`, then `checked` of the same shape, and returns the statements `checked`

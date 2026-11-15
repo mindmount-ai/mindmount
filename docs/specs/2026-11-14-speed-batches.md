@@ -32,7 +32,7 @@ Only the number of statements changes. For a batch whose paths cross no link:
 
 | Today | After |
 |---|---|
-| `BEGIN` + `set_config`; tenant settings; idempotency cutoff (3) | one opening statement: `BEGIN`, `set_config` and `plan_cache_mode` (see below); the cutoff inside the statements that use it (1) |
+| `BEGIN` + `set_config`; tenant settings; idempotency cutoff (3) | one opening statement: `BEGIN`, `set_config` and, without deletes, `plan_cache_mode` (see below); the cutoff inside the statements that use it (1) |
 | resolve, lock, resolve again (3) | lock with the tenant settings read in the same statement, then resolve once (2) |
 | `nodes_below`, `locked_versions`, `recall_keys`, `LINKS_TO` (2–3) | one statement (1) |
 | `SAVEPOINT`, the write, `RELEASE` (3, 4 for deletes) | the write, returning what the answer needs (1; 2 for a batch with puts and deletes) |
@@ -54,10 +54,15 @@ Only the number of statements changes. For a batch whose paths cross no link:
   database's own `now()`, as today.
 - **Tenant settings** are still read in the batch's own transaction (never cached), as
   `settings::put` requires.
-- **Generic plans for the batch's own queries** on the partitioned tables
-  (`SET LOCAL plan_cache_mode = force_generic_plan`, in the opening statement), so they are not
-  planned again on every call; pruning on `tenant_id` happens at run time. Listings keep their
-  custom plans (`listing.rs`): the setting is local to the batch's transaction.
+- **Generic plans for a batch without deletes** on the partitioned tables
+  (`SET LOCAL plan_cache_mode = force_generic_plan`, in the opening statement), so its queries
+  are not planned again on every call; pruning on `tenant_id` happens at run time. A batch with
+  a delete leaves the choice to Postgres: the setting also reaches the foreign-key checks of a
+  node delete, and a generic plan of the carrier check (`acl_node_id = $2`) reads the tenant's
+  whole partition for each deleted node, since nearly every node of a tenant shares a few
+  carriers (measured: a 139-item delete in a tenant of 20,000 nodes took about 1.1 s instead of
+  70 ms). Listings keep their custom plans (`listing.rs`): the setting is local to the batch's
+  transaction.
 - **Kept:** `synchronous_commit = on`; the foreign keys (their per-item cost is out of scope);
   the batch's answer, item by item, including `inline_max_bytes`; a JWT caller's permission
   queries (the benchmark's caller has none; they stay as they are).

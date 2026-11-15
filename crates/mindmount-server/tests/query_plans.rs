@@ -2,8 +2,9 @@
 //! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `snapshots` or
 //! `idempotency_keys`. Each query is
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
-//! a prepared statement settles on after a few executions. A statement of `POST /v1/batch` is
-//! also planned as the batch runs it: a generic plan from the first call, pruned at start.
+//! a prepared statement settles on after a few executions. A statement of `POST /v1/batch`
+//! that a batch without deletes runs is also planned as that batch runs it: a generic plan
+//! from the first call, pruned at start.
 
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
@@ -851,8 +852,10 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind("s")
         })
         .await;
-    let delete = planner
-        .check_batch("batch: delete files", DELETE_NODES_SQL, |q| {
+    // A batch with a delete keeps Postgres's own choice of plans (`Batch::opening`), so the
+    // delete is planned both ways, not as a forced generic plan.
+    planner
+        .check("batch: delete files", DELETE_NODES_SQL, |q| {
             q.bind(tenant).bind(vec![doc])
         })
         .await;
@@ -870,13 +873,12 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind("s")
         })
         .await;
-    for (label, plan) in [("delete", &delete[2]), ("update", &update[2])] {
-        assert!(
-            uses_primary_key(plan, "nodes") && prunes_at_start(plan) && !seq_scans(plan, "nodes"),
-            "the batch {label}, as a batch runs it, does not reach nodes by its primary key \
-             and prune at start:\n{plan:#}"
-        );
-    }
+    let plan = &update[2];
+    assert!(
+        uses_primary_key(plan, "nodes") && prunes_at_start(plan) && !seq_scans(plan, "nodes"),
+        "the batch update, as a batch runs it, does not reach nodes by its primary key and \
+         prune at start:\n{plan:#}"
+    );
     planner
         .check("batch: remember idempotency keys", REMEMBER_KEYS_SQL, |q| {
             q.bind(tenant)
@@ -923,7 +925,10 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     }
 
     // The foreign-key check a node delete makes: no node may name the deleted one as its
-    // carrier. It must go through the carrier index, not read the tenant's partition.
+    // carrier. It must go through the carrier index, not read the tenant's partition. The
+    // generic plan does here only because the neighbours' carriers share the partition: for
+    // a tenant alone in its partition with one carrier it estimates every row and reads the
+    // partition, which is why a batch with a delete does not force generic plans.
     let [custom, generic] = planner
         .check("carrier foreign-key check", CARRIER_REFERENCES_SQL, |q| {
             q.bind(doc).bind(tenant)
