@@ -355,6 +355,16 @@ impl GroupCommit {
             .queued_smaller_than(path, size)
     }
 
+    /// See `Queue::carries_if_match`.
+    pub fn carries_if_match(&self, path: &FsPath) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .queue
+            .carries_if_match(path)
+    }
+
     /// An entry is queued at `path` or below it.
     pub fn holds_at_or_below(&self, path: &FsPath) -> bool {
         self.shared

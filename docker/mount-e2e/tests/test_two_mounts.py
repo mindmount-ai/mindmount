@@ -75,6 +75,25 @@ def test_a_lost_save_is_estale_logged_and_its_buffer_discarded(folder):
     assert open(f"{MOUNT_B}{folder}/f").read() == "v2 from mount a"
 
 
+def test_a_refused_edit_fails_close(folder):
+    """The close of an edit of a server version waits for its batch: a save another mount
+    made first is reported by close() itself (spec "When uploads happen")."""
+    put(f"{folder}/f", "v1")
+    f = open(f"{MOUNT_A}{folder}/f", "r+")
+    try:
+        assert f.read() == "v1"
+        with open(f"{MOUNT_B}{folder}/f", "w") as g:
+            g.write("theirs")
+        f.seek(0)
+        f.write("mine")
+    finally:
+        with pytest.raises(OSError) as raised:
+            f.close()
+    assert raised.value.errno == errno.ESTALE
+    assert f"save {folder}/f ESTALE" in errors_of(MOUNT_A)
+    assert get(f"{folder}/f") == b"theirs"
+
+
 def test_a_remote_save_between_chunk_reads_is_an_error_not_mixed_bytes(folder):
     put(f"{folder}/big.bin", b"a" * (20 * MIB))
     with open(f"{MOUNT_B}{folder}/big.bin", "rb") as f:

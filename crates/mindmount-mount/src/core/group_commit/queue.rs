@@ -285,18 +285,23 @@ impl Queue {
     /// its content in memory (spec "Holding the file"): files growing in their queued
     /// entries must not take that memory past the byte cap.
     pub fn is_full_for(&self, path: &FsPath, body_len: u64) -> bool {
-        let queued = self
-            .entry_for(path)
-            .or_else(|| self.waiting.get(path).map(|(_, waiting)| waiting));
+        let queued = self.queued_or_waiting(path);
         self.is_full() && queued.is_none_or(|queued| body_len > queued.body_len)
     }
 
     /// A put for `path` is queued (or waiting) with a body smaller than `size`: the file grew
     /// after it was queued, and the queue does not count those bytes yet.
     pub fn queued_smaller_than(&self, path: &FsPath, size: u64) -> bool {
-        self.entry_for(path)
-            .or_else(|| self.waiting.get(path).map(|(_, waiting)| waiting))
+        self.queued_or_waiting(path)
             .is_some_and(|queued| !queued.is_delete() && queued.body_len < size)
+    }
+
+    /// The entry queued for `path`, or the one waiting there, saves on top of a server
+    /// version (`If-Match`): the close that queued it waits for its answer (spec "When
+    /// uploads happen").
+    pub fn carries_if_match(&self, path: &FsPath) -> bool {
+        self.queued_or_waiting(path)
+            .is_some_and(|entry| matches!(entry.condition, Condition::IfMatch(_)))
     }
 
     /// A queued delete hides its path from lookups until its result is applied.
@@ -379,6 +384,12 @@ impl Queue {
 
     pub fn entry_for(&self, path: &FsPath) -> Option<&Entry> {
         self.by_path.get(path).map(|seq| &self.entries[seq])
+    }
+
+    /// The entry queued for `path`, else the one waiting there behind a delete sent once.
+    fn queued_or_waiting(&self, path: &FsPath) -> Option<&Entry> {
+        self.entry_for(path)
+            .or_else(|| self.waiting.get(path).map(|(_, waiting)| waiting))
     }
 
     fn insert_new(&mut self, entry: Entry) {
@@ -478,6 +489,27 @@ mod tests {
             body_len: 0,
             sent: false,
         }
+    }
+
+    #[test]
+    fn carries_if_match_for_an_edit_and_for_a_put_after_a_queued_delete() {
+        let mut q = Queue::default();
+        q.push(put("/edit", Condition::IfMatch(etag("\"b\"")), false, 3));
+        assert!(q.carries_if_match(&p("/edit")));
+        q.push(delete("/a", "\"b\""));
+        q.push(put("/a", Condition::MustNotExist, true, 3));
+        assert!(
+            q.carries_if_match(&p("/a")),
+            "the put took the delete's base"
+        );
+    }
+
+    #[test]
+    fn carries_if_match_is_false_for_a_new_file_and_for_no_entry() {
+        let mut q = Queue::default();
+        q.push(put("/new", Condition::MustNotExist, true, 3));
+        assert!(!q.carries_if_match(&p("/new")));
+        assert!(!q.carries_if_match(&p("/absent")));
     }
 
     #[test]
