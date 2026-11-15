@@ -3430,6 +3430,74 @@ const EXPECTED_CREATED: i64 = 5;
 const EXPECTED_REPLACED: i64 = 5;
 const EXPECTED_DELETED: i64 = 5;
 
+/// A keyed batch with no link that creates the files at `new` and replaces the files at
+/// `replaced`, each with `if_match` on its etag.
+fn creates_and_replaces(new: [&str; 3], replaced: [(&str, &str); 2]) -> BatchForm {
+    let creates = new
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (format!("n{index}"), put_json(path, &format!("n{index}"))));
+    let replaces = replaced.iter().enumerate().map(|(index, (path, etag))| {
+        let part = format!("r{index}");
+        (
+            part.clone(),
+            with_field(put_json(path, &part), "if_match", etag),
+        )
+    });
+    let (parts, items): (Vec<String>, Vec<serde_json::Value>) = creates
+        .chain(replaces)
+        .map(|(part, item)| (part, keyed(item, Uuid::new_v4())))
+        .unzip();
+    let mut form = BatchForm::new(items_json(items));
+    for part in parts {
+        form = form.part(&part, format!("body {part}"));
+    }
+    form
+}
+
+/// An unversioned batch that both creates and replaces files runs the statements it ran
+/// before file history, and none of them names a history table.
+#[tokio::test]
+async fn an_unversioned_batch_that_creates_and_replaces_runs_few_statements() {
+    let (app, role) = spawn_counting().await;
+    let mut etags = Vec::new();
+    for path in ["/w/x.md", "/w/y.md", "/s/x.md", "/s/y.md"] {
+        etags.push(
+            app.root()
+                .seed_text(path, "old")
+                .await
+                .etag
+                .unwrap()
+                .to_string(),
+        );
+    }
+    // Warm-up of the shape: the first run on a connection may look up types first.
+    let warm = creates_and_replaces(
+        ["/w/a.md", "/w/b.md", "/w/c.md"],
+        [("/w/x.md", &etags[0]), ("/w/y.md", &etags[1])],
+    );
+    batch_statements(&app, role, warm).await;
+
+    reset_statements_of(&app, role).await;
+    let form = creates_and_replaces(
+        SHAPE_PATHS,
+        [("/s/x.md", &etags[2]), ("/s/y.md", &etags[3])],
+    );
+    let statuses = item_statuses(send_batch(app.root(), form).await).await;
+    let counted = crate::statement_counts::counted_without_history(&app, role).await;
+
+    assert_eq!(statuses, [201, 201, 201, 200, 200]);
+    assert_eq!(
+        counted,
+        EXPECTED_CREATED_AND_REPLACED,
+        "{:#?}",
+        statements_of(&app, role).await
+    );
+}
+
+/// Measured on speed-fast, 8aeac70, before file history, with the same counting rule.
+const EXPECTED_CREATED_AND_REPLACED: i64 = 6;
+
 /// Once a connection has run a batch of puts of a shape, the next batch of that shape plans
 /// none of its statements again: each reuses its prepared statement's generic plan. A batch
 /// with a delete keeps Postgres's own choice of plans

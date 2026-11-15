@@ -26,7 +26,7 @@ const HISTORY_TABLES: [&str; 4] = [
 
 /// The statements `role` ran since the last reset: their count by the counting rule, and the
 /// list, which must name no history table.
-async fn counted_without_history(app: &TestApp, role: u32) -> i64 {
+pub(crate) async fn counted_without_history(app: &TestApp, role: u32) -> i64 {
     let statements = statements_of(app, role).await;
     let listing = format!("{statements:#?}");
     for (statement, _) in &statements {
