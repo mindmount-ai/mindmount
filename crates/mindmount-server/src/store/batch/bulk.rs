@@ -1,6 +1,6 @@
 //! The bulk run of `POST /v1/batch` under its path locks: every item checked with a few
-//! queries for all of them, then the items that passed written by a few `unnest` statements
-//! under one savepoint, and one by one only when one of those statements fails.
+//! queries for all of them, then the items that passed written by a few `unnest` statements,
+//! or one by one in the fresh attempt that follows when one of those statements failed.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -10,11 +10,11 @@ use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::prefetch::{LinkToFile, PrefetchInput, prefetch_rows};
-use super::run::{ItemDone, if_match_precondition, put_precondition, run_one_by_one};
+use super::run::{ItemDone, WriteMode, if_match_precondition, put_precondition, run_one_by_one};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::Stored;
@@ -79,9 +79,20 @@ impl Prefetched {
     }
 }
 
-/// Runs the items in bulk under locks the caller holds: one result per item, in order. An
-/// item that failed to resolve keeps that error.
-pub(super) async fn run_in_bulk(
+/// How a write in bulk ended.
+pub(super) enum BulkWrite<T> {
+    Written(T),
+    /// A write statement failed: a race the checks could not see, such as an external key
+    /// another writer took meanwhile. The transaction is aborted, so the caller rolls it back
+    /// and runs the batch again with `WriteMode::OneByOne`.
+    Failed(AppError),
+}
+
+/// Checks the items in bulk under locks the caller holds, then writes the ones that pass as
+/// `mode` says: one result per item, in order. An item that failed to resolve keeps that
+/// error.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_and_write(
     conn: &mut PgConnection,
     state: &AppState,
     op: &Operation,
@@ -89,7 +100,8 @@ pub(super) async fn run_in_bulk(
     resolved: &[AppResult<Resolved>],
     bodies: &HashMap<String, Bytes>,
     inline_max_bytes: usize,
-) -> AppResult<Vec<AppResult<ItemDone>>> {
+    mode: WriteMode,
+) -> AppResult<BulkWrite<Vec<AppResult<ItemDone>>>> {
     let retention = state.config.jobs.idempotency_retention;
     let checks = ItemChecks {
         op,
@@ -105,18 +117,21 @@ pub(super) async fn run_in_bulk(
             Checking::Answered(_) => None,
         })
         .collect();
-    let mut written = write_or_fall_back(
-        conn,
-        state,
-        op,
-        &writes,
-        bodies,
-        inline_max_bytes,
-        retention,
-    )
-    .await?
-    .into_iter();
-    checked
+    let written: Vec<AppResult<ItemDone>> = match mode {
+        WriteMode::Bulk => match write_in_bulk(conn, op, &writes, retention).await {
+            BulkWrite::Written(done) => done.into_iter().map(Ok).collect(),
+            BulkWrite::Failed(error) => return Ok(BulkWrite::Failed(error)),
+        },
+        WriteMode::OneByOne => {
+            let pending: Vec<(&BatchItem, AppResult<&Resolved>)> = writes
+                .iter()
+                .map(|write| (write.item(), Ok(write.resolved())))
+                .collect();
+            run_one_by_one(conn, state, op, &pending, bodies, inline_max_bytes).await?
+        }
+    };
+    let mut written = written.into_iter();
+    let answers = checked
         .into_iter()
         .map(|outcome| match outcome {
             Checking::Answered(answer) => Ok(answer),
@@ -124,43 +139,25 @@ pub(super) async fn run_in_bulk(
                 .next()
                 .ok_or_else(|| AppError::internal("a checked batch item has no result")),
         })
-        .collect()
+        .collect::<AppResult<_>>()?;
+    Ok(BulkWrite::Written(answers))
 }
 
-/// Writes the checked items under one savepoint. If a statement fails (a race the checks
-/// could not see, such as an external key another writer took meanwhile), the savepoint is
-/// rolled back and each item runs alone through the single-file code, its error its result.
-#[allow(clippy::too_many_arguments)]
-async fn write_or_fall_back(
+/// Writes the checked items with a few statements for all of them, with no savepoint: a
+/// failed statement aborts the whole transaction, which the caller rolls back and runs again
+/// one by one, so a savepoint here would only cost two statements on every batch.
+async fn write_in_bulk(
     conn: &mut PgConnection,
-    state: &AppState,
     op: &Operation,
     writes: &[&Checked<'_>],
-    bodies: &HashMap<String, Bytes>,
-    inline_max_bytes: usize,
     retention: Duration,
-) -> AppResult<Vec<AppResult<ItemDone>>> {
+) -> BulkWrite<Vec<ItemDone>> {
     if writes.is_empty() {
-        return Ok(Vec::new());
+        return BulkWrite::Written(Vec::new());
     }
-    let mut savepoint = conn.begin().await?;
-    match write_checked(&mut savepoint, op, writes, retention).await {
-        Ok(done) => {
-            savepoint.commit().await?;
-            Ok(done.into_iter().map(Ok).collect())
-        }
-        Err(error) => {
-            savepoint.rollback().await?;
-            tracing::info!(
-                error = %error.report(),
-                "a bulk write of a batch failed; writing its items one by one"
-            );
-            let pending: Vec<(&BatchItem, AppResult<&Resolved>)> = writes
-                .iter()
-                .map(|write| (write.item(), Ok(write.resolved())))
-                .collect();
-            run_one_by_one(conn, state, op, &pending, bodies, inline_max_bytes).await
-        }
+    match write_checked(conn, op, writes, retention).await {
+        Ok(done) => BulkWrite::Written(done),
+        Err(error) => BulkWrite::Failed(error),
     }
 }
 

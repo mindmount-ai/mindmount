@@ -2343,6 +2343,24 @@ async fn a_clash_found_late_falls_back_per_item() {
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/kb/x.md'").await,
         0
     );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM nodes WHERE path = '/kb/plain.md'"
+        )
+        .await,
+        1,
+        "the failed bulk write left no row behind"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE path IN ('/kb/plain.md', '/kb/after.md', '/kb/x.md')"
+        )
+        .await,
+        2,
+        "one change per written item"
+    );
 }
 
 /// The audit rows of keyed items, written in one statement with their keys, still take ids in
@@ -3219,7 +3237,7 @@ async fn a_batch_without_links_runs_few_statements() {
     let (deleted, deleted_listed) =
         batch_statements_listed(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
 
-    // 7 statements for new files, 7 for replaces, 7 for deletes (3 keyed items each).
+    // 5 statements for new files, 5 for replaces, 5 for deletes (3 keyed items each).
     assert_eq!(
         (created, replaced, deleted),
         (EXPECTED_CREATED, EXPECTED_REPLACED, EXPECTED_DELETED),
@@ -3227,9 +3245,9 @@ async fn a_batch_without_links_runs_few_statements() {
     );
 }
 
-const EXPECTED_CREATED: i64 = 7;
-const EXPECTED_REPLACED: i64 = 7;
-const EXPECTED_DELETED: i64 = 7;
+const EXPECTED_CREATED: i64 = 5;
+const EXPECTED_REPLACED: i64 = 5;
+const EXPECTED_DELETED: i64 = 5;
 
 /// A batch whose put crosses a link answers as it did before the requested paths were locked
 /// first: the first attempt sees the link and rolls back, and a fresh attempt resolves, locks
@@ -3273,5 +3291,5 @@ async fn a_batch_crossing_a_link_takes_the_old_path() {
     );
 }
 
-const EXPECTED_LINK_OLD_PATH: i64 = 14;
+const EXPECTED_LINK_OLD_PATH: i64 = 12;
 const EXPECTED_LINK_FIRST_ATTEMPT: i64 = 5;
