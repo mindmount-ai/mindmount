@@ -106,10 +106,7 @@ impl MountCore {
     fn is_folder_here(&self, path: &FsPath) -> bool {
         let inode_kind = {
             let inodes = self.inner.inodes.lock();
-            inodes
-                .find(path)
-                .and_then(|ino| inodes.get(ino))
-                .map(|inode| inode.kind)
+            inodes.get_at(path).map(|inode| inode.kind)
         };
         let kind = inode_kind.or_else(|| self.inner.meta.lock().latest(path).map(Kind::of));
         kind == Some(Kind::Dir)

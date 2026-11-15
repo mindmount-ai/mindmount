@@ -134,8 +134,7 @@ impl MountCore {
     fn is_local_folder(&self, folder: &FsPath) -> bool {
         let inodes = self.inner.inodes.lock();
         inodes
-            .find(folder)
-            .and_then(|ino| inodes.get(ino))
+            .get_at(folder)
             .is_some_and(|inode| inode.origin == Origin::LocalFolder)
     }
 
