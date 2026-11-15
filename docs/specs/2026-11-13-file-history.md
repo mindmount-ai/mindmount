@@ -300,7 +300,7 @@ This part works in every folder, with history on or off.
   and no version references it. Only new uploads create keys (every upload is a new key), so an
   overwrite gives the live file a new key, and a version keeps the old one. The write path reads
   `object_key` and `history_change_id` in the `FOR UPDATE` statement it already runs
-  (`locked_version`), so an unversioned save of an inline file runs no extra statement, and a
+  (`node::locked_file`), so an unversioned save of an inline file runs no extra statement, and a
   delete or overwrite of an S3 file runs two (`release_keys`). In a batch, the one prefetch
   statement that row-locks the files reads both columns, and the deletes and updates release
   their keys in one call.
@@ -496,7 +496,9 @@ runs the two `release_keys` statements. **Batch:** each `/v1/batch` item follows
 as a single save or delete; after today's node writes and change rows the bulk path adds, only
 when an item needs them, one `UPDATE versions` for the merges, one `INSERT versions`, one
 `end_newest` for the items not versioned now, one `UPDATE nodes` for the pointers, and one
-release (`release_keys_locked` after the batch's `lock_keys`). A batch in an unversioned folder whose files have no
+`release_keys` for the keys its deletes and replaces released. A batch adds no key reference
+(it writes inline content only), so it takes no key lock up front: `release_keys` takes its
+own locks, as for any transaction that only removes references. A batch in an unversioned folder whose files have no
 `history_change_id`, no S3 content and no folder whose parent is versioned now runs none of
 them.
 

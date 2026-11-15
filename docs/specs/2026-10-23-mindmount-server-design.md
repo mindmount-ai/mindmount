@@ -662,14 +662,17 @@ full.
    the access check both live at the physical path, and a link removed after resolution
    does not change where the write lands.
 4. **Parents are implicit.** No rows are created for parent folders.
-5. **`batch`** does the same for all its puts and deletes in one transaction: one grouped
-   resolver query, locks for every item's physical path in one sorted pass, then bulk
-   statements (one delete, one `UPDATE` for existing files, one `INSERT` for new ones, one
-   audit insert).
+5. **`batch`** does the same for all its puts and deletes in one transaction, lock first:
+   locks on every requested path and its ancestors in one sorted pass, then one grouped
+   resolver query (a path that crosses a link rolls back and runs resolve, lock, resolve
+   again in a fresh transaction), then bulk statements (one delete, one `UPDATE` for existing
+   files, one `INSERT` for new ones, one audit insert).
    - **Each item answers for itself.** A malformed request is refused whole before any
      database work; otherwise an item that fails a check gets its own error and the others
-     are written. If a bulk statement fails, the remaining items run one by one, each under
-     its own savepoint.
+     are written. If a bulk statement fails, the whole transaction rolls back; a fresh
+     transaction checks the items again and writes the ones that pass one by one, each under
+     its own savepoint. A deadlock or serialization failure instead runs the whole batch
+     again in bulk. Details: `docs/specs/2026-11-14-speed-batches.md`.
    - **`key`** per item works as the `Idempotency-Key` header: a recorded key answers with
      its recorded result.
    - **`external_key`** upserts at the same path only. If the key already belongs to a
