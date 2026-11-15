@@ -15,7 +15,7 @@ use super::node::{LinkRow, LockedFile, NodeRow, delete_node, locked_file};
 use super::object_queue::{release_keys, release_keys_locked};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
-use super::versions::{NewVersion, end_newest, record_version};
+use super::versions::{Ending, NewVersion, end_newest_many, record_versions};
 use super::write::{Locks, WriteSettings};
 use crate::app::AppState;
 use crate::blobs::BlobKey;
@@ -316,9 +316,16 @@ async fn record_delete_history(
                 ends_at_start: true,
                 previous: locked.history_change_id,
             };
-            record_version(conn, tenant, &version).await?;
+            record_versions(conn, tenant, &[version]).await?;
         }
-        None => end_newest(conn, tenant, node.id, locked, rows.change_id).await?,
+        None => {
+            let ending = Ending {
+                node: node.id,
+                newest: locked.history_change_id,
+                ending: rows.change_id,
+            };
+            end_newest_many(conn, tenant, &[ending]).await?;
+        }
     }
     update_folders(
         conn,

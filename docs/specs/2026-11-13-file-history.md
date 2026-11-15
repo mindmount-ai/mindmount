@@ -440,7 +440,7 @@ bytes into `versions.content`, or the node's S3 key into `versions.object_key` (
 S3 copy). A delete version has none. A copied key is a new reference, taken under the key lock
 (section 3, "Concurrency on shared keys").
 
-**Ending the newest version** (`versions::end_newest`). A content change, a delete, or a move
+**Ending the newest version** (`versions::end_newest_many`). A content change, a delete, or a move
 (with neither side versioned) of a file whose `history_change_id` names a version that is not
 ended, while the file is not versioned now, ends that version: `superseded_by` is the change, `expires_at` is now plus its window, and
 the pointer is cleared. One statement, run only when the pointer is set. This keeps the read
@@ -490,12 +490,12 @@ node's old key, a merged version's old key). A versioned single write thus adds 
 `UPDATE versions` or one `INSERT versions` (with the previous version's supersede in the same
 statement through a CTE) and one `UPDATE nodes SET history_change_id`; with S3 content, one
 `lock_keys` before its first add (the key it adds and the keys it releases, sorted) and the
-`release_keys` insert. A write not versioned now runs `end_newest` only when the pointer is set.
+`release_keys` insert. A write not versioned now runs `end_newest_many` only when the pointer is set.
 Unversioned inline writes keep today's statements exactly; an unversioned S3 overwrite or delete
 runs the two `release_keys` statements. **Batch:** each `/v1/batch` item follows the same rules
 as a single save or delete; after today's node writes and change rows the bulk path adds, only
 when an item needs them, one `UPDATE versions` for the merges, one `INSERT versions`, one
-`end_newest` for the items not versioned now, one `UPDATE nodes` for the pointers, and one
+`end_newest_many` for the items not versioned now, one `UPDATE nodes` for the pointers, and one
 `release_keys` for the keys its deletes and replaces released. A batch adds no key reference
 (it writes inline content only), so it takes no key lock up front: `release_keys` takes its
 own locks, as for any transaction that only removes references. A batch in an unversioned folder whose files have no

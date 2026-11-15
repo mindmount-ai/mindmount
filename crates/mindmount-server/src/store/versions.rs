@@ -12,13 +12,12 @@ use mindmount_proto::types::VersionKind;
 use sqlx::PgConnection;
 
 use super::history_policy::{HistoryPolicy, parent_path};
-use super::node::LockedFile;
 use super::object_queue::release_keys;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
 
-/// A version a change makes, as `record_version` writes it.
+/// A version a change makes, as `record_versions` writes it.
 #[derive(Debug, Clone)]
 pub struct NewVersion<'a> {
     /// The change that starts it; also its key.
@@ -38,99 +37,16 @@ pub struct NewVersion<'a> {
     pub previous: Option<ChangeId>,
 }
 
-/// Records `new` in one statement: ends the previous newest version if it is still current,
-/// inserts the version with a copy of the node's content from its row (none for a delete),
-/// and points the node at it (not for a delete: the row is gone). Run after the node write.
-/// When the node's content is in S3, the caller holds the key's lock (`lock_keys`), and the
-/// statement copies the key only if it is not queued; otherwise nothing is written and the
-/// change fails with `unavailable`.
-pub async fn record_version(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    new: &NewVersion<'_>,
-) -> AppResult<()> {
-    let sql = if new.kind == VersionKind::Delete {
-        RECORD_DELETE_VERSION_SQL
-    } else {
-        RECORD_VERSION_SQL
-    };
-    let inserted: i64 = sqlx::query_scalar(sql)
-        .bind(tenant)
-        .bind(new.change_id)
-        .bind(new.node_id)
-        .bind(new.path.as_str())
-        .bind(parent_path(new.path))
-        .bind(new.kind)
-        .bind(new.sha)
-        .bind(new.size)
-        .bind(i32::from(new.policy.window_days))
-        .bind(new.policy.anchor_id)
-        .bind(new.ends_at_start)
-        .bind(new.previous)
-        .fetch_one(&mut *conn)
-        .await
-        .db("record_version")?;
-    if inserted == 0 {
-        return Err(content_released());
-    }
-    Ok(())
-}
-
 fn content_released() -> AppError {
     AppError::unavailable("the file's content was released while its version was written; retry")
 }
 
-/// One statement: `previous` ends the version the node pointed at (`$12`) as of this change
-/// if it is still current; `inserted` copies the node's content from its row (inline bytes,
-/// or the key if it is not queued); `pointer` points the node at the new version. A version
-/// that ends at its start (`$11`) is superseded by its own change.
-const RECORD_VERSION_SQL: &str = "WITH previous AS (
-         UPDATE versions SET superseded_by = $2,
-                expires_at = now() + make_interval(days => window_days)
-         WHERE tenant_id = $1 AND change_id = $12 AND superseded_by IS NULL
-     ), inserted AS (
-         INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_sha256, size_bytes, window_days,
-                               policy_node_id, updated_at, superseded_by, expires_at)
-         SELECT $1, $2, $3, $4, $5, $6,
-                CASE WHEN n.object_key IS NULL
-                     THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-                n.object_key, $7, $8, $9, $10, now(),
-                CASE WHEN $11 THEN $2::bigint END,
-                CASE WHEN $11 THEN now() + make_interval(days => $9) END
-         FROM nodes n
-         WHERE n.tenant_id = $1 AND n.id = $3
-           AND (n.object_key IS NULL OR NOT EXISTS (
-               SELECT 1 FROM object_deletes d
-               WHERE d.tenant_id = $1 AND d.object_key = n.object_key))
-         RETURNING change_id
-     ), pointer AS (
-         UPDATE nodes SET history_change_id = i.change_id
-         FROM inserted i WHERE nodes.tenant_id = $1 AND nodes.id = $3
-     )
-     SELECT count(*) FROM inserted";
-
-/// `RECORD_VERSION_SQL` for a delete version: no content, and no pointer (the row is gone).
-const RECORD_DELETE_VERSION_SQL: &str = "WITH previous AS (
-         UPDATE versions SET superseded_by = $2,
-                expires_at = now() + make_interval(days => window_days)
-         WHERE tenant_id = $1 AND change_id = $12 AND superseded_by IS NULL
-     ), inserted AS (
-         INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_sha256, size_bytes, window_days,
-                               policy_node_id, updated_at, superseded_by, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8, $9, $10, now(),
-                 CASE WHEN $11 THEN $2::bigint END,
-                 CASE WHEN $11 THEN now() + make_interval(days => $9) END)
-         RETURNING change_id
-     )
-     SELECT count(*) FROM inserted";
-
-/// Records every version of `rows` in one statement, by the rules of `record_version`: each
-/// ends the version its file pointed at if still current, copies its node's content (none
-/// for a delete), and becomes the file's newest. The caller holds the locks of every key a
-/// row copies; if one of them was queued meanwhile, nothing is written and the change fails
-/// with `unavailable`. No statement for no row.
+/// Records every version of `rows` in one statement, after their node writes: each ends the
+/// version its file pointed at if still current, copies its node's content from its row
+/// (inline bytes, or the S3 key; none for a delete), and becomes the file's newest (not a
+/// delete: the row is gone). The caller holds the locks of every key a row copies (`lock_keys`)
+/// and the statement copies a key only if it is not queued; if one was queued meanwhile,
+/// nothing is written and the change fails with `unavailable`. No statement for no row.
 pub async fn record_versions(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -175,7 +91,11 @@ pub async fn record_versions(
     Ok(())
 }
 
-/// `RECORD_VERSION_SQL` over many rows; a delete row copies nothing and sets no pointer.
+/// One statement: `previous` ends the version each file pointed at (`previous`) as of its
+/// change if it is still current; `inserted` copies each node's content from its row (inline
+/// bytes, or the key if it is not queued; nothing for a delete); `pointer` points each node
+/// but a deleted one at its new version. A version that ends at its start (`ends`) is
+/// superseded by its own change.
 pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
          SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[], $5::text[], $6::text[],
                               $7::bytea[], $8::bigint[], $9::int[], $10::uuid[], $11::bool[],
@@ -211,68 +131,6 @@ pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
      )
      SELECT count(*) FROM inserted";
 
-/// What `try_merge` did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MergeOutcome {
-    NotMerged,
-    /// The save replaced the newest version's content; the key that version held before, if
-    /// any, lost a reference.
-    Merged {
-        replaced_key: Option<BlobKey>,
-    },
-}
-
-/// Merges a save into the file's newest version when the merge rule holds (spec 5): the
-/// version is current, a save started it, by `actor`, in the same clock minute (database
-/// clock, transaction start). The version's content copy, key, hash, size and `updated_at`
-/// are replaced from the node row; run after the node write, for a save of a file whose
-/// folder is versioned now (never a restore). When the node's new content is in S3, the
-/// caller holds its key lock.
-pub async fn try_merge(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    node_id: NodeId,
-    locked: &LockedFile,
-    actor: &str,
-) -> AppResult<MergeOutcome> {
-    let Some(newest) = locked.history_change_id else {
-        return Ok(MergeOutcome::NotMerged);
-    };
-    let merged: Option<Option<BlobKey>> = sqlx::query_scalar(MERGE_SQL)
-        .bind(tenant)
-        .bind(newest)
-        .bind(actor)
-        .bind(node_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .db("try_merge")?;
-    Ok(match merged {
-        Some(replaced_key) => MergeOutcome::Merged { replaced_key },
-        None => MergeOutcome::NotMerged,
-    })
-}
-
-/// The merge rule is the `target` condition; the old key is read there, in the statement
-/// that replaces it. A key that was queued meanwhile is never copied: no merge then.
-pub const MERGE_SQL: &str = "WITH target AS (
-         SELECT v.change_id, v.object_key AS old_key FROM versions v
-         JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
-         WHERE v.tenant_id = $1 AND v.change_id = $2 AND v.node_id = $4
-           AND v.superseded_by IS NULL AND v.kind = 'save' AND c.actor = $3
-           AND date_trunc('minute', v.updated_at) = date_trunc('minute', now())
-         FOR UPDATE OF v
-     )
-     UPDATE versions v
-     SET content = CASE WHEN n.object_key IS NULL
-                        THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-         object_key = n.object_key, content_sha256 = n.content_sha256,
-         size_bytes = n.size_bytes, updated_at = now()
-     FROM target t, nodes n
-     WHERE v.tenant_id = $1 AND v.change_id = t.change_id AND n.tenant_id = $1 AND n.id = $4
-       AND (n.object_key IS NULL OR NOT EXISTS (
-           SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = n.object_key))
-     RETURNING t.old_key";
-
 /// A save that may merge into its file's newest version, for `try_merge_many`.
 #[derive(Debug, Clone, Copy)]
 pub struct MergeItem<'a> {
@@ -282,9 +140,13 @@ pub struct MergeItem<'a> {
     pub actor: &'a str,
 }
 
-/// `try_merge` for many saves in one statement: each merges by the same rule. Returns the
-/// merged files, each with the key its version held before (which lost a reference). No
-/// statement for no item.
+/// Merges each save into its file's newest version when the merge rule holds (spec 5), in one
+/// statement: the version is current, a save started it, by the item's actor, in the same
+/// clock minute (database clock, transaction start). The version's content copy, key, hash,
+/// size and `updated_at` are replaced from the node row; run after the node writes, for saves
+/// of files whose folder is versioned now (never a restore). When a node's new content is in
+/// S3, the caller holds its key lock. Returns the merged files, each with the key its version
+/// held before (which lost a reference). No statement for no item.
 pub async fn try_merge_many(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -307,7 +169,8 @@ pub async fn try_merge_many(
     Ok(merged.into_iter().collect())
 }
 
-/// `MERGE_SQL` over many saves: the merge rule is the `target` condition, per item.
+/// The merge rule is the `target` condition, per item; the old key is read there, in the
+/// statement that replaces it. A key that was queued meanwhile is never copied: no merge then.
 pub const MERGE_MANY_SQL: &str = "WITH m AS (
          SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[]) AS m(newest, node_id, actor)
      ), target AS (
@@ -353,7 +216,9 @@ pub const END_NEWEST_MANY_SQL: &str = "WITH e AS (
      UPDATE nodes n SET history_change_id = NULL
      FROM e WHERE n.tenant_id = $1 AND n.id = e.node_id";
 
-/// `end_newest` for many files in one statement; no statement when none has a pointer. A
+/// Ends each file's newest version as of its change and clears its pointer, in one statement:
+/// a content change, a delete or a move of a file whose folder is no longer versioned, so the
+/// version stops answering for later moments. No statement when no item has a pointer. A
 /// deleted file's pointer went with its row.
 pub async fn end_newest_many(
     conn: &mut PgConnection,
@@ -375,37 +240,6 @@ pub async fn end_newest_many(
         .execute(&mut *conn)
         .await
         .db("end_newest_many")?;
-    Ok(())
-}
-
-/// Ends the file's newest version as of the change `ending` and clears its pointer: a
-/// content change or a delete of a file whose folder is no longer versioned, so the version
-/// stops answering for later moments. No statement when the pointer is not set.
-pub async fn end_newest(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    node_id: NodeId,
-    locked: &LockedFile,
-    ending: ChangeId,
-) -> AppResult<()> {
-    let Some(newest) = locked.history_change_id else {
-        return Ok(());
-    };
-    sqlx::query(
-        "WITH ended AS (
-             UPDATE versions SET superseded_by = $3,
-                    expires_at = now() + make_interval(days => window_days)
-             WHERE tenant_id = $1 AND change_id = $2 AND superseded_by IS NULL
-         )
-         UPDATE nodes SET history_change_id = NULL WHERE tenant_id = $1 AND id = $4",
-    )
-    .bind(tenant)
-    .bind(newest)
-    .bind(ending)
-    .bind(node_id)
-    .execute(&mut *conn)
-    .await
-    .db("end_newest")?;
     Ok(())
 }
 
@@ -574,24 +408,10 @@ pub async fn read_inline_content(
 mod tests {
     use super::*;
 
-    /// The merge rule is one `WHERE` in `MERGE_SQL`; integration tests run it. Each of its
-    /// parts is named here so that dropping one fails at once.
+    /// The merge rule is one `WHERE` in `MERGE_MANY_SQL`; integration tests run it. Each of
+    /// its parts is named here so that dropping one fails at once.
     #[test]
     fn the_merge_rule_names_every_condition() {
-        for condition in [
-            "v.change_id = $2",
-            "v.superseded_by IS NULL",
-            "v.kind = 'save'",
-            "c.actor = $3",
-            "date_trunc('minute', v.updated_at) = date_trunc('minute', now())",
-        ] {
-            assert!(MERGE_SQL.contains(condition), "{condition}");
-        }
-    }
-
-    /// The batch merge states the same rule, per item.
-    #[test]
-    fn the_batch_merge_rule_names_every_condition() {
         for condition in [
             "v.change_id = m.newest",
             "v.superseded_by IS NULL",

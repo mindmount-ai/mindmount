@@ -23,7 +23,7 @@ use super::object_queue::{lock_keys, release_keys, release_keys_locked};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, WrittenRow, in_subtree, subtree};
-use super::versions::{Ending, NewVersion, end_newest, end_newest_many, record_versions};
+use super::versions::{Ending, NewVersion, end_newest_many, record_versions};
 use super::write::WriteSettings;
 use crate::app::AppState;
 use crate::blobs::BlobKey;
@@ -632,14 +632,12 @@ async fn record_move_history(
     if let Some(replaced) = replaced
         && destination.history.is_none()
     {
-        end_newest(
-            conn,
-            tenant,
-            replaced.node.id,
-            replaced.locked,
-            replaced.deleted.change_id,
-        )
-        .await?;
+        let ending = Ending {
+            node: replaced.node.id,
+            newest: replaced.locked.history_change_id,
+            ending: replaced.deleted.change_id,
+        };
+        end_newest_many(conn, tenant, &[ending]).await?;
     }
     let removed = removed_anchors(rows);
     if let Some(last) = changes
