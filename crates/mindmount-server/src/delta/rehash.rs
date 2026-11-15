@@ -202,9 +202,17 @@ fn usize_of(value: u64) -> AppResult<usize> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use mindmount_proto::content_hash::ContentHasher;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
     use super::*;
+    use crate::blobs::BlobKey;
 
     const BLOCK: u64 = BLOCK_BYTES;
+    /// Seeds of the random rehash test: each builds about 20 MiB of result.
+    const RANDOM_SEEDS: u64 = 16;
 
     fn copy(offset: u64, len: u64) -> Segment {
         Segment::Copy { offset, len }
@@ -247,5 +255,152 @@ mod tests {
         assert_eq!(reusable_base_block(0, &full_block_last, base_len), Some(1));
         let short_block_as_full = [(0, copy(2 * BLOCK, BLOCK / 2)), (BLOCK / 2, copy(0, 1))];
         assert_eq!(reusable_base_block(0, &short_block_as_full, base_len), None);
+    }
+
+    /// Bytes that differ from block to block, so a moved block is not equal to the one it
+    /// replaces.
+    fn pseudo_random_bytes(len: u64, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    /// An offset or length near a block boundary: on it, just before or just after it.
+    fn near_a_boundary(rng: &mut StdRng, blocks: u64) -> u64 {
+        let boundary = rng.random_range(0..=blocks) * BLOCK;
+        let shift = [0, 1, 4095, 4096, BLOCK / 2][rng.random_range(0..5)];
+        if rng.random_bool(0.5) {
+            boundary + shift
+        } else {
+            boundary.saturating_sub(shift)
+        }
+    }
+
+    /// One part of a random result: a copy of the base, or bytes the server holds.
+    enum Step {
+        Copy { offset: u64, len: u64 },
+        Bytes(Vec<u8>),
+    }
+
+    /// With probability `chance`, literal bytes up to the next block boundary of the result
+    /// (`total` long so far), where a copy's hash can be reused; their length.
+    fn align(rng: &mut StdRng, steps: &mut Vec<Step>, total: u64, chance: f64) -> u64 {
+        let pad = (BLOCK - total % BLOCK) % BLOCK;
+        if pad == 0 || !rng.random_bool(chance) {
+            return 0;
+        }
+        steps.push(Step::Bytes(pseudo_random_bytes(pad, rng.random())));
+        pad
+    }
+
+    /// A random result: whole base blocks moved, copies around block boundaries (the base's
+    /// short last block included), literals of every size, copied bytes the server holds (an
+    /// upload part's base piece), and sometimes a cut inside an aligned copy at the end.
+    fn random_steps(rng: &mut StdRng, base: &[u8]) -> Vec<Step> {
+        let base_len = base.len() as u64;
+        let blocks = base_len / BLOCK;
+        let mut steps = Vec::new();
+        let mut total = 0;
+        while total < 4 * BLOCK {
+            let step = match rng.random_range(0..4) {
+                0 => {
+                    total += align(rng, &mut steps, total, 0.75);
+                    // The base's short last block half of the time.
+                    let block = if rng.random_bool(0.5) {
+                        blocks
+                    } else {
+                        rng.random_range(0..blocks)
+                    };
+                    let offset = block * BLOCK;
+                    Step::Copy {
+                        offset,
+                        len: BLOCK.min(base_len - offset),
+                    }
+                }
+                1 => {
+                    total += align(rng, &mut steps, total, 0.5);
+                    let offset = near_a_boundary(rng, blocks).min(base_len - 1);
+                    let len = near_a_boundary(rng, 2).clamp(1, base_len - offset);
+                    Step::Copy { offset, len }
+                }
+                2 => {
+                    let len = [1, 10, 4096, BLOCK - 1, BLOCK + 3][rng.random_range(0..5)];
+                    Step::Bytes(pseudo_random_bytes(len, rng.random()))
+                }
+                _ => {
+                    let offset = rng.random_range(0..base_len);
+                    let len = rng.random_range(1..=BLOCK).min(base_len - offset);
+                    let range = usize_of(offset).unwrap()..usize_of(offset + len).unwrap();
+                    Step::Bytes(base[range].to_vec())
+                }
+            };
+            total += match &step {
+                Step::Copy { len, .. } => *len,
+                Step::Bytes(bytes) => bytes.len() as u64,
+            };
+            steps.push(step);
+        }
+        if rng.random_bool(0.5) {
+            // A cut: the result ends inside a copy of a base block, both aligned.
+            align(rng, &mut steps, total, 1.0);
+            let offset = rng.random_range(0..=blocks) * BLOCK;
+            let len = rng.random_range(1..=BLOCK.min(base_len - offset));
+            steps.push(Step::Copy { offset, len });
+        }
+        steps
+    }
+
+    /// The rehash of a random part-copy result equals the content hash and block hashes of
+    /// its bytes hashed from scratch.
+    #[tokio::test]
+    async fn rehash_equals_hashing_the_result() {
+        for seed in 0..RANDOM_SEEDS {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let base_len = 3 * BLOCK + rng.random_range(1..BLOCK);
+            let base = pseudo_random_bytes(base_len, rng.random());
+            let mut base_hasher = ContentHasher::new();
+            base_hasher.update(&base);
+            let (base_hash, base_blocks) = base_hasher.finish();
+            let object = StoredObject {
+                key: BlobKey::from_stored("test/base".into()),
+                size: base_len,
+                hash: base_hash,
+                blocks: base_blocks,
+            };
+            let mut rehasher =
+                Rehasher::new(BaseSource::Inline(Bytes::from(base.clone())), &object);
+            let mut result = Vec::new();
+            for step in random_steps(&mut rng, &base) {
+                match step {
+                    Step::Copy { offset, len } => {
+                        let range = usize_of(offset).unwrap()..usize_of(offset + len).unwrap();
+                        result.extend_from_slice(&base[range]);
+                        rehasher.copy(offset, len).await.unwrap();
+                    }
+                    Step::Bytes(bytes) => {
+                        result.extend_from_slice(&bytes);
+                        let mut rest = &bytes[..];
+                        while !rest.is_empty() {
+                            let take = rng.random_range(1..=rest.len());
+                            let (now, later) = rest.split_at(take);
+                            rehasher.bytes(now).await.unwrap();
+                            rest = later;
+                        }
+                    }
+                }
+            }
+            let mut expected = ContentHasher::new();
+            expected.update(&result);
+            let (expected_hash, expected_blocks) = expected.finish();
+            let (hash, blocks) = rehasher.finish().await.unwrap();
+            assert_eq!(blocks, expected_blocks, "seed {seed}: block hashes");
+            assert_eq!(hash, expected_hash, "seed {seed}: content hash");
+        }
     }
 }
