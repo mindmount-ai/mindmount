@@ -18,7 +18,7 @@ use common::{Actor, TestApp};
 use mindmount_proto::error::ErrorCode;
 use mindmount_server::app::AppState;
 use mindmount_server::blobs::{
-    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
+    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, ComposedUpload,
 };
 use mindmount_server::store::object_queue::{
     self, DELETE_CLAIM_LEASE, DeletePass, run_delete_pass_for_tenant,
@@ -122,6 +122,9 @@ impl BlobStore for TestStore {
             inner: self.inner.start_upload(key).await?,
             gate: self.gate.clone(),
         }))
+    }
+    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>, BlobError> {
+        self.inner.compose_upload(key).await
     }
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
         self.inner.get(key, range).await

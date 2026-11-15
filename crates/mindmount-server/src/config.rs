@@ -9,7 +9,7 @@ use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
 use reqwest::Url;
 use serde::{Deserialize, Deserializer};
 
-use crate::blobs::{S3_MAX_PARTS, S3_MIN_PART_BYTES};
+use crate::blobs::{MAX_FILE_BYTES_CEILING, S3_MAX_PARTS, S3_MIN_PART_BYTES};
 
 const ENV_PREFIX: &str = "MINDMOUNT_";
 const AUTH_MODE_ENV: &str = "MINDMOUNT_AUTH_MODE";
@@ -37,7 +37,7 @@ pub enum ConfigError {
     /// exists, so the server refuses to start instead.
     #[error(
         "limits.max_file_bytes ({max_file_bytes}) must not exceed {limit} bytes ({parts} parts of at least {part_bytes} bytes)",
-        limit = S3_MAX_PARTS * S3_MIN_PART_BYTES,
+        limit = MAX_FILE_BYTES_CEILING,
         parts = S3_MAX_PARTS,
         part_bytes = S3_MIN_PART_BYTES,
     )]
@@ -353,7 +353,7 @@ impl UploadLimits {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         require_positive(&self.positive_limits())?;
-        if self.max_file_bytes > S3_MAX_PARTS * S3_MIN_PART_BYTES {
+        if self.max_file_bytes > MAX_FILE_BYTES_CEILING {
             return Err(ConfigError::MaxFileBytesBeyondPartCount {
                 max_file_bytes: self.max_file_bytes,
             });
@@ -1039,7 +1039,7 @@ mod tests {
 
     #[test]
     fn max_file_bytes_beyond_ten_thousand_parts_is_refused() {
-        let limit = S3_MAX_PARTS * S3_MIN_PART_BYTES;
+        let limit = MAX_FILE_BYTES_CEILING;
         for (max_file_bytes, accepted) in [(limit, true), (limit + 1, false)] {
             Jail::expect_with(|jail| {
                 jail.create_file("mindmount.toml", MINIMAL)?;

@@ -9,20 +9,50 @@ use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use object_store::signer::Signer;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, WriteMultipart};
+use tokio::sync::OnceCell;
 
-use super::{BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream};
+use super::s3_compose::S3ComposedUpload;
+use super::{
+    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, ComposedUpload,
+};
 use crate::config::{BlobConfig, UploadLimits};
 use crate::error::error_chain;
 
 /// The store named in an error built here.
-const STORE_NAME: &str = "S3";
+pub(super) const STORE_NAME: &str = "S3";
 /// The error of a key that no answer of a bulk delete named.
 const UNANSWERED_DELETE: &str = "the delete request did not answer for this key";
 
 pub struct S3BlobStore {
     store: Arc<AmazonS3>,
+    /// The AWS SDK client, for what `object_store` lacks (part copies). Its configuration
+    /// loads asynchronously and the store is built synchronously, so it is built on first use.
+    sdk: OnceCell<aws_sdk_s3::Client>,
+    config: BlobConfig,
     part_bytes: usize,
     parts_in_flight: usize,
+}
+
+/// An AWS SDK client for the configured bucket: the endpoint, region and path style of
+/// `config`, credentials from the standard AWS chain (never the config file). Checksums are
+/// sent only where S3 requires them, as `object_store` does, so every S3-compatible store
+/// accepts the requests.
+pub async fn sdk_client(config: &BlobConfig) -> aws_sdk_s3::Client {
+    use aws_sdk_s3::config::{
+        Builder, Region, RequestChecksumCalculation, ResponseChecksumValidation,
+    };
+    let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(Region::new(config.region.clone()))
+        .load()
+        .await;
+    let mut builder = Builder::from(&shared)
+        .force_path_style(config.force_path_style)
+        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+        .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
+    if let Some(endpoint) = config.endpoint_str() {
+        builder = builder.endpoint_url(endpoint);
+    }
+    aws_sdk_s3::Client::from_conf(builder.build())
 }
 
 fn map_error(error: object_store::Error) -> BlobError {
@@ -47,6 +77,8 @@ impl S3BlobStore {
         let store = builder.build().map_err(map_error)?;
         Ok(Self {
             store: Arc::new(store),
+            sdk: OnceCell::new(),
+            config: config.clone(),
             part_bytes: limits.upload_part_bytes,
             parts_in_flight: limits.upload_parts_in_flight,
         })
@@ -92,6 +124,22 @@ impl BlobStore for S3BlobStore {
             writer: WriteMultipart::new_with_chunk_size(upload, self.part_bytes),
             max_pending_parts: self.parts_in_flight.saturating_sub(1).max(1),
         }))
+    }
+
+    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>, BlobError> {
+        let client = self
+            .sdk
+            .get_or_init(|| sdk_client(&self.config))
+            .await
+            .clone();
+        let upload = S3ComposedUpload::start(
+            client,
+            self.config.bucket.clone(),
+            key,
+            self.parts_in_flight,
+        )
+        .await?;
+        Ok(Box::new(upload))
     }
 
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {

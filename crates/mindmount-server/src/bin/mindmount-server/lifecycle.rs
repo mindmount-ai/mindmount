@@ -4,6 +4,7 @@ use aws_sdk_s3::types::{
     AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, ExpirationStatus, LifecycleRule,
     LifecycleRuleFilter,
 };
+use mindmount_server::blobs::sdk_client;
 use mindmount_server::config::BlobConfig;
 
 const RULE_ID: &str = "mindmount-abort-incomplete-uploads";
@@ -20,14 +21,7 @@ fn is_missing_configuration(code: Option<&str>) -> bool {
 /// Installs (or replaces) the "abort incomplete multipart uploads" rule on the blob prefix,
 /// keeping every other rule on the bucket.
 pub async fn ensure_abort_incomplete_rule(blobs: &BlobConfig) -> anyhow::Result<()> {
-    let shared = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&shared)
-        .region(aws_sdk_s3::config::Region::new(blobs.region.clone()))
-        .force_path_style(blobs.force_path_style);
-    if let Some(endpoint) = blobs.endpoint_str() {
-        s3_config = s3_config.endpoint_url(endpoint);
-    }
-    let client = aws_sdk_s3::Client::from_conf(s3_config.build());
+    let client = sdk_client(blobs).await;
 
     let existing = match client
         .get_bucket_lifecycle_configuration()

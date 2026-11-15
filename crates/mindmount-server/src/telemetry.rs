@@ -103,7 +103,8 @@ impl ObjectWrite {
 }
 
 /// Counts bytes written to object storage, so a benchmark can tell a delta write from a full
-/// upload. Labelled by kind only.
+/// upload: `Uploaded` counts bytes when they are handed to an upload (a part queued, not yet
+/// acknowledged), `Copied` the ranges handed to a part copy. Labelled by kind only.
 pub fn record_object_bytes(how: ObjectWrite, bytes: u64) {
     metrics::counter!(OBJECT_BYTES_WRITTEN, "how" => how.label()).increment(bytes);
 }

@@ -5,7 +5,7 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use mindmount_proto::content_hash::{BlockHashes, ContentHash, ContentHasher};
 use sha2::Digest;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::blobs::{BlobKey, BlobStore, BlobUpload};
 use crate::config::Config;
@@ -167,10 +167,7 @@ impl Progress {
     fn absorb(&mut self, chunk: &[u8]) -> AppResult<()> {
         self.size += chunk.len() as u64;
         if self.size > self.max_file_bytes {
-            return Err(AppError::too_large(format!(
-                "file exceeds {} bytes",
-                self.max_file_bytes
-            )));
+            return Err(file_too_large(self.max_file_bytes));
         }
         self.hasher.update(chunk);
         if let Some(sha256) = &mut self.sha256 {
@@ -192,6 +189,11 @@ impl Progress {
 }
 
 const NUL: u8 = 0;
+
+/// The `413` of content past `max_file_bytes`, whichever path found it.
+pub(crate) fn file_too_large(max_file_bytes: u64) -> AppError {
+    AppError::too_large(format!("file exceeds {max_file_bytes} bytes"))
+}
 
 /// A body that broke off mid-upload is the client's fault. A caller maps its client body
 /// stream with this; a stream with another source yields that source's own `AppError`.
@@ -234,6 +236,34 @@ where
     Ok(InlineHead::Whole(head))
 }
 
+/// A body `hold_inline_head` found whole, stored inline once `expected` matched.
+pub(crate) fn ingested_inline(
+    head: Vec<u8>,
+    progress: Progress,
+    expected: &ExpectedContent,
+) -> AppResult<Ingested> {
+    let size = progress.size;
+    let hashes = progress.finish();
+    expected.check(&hashes)?;
+    Ok(Ingested {
+        stored: Stored::inline(head),
+        hash: hashes.hash,
+        size,
+        upload: None,
+    })
+}
+
+/// Waits for one of the server's upload slots, which every write to object storage holds.
+pub(crate) async fn upload_slot<'a>(
+    upload_slots: &'a Semaphore,
+    slot_wait: Duration,
+) -> AppResult<SemaphorePermit<'a>> {
+    tokio::time::timeout(slot_wait, upload_slots.acquire())
+        .await
+        .map_err(|_| AppError::unavailable("all upload slots are busy"))?
+        .map_err(|_| AppError::unavailable("server shutting down"))
+}
+
 /// Buffers at most `inline_max` bytes (`hold_inline_head`). A body that ends within that is
 /// stored in Postgres, whatever its content, as text or bytes by the upload rule
 /// (`Stored::inline`). Otherwise the buffered prefix and the rest of the stream go to object
@@ -258,24 +288,11 @@ where
     let mut progress = Progress::new(limits.max_file_bytes, &expected);
     let (head, overflow) =
         match hold_inline_head(&mut body, limits.inline_max, &mut progress).await? {
-            InlineHead::Whole(head) => {
-                let size = progress.size;
-                let hashes = progress.finish();
-                expected.check(&hashes)?;
-                return Ok(Ingested {
-                    stored: Stored::inline(head),
-                    hash: hashes.hash,
-                    size,
-                    upload: None,
-                });
-            }
+            InlineHead::Whole(head) => return ingested_inline(head, progress, &expected),
             InlineHead::Overflow { head, overflow } => (head, overflow),
         };
 
-    let _permit = tokio::time::timeout(limits.slot_wait, upload_slots.acquire())
-        .await
-        .map_err(|_| AppError::unavailable("all upload slots are busy"))?
-        .map_err(|_| AppError::unavailable("server shutting down"))?;
+    let _permit = upload_slot(upload_slots, limits.slot_wait).await?;
     let key = BlobKey::for_new_blob(&limits.key_prefix, tenant);
     let pending = register_upload(db, tenant, &key).await?;
     let mut upload = blobs.start_upload(&key).await?;

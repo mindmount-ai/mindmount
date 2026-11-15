@@ -9,7 +9,8 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use mindmount_proto::error::ErrorCode;
 use mindmount_server::blobs::{
-    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, build_blob_store,
+    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, ComposedUpload,
+    build_blob_store,
 };
 use mindmount_server::db::Db;
 use mindmount_server::error::AppError;
@@ -119,6 +120,9 @@ impl BlobStore for RecordingStore {
             largest_write: self.largest_write.clone(),
             fail_abort: self.fail_abort,
         }))
+    }
+    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>, BlobError> {
+        self.inner.compose_upload(key).await
     }
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
         self.inner.get(key, range).await
