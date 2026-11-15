@@ -125,6 +125,9 @@ struct InFlight {
     paths: Vec<FsPath>,
     /// The paths it deletes: hidden until their results are applied.
     deletes: HashSet<FsPath>,
+    /// The paths it saves on top of a server version (`If-Match`): a close that finds its
+    /// bytes in this batch waits for it, as for a queued one (`carries_if_match`).
+    must_match: HashSet<FsPath>,
 }
 
 /// What `GroupCommit::queue_delete` did.
@@ -355,14 +358,15 @@ impl GroupCommit {
             .queued_smaller_than(path, size)
     }
 
-    /// See `Queue::carries_if_match`.
+    /// A save of `path` on top of a server version (`If-Match`) is queued, waiting, or in the
+    /// batch in flight (see `Queue::carries_if_match`).
     pub fn carries_if_match(&self, path: &FsPath) -> bool {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
-            .queue
-            .carries_if_match(path)
+        let state = self.shared.state.lock().unwrap();
+        state.queue.carries_if_match(path)
+            || state
+                .in_flight
+                .as_ref()
+                .is_some_and(|batch| batch.must_match.contains(path))
     }
 
     /// An entry is queued at `path` or below it.
@@ -594,6 +598,13 @@ impl GroupCommit {
                     .filter(|(_, entry)| entry.is_delete())
                     .map(|(_, entry)| entry.path.clone())
                     .collect(),
+                must_match: batch
+                    .iter()
+                    .filter(|(_, entry)| {
+                        !entry.is_delete() && matches!(entry.condition, Condition::IfMatch(_))
+                    })
+                    .map(|(_, entry)| entry.path.clone())
+                    .collect(),
             });
             batch
         };
@@ -651,6 +662,7 @@ impl GroupCommit {
         if let Some(batch) = state.in_flight.as_mut() {
             batch.paths.retain(|path| *path != entry.path);
             batch.deletes.remove(&entry.path);
+            batch.must_match.remove(&entry.path);
         }
         state.queue.put_back_unsent(seq, entry);
         state.window_started.get_or_insert_with(Instant::now);

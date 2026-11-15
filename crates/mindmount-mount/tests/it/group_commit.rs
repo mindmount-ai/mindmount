@@ -25,6 +25,8 @@ const STATUS_POLL: Duration = Duration::from_millis(10);
 const STATUS_POLLS: usize = 500;
 /// Longer than the server's millisecond times: a change after it has a later time.
 const CLOCK_STEP: Duration = Duration::from_millis(20);
+/// Long enough for a spawned close to queue its save, or find it in flight, and start waiting.
+const A_CLOSE_REACHES_ITS_WAIT: Duration = Duration::from_millis(100);
 
 #[tokio::test]
 async fn a_save_while_its_previous_save_is_in_flight_uses_the_new_etag() {
@@ -603,6 +605,57 @@ async fn the_refusal_is_reported_once() {
     );
     let errors = h.core.error_log_text();
     assert_eq!(errors.matches("save /f.txt ESTALE").count(), 1, "{errors}");
+    for fh in [reader, first, second] {
+        h.core.release(fh).await;
+    }
+}
+
+/// Two write handles on one edited file: the second's bytes ride the first's batch, which is
+/// in flight when the second closes. Both closes wait for it, and both answer the refusal: the
+/// one kept error goes to one of them, the lost buffer answers the other. A read handle
+/// closed after them gets nothing: the kept error was taken once.
+#[tokio::test]
+async fn every_close_whose_bytes_ride_a_refused_batch_is_estale() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.txt", "v1").await;
+    let ino = h.ino("/f.txt").await;
+    let reader = h.core.open(ino, OpenMode::read_only()).await.unwrap().fh;
+    let first = open_edit(&h, "/f.txt").await;
+    let second = open_edit(&h, "/f.txt").await;
+    change_elsewhere(&h, "/f.txt").await;
+    h.core
+        .write(first, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    h.core
+        .write(second, 4, Bytes::from_static(b"!"))
+        .await
+        .unwrap();
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    let core = h.core.clone();
+    let first_close = tokio::spawn(async move { core.flush(first).await });
+    hold.entered().await;
+    let core = h.core.clone();
+    let second_close = tokio::spawn(async move { core.flush(second).await });
+    tokio::time::sleep(A_CLOSE_REACHES_ITS_WAIT).await;
+    assert!(
+        !second_close.is_finished(),
+        "the second close waits for the batch in flight"
+    );
+    hold.release();
+    assert_eq!(first_close.await.unwrap(), Err(Errno::ESTALE));
+    assert_eq!(second_close.await.unwrap(), Err(Errno::ESTALE));
+    assert_eq!(
+        h.core.flush(reader).await,
+        Ok(()),
+        "the kept error is taken once"
+    );
+    let errors = h.core.error_log_text();
+    assert_eq!(errors.matches("save /f.txt ESTALE").count(), 1, "{errors}");
+    assert_eq!(h.server_bytes("/f.txt").await, b"theirs");
     for fh in [reader, first, second] {
         h.core.release(fh).await;
     }

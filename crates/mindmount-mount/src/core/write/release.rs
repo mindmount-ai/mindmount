@@ -55,8 +55,9 @@ impl ReleasedWrites {
 enum AfterQueue {
     /// Nothing to save, left to release, or refused and unchanged since.
     Done,
-    /// This flush queued the save, or found its content already queued. `must_match`: the
-    /// queued entry saves on top of a server version (`If-Match`), read under the InodeLock.
+    /// This flush queued the save, or found its content already queued or in flight.
+    /// `must_match`: that entry saves on top of a server version (`If-Match`), read under the
+    /// InodeLock.
     Queued { must_match: bool },
     /// A save the queue does not take: uploaded directly (`save_now`), after the queue is
     /// sent when `wait_first` (an append, or a file over a name a queued delete hides).
@@ -111,7 +112,9 @@ impl MountCore {
                     // A save of this file the sender handed to its own task (too large for a
                     // batch) keeps its error before it lets go of the file's lock.
                     drop(self.lock_inode(ino).await);
-                    return Ok(());
+                    // The kept error is one per file, and another handle may have taken it
+                    // during the wait: a refused buffer still answers this close.
+                    return state.lock().await.ensure_live();
                 }
                 AfterQueue::WaitForRoom(path, body_len) => {
                     self.inner.group_commit.wait_for_room(&path, body_len).await;
