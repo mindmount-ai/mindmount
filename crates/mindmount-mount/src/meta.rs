@@ -29,6 +29,9 @@ use crate::remote::Fresh;
 /// or appeared on the server.
 pub struct MetaCache {
     records: HashMap<FsPath, Record>,
+    /// How many of `records` are absences: `drop_absences_above` walks nothing while none is
+    /// held. Kept by `insert_record`, `remove_record` and `prune`, the only writers.
+    absences: usize,
     own_changes: OwnChangeLog,
     freshness: Duration,
     root: FsPath,
@@ -66,6 +69,10 @@ impl Record {
     fn is_answer(&self) -> bool {
         !matches!(self.answer, Answer::FolderAttributes(_))
     }
+
+    fn is_absence(&self) -> bool {
+        matches!(self.answer, Answer::Absent)
+    }
 }
 
 /// How far one of this mount's own changes reaches.
@@ -81,6 +88,7 @@ impl MetaCache {
     pub fn new(freshness: Duration, root: FsPath) -> Self {
         Self {
             records: HashMap::new(),
+            absences: 0,
             // A subtree read is as fresh as the metadata it answers with.
             own_changes: OwnChangeLog::new(freshness),
             freshness,
@@ -104,8 +112,14 @@ impl MetaCache {
         }
         if let Some(oldest_kept) = now.checked_sub(self.record_retention()) {
             let root = &self.root;
-            self.records
-                .retain(|path, record| path == root || record.asked_at >= oldest_kept);
+            let absences = &mut self.absences;
+            self.records.retain(|path, record| {
+                let keep = path == root || record.asked_at >= oldest_kept;
+                if !keep && record.is_absence() {
+                    *absences -= 1;
+                }
+                keep
+            });
         }
         self.prune_schedule.pruned(self.records.len(), now);
     }
@@ -120,7 +134,7 @@ impl MetaCache {
         sent_at: Instant,
     ) -> Option<EntryMeta> {
         if !self.is_outdated(&path, sent_at) {
-            self.records.insert(
+            self.insert_record(
                 path.clone(),
                 Record {
                     answer: Answer::Found(meta.into_inner()),
@@ -143,7 +157,7 @@ impl MetaCache {
             answer: Answer::Absent,
             asked_at: sent_at,
         };
-        self.records.insert(path.clone(), absence);
+        self.insert_record(path.clone(), absence);
         self.prune(sent_at);
         true
     }
@@ -152,12 +166,17 @@ impl MetaCache {
     /// and answers to requests sent before `at` are dropped.
     pub fn own_change(&mut self, path: &FsPath, scope: Scope, at: Instant) {
         match scope {
-            Scope::Path => {
-                self.records.remove(path);
+            Scope::Path => self.remove_record(path),
+            Scope::Subtree => {
+                let absences = &mut self.absences;
+                self.records.retain(|record_path, record| {
+                    let keep = !record_path.is_same_or_descendant_of(path);
+                    if !keep && record.is_absence() {
+                        *absences -= 1;
+                    }
+                    keep
+                });
             }
-            Scope::Subtree => self
-                .records
-                .retain(|record_path, _| !record_path.is_same_or_descendant_of(path)),
         }
         self.own_changes.note(path, scope, at);
     }
@@ -167,19 +186,22 @@ impl MetaCache {
     /// only, with its own time), and answers about them sent before `at` are dropped.
     pub fn own_change_above(&mut self, path: &FsPath, at: Instant) {
         for ancestor in path.ancestors() {
-            let Some(record) = self.records.remove(&ancestor) else {
+            let Some(record) = self.records.get_mut(&ancestor) else {
                 continue;
             };
-            let kept = match record.answer {
-                Answer::Found(meta) if meta.kind == NodeKind::Dir => meta,
-                Answer::FolderAttributes(meta) => meta,
-                Answer::Found(_) | Answer::Absent => continue,
-            };
-            let attributes_only = Record {
-                answer: Answer::FolderAttributes(kept),
-                asked_at: record.asked_at,
-            };
-            self.records.insert(ancestor, attributes_only);
+            if let Answer::Found(meta) = &record.answer {
+                if meta.kind != NodeKind::Dir {
+                    self.remove_record(&ancestor);
+                    continue;
+                }
+                let Answer::Found(meta) = std::mem::replace(&mut record.answer, Answer::Absent)
+                else {
+                    unreachable!("matched above");
+                };
+                record.answer = Answer::FolderAttributes(meta);
+            } else if record.is_absence() {
+                self.remove_record(&ancestor);
+            }
         }
         self.own_changes.note_folders_above(path, at);
     }
@@ -192,7 +214,7 @@ impl MetaCache {
             asked_at: at,
         };
         self.drop_absences_above(&path, at);
-        self.records.insert(path, record);
+        self.insert_record(path, record);
         self.prune(at);
     }
 
@@ -200,13 +222,30 @@ impl MetaCache {
     /// one asked for before then is wrong (`mkdir`'s free-name check, then a file saved or
     /// found inside). One asked for later stands: the folder vanished since.
     fn drop_absences_above(&mut self, path: &FsPath, found_at: Instant) {
+        if self.absences == 0 {
+            return;
+        }
         for folder in path.ancestors() {
-            let older_absence = self.records.get(&folder).is_some_and(|record| {
-                matches!(record.answer, Answer::Absent) && record.asked_at <= found_at
-            });
+            let older_absence = self
+                .records
+                .get(&folder)
+                .is_some_and(|record| record.is_absence() && record.asked_at <= found_at);
             if older_absence {
-                self.records.remove(&folder);
+                self.remove_record(&folder);
             }
+        }
+    }
+
+    fn insert_record(&mut self, path: FsPath, record: Record) {
+        self.absences += usize::from(record.is_absence());
+        if let Some(replaced) = self.records.insert(path, record) {
+            self.absences -= usize::from(replaced.is_absence());
+        }
+    }
+
+    fn remove_record(&mut self, path: &FsPath) {
+        if let Some(removed) = self.records.remove(path) {
+            self.absences -= usize::from(removed.is_absence());
         }
     }
 
@@ -249,7 +288,7 @@ impl MetaCache {
 
     /// The record is wrong (the server said so): it goes, and the next use asks again.
     pub fn invalidate(&mut self, path: &FsPath) {
-        self.records.remove(path);
+        self.remove_record(path);
     }
 
     fn is_outdated(&self, path: &FsPath, sent_at: Instant) -> bool {
