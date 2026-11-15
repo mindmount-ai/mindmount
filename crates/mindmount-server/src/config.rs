@@ -9,6 +9,8 @@ use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
 use reqwest::Url;
 use serde::{Deserialize, Deserializer};
 
+use crate::blobs::{S3_MAX_PARTS, S3_MIN_PART_BYTES};
+
 const ENV_PREFIX: &str = "MINDMOUNT_";
 const AUTH_MODE_ENV: &str = "MINDMOUNT_AUTH_MODE";
 const REDACTED: &str = "<redacted>";
@@ -30,6 +32,16 @@ pub enum ConfigError {
         inline_max_bytes: usize,
         max_inline_setting: usize,
     },
+    /// A part-copy plan of a file cannot exceed 10,000 parts, and its parts are at least 5 MiB
+    /// except the last, so a larger limit could allow a plan that cannot run; no fallback
+    /// exists, so the server refuses to start instead.
+    #[error(
+        "limits.max_file_bytes ({max_file_bytes}) must not exceed {limit} bytes ({parts} parts of at least {part_bytes} bytes)",
+        limit = S3_MAX_PARTS * S3_MIN_PART_BYTES,
+        parts = S3_MAX_PARTS,
+        part_bytes = S3_MIN_PART_BYTES,
+    )]
+    MaxFileBytesBeyondPartCount { max_file_bytes: u64 },
     #[error("limits.db_max_connections must be at least 3 when jobs.enabled is true")]
     TooFewConnectionsForJobs,
     #[error("blobs.prefix {0:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]")]
@@ -340,7 +352,13 @@ impl UploadLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive(&self.positive_limits())?;
+        if self.max_file_bytes > S3_MAX_PARTS * S3_MIN_PART_BYTES {
+            return Err(ConfigError::MaxFileBytesBeyondPartCount {
+                max_file_bytes: self.max_file_bytes,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1017,6 +1035,29 @@ mod tests {
             });
         }
         assert!(Limits::default().validate().is_ok());
+    }
+
+    #[test]
+    fn max_file_bytes_beyond_ten_thousand_parts_is_refused() {
+        let limit = S3_MAX_PARTS * S3_MIN_PART_BYTES;
+        for (max_file_bytes, accepted) in [(limit, true), (limit + 1, false)] {
+            Jail::expect_with(|jail| {
+                jail.create_file("mindmount.toml", MINIMAL)?;
+                jail.set_env("MINDMOUNT_LIMITS__MAX_FILE_BYTES", max_file_bytes);
+                let loaded = Config::load(Some(Path::new("mindmount.toml")));
+                if accepted {
+                    loaded?;
+                } else {
+                    let message = loaded.expect_err("a limit beyond 10,000 parts").to_string();
+                    assert!(
+                        message.contains(&max_file_bytes.to_string())
+                            && message.contains(&limit.to_string()),
+                        "{message}"
+                    );
+                }
+                Ok(())
+            });
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::store::ids::TenantId;
 const REQUESTS_TOTAL: &str = "mindmount_http_requests_total";
 const REQUEST_DURATION: &str = "mindmount_http_request_duration_seconds";
 const OBJECT_DELETE_FAILURES: &str = "mindmount_object_delete_failures_total";
+const OBJECT_BYTES_WRITTEN: &str = "mindmount_object_bytes_written_total";
 const HISTORY_VERSIONS: &str = "mindmount_history_versions";
 const HISTORY_BYTES: &str = "mindmount_history_bytes";
 const DURATION_BUCKETS: [f64; 11] = [
@@ -83,6 +84,28 @@ pub fn count_object_delete_failures(failures: usize) {
     if failures > 0 {
         metrics::counter!(OBJECT_DELETE_FAILURES).increment(failures as u64);
     }
+}
+
+/// How bytes reached object storage: sent by this server, or copied inside the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectWrite {
+    Uploaded,
+    Copied,
+}
+
+impl ObjectWrite {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Uploaded => "uploaded",
+            Self::Copied => "copied",
+        }
+    }
+}
+
+/// Counts bytes written to object storage, so a benchmark can tell a delta write from a full
+/// upload. Labelled by kind only.
+pub fn record_object_bytes(how: ObjectWrite, bytes: u64) {
+    metrics::counter!(OBJECT_BYTES_WRITTEN, "how" => how.label()).increment(bytes);
 }
 
 /// The tenant's history size: its versions, and the content they hold (inline bytes plus

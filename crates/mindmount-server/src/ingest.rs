@@ -13,6 +13,7 @@ use crate::db::Db;
 use crate::error::{AppError, AppResult, error_chain};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::object_queue::{UploadGuard, register_upload};
+use crate::telemetry::{self, ObjectWrite};
 
 /// Content in object storage: its key, with what every row that names the key stores next to
 /// it. Copying a key means copying this whole value, so a key never travels without its
@@ -316,7 +317,9 @@ async fn write_in_parts(
 ) -> AppResult<()> {
     while !chunk.is_empty() {
         let part = chunk.split_to(part_bytes.min(chunk.len()));
+        let part_len = part.len() as u64;
         upload.write(part).await?;
+        telemetry::record_object_bytes(ObjectWrite::Uploaded, part_len);
     }
     Ok(())
 }

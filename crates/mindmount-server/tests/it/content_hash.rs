@@ -193,3 +193,36 @@ async fn edit_and_batch_store_the_hash() {
     );
     assert_eq!(stored_hash(&app, "/b.md").await, (hash, None), "the batch");
 }
+
+/// The `uploaded` series of the object-bytes counter, 0 before the first object is written.
+async fn uploaded_object_bytes(app: &TestApp) -> u64 {
+    const SERIES: &str = "mindmount_object_bytes_written_total{how=\"uploaded\"}";
+    let body = app
+        .client
+        .get(app.metrics_url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    body.lines()
+        .find_map(|line| line.strip_prefix(SERIES))
+        .map_or(0, |value| value.trim().parse().unwrap())
+}
+
+/// The recorder is process-wide and tests of this binary upload in parallel, so the counter
+/// can only be shown to grow by at least the body: an exact figure, and the absence of growth
+/// for an inline body, belong to the benchmark's single-client runs.
+#[tokio::test]
+async fn uploads_count_object_bytes() {
+    let app = TestApp::spawn().await;
+    let before = uploaded_object_bytes(&app).await;
+    let response = put(&app, "/large.bin", &large_body(), None).await;
+    assert_eq!(response.status(), 201);
+    let grown = uploaded_object_bytes(&app).await - before;
+    assert!(
+        grown >= LARGE_BYTES as u64,
+        "the counter grew by {grown}, less than the {LARGE_BYTES}-byte body"
+    );
+}

@@ -13,6 +13,11 @@ use crate::error::AppError;
 use crate::store::ids::TenantId;
 pub use s3::S3BlobStore;
 
+/// S3 refuses a multipart part below this size, except the last one.
+pub const S3_MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
+/// S3 refuses a multipart upload of more parts than this.
+pub const S3_MAX_PARTS: u64 = 10_000;
+
 /// An S3 object's key, as `nodes.object_key` and `versions.object_key` store it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, sqlx::Type, serde::Deserialize)]
 #[sqlx(transparent)]
