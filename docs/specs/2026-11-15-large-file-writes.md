@@ -123,15 +123,17 @@ in full. The design decisions below were answered by the owner proxy or set as d
 tech lead or the team lead; the issue's decisions comment lists each with its implications and
 reversibility.
 
-1. **The mount rehashes only the blocks a save touched** (owner, 2026-11-15, on issue #57). The
-   server checks the expected content hash when present (`422` on a mismatch) and always
-   computes and stores the content hash itself. The mount takes the base's block hashes from
-   the server (32 bytes per 4 MiB block: 8 KiB for 1 GiB, 40 KiB at 5 GiB; section 1, "Block
-   hashes"), rehashes only the 4 MiB blocks the save touched, and sends the expected hash
-   whenever every touched block is fully local. It never downloads data only to hash: when a
-   touched block has a hole, the hash is left out. A rewrite has every byte local, so its delta
-   always carries the hash; full uploads carry it as today. Which scenarios get a hash: section
-   5.3, "The expected hash".
+1. **The mount sends the expected content hash only for full uploads and rewrite deltas**
+   (owner, 2026-11-15, on issue #57, replacing an earlier round that rehashed touched blocks).
+   The server checks the hash when present (`422` on a mismatch) and always computes and stores
+   the content hash itself. The mount sends it on every full upload (as today, where the body
+   is read once anyway) and on every delta made by `fast_rsync::diff`. Appends and offset
+   writes (log appends and SQLite included) never send it. The owner's reason: the check is
+   needed only where the delta can be wrong, which is `fast_rsync`'s untrusted MD4 matching;
+   range deltas copy exactly what was written, and tests cover the encoder and the applier.
+   Same protection where corruption is possible, with less code (no block-hash read, no
+   block-hash tracking in the mount). This restates the initiative's decision 2 ("one write
+   carries … the expected content hash").
 2. **A retry is safe through the idempotency key** (team lead and proxy; spec review). `PATCH`
    is a keyed write like `PUT`: a retry with the same key and `If-Match` gets the first
    attempt's answer if that attempt committed, so a `412` that survives it always means another
@@ -234,14 +236,6 @@ The answer is the `PUT` answer: `200` with the entry and its `ETag`. The change 
 (audit op and history op as a save). `POST /v1/files/{path}?append` goes, with `AppendQuery`,
 `load_for_append`, `current_content_stream`, `append_to` and the client's `append` (clean break,
 no alias). `/v1/batch` gets no delta items.
-
-**Block hashes.** `GET /v1/files/{path}?blocks` (`fs:read`) with `If-Match` required answers
-the version's `content_blocks` as the body (`application/octet-stream`, 32 bytes per 4 MiB
-block, in order), the version's `ETag` and `x-mindmount-content-hash`. A version that is not
-current is `412`; a file stored inline has no blocks (`404 not_found` with a message saying
-so; the mount never asks for one, since it sends deltas only for bases over the inline limit).
-A separate read, not part of the open's metadata lookup, so opening stays one small request
-and only a save that can use the hashes pays for them.
 
 **The delta** is the librsync format, parsed by our own streaming decoder:
 
@@ -438,33 +432,11 @@ mount picks one of:
     folder and is sent from it. The diff stops as soon as its output reaches half of `len`
     (a writer that refuses more), and the save becomes a full upload (not on a retry of a
     pending `PATCH`, decision 2).
-    `x-mindmount-content-hash` is sent (below).
+    `x-mindmount-content-hash` is sent, computed from the mapped buffer on the blocking pool.
   - **Append or offset writes** (no signature): the delta is encoded from the range sets with
     the shared encoder, streamed: `COPY` for each kept range of the base not changed, `LITERAL`
-    for each changed range read from the buffer. Its size is known before it is sent.
-
-  **The expected hash** (decision 1). The touched blocks are the 4 MiB blocks of the result
-  that hold a changed byte, plus the block that holds the new end of the file when the length
-  changed. If every touched block is fully present, the mount rehashes those blocks from the
-  buffer (on the blocking pool), takes the other blocks' hashes from the base's block hashes,
-  and sends the result in `x-mindmount-content-hash`. If any touched block has a hole, it sends
-  no hash and fetches no block hashes. The base's block hashes come from the state's copy when
-  it has one, else from one `GET ?blocks` pinned to the base (a `412` there is the lost-save
-  path of decision 3). After a save that carried a hash, the state keeps the result's block
-  hashes as the new base's, so a later save in the same session needs no fetch; after a save
-  without one, they are fetched again when next needed. For the scenarios:
-
-  | Scenario | Hash sent? | Why |
-  |---|---|---|
-  | Append 1 KB to a 1 GiB log | yes | 1 GiB is 256 whole blocks: the append starts a new block, all written. |
-  | An append to a log of any other size | no, until the handle has read the base's last block | That block's base bytes are not local; they are never fetched only to hash. Once the appends cross into a new block, saves touching only new blocks carry it. |
-  | SQLite commits on a 512 MB database | no | SQLite reads the pages it changes, but hole reads fetch 1 MiB chunks (`range_chunk_bytes`), so a touched 4 MiB block is at most partly local. |
-  | 256 random 4 KiB writes across 1 GiB | no | Each touched block holds 4 KiB written and holes. |
-  | Both rewrites | yes | Every byte of the result is local. |
-
-  The cost of a hash on the first append in a session is one `GET ?blocks` (8 KiB received for
-  1 GiB, a few hundred bytes sent) and rehashing one block; the bytes sent stay far under the
-  gate's 64 KiB per save.
+    for each changed range read from the buffer. Its size is known before it is sent. No
+    expected hash (decision 1).
 
   The client's deadline for a `PATCH` grows with the result's length, not the body's
   (`transport.rs:312-315`): the server's work (a copy, a rehash of shifted blocks) grows with
@@ -475,7 +447,7 @@ mount picks one of:
 
 The saved state rebases (every handle of this mount on the file shares it, decision 3):
 `base` becomes the answered version, `kept_base_len` = `len`, `changed` and `signature` are
-cleared, the block hashes are kept if the save carried a hash, `present` is kept (the answered version holds the same
+cleared, `present` is kept (the answered version holds the same
 bytes there, so a later hole read pinned to it fills the rest). This holds for a full upload and
 a delta write alike.
 
@@ -491,7 +463,7 @@ a delta write alike.
   to a retry), a pending `PUT` as a `PUT`, each with the same key and `If-Match`. Only once it
   is settled does the next save choose freely. The mount cannot tell a recorded answer from a
   fresh one: when the answer to a retried key carries another content hash than the one sent,
-  or none was sent (an append or offset-write delta with a hole in a touched block), it rebases onto the answered version but
+  or none was sent (an append or offset-write delta), it rebases onto the answered version but
   keeps `changed`, and sends one more delta under a new key. Those deltas write absolute
   offsets, so applying them again gives the same bytes; the extra save carries `If-Match` on
   the answered version, so another writer since then still gets `412`.
@@ -599,10 +571,8 @@ on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
 - **A rewrite of a file the mount does not hold locally is a full upload**: a file not read
   through this mount, or whose chunks were evicted before `O_TRUNC`.
 - **A rewrite in place without truncation is a full upload** (decision 7).
-- **Appends to a log whose size is not a multiple of 4 MiB carry no expected hash** until the
-  handle has read the base's last block or the appends have moved into new blocks (decision 1).
-  SQLite commits and scattered writes carry none either; they rely on `If-Match` and the
-  encoder's tests.
+- **Appends and offset writes carry no expected hash** (decision 1): they rely on `If-Match`
+  and the encoder's and applier's tests.
 - **`>>` on a small file** (within the inline limit) no longer sends only the new bytes: the
   file is loaded (one ranged read or a cache hit) and saved whole through group commit, because
   deltas are for files over the inline limit (initiative default).
@@ -647,8 +617,7 @@ All server tests are modules of `crates/mindmount-server/tests/it/`; mount core 
 - **Server, content hash:** `PUT`, edit and batch store the Dropbox hash; `content_blocks` is
   copied with every key (version, merge, baseline, restore); `x-mindmount-content-hash` on `PUT`
   (`422`); `Content-Digest` unchanged on `PUT` and checked over the delta on `PATCH`;
-  `changes.content_hash` in the audit log. `GET ?blocks`: the packed hashes, `412` on an old
-  version, `404` on an inline file, `If-Match` required. A base missing from object storage answers `412`; a
+  `changes.content_hash` in the audit log. A base missing from object storage answers `412`; a
   small result on the part-copy path is stored inline.
 - **Mount core** (`tests/it/`): opening for writing fetches nothing (request counts); hole reads
   fill only holes and never overwrite writes; a hole read after another writer's save is
@@ -660,9 +629,8 @@ All server tests are modules of `crates/mindmount-server/tests/it/`; mount core 
   (a pending `PATCH` whose next delta would be over half the file is still a `PATCH`); a hole
   read after a lost answer that committed settles it and reads, never `ESTALE`; two handles on
   one mount (one saves, the other then reads a hole) both see the new version, never `ESTALE`;
-  the expected hash: sent when every touched block is present (an append at a block boundary,
-  a second save that reuses the kept block hashes without a fetch), left out with no fetch when
-  a touched block has a hole; rebase after a
+  the expected hash: sent on a rewrite delta and a full upload, never on an append or offset
+  write; rebase after a
   save; an `O_TRUNC` with every chunk cached yields a signature, and with one chunk evicted
   yields a full upload; the signature spike's parity test (also with a `range_chunk_bytes` that is not a multiple of the
   block size).
