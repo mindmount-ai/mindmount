@@ -2,7 +2,9 @@ use crate::common;
 
 use std::time::{Duration, Instant};
 
-use common::{Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, p, unreachable_core, write_mode};
+use common::{
+    Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, is_missing, p, unreachable_core, write_mode,
+};
 use mindmount_mount::attr::{ERRORS_FILE_INO, Kind, ROOT_INO, STATUS_DIR_INO};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
@@ -283,10 +285,6 @@ async fn mkdir_inside_a_new_folder_sends_no_stat() {
 }
 
 // Spec "A not found answer is kept for 1 s".
-
-fn is_missing(answer: &Lookup) -> bool {
-    matches!(answer, Lookup::NotFound { .. })
-}
 
 #[tokio::test]
 async fn mkdir_right_after_a_lookup_that_missed_sends_no_second_stat() {

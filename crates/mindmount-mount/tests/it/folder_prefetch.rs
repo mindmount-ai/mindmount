@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::proxy::Mode;
-use common::{Harness, PAST_DEFAULT_FRESHNESS, p, wait_until, write_mode};
+use common::{Harness, PAST_DEFAULT_FRESHNESS, is_found, is_missing, p, wait_until, write_mode};
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::{Ino, Kind, ROOT_INO};
 use mindmount_mount::errno::Errno;
@@ -30,14 +30,6 @@ const SERVER_ERROR: u16 = 503;
 const FORBIDDEN: u16 = 403;
 /// Lookups that wait on one listing.
 const WAITERS: usize = 5;
-
-fn is_found(answer: &Lookup) -> bool {
-    matches!(answer, Lookup::Found(_))
-}
-
-fn is_missing(answer: &Lookup) -> bool {
-    matches!(answer, Lookup::NotFound { .. })
-}
 
 fn file_name(i: usize) -> String {
     format!("f{i:04}")
@@ -522,7 +514,7 @@ async fn a_prefetch_listing_that_answers_404_answers_every_name_absent() {
         "every name answers not found"
     );
 
-    tokio::time::sleep(WINDOW + MARGIN).await;
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
     let after = h.counts();
     assert!(is_missing(&lookup(&h, d, "absent-4").await));
     assert!(

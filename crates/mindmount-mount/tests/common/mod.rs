@@ -64,6 +64,14 @@ pub const PAST_FRESHNESS: Duration = Duration::from_millis(500);
 /// listing taken before it answers nothing any more.
 pub const PAST_DEFAULT_FRESHNESS: Duration = Duration::from_millis(1_200);
 
+pub fn is_found(answer: &Lookup) -> bool {
+    matches!(answer, Lookup::Found(_))
+}
+
+pub fn is_missing(answer: &Lookup) -> bool {
+    matches!(answer, Lookup::NotFound { .. })
+}
+
 /// Gives the mount `SHORT_FRESHNESS`, for tests that wait for a record to expire.
 pub fn short_freshness(config: &mut MountConfig) {
     config.metadata_freshness = SHORT_FRESHNESS;
