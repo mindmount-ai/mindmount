@@ -264,8 +264,9 @@ server's.
 - **Rename:** `content_sha256` becomes `content_hash` everywhere: the columns on `nodes`,
   `versions` and `changes` (`migrations/0001_init.sql:101`, the audit log), the API fields
   (`EntryMeta`, the change, version and listing types in `mindmount-proto/src/api.rs`), the CLI
-  output, the idempotency records' answers. A new type `store::ids::ContentHash` carries it;
-  `store::ids::Sha256` stays for `Content-Digest` (`api/headers.rs:171`). The content hash no
+  output, the idempotency records' answers. A new type `mindmount_proto::content_hash::ContentHash`
+  carries it (a `sqlx` type under the proto crate's `sqlx` feature, so server, mount and CLI
+  share it); `store::ids::Sha256` stays for `Content-Digest` (`api/headers.rs:171`). The content hash no
   longer equals `sha256sum` for any file.
 - **Block hashes** are stored packed, next to every `object_key`: a new column
   `content_blocks BYTEA` on `nodes` and `versions`, 32 bytes per 4 MiB block in order (40 KiB at
@@ -373,6 +374,19 @@ objects only, so the stream-copy path) are one implementation each.
 
 A delta write never holds a transaction or a lock while it talks to object storage.
 
+**An early answer drains the body first.** Some answers are decided before the body ends: a
+replayed key's recorded answer, a `412`, a header refusal. Sent while the client is still
+sending, such an answer is followed by a close with unread bytes, which resets the connection
+and can wipe out the answer on its way (a proxy that forwards the whole body before reading
+the answer); a mount retrying a lost answer would then never hear it. So the handler reads and
+drops the rest of the body before it answers, at most 8 MiB or 5 s
+(`EARLY_ANSWER_DRAIN_MAX_BYTES`, `EARLY_ANSWER_DRAIN_MAX_TIME`; issue #51), then answers
+anyway. Only authenticated requests are drained: the drain runs in the handler, after the
+extractors, so a refusal by an extractor (authentication, a bad `Idempotency-Key`, a path
+outside the token's `paths`) is not drained. A retried `PATCH` whose body is over 8 MiB and
+is answered early can still lose its answer to a reset; the mount's retry then repeats it.
+`PUT` has no such case: its `If-Match` is checked at commit, after the body is read.
+
 ### 5. The mount: one partial buffer
 
 The two buffer modes (`BufferMode::Whole`, `BufferMode::Append`) are replaced by one
@@ -416,6 +430,13 @@ handle joins the state, as today.
   today.
 - **Truncate** (`setattr` size, `O_TRUNC`): sets `len`; a cut lowers `kept_base_len`. A file
   nobody here has open is cut through a fresh partial buffer (no load), saved as below.
+- **Unlink or replace of an open file.** Hole reads go by path, pinned to the base, so they
+  would fail once this mount orphans the inode. Before this mount unlinks a file with a live
+  write state, or replaces it (a rename over it), it fetches the file's holes when an open
+  handle can read them: a readable write handle, or a read-only handle reading through the
+  buffer. Write-only and `O_APPEND` handles never read, and an orphan is never saved, so `rm`
+  of a log a daemon appends to fetches nothing. A failed fetch is logged and does not fail the
+  unlink or rename (a `412` loses the state, so the orphan's next read reports `ESTALE`).
 
 #### 5.3 Saving
 
@@ -425,14 +446,20 @@ mount picks one of:
 - **Full upload**, as today (group commit for files within the known inline limit, else a
   direct `PUT`), when the file is new, the base is unknown or within the inline limit, the
   result is within the inline limit, or the delta (below) is at least half of `len`. Holes are
-  fetched first (today's load, done later), then the whole buffer is sent with `If-Match`.
+  fetched first (today's load, done later), then the whole buffer is sent with `If-Match`. A
+  small file's holes are filled at `flush`, before it is queued for group commit, so each
+  `close` pays its own reads and the sender never reads holes one file after another before a
+  batch (it keeps a fill as a backstop, which sends nothing when there are no holes).
 - **Delta write** (`PATCH`) otherwise:
   - **Rewrite** (a `signature` exists): the buffer is mapped read-only (`memmap2`) and passed to
     `fast_rsync::diff` as one slice; the delta goes to an unnamed temp file in the buffers
-    folder and is sent from it. The diff stops as soon as its output reaches half of `len`
-    (a writer that refuses more), and the save becomes a full upload (not on a retry of a
-    pending `PATCH`, decision 2).
-    `x-mindmount-content-hash` is sent, computed from the mapped buffer on the blocking pool.
+    folder and is sent from it. The diff's writer refuses once its output reaches half of
+    `len`, and the save becomes a full upload (not on a retry of a pending `PATCH`, decision
+    2). The stop is not early: `fast_rsync` emits literal bytes only at the next match or at
+    the end, so a rewrite with unrelated content is scanned once in full before the full
+    upload. The buffer is hashed once, and that hash serves the delta's
+    `x-mindmount-content-hash` or the full upload that replaces it, so no outcome hashes
+    twice. The hash is computed from the mapped buffer on the blocking pool.
   - **Append or offset writes** (no signature): the delta is encoded from the range sets with
     the shared encoder, streamed: `COPY` for each kept range of the base not changed, `LITERAL`
     for each changed range read from the buffer. Its size is known before it is sent. No
@@ -447,26 +474,40 @@ mount picks one of:
 
 The saved state rebases (every handle of this mount on the file shares it, decision 3):
 `base` becomes the answered version, `kept_base_len` = `len`, `changed` and `signature` are
-cleared, `present` is kept (the answered version holds the same
-bytes there, so a later hole read pinned to it fills the rest). This holds for a full upload and
-a delta write alike.
+cleared, `present` is kept and `[old kept_base_len, len)` is added to it (those bytes are local:
+written, or zeros after a regrowth, and would otherwise become holes of the new version). The
+answered version holds the same bytes there, so a later hole read pinned to it fills the rest.
+This holds for a full upload and a delta write alike. A delta-saved buffer that still has holes
+is not copied into the content cache (it would cache zeros where the holes are).
 
 **Answers:**
 
 - `412` (after the server's replay): the save is lost, `ESTALE`, as today.
-- `422 content_mismatch` on a delta: logged as a mount bug (`/.mindmount/errors`, with the
-  base and the expected hash), then one full upload with the same `If-Match` and a new key. On a full upload:
-  the save failed (kept dirty, tried again at the next save), logged.
+- `422 content_mismatch` on a delta: logged as a mount bug (a line in `/.mindmount/errors`
+  with the base, the expected hash and the refused key), then the signature is dropped and one
+  full upload follows with the same `If-Match`, a new key and the hash already computed; the
+  save itself then succeeds. On a full upload: the save failed (kept dirty, tried again at the
+  next save), logged.
 - **Lost answer** (a 5xx or no answer): the key is kept (rule 4), with the kind of request it
   was sent with. The next commit resends that kind (decision 2): a pending `PATCH` as a
-  `PATCH` of the buffer as it is then (a rewrite diffs again; the half-file rule does not apply
-  to a retry), a pending `PUT` as a `PUT`, each with the same key and `If-Match`. Only once it
+  `PATCH` of the buffer as it is then (a rewrite diffs again, or is sent as a range delta when
+  its signature was cancelled meanwhile; the half-file rule does not apply to a retry; a
+  retried `PATCH` fetches no holes), a pending `PUT` as a `PUT`, each with the same key and `If-Match`. Only once it
   is settled does the next save choose freely. The mount cannot tell a recorded answer from a
   fresh one: when the answer to a retried key carries another content hash than the one sent,
   or none was sent (an append or offset-write delta), it rebases onto the answered version but
-  keeps `changed`, and sends one more delta under a new key. Those deltas write absolute
-  offsets, so applying them again gives the same bytes; the extra save carries `If-Match` on
-  the answered version, so another writer since then still gets `412`.
+  keeps `changed` (every byte not changed now was not changed in the lost attempt either, so
+  the answered version holds the base's bytes there), and saves once more under a new key:
+  - after a range delta: one more range delta, whatever its size. Those deltas write absolute
+    offsets, so applying them again gives the same bytes;
+  - after a rewrite delta: one full upload with the expected hash, since the signature
+    described the old base and is dropped;
+  - after a `PUT`: the next save chooses freely (a delta when the change is small), not a
+    forced delta: a forced delta of a small file would be wasteful.
+
+  The extra save carries `If-Match` on the answered version, so another writer since then
+  still gets `412`. A lost answer costs about three times the change on the wire (the first
+  send, the retry, the follow-up), above the gate's formula; the benchmark loses no answers.
 
 #### 5.4 A rewrite's signature
 
@@ -571,6 +612,9 @@ on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
 - **A rewrite of a file the mount does not hold locally is a full upload**: a file not read
   through this mount, or whose chunks were evicted before `O_TRUNC`.
 - **A rewrite in place without truncation is a full upload** (decision 7).
+- **A write-only open after another writer's change** serves the old version through the
+  buffer: its base is the version this mount served, so reads through the buffer (another
+  handle's) and `fstat` show the old content and size until the save fails with `ESTALE`.
 - **Appends and offset writes carry no expected hash** (decision 1): they rely on `If-Match`
   and the encoder's and applier's tests.
 - **`>>` on a small file** (within the inline limit) no longer sends only the new bytes: the
@@ -592,7 +636,9 @@ on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
 - `503 unavailable`: no upload slot within `upload_slot_wait`; object storage unavailable; a
   pending upload already queued (as for `PUT`).
 - Mount: `ESTALE` on a hole read after a replacement and on a lost save; a `422` on a delta is
-  followed by a full upload; a failure of the local disk is reported as today (`buffer_failure`).
+  logged as a mount bug in `/.mindmount/errors` (base, expected hash, refused key) and followed
+  by a full upload, so the save itself succeeds; a failure of the local disk is reported as
+  today (`buffer_failure`).
 
 ## Testing
 

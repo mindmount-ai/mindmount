@@ -1,14 +1,18 @@
 import ctypes
 import errno
+import hashlib
 import json
 import mmap
 import os
+import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 
 import pytest
 
@@ -564,3 +568,130 @@ def test_mkdir_of_new_names_in_a_listed_folder_sends_no_stat(folder):
     used = delta(before, requests_of(MOUNT_A))
     # The listing's answer makes each name free for the kernel's lookup and for mkdir's own check.
     assert used["stat"] == 0, used
+
+
+# Over the default inline limit (256 KiB), so saves of these files may be deltas.
+LARGE_FILE_BYTES = 20 * MIB
+# The Dropbox content hash hashes the content in blocks of this size.
+CONTENT_HASH_BLOCK_BYTES = 4 * MIB
+
+
+def content_hash(data):
+    """The Dropbox content hash: the SHA-256 of the blocks' SHA-256 digests, in order."""
+    blocks = (data[start:start + CONTENT_HASH_BLOCK_BYTES]
+              for start in range(0, len(data), CONTENT_HASH_BLOCK_BYTES))
+    return hashlib.sha256(b"".join(hashlib.sha256(block).digest() for block in blocks)).hexdigest()
+
+
+def server_hash(path):
+    _, body = api("GET", f"/v1/stat?path={urllib.parse.quote(path)}")
+    return json.loads(body)["content_hash"]
+
+
+def assert_server_has(path, data):
+    assert get(path) == data
+    assert server_hash(path) == content_hash(data)
+
+
+def requests_once_saved(mount, before):
+    """The requests `mount` sent since `before`, once its one save of a file over the inline
+    limit was answered. `close` of such a file waits for its save; reading the counts before any
+    `sync_mount` keeps the marker file's own requests out of them."""
+    def saved():
+        used = delta(before, requests_of(mount))
+        return used["patch"] + used["put"] >= 1
+
+    wait_until(saved)
+    return delta(before, requests_of(mount))
+
+
+def large_file(folder, name):
+    """A file of LARGE_FILE_BYTES random bytes, put through the API."""
+    data = os.urandom(LARGE_FILE_BYTES)
+    put(f"{folder}/{name}", data)
+    return data
+
+
+def cache_bytes(mount):
+    """The bytes the mount's content cache holds, from its status file."""
+    with open(f"{mount}/.mindmount/status") as status:
+        line = next(line for line in status.read().splitlines() if line.startswith("cache_bytes:"))
+    return int(line.split()[1].split("/")[0])
+
+
+def test_append_to_a_large_file_sends_a_delta(folder):
+    data = large_file(folder, "log")
+    before = requests_of(MOUNT_A)
+    sh(f"echo appended >> {MOUNT_A}{folder}/log")
+    used = requests_once_saved(MOUNT_A, before)
+    # Opening for writing downloads nothing, and the save is one delta of the new bytes.
+    assert used["patch"] == 1 and used["put"] == 0, used
+    assert used["get"] == 0 and used["range"] == 0, used
+    assert_server_has(f"{folder}/log", data + b"appended\n")
+
+
+def test_dd_notrunc_write_at_an_offset(folder):
+    data = large_file(folder, "db")
+    offset = 7 * MIB + 123
+    before = requests_of(MOUNT_A)
+    sh(f"printf XYZ | dd of={MOUNT_A}{folder}/db bs=1 seek={offset} conv=notrunc status=none")
+    used = requests_once_saved(MOUNT_A, before)
+    assert used["patch"] == 1 and used["put"] == 0, used
+    assert used["get"] == 0 and used["range"] == 0, used
+    assert_server_has(f"{folder}/db", data[:offset] + b"XYZ" + data[offset + 3:])
+
+
+def test_rewrite_after_read(folder):
+    rows = b"".join(b"row %08d,some,columns,here\n" % i for i in range(LARGE_FILE_BYTES // 32))
+    put(f"{folder}/table.csv", rows)
+    path = f"{MOUNT_A}{folder}/table.csv"
+    # Reading the file through the mount puts its chunks in the content cache, so the rewrite
+    # can be diffed against them.
+    cached_before = cache_bytes(MOUNT_A)
+    with open(path, "rb") as table:
+        assert table.read() == rows
+    # The chunks are written to the cache off the reader's path.
+    wait_until(lambda: cache_bytes(MOUNT_A) >= cached_before + len(rows))
+    changed = rows.replace(b"row 00012345,", b"row 00012345,CHANGED,", 1)
+    before = requests_of(MOUNT_A)
+    with open(path, "wb") as table:  # O_TRUNC, as an editing agent writes the whole file
+        for start in range(0, len(changed), MIB):
+            table.write(changed[start:start + MIB])
+    used = requests_once_saved(MOUNT_A, before)
+    assert used["patch"] == 1 and used["put"] == 0, used
+    assert_server_has(f"{folder}/table.csv", changed)
+
+
+SQLITE_ROWS = 20_000
+SQLITE_COMMITS = 5
+
+
+def test_sqlite_over_the_inline_limit(folder):
+    with tempfile.TemporaryDirectory() as local:
+        database = sqlite3.connect(f"{local}/start.db")
+        database.execute("CREATE TABLE rows (id INTEGER PRIMARY KEY, body TEXT)")
+        database.executemany("INSERT INTO rows (body) VALUES (?)",
+                             ((f"row {i} " + "x" * 80,) for i in range(SQLITE_ROWS)))
+        database.commit()
+        database.close()
+        os.makedirs(f"{MOUNT_A}{folder}")
+        shutil.copyfile(f"{local}/start.db", f"{MOUNT_A}{folder}/app.db")
+    sync_mount(MOUNT_A)
+    assert len(get(f"{folder}/app.db")) > 256 * 1024
+    before = requests_of(MOUNT_A)
+    database = sqlite3.connect(f"{MOUNT_A}{folder}/app.db")
+    for commit in range(SQLITE_COMMITS):
+        database.execute("INSERT INTO rows (body) VALUES (?)", (f"commit {commit}",))
+        database.commit()  # the default rollback journal: each commit syncs the database
+    database.close()
+    sync_mount(MOUNT_A)
+    used = delta(before, requests_of(MOUNT_A))
+    # The database's saves are deltas; its journal is a small file saved through batches.
+    assert used["patch"] >= SQLITE_COMMITS and used["put"] == 0, used
+    with tempfile.TemporaryDirectory() as local:
+        with open(f"{local}/copy.db", "wb") as copy:
+            copy.write(get(f"{folder}/app.db"))
+        database = sqlite3.connect(f"{local}/copy.db")
+        assert database.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert database.execute("SELECT count(*) FROM rows").fetchone() == (SQLITE_ROWS + SQLITE_COMMITS,)
+        database.close()

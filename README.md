@@ -111,13 +111,14 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 | `stat <path>` | `GET /v1/stat` | An entry's metadata, including its `metadata` JSON. |
 | `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | Walk a folder breadth-first. |
 | `cat <path>...` | `GET /v1/files/{path}` | Print files to stdout, in order. |
-| `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. `put` of a local file sends its length, so the upload has a deadline (10 s plus 1 s per MiB); a file that grows while it is sent is uploaded up to its length at open, as with `curl -T`. `put -` (stdin), and a file that reports no length (a FIFO, a `/proc` file), must be answered within 60 s of the end of its input. |
+| `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. `put` of a local file sends its length, so the upload has a deadline (10 s plus 1 s per MiB); a file that grows while it is sent is uploaded up to its length at open, as with `curl -T`. A local file is hashed first and sent with its expected content hash, so a file changed during the upload is refused (`422`). `put -` (stdin), and a file that reports no length (a FIFO, a `/proc` file), must be answered within 60 s of the end of its input. |
 | `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replace text once, or everywhere with `--all`. |
 | `mv [--overwrite] <from> <to>` | `POST /v1/move` | Move or rename. |
 | `rm <path>` | `DELETE /v1/files/{path}` | Delete one file. |
 | `rm -r <path>` | `POST /v1/delete-folder` | Delete a folder and everything under it. |
 | `meta set <path> <json> [--if-version <v>]` | `PATCH /v1/metadata` | Set metadata; read it with `stat`. |
 | `lookup (--id <uuid> \| --key <external key>)...` | `POST /v1/lookup` | Find entries by node id or external key. |
+| `hash <local\|->...` | none | Print the content hash of local files, `<hash>  <file>` per file (the `sha256sum` layout), to compare with a stored file's `content_hash` without downloading it. Names are printed unescaped. |
 
 **Search and history** (`history` needs `fs:history`; `show` and `diff` need `fs:versions`; `restore` needs `fs:versions` and `fs:write`; see "File history")
 
@@ -273,7 +274,7 @@ Nothing else keeps history, and nothing else gets slower.
 
 The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` operation:
 
-- files: `GET`/`PUT`/`DELETE /v1/files/{path}`, `/v1/stat`, `/v1/list`, `/v1/lookup`,
+- files: `GET`/`PUT`/`PATCH`/`DELETE /v1/files/{path}`, `/v1/stat`, `/v1/list`, `/v1/lookup`,
   `/v1/edit`, `/v1/batch`, `/v1/read-batch`;
 - structure: `/v1/move`, `/v1/delete-folder`, `/v1/metadata`, `/v1/links`, `/v1/anchors`;
 - permissions and settings: `/v1/acl`, `/v1/acl/readable-ids`, `/v1/tenant/settings`;
@@ -287,9 +288,10 @@ Conditional and retried requests:
 - `GET` and `PUT /v1/tenant/settings` carry an `ETag`; `PUT` with `If-Match` stores the
   settings only while they still have that tag (`412` otherwise); without it, it replaces them.
 - `If-None-Match` on `GET`/`HEAD`: one tag, a list, weak tags (`W/"…"`) or `*`; `304` when
-  any names the current version. On `PUT`, `DELETE` and appends only `If-None-Match: *`
-  (create only) is accepted, and never together with `If-Match`: `400` otherwise.
-- `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
+  any names the current version. On `PUT` and `DELETE` only `If-None-Match: *`
+  (create only) is accepted, and never together with `If-Match`: `400` otherwise. `PATCH`
+  needs `If-Match` and refuses `If-None-Match`.
+- `PUT`, `PATCH`, `DELETE` and `POST /v1/move` accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
 - `POST /v1/batch` takes a key per item (`key`, as `Idempotency-Key`), and the client retries
@@ -308,8 +310,19 @@ Conditional and retried requests:
   request may be 8 MiB larger for the item list and part headers): `413` beyond that. A
   malformed request (a missing part, the same path twice, a path above another item's) is
   refused whole with `400`.
-- `PATCH /v1/files/{path}` with `If-Match` applies a librsync delta to that version (a delta
-  write); `x-mindmount-content-hash` names the hash the result must have.
+- `PATCH /v1/files/{path}` with `If-Match` applies a librsync delta (the body) to that
+  version: a delta write, answered as a `PUT` of the result would be. The server builds the
+  new object from the old one (S3 part copies for a base of 16 MiB or more), so an append or
+  a small change sends about its own size. A malformed delta is `400`, a base no longer
+  current `412`, a result over the file size limit `413`. There is no append route: an append
+  is a delta of one copy and the new bytes.
+- **The content hash.** Every file's `content_hash` (in `stat`, `list`, write answers, the
+  audit log and versions) is the Dropbox content hash: the SHA-256 of each 4 MiB block, then
+  the SHA-256 of those digests in order, as lowercase hex. It is not the file's `sha256sum`;
+  `mindmount hash <file>` computes it locally. `PUT` and `PATCH` accept
+  `x-mindmount-content-hash: <hex>`, the hash the result must have: a mismatch is
+  `422 content_mismatch` and nothing is stored. `Content-Digest: sha-256=…` keeps its meaning,
+  the plain SHA-256 of the request body.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's
@@ -549,6 +562,22 @@ How it behaves:
   (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
   reads. The conflict is listed in `/.mindmount/errors`; opening the file again reads the
   new version.
+- Opening a file for writing downloads nothing (one metadata lookup), however large it is.
+  The file's write buffer holds only what was written or read: a read of a part not held (a
+  hole) fetches it first as 1 MiB ranges of the version the buffer started from (from the
+  content cache when it has them), never over written bytes. If another writer replaced that
+  version, the read fails with `ESTALE` and the buffer is lost, as a lost save is; handles on
+  the same mount share the buffer, so one's save never makes another's reads fail. Before
+  this mount deletes or renames over a file that is open for reading here, it fetches the
+  file's holes, so open handles keep reading it.
+- A change to a file over the inline limit is sent as a delta write (`PATCH`): an append or
+  writes at offsets (`>>`, `dd conv=notrunc`, a database) send about the bytes written, with
+  nothing downloaded; a rewrite of the whole file (`O_TRUNC`, as an editor or an agent
+  saves) sends a librsync delta against the version this mount read, when every chunk of it
+  is still in the content cache. A new file, a file within the inline limit, a delta of half
+  the file or more, and a rewrite of a file not read here send the whole file. Full uploads
+  and rewrites carry the expected content hash; a delta the server refuses with
+  `422 content_mismatch` is listed in `/.mindmount/errors` as a mount bug and sent again whole.
 - Folder prefetch: when a program probes names that are not there (a package manager looking for
   files), the second miss in a folder within 1 s lists the folder once (one page of up to 1,000
   names) instead of asking the server about each name. For 1 s the listing answers lookups in
@@ -562,7 +591,7 @@ How it behaves:
 - During `rm -r`, a folder's attributes come from its record (less than 1 s old) through this mount's deletes below it: about one `stat` per folder per second.
 - A recursive read does not start while this mount has a delete queued or in flight at or below its root.
 - Saves are grouped. Written data is queued on `close`, and `close()` of a queued new file returns
-  before the save, while `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; a file saved directly (see below: over the inline limit, `O_APPEND`, a
+  before the save, while `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; a file saved directly (see below: over the inline limit, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see
   below). A closed file waiting in the queue keeps its content in memory, so the files the
   queue holds use no open files in the mount process; that memory is at most about three full
@@ -575,9 +604,9 @@ How it behaves:
   request per file, and its `rmdir` answers locally. If the file changed on another mount since the
   record, the server refuses the delete: a line goes to `/.mindmount/errors` and the file shows
   again. `fsync` (on any descriptor, so `sync F`
-  works) sends the queue, waits, and saves directly what the queue does not take; a rename, an append, a truncate of a closed file and an `rmdir` that cannot answer
+  works) sends the queue, waits, and saves directly what the queue does not take; a rename, a truncate of a closed file and an `rmdir` that cannot answer
   locally first send the queue and wait for the answer. A file the batch cannot carry (over the
-  tenant's inline limit, 256 KiB by default, or opened with `O_APPEND`) is saved directly.
+  tenant's inline limit, 256 KiB by default) is saved directly.
   Saves are conditional on the version this mount
   last read or saved for the file (else the version current when it was opened for
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
@@ -603,8 +632,9 @@ How it behaves:
 - `cat a > b` and `echo two > f` save once. A file changed only by `O_TRUNC`, a plain
   create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
   released, just after `close()` returns. Other mounts and API clients do not see the file
-  until its batch is answered (not while another descriptor keeps it open). `>>` sends only
-  the new bytes.
+  until its batch is answered (not while another descriptor keeps it open). `>>` onto a file
+  over the inline limit sends one delta of the new bytes; onto a smaller file it reads the
+  file (from the cache, or one ranged read) and saves it whole in a batch.
 - Exclusive create (`O_EXCL`): a name on `immediate_claim_names` (default `["*.lock"]`) claims
   the name on the server at once with an empty file, and `EEXIST` if it exists, so lock files
   stay exclusive across machines. Any other name is created locally and sent once with
@@ -615,7 +645,10 @@ How it behaves:
   inside show within about 1 s.
 - After a lost answer (timeout, dropped connection, `5xx`) the queued saves and deletes keep
   their idempotency keys and are sent again in the background (100 ms, doubling, up to 5 s),
-  so a save is never applied twice. While one at or below a path is being retried, `rename`,
+  so a save is never applied twice. A direct save keeps its key and its kind for the next
+  `flush` or `fsync`: a lost `PATCH` is retried as a `PATCH`, and when the answer may be the
+  earlier attempt's, one more save follows with a new key (so a lost answer costs about three
+  times the change on the network). While one at or below a path is being retried, `rename`,
   `unlink` and `rmdir` of that path fail with `EIO` or `ETIMEDOUT` and change nothing. A batch
   that fails as a whole fails every `fsync` waiting on it, including that of a file still
   queued behind it. A batch the server refuses as a whole (`400`, or `413`) fails its files
@@ -789,6 +822,19 @@ spec:
   and every local folder above it); from then on it is listed from the server.
 - Right after `ftruncate`, `stat` can still show the attributes from before it; the new
   times show once the 1 s attribute cache expires.
+- A read of a part of an open file not held locally fails with `ESTALE` once another writer
+  replaced the version it started from, also for a read-write handle that changed nothing
+  (SQLite reading a database another agent writes): reopen the file. Several SQLite writers
+  on one database across mounts are not supported.
+- A write-only open after another writer's change shows the old version through the buffer
+  (its content and size) until its save fails with `ESTALE`.
+- A rewrite is sent whole when the file was not read through this mount, when one of its
+  chunks was evicted from the cache before the `O_TRUNC`, or when it is rewritten in place
+  without truncation. A second rewrite of a large file right after the first downloads it
+  again: the mount keeps its own saves in the cache only up to `whole_file_max_bytes`.
+- Each save of a large file writes a full new object on the server (copied inside object
+  storage, not sent by the mount), so a database committing often costs object-storage work,
+  not network.
 
 ## Mount benchmark
 

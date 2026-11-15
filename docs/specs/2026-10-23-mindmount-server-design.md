@@ -229,7 +229,8 @@ CREATE TABLE nodes (
     content_text   TEXT COMPRESSION lz4,    -- file: searchable text; the content of a small text file
     content_bytes  BYTEA COMPRESSION lz4,   -- file: original bytes of a small binary file
     object_key     TEXT,              -- file: its own S3 object, for content over the inline limit
-    content_sha256 BYTEA,             -- file: hash of the content, inline or in S3
+    content_blocks BYTEA,             -- file in S3: its block hashes, 32 bytes per 4 MiB block
+    content_hash   BYTEA,             -- file: the content hash, inline or in S3
     size_bytes     BIGINT,            -- file: exact byte size
     media_type     TEXT,
     version        BIGINT NOT NULL DEFAULT 1,
@@ -247,7 +248,7 @@ CREATE TABLE nodes (
     FOREIGN KEY (tenant_id, target_id)   REFERENCES nodes (tenant_id, id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, acl_node_id) REFERENCES nodes (tenant_id, id),
     CONSTRAINT nodes_file_shape CHECK (kind <> 'file' OR (target_id IS NULL AND traverse IS NULL
-           AND history IS NULL AND content_sha256 IS NOT NULL AND size_bytes IS NOT NULL)),
+           AND history IS NULL AND content_hash IS NOT NULL AND size_bytes IS NOT NULL)),
     CONSTRAINT nodes_link_shape CHECK (kind <> 'link' OR (target_id IS NOT NULL
            AND traverse IS NOT NULL AND history IS NULL)),
     CONSTRAINT nodes_dir_shape CHECK (kind <> 'dir' OR (target_id IS NULL AND traverse IS NULL)),
@@ -286,6 +287,14 @@ small text file, later also text extracted from a binary document. It is the con
 when `content_bytes` and `object_key` are both `NULL`, and the checks
 `nodes_file_has_content` and `nodes_text_content_matches_size` keep it so.
 
+**Content hash.** `content_hash` is the Dropbox content hash: the SHA-256 of each 4 MiB block,
+then the SHA-256 of those digests in order (32 bytes; lowercase hex in the API). It is not the
+`sha256sum` of the file. Content in S3 keeps its block hashes in `content_blocks`, next to
+`object_key` (both set or both `NULL`, and `32 × ⌈size / 4 MiB⌉` bytes long; migration
+`0009_content_hash.sql`), so a delta write rehashes only the blocks it touches. Every row that
+copies an `object_key` (a version, a merge, a baseline, a restore, a move) copies
+`content_blocks` with it. Inline content keeps none: its hash is computed from its bytes.
+
 There is deliberately no `(tenant_id, acl_node_id)` index. The VFS benchmarks showed it
 leads the planner into slow plans.
 
@@ -305,7 +314,8 @@ CREATE TABLE versions (
                                                   'delete', 'baseline')),
     content         BYTEA COMPRESSION lz4,  -- its own copy of the inline bytes
     object_key      TEXT,                   -- its S3 key, shared with the node and other versions
-    content_sha256  BYTEA,                  -- after merges; NULL on a delete version
+    content_blocks  BYTEA,                  -- the block hashes of that object, with the key
+    content_hash    BYTEA,                  -- after merges; NULL on a delete version
     size_bytes      BIGINT,
     window_days     INTEGER NOT NULL,       -- copied from the policy when it is made
     policy_node_id  UUID NOT NULL,          -- the anchor whose policy made it
@@ -323,7 +333,7 @@ CREATE INDEX versions_object_key ON versions (tenant_id, object_key) WHERE objec
 ```
 
 Constraints (migration `0008_file_history.sql`): `content` and `object_key` are never both set;
-a delete version has none of `content`, `object_key` and `content_sha256`; every other version
+a delete version has none of `content`, `object_key` and `content_hash`; every other version
 has one of `content` and `object_key`; `superseded_by` and `expires_at` are both set or both
 null. A version's op, actor, carrier and start time are those of its `changes` row; `changes` is
 never pruned, so the join always finds it.
@@ -382,7 +392,7 @@ CREATE TABLE changes (
     old_path       TEXT COLLATE "C",
     acl_node_id     UUID NOT NULL,     -- carrier of `path` at the time of the change
     old_acl_node_id UUID,              -- move: carrier of `old_path` before the move; acl: the previous carrier
-    content_sha256 BYTEA,
+    content_hash   BYTEA,
     size_bytes     BIGINT,
     actor          TEXT NOT NULL,
     context        JSONB,              -- from X-Mindmount-Context
@@ -416,7 +426,7 @@ tests cover each one:
    because a link grants nothing beyond its target's ACL and a moved carrier keeps its
    entries.
 5. Every file has exactly one of inline content (`content_text` or `content_bytes`) or
-   `object_key`, plus `content_sha256` and `size_bytes`.
+   `object_key`, plus `content_hash` and `size_bytes`.
 6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
    the deepest carrier among its ancestors. Creation, moves, and ACL changes keep this
    true (see "Writes", "Move", "ACL changes").
@@ -443,7 +453,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
     The client library and CLI encode automatically.
 - **Version tags:**
   - `ETag: "{node_id}:{version}"` on every file response. A read at a moment (`?at=`) answers
-    `"{node_id}:c{change_id}:{first 8 hex of content_sha256}"`: a merge into the version
+    `"{node_id}:c{change_id}:{first 8 hex of content_hash}"`: a merge into the version
     changes it.
   - Writes accept `If-Match` (reject if the file changed since it was read) or
     `If-None-Match: *` (create only), never both; any other `If-None-Match` is `400`.
@@ -465,7 +475,8 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 |---|---|
 | `GET /v1/files/{*path}` | Stream the content. Supports `Range`. `?at=<change id or RFC 3339 time>` reads the file that was at the path at that moment (`fs:versions`; `404` when no version answers). `?redirect=presigned` returns `302` to a short-lived S3 URL (files stored in S3 only). |
 | `HEAD /v1/files/{*path}` | Metadata in headers only. |
-| `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`) and `Content-Digest: sha-256=…` (integrity check). Returns metadata and the new ETag. |
+| `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`), `Content-Digest: sha-256=…` (integrity check of the body) and `x-mindmount-content-hash` (the expected content hash, 64 lowercase hex; a mismatch is `422 content_mismatch` and nothing is stored). Returns metadata, including `content_hash`, and the new ETag. |
+| `PATCH /v1/files/{*path}` | A delta write: the body is a librsync delta against the version `If-Match` names (required; `If-None-Match` is refused). Optional `x-mindmount-content-hash` and `Content-Digest` (of the delta) as on `PUT`. Answers as `PUT` (see "Delta writes"). |
 | `DELETE /v1/files/{*path}` | Delete one file. Accepts `If-Match`. |
 | `POST /v1/edit` | `{path, old, new, replace_all, if_version}`: atomic replacement on the server. |
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
@@ -567,14 +578,16 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
    streaming. Every write sets one of `content_text`, `content_bytes` and `object_key` and
    clears the other two in the same statement.
    Design: `docs/specs/2026-11-12-small-files-in-postgres.md`.
-2. **Hash while uploading.** Every chunk updates an incremental SHA-256 and fills an
-   8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two parts
-   are in flight.
+2. **Hash while uploading.** Every chunk updates the content hash (and its block hashes) and
+   fills an 8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two
+   parts are in flight. A plain SHA-256 is computed too when, and only when, a
+   `Content-Digest` was sent.
 3. **Bounded memory.** About 16 MiB per upload. A server-wide semaphore caps concurrent
    large uploads (default 32); further uploads wait. `max_file_bytes` is checked as bytes
    arrive.
-4. **Complete.** Complete the multipart upload, finalize the hash, and check
-   `Content-Digest` if it was sent (on mismatch: abort with `invalid_request`).
+4. **Complete.** Finalize the hashes, check `Content-Digest` if it was sent (on mismatch:
+   abort with `invalid_request`) and the expected content hash if it was sent (on mismatch:
+   abort with `content_mismatch`), then complete the multipart upload.
 5. **Store the key inside the write transaction**, as defined in "Content storage": the
    transaction removes the pending upload row, and fails with `unavailable` if the delete worker
    already queued the key. Identical uploads are not deduplicated: each is its own object.
@@ -591,7 +604,9 @@ deletes by inference. This part works in every folder, with history on or off.
 
 - **Keys.** Every upload is a new object `{prefix}/tenants/{tenant}/blobs/{uuid}`, named by the
   node's `object_key`. One key can be referenced by one node and any number of versions, and by
-  more than one node after a restore to another path. Nothing copies an S3 object.
+  more than one node after a restore to another path. Nothing copies an S3 object whole; a
+  delta write builds a new object partly from ranges of its base (see "Delta writes"), which
+  stays its own object under its own key.
 - **Pending upload.** Before the first byte of a large body goes to S3, an `object_uploads` row
   is inserted for the new key in its own short transaction. Until the request's write
   transaction ends, a task refreshes `heartbeat_at` every minute. The write transaction that
@@ -679,6 +694,59 @@ full.
      node at a different path, the item fails with `external_key_conflict`; the client
      moves the node with `/v1/move` first. Moving by key inside a batch is future work.
 6. **`media_type`** comes from `Content-Type`, or is guessed from the extension.
+
+### Delta writes
+
+`PATCH /v1/files/{*path}` stores a new version built from the version `If-Match` names and a
+librsync delta (design: `docs/specs/2026-11-15-large-file-writes.md`). The mount sends one for
+a change to a file over the inline limit, so an append or a small edit costs about the size of
+the change on the network.
+
+1. **Check the request**: `If-Match` present, the expected hash (if any) well formed.
+2. **Read the base** in a short read transaction: resolve, write access, the node and version
+   equal to `If-Match` (else `412 version_conflict`, after which a recorded key answers its
+   replay), its storage (inline bytes, or key, size and `content_blocks`), the tenant's
+   settings. No body byte is read before it ends.
+3. **Build the new content**, holding an upload slot. The body is parsed as it arrives by a
+   streaming decoder (`mindmount-proto`, module `delta`): `LITERAL` bytes follow in the body,
+   `COPY` names a range of the base, at any offset and in any order. A bad magic, a reserved
+   opcode, a zero-length command, a `COPY` past the base, data after `END` or a body that ends
+   before it is `400 invalid_request`; a result over `max_file_bytes` is `413`, found while
+   parsing.
+   - A base in S3 of at least 16 MiB (`PART_COPY_MIN_BASE_BYTES`) takes the **part-copy
+     path**: the result is cut into S3 parts in order, each either a copy of one range of the
+     base (`UploadPartCopy`, `bytes=first-last`) or uploaded bytes (literals plus base bytes
+     read to widen a short copy into a legal part). Every part but the last is at least
+     5 MiB, an uploaded part at most 8 MiB, at most 10,000 parts (a `max_file_bytes` that
+     could need more is refused at start-up), each base byte read at most once. The
+     multipart upload starts only once the result passes the inline limit, so a result
+     within it is stored inline.
+   - Any other base (inline, or under 16 MiB) takes the **stream-copy path**: the result is
+     produced in order (literals, and ranged reads of the base) and stored by the same
+     ingest as a `PUT`.
+   - **Rehash.** A 4 MiB result block that is exactly a base block reuses its stored hash;
+     every other block is hashed from its bytes, read from the base where needed. An append
+     rehashes the last block, a change in place the blocks it touches, an insert every block
+     after it. The expected hash, if sent, is checked before the object is completed; a
+     mismatch aborts it (`422 content_mismatch`, the key queued for deletion).
+   - A base object gone meanwhile (replaced, then deleted after its grace) answers `412`.
+4. **Commit** as a `PUT` does, with the `If-Match` precondition: the audit row (`write`), the
+   version rules (a save), `release_keys` for the replaced key, the idempotency record (kind
+   `patch`). A lost race is `412` and the new key is queued.
+
+No transaction or lock is held while the server talks to S3.
+
+**An early answer drains the body first.** A replay, a `412` or a header refusal decided before
+the body ends would otherwise be sent while the client is still sending, and the close that
+follows with unread bytes resets the connection, which can wipe out the answer (a proxy that
+forwards the whole body before reading the answer). So the handler reads and drops the rest of
+the body first, at most 8 MiB or 5 s, then answers anyway. Only authenticated requests are
+drained: a refusal by an extractor (authentication, a bad `Idempotency-Key`, a path outside the
+token's `paths`) is not. A retried `PATCH` body over 8 MiB answered early can still lose its
+answer to a reset.
+
+`mindmount_object_bytes_written_total{how="uploaded"|"copied"}` counts bytes sent to S3 and
+bytes copied inside it, for every write.
 
 ### Edit
 
@@ -795,7 +863,7 @@ gets a new version.
 
 - **Content.** A version holds its own content, copied when it is made: the inline bytes, or the
   same S3 key as the live file (never an S3 copy). A delete version has none.
-- **Kinds.** `save` (write, edit, append), `create`, `restore`, `move`, `delete`, `baseline`.
+- **Kinds.** `save` (write, edit, delta write), `create`, `restore`, `move`, `delete`, `baseline`.
   Metadata, ACL and link changes make none. A save whose hash equals the live file's makes none.
 - **Newest version.** Every new version supersedes the file's previous newest version and becomes
   the newest: `nodes.history_change_id` names it. A content change, a delete, or a move that
@@ -956,7 +1024,7 @@ Design and rules of every step: `docs/specs/2026-11-13-file-history.md`.
 - Content in Postgres, text or binary, is returned directly by the read rule, with `Range`
   support and no presigned redirect. Content in S3 is streamed from there, with `Range` support.
 - Every response carries an `ETag`; `If-None-Match` returns `304`. A read at a moment's ETag
-  is `"{node_id}:c{change_id}:{first 8 hex of content_sha256}"` and honours `If-None-Match` and
+  is `"{node_id}:c{change_id}:{first 8 hex of content_hash}"` and honours `If-None-Match` and
   `If-Match` the same way.
 - Reads at a moment (`?at=`) follow "History access".
 
@@ -964,13 +1032,14 @@ Design and rules of every step: `docs/specs/2026-11-13-file-history.md`.
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch, a malformed JSON body or query string, an unknown field in a request body, a request body idle past `limits.body_idle_timeout_secs` |
+| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch, a malformed delta or expected hash, `PATCH` without `If-Match`, a malformed JSON body or query string, an unknown field in a request body, a request body idle past `limits.body_idle_timeout_secs` |
 | 401 | `unauthenticated` | Missing, expired, or untrusted token |
 | 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
 | 404 | `not_found` | Missing, or not readable by the caller |
 | 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts on readable paths; a batch item's `external_key` belongs to a node at another path, including when a concurrent batch claimed it first |
-| 412 | `version_conflict` | `If-Match`, `if_version` or `if_unchanged_since` mismatch |
-| 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit |
+| 412 | `version_conflict` | `If-Match`, `if_version` or `if_unchanged_since` mismatch; a delta write's base gone |
+| 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit and a delta's result over `max_file_bytes` |
+| 422 | `content_mismatch` | The result's content hash differs from `x-mindmount-content-hash` (`PUT`, `PATCH`); nothing is stored |
 | 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-mindmount-not-started: true` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
@@ -1031,6 +1100,8 @@ The work of each job:
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>>;
+    /// A new object from uploaded and copied parts: the part-copy path of a delta write.
+    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>>;
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream>;
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>>;
     async fn delete(&self, key: &BlobKey) -> Result<()>;

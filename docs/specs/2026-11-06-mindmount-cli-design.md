@@ -48,7 +48,8 @@ and `--json`. `--token-file` (`MINDMOUNT_TOKEN_FILE`) conflicts with `--token` /
 | `stat <path>` | `GET /v1/stat` | The entry's metadata, including its `metadata` JSON. |
 | `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | |
 | `cat <path>...`\* | `GET /v1/files/{path}` | One request per path, in order (see "cat"). |
-| `put <local\|-> <path>`\* | `PUT /v1/files/{path}` | |
+| `put <local\|-> <path>`\* | `PUT /v1/files/{path}` | From a local file, hashes it first (a second read) and sends the expected `x-mindmount-content-hash`, so a file changed while it uploads is refused (`422 content_mismatch`); from standard input it sends none. |
+| `hash <local\|->...` | none | The content hash of local files, as the server computes it (see "hash"). |
 | `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replaces `old` once, or every occurrence with `--all`. |
 | `mv [--overwrite] <from> <to>`\* | `POST /v1/move` | |
 | `rm <path>`\* | `DELETE /v1/files/{path}` | One file. |
@@ -184,6 +185,20 @@ Rules:
 - **A path that fails** (not found, a folder, no access) prints its error to stderr; the
   other paths are still printed, and the exit status is 1, as Unix `cat` does. With
   `--json`, the array holds the files that were read and stderr holds the errors.
+
+### hash
+
+`mindmount hash <local file>...` prints `<hash>  <file>` per file, the `sha256sum` layout; `-`
+reads standard input. The hash is the Dropbox content hash the server stores as
+`content_hash` (the SHA-256 of each 4 MiB block, then of those digests), so a local file can be
+compared with a stored one without downloading it; it is not the file's `sha256sum`. It sends
+no request. A file that cannot be read is reported on stderr, the rest are still hashed, and
+the command exits 1. Names are printed as given, unescaped (unlike the "Text form" rule, and
+unlike `sha256sum`, which escapes them): a name with a newline breaks the line layout.
+
+**`content_hash` in outputs.** The API's `content_hash` (lowercase hex) replaces
+`content_sha256` in every output that carries an entry, a change or a version: `--json` prints
+the API's shape, and `stat`'s text form has a `content_hash` line.
 
 ### grep
 

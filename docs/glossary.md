@@ -126,21 +126,23 @@ English. A new internal term is added here first.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
-- **Rewrite delta**: the delta write the mount sends for a large file opened with `O_TRUNC`
-  (or cut to 0) and written again: `fast_rsync`'s diff of the new content against a
-  signature of the base, computed from the content cache only. Sent with the expected content
-  hash; a base not wholly cached, or a diff of half the file or more, is a full upload.
 - **Restore**: writing a file's or folder's content as it was at a moment back as new
   versions (`POST /v1/restore`); it never rewrites history, so a restore can be undone. A
   restored file reuses the version's S3 key or copies its inline bytes, so no S3 call runs. A
   deleted file comes back with its own node id (an undelete), and its history continues.
 - **Resumed version**: an ended version made current again when history turns back on for
   its file and nothing changed the file since; no baseline is needed then.
+- **Rewrite delta**: the delta write the mount sends for a large file opened with `O_TRUNC`
+  (or cut to 0) and written again: `fast_rsync`'s diff of the new content against a
+  signature of the base, computed from the content cache only. Sent with the expected content
+  hash; a base not wholly cached, or a diff of half the file or more, is a full upload.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
   released. `close` of an edited file waits for its save; a new file's save may wait in the group commit
   queue for a few milliseconds after `close` returns.
-  A save succeeds only if the file is still the version the mount last saw.
+  A save succeeds only if the file is still the version the mount last saw. A save of a
+  file over the inline limit is a delta write (a range delta or a rewrite delta) when the
+  delta is less than half the file; otherwise it is a full upload.
 - **Searchable text**: the text server grep searches for a file, kept in the file's
   `content_text` column. Today it is the content of a small text file; later it will also
   be text extracted from a binary document (a docx turned into markdown). By the read rule
