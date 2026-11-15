@@ -457,8 +457,9 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     lock, as `fsync` does. When the save is refused, that `close` returns `ESTALE`: a program
     that checks `close` learns of a lost edit. It reads the file's shared write state after
     the wait, so it reports even when another handle took the file's one kept error. A wait
-    that fails on the network (it may be another batch's failure) returns 0: the sender
-    retries, and a later refusal shows only in `/.mindmount/errors`. Unchanged: `close` of a
+    that fails on the network (it may be another batch's failure) returns 0 when the file
+    has no lost buffer and no kept error: the sender retries, and a later refusal shows only
+    in `/.mindmount/errors`. Unchanged: `close` of a
     new file (`If-None-Match: *`) or of a save with no condition returns before its save; a
     save left to the last `release` stays silent; `unlink`'s delete stays silent; a file
     saved directly (over the inline limit, `O_APPEND`, a replay) waits and returns its own
@@ -747,6 +748,8 @@ has no fixed capacity, and tools that check free space before writing then go ah
 | `5xx`, connection error | `EIO` (+ error line) |
 | timeout | `ETIMEDOUT` (+ error line) |
 
+- **A refused edit:** `close` of an edit of a server version returns `ESTALE` when its save is
+  refused (see "When uploads happen", "A close that waits").
 - **Timeouts:** metadata calls 10 s; downloads fail after 10 s without progress; an
   upload's deadline is computed from its size and a minimum rate (the HTTP client
   cannot detect a stalled upload).

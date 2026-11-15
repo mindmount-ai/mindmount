@@ -458,7 +458,7 @@ at least `BATCH_MAX_BYTES` plus `BATCH_OVERHEAD_BYTES` (72 MiB). A `401` or `403
 `delete` or `create` for a lost exclusive create; path, error, detail, as today's lines). The
 error is kept on the file's inode and returned once by `close` of a handle opened before the
 failure; otherwise the next `fsync` reports it. `close` of a queued save returns before the
-save; a file saved directly (over the inline limit, `O_APPEND`, a replay) still waits and
+save (except an edit of a server version, which waits: speed-batches spec, change 2); a file saved directly (over the inline limit, `O_APPEND`, a replay) still waits and
 returns its own error. A conflict
 (`412`) loses the buffer as today (`ESTALE`). A failed delete ends the hide (above); the mount
 never claims the delete happened. A put rejected as `too_large` is sent at once as a single
@@ -532,7 +532,7 @@ above 5×; the PR shows the ratio. The other names stay. The mount spec's "Rejec
   before, a body over a lowered tenant limit still lands in S3), the carrier index (in
   `query_plans`) and the folder move (unchanged carriers not rewritten).
 - **Mount core `it`** (`crates/mindmount-mount/tests/it/`, a new `group_commit.rs`): `close`
-  returns before the save and a read on the mount sees the content; many closes become one
+  of a queued save returns before the save (an edit of a server version waits, see speed-batches spec) and a read on the mount sees the content; many closes become one
   batch; `fsync` sends and waits; rename, append and unmount wait; an unlink of an unsent new
   file sends nothing; a failed put and a failed delete reach the errors file and the next
   `close`; back-pressure at the cap; a lost answer is resent with the same keys; exclusive
