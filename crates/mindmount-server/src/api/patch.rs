@@ -11,7 +11,7 @@ use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::path::FsPath;
 
 use super::extract::{FsPathParam, IdempotencyKey, Mutation};
-use super::files::{resolve_in_read_tx, written_response};
+use super::files::{WriteFields, commit_ingested, resolve_in_read_tx};
 use super::headers::{content_digest, content_hash, precondition};
 use super::idempotency::or_replay;
 use crate::app::AppState;
@@ -29,7 +29,6 @@ use crate::store::idempotency::KeyedOperation;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::settings;
-use crate::store::write::{WriteContent, WriteKind, WriteRequest, commit_write};
 use crate::tenancy::EffectiveSettings;
 
 /// Loads the file under the caller's write checks, compares it with their `If-Match`, and
@@ -70,21 +69,10 @@ async fn write_delta(
     let (base, settings) = load_base(state, op, path, if_match).await?;
     let limits = IngestLimits::new(&state.config, settings.inline_max_bytes);
     let delta = body.into_data_stream().map_err(interrupted).boxed();
-    let mut ingested = apply_delta(state, op.tenant, &base, delta, &limits, expected).await?;
+    let ingested = apply_delta(state, op.tenant, &base, delta, &limits, expected).await?;
     let (node_id, version) = if_match;
-    let write = WriteRequest {
-        path,
-        content: WriteContent::Ingested(&ingested),
-        media_type: None,
-        metadata: None,
-        external_key: None,
-        precondition: Precondition::IfMatch { node_id, version },
-        kind: WriteKind::Patch,
-        reinsert_node: None,
-    };
-    let outcome = commit_write(state, op, &write).await?;
-    ingested.adopted();
-    Ok(written_response(path, outcome))
+    let fields = WriteFields::for_patch(node_id, version);
+    commit_ingested(state, op, path, ingested, fields).await
 }
 
 #[utoipa::path(

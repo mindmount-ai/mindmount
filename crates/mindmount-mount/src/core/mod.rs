@@ -108,8 +108,6 @@ pub(crate) struct Inner {
 pub(crate) enum RecordOnFailure {
     /// The failure says nothing about the record.
     Keep,
-    /// An `ESTALE`: the record named a version that is gone, so the kernel's retry re-stats.
-    DropIfStale,
     /// A real `404`: the path is gone.
     DropIfNotFound,
 }
@@ -685,7 +683,6 @@ impl MountCore {
         let errno = errno_for(error, op);
         let proved_wrong = match record {
             RecordOnFailure::Keep => false,
-            RecordOnFailure::DropIfStale => errno == Errno::ESTALE,
             RecordOnFailure::DropIfNotFound => is_not_found(error),
         };
         if proved_wrong {
@@ -754,12 +751,6 @@ mod tests {
     async fn keep_never_drops_the_record() {
         assert!(record_survives(stale(), RecordOnFailure::Keep));
         assert!(record_survives(not_found(), RecordOnFailure::Keep));
-    }
-
-    #[tokio::test]
-    async fn drop_if_stale_drops_only_on_a_conflict() {
-        assert!(!record_survives(stale(), RecordOnFailure::DropIfStale));
-        assert!(record_survives(not_found(), RecordOnFailure::DropIfStale));
     }
 
     #[tokio::test]

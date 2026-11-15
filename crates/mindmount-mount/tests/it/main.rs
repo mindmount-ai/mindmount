@@ -12,6 +12,7 @@ mod folder_prefetch;
 mod group_commit;
 mod lookup;
 mod namespace;
+mod partial;
 mod prefetch;
 mod read_large;
 mod read_small;

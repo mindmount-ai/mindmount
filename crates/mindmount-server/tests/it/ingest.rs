@@ -452,7 +452,7 @@ async fn interrupted_stream_fails_and_aborts() {
     assert_upload_aborted(&store);
 }
 
-/// A fault of the source that is not the client's (the current content of an append)
+/// A fault of the source that is not the client's (the base a delta write reads)
 /// reaches the caller as it is, not as a 400.
 #[tokio::test]
 async fn a_storage_error_in_the_stream_passes_through_unchanged() {

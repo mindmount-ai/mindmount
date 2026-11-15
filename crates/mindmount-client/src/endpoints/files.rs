@@ -159,29 +159,6 @@ impl Client {
         self.json(builder, Call::upload(opts.retry(), length)).await
     }
 
-    /// Adds `bytes` to the end of the version `if_match` names, a file of `base_size` bytes.
-    /// The server rewrites the whole file, so the deadline covers `base_size + bytes.len()`,
-    /// not just the new bytes.
-    /// Retried on transient failures (it always carries `idempotency_key`); `VersionConflict`
-    /// once the file is no longer at `if_match`.
-    pub async fn append(
-        &self,
-        path: &FsPath,
-        bytes: Bytes,
-        base_size: u64,
-        if_match: &ETag,
-        idempotency_key: Uuid,
-    ) -> Result<EntryMeta> {
-        let resulting_size = base_size.saturating_add(bytes.len() as u64);
-        let builder = self
-            .request(Method::POST, &format!("{}?append", file_url(path)))
-            .header(reqwest::header::IF_MATCH, if_match.as_str())
-            .idempotent(Some(idempotency_key))
-            .body(bytes);
-        let call = Call::upload(Retry::Yes, Some(resulting_size));
-        self.json(builder, call).await
-    }
-
     /// Applies the librsync delta `body` to the version `if_match` names (a delta write). The
     /// server writes the whole result, so the deadline covers its `result_len` bytes, not
     /// just the delta's. `expected_hash`, when given, is the content hash the result must have

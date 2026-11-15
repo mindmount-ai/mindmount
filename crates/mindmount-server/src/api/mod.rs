@@ -57,7 +57,6 @@ pub fn routes(state: &AppState) -> Router<AppState> {
                 .head(files::head_file)
                 .put(files::put_file)
                 .delete(files::delete_file_handler)
-                .post(files::append_file)
                 .patch(patch::patch_file),
         )
         .route(routes::STAT, get(browse::stat))

@@ -105,6 +105,11 @@ English. A new internal term is added here first.
 - **Open mode**: the server setting `auth.mode = "none"`, for local development only. The
   caller comes from `x-mindmount-*` headers instead of a JWT; with no headers the request
   runs as root (an admin that ACLs do not limit).
+- **Partial buffer**: the mount's copy of a file open for writing: a temp file as long as
+  the file that holds only the bytes written and the bytes read from the version the next
+  save replaces (its base). Opening fetches nothing; a read fetches the ranges it needs
+  from that version first, and never over written bytes. Every write handle on the file in
+  one mount shares it.
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
 - **Pending upload**: an S3 upload in progress, registered (the `object_uploads` table)

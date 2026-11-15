@@ -162,7 +162,7 @@ async fn fsync_sends_the_queue_and_waits() {
 }
 
 #[tokio::test]
-async fn a_large_file_and_an_append_keep_the_direct_path() {
+async fn a_large_file_keeps_the_direct_path_and_a_small_append_joins_the_queue() {
     let h = Harness::with_config(|config| {
         config.group_commit_window = NO_WINDOW_END;
     })
@@ -187,14 +187,11 @@ async fn a_large_file_and_an_append_keep_the_direct_path() {
     h.core.release(opened.fh).await;
     let used = h.counts().since(&before);
     assert_eq!(
-        (used[RequestKind::Append], used[RequestKind::Batch]),
-        (1, 1)
+        (used[RequestKind::Put], used[RequestKind::Batch]),
+        (0, 1),
+        "the append is saved whole in the batch with the queued file"
     );
-    assert_eq!(
-        h.server_bytes("/queued.txt").await,
-        b"first",
-        "the queue was sent before the append"
-    );
+    assert_eq!(h.server_bytes("/queued.txt").await, b"first");
     assert_eq!(h.server_bytes("/log.txt").await, b"ab");
 }
 

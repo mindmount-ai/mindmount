@@ -53,11 +53,6 @@ impl ScopeCase {
         }
     }
 
-    fn url(mut self, url: String) -> Self {
-        self.url = url;
-        self
-    }
-
     fn query(mut self, query: &'static [(&'static str, &'static str)]) -> Self {
         self.query = query;
         self
@@ -97,9 +92,6 @@ fn write_cases() -> Vec<ScopeCase> {
     vec![
         ScopeCase::file(Method::PUT, READ_ONLY),
         ScopeCase::file(Method::DELETE, READ_ONLY),
-        ScopeCase::file(Method::POST, READ_ONLY)
-            .url(format!("{}?append", Actor::file_url(FILE_PATH)))
-            .header("if-match", if_match.clone()),
         ScopeCase::file(Method::PATCH, READ_ONLY).header("if-match", if_match),
         ScopeCase::new(Method::POST, "/v1/edit", READ_ONLY)
             .json(json!({"path": FILE_PATH, "old": "a", "new": "b"})),

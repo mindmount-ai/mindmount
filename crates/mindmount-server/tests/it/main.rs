@@ -7,7 +7,6 @@ mod common;
 mod access;
 mod acl;
 mod anchors;
-mod append;
 mod audit;
 mod batch;
 mod blobs;

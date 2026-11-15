@@ -71,7 +71,7 @@ fn replayed(remembered: Remembered, keyed: KeyedOperation<'_>) -> AppResult<Resp
     let Remembered { outcome, body } = remembered;
     let status = success_status(outcome);
     Ok(match keyed {
-        KeyedOperation::Put(_) | KeyedOperation::Append(_) | KeyedOperation::Patch(_) => {
+        KeyedOperation::Put(_) | KeyedOperation::Patch(_) => {
             entry_response(status, stored_body(body)?)
         }
         KeyedOperation::Move { .. } => {

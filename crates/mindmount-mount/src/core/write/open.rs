@@ -1,10 +1,8 @@
-use std::io;
-use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use mindmount_client::{WriteCondition, reqwest};
-use mindmount_proto::ids::ETag;
+use mindmount_proto::content_hash::{ContentHash, ContentHasher};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use tokio::sync::Mutex as AsyncMutex;
@@ -12,14 +10,12 @@ use uuid::Uuid;
 
 use crate::attr::{Entry, Fh, Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::{WriteBuffer, WriteState};
-use crate::content::ContentKey;
+use crate::core::file_table::ServedVersion;
 use crate::core::virtual_node::refuse_virtual;
 use crate::core::{Handle, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
-
-use super::RECORD_WITHOUT_ETAG;
 
 impl MountCore {
     /// Spec "Creating": a create lives in this mount until its first save. An exclusive
@@ -67,9 +63,14 @@ impl MountCore {
         // Installing a write state happens under the file's InodeLock (Concurrency model
         // rule 1), even though a new name rarely has one yet.
         let inode = self.lock_inode(ino).await;
-        self.inner
-            .files
-            .set_served_etag(ino, state.base_etag().cloned());
+        let served = state
+            .base_etag()
+            .zip(state.base_size())
+            .map(|(etag, size)| ServedVersion {
+                etag: etag.clone(),
+                size,
+            });
+        self.inner.files.set_served(ino, served);
         let state = self.install_write(&inode, state);
         let fh = self.insert_write_handle(ino, state, mode);
         // The kernel caches this answer: it carries the times later `getattr`s report.
@@ -85,8 +86,8 @@ impl MountCore {
     }
 
     /// An immediate claim: a `PUT` with `If-None-Match: *` creates the empty file on the
-    /// server now. Its answer is the base of the next save and the record `create` answers
-    /// with.
+    /// server now, with its content hash, as every full upload sends. Its answer is the base
+    /// of the next save and the record `create` answers with.
     async fn claim_now(
         &self,
         path: &FsPath,
@@ -101,7 +102,7 @@ impl MountCore {
                 Some(0),
                 WriteCondition::IfAbsent,
                 Uuid::new_v4(),
-                None,
+                Some(empty_content_hash()),
             )
             .await
             .map_err(|error| {
@@ -111,7 +112,9 @@ impl MountCore {
         let record = meta.clone().into_inner();
         self.apply_own_change(path, OwnChange::Created { meta });
         let ino = self.inner.inodes.lock().ino_for(path, Kind::File);
-        Ok((WriteState::on_server(ino, buffer, base_etag), record))
+        let state = WriteState::on_server(ino, buffer, base_etag, 0)
+            .map_err(|error| self.buffer_failure(path, &error))?;
+        Ok((state, record))
     }
 
     /// An empty, dirty file that only this mount knows until its first upload; `exclusive`
@@ -145,7 +148,7 @@ impl MountCore {
     }
 
     /// Joins the file's live write state, if any. A handle that holds the state's lock can
-    /// mark it lost without the InodeLock (a failed switch to whole-file), so the state is
+    /// mark it lost without the InodeLock (a hole read of a replaced base), so the state is
     /// checked again once its lock is ours.
     async fn joinable_write_state(
         &self,
@@ -159,7 +162,7 @@ impl MountCore {
         if guard.is_lost() {
             return Ok(None);
         }
-        self.join_write_state(inode, &mut guard, mode).await?;
+        self.join_write_state(inode, &mut guard, mode)?;
         drop(guard);
         Ok(Some(state))
     }
@@ -178,9 +181,10 @@ impl MountCore {
         })
     }
 
-    /// Another handle on a file this mount already writes. The handle is counted only once
-    /// the open succeeded, so a failed open never keeps the state alive.
-    async fn join_write_state(
+    /// Another handle on a file this mount already writes: it reads and writes the same
+    /// partial buffer. The handle is counted only once the open succeeded, so a failed open
+    /// never keeps the state alive.
+    fn join_write_state(
         &self,
         inode: &InodeGuard,
         state: &mut WriteState,
@@ -188,23 +192,16 @@ impl MountCore {
     ) -> Result<(), Errno> {
         debug_assert_eq!(inode.ino(), state.ino());
         if mode.truncate {
-            self.truncate_buffer(inode, state, 0).await?;
-        } else if mode.read {
-            // The InodeLock is held, so an append with an unknown result is settled here the
-            // way `truncate_buffer` settles it; `switch_to_whole` would refuse it with `EIO`.
-            // A lost whole-file save is not: its buffer already holds everything.
-            if state.is_appending() && state.pending().is_some() {
-                self.commit(inode, state).await?;
-            }
-            self.switch_to_whole(state).await?;
+            self.truncate_buffer(inode, state, 0)?;
         }
         state.join_handle();
         Ok(())
     }
 
-    /// The first write handle on a file in this mount: `O_TRUNC` starts empty, a write-only
-    /// `O_APPEND` keeps only the appended bytes, and anything else loads the version this open
-    /// saw. A readable handle makes that version the base of the next save.
+    /// The first write handle on a file in this mount: a partial buffer on the version this
+    /// open saw, with nothing fetched (spec "Opening"); `O_TRUNC` keeps nothing of it. A
+    /// readable handle makes the current version the base of the next save, as it shows
+    /// the program that version; a write-only one keeps the version this mount last served.
     async fn new_write_state(
         &self,
         inode: &InodeGuard,
@@ -218,116 +215,31 @@ impl MountCore {
             Kind::Symlink => return Err(Errno::ELOOP),
             Kind::File => {}
         }
-        let base_etag = self.base_etag_for(ino, meta.etag.as_ref());
-        let mut buffer = self.new_buffer(&path)?;
+        let buffer = self.new_buffer(&path)?;
         if mode.truncate {
-            let state = WriteState::truncated(ino, buffer, base_etag);
+            let base = self.base_version(ino, &meta);
+            let (etag, size) = base.map_or((None, None), |base| (Some(base.etag), Some(base.size)));
+            let state = WriteState::truncated(ino, buffer, etag, size);
             return Ok(self.install_write(inode, state));
         }
-        if mode.append && !mode.read {
-            // An append is conditional on its base, so a record without a version cannot be
-            // appended to.
-            let Some(base_etag) = base_etag else {
-                return Err(self.log_failure(Op::Append, &path, Errno::EIO, RECORD_WITHOUT_ETAG));
-            };
-            let state = WriteState::appending(ino, buffer, file_size(&meta), base_etag);
-            return Ok(self.install_write(inode, state));
-        }
-        // Pinned to the version this open saw (`meta`), never the whole file in memory.
-        let etag = self.etag_of(&path, &meta)?;
-        self.load_into(&path, &etag, file_size(&meta), &mut buffer)
-            .await?;
-        if !mode.read {
-            return Ok(self.install_write(inode, WriteState::on_server(ino, buffer, base_etag)));
-        }
-        // A readable handle shows the program this version: the mount (one actor) has read
-        // it, so it is the base of the next save.
-        self.inner.files.set_served_etag(ino, Some(etag.clone()));
-        Ok(self.install_write(inode, WriteState::on_server(ino, buffer, Some(etag))))
-    }
-
-    /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when
-    /// that version is cached, else as version-pinned ranges of `range_chunk_bytes` (1 MiB)
-    /// written straight to the temp file — memory stays bounded whatever the file size
-    /// (Concurrency model rule 6). A version that changed meanwhile, or a range answered with
-    /// another length than asked, fails with `ESTALE`.
-    pub(crate) async fn load_into(
-        &self,
-        path: &FsPath,
-        etag: &ETag,
-        len: u64,
-        buffer: &mut WriteBuffer,
-    ) -> Result<(), Errno> {
-        let local = |error: io::Error| self.buffer_failure(path, &error);
-        buffer.set_len(0).map_err(local)?;
-        if len == 0 {
-            return Ok(());
-        }
-        if let Some((node, version)) = etag.current_version()
-            && let Some(file) = self.inner.content.get(&ContentKey::whole(node, version))
-        {
-            return buffer.append_file(file, len).await.map_err(local);
-        }
-        let step = self.inner.config.range_chunk_bytes;
-        let mut start = 0;
-        while start < len {
-            let end = (start + step).min(len);
-            let chunk = self
-                .inner
-                .remote
-                .read_range(path, start..end, etag)
-                .await
-                .map_err(|error| {
-                    self.remote_failure(Op::Load, path, &error, RecordOnFailure::DropIfStale)
-                })?;
-            if let Err(mismatch) = check_range_answer(&(start..end), chunk.len()) {
-                self.inner.meta.lock().invalidate(path);
-                return Err(self.log_failure(
-                    Op::Load,
-                    path,
-                    Errno::ESTALE,
-                    &format!(
-                        "range {start}..{end} answered {} bytes, expected {}",
-                        mismatch.received, mismatch.expected
-                    ),
-                ));
-            }
-            buffer.write_at(start, &chunk).map_err(local)?;
-            start = end;
-        }
-        Ok(())
+        // Its holes are read pinned to the base: the record must name a version.
+        let current = ServedVersion {
+            etag: self.etag_of(&path, &meta)?,
+            size: file_size(&meta),
+        };
+        let base = if mode.read {
+            self.inner.files.set_served(ino, Some(current.clone()));
+            current
+        } else {
+            self.inner.files.served(ino).unwrap_or(current)
+        };
+        let state = WriteState::on_server(ino, buffer, Some(base.etag), base.size)
+            .map_err(|error| self.buffer_failure(&path, &error))?;
+        Ok(self.install_write(inode, state))
     }
 }
 
-/// A range answer whose length is not the length asked for.
-struct RangeMismatch {
-    expected: u64,
-    received: u64,
-}
-
-/// A range answer must be exactly the bytes asked for: any other length means the version is
-/// not the size the buffer expects, so its bytes would land at the wrong offsets.
-fn check_range_answer(requested: &Range<u64>, received: usize) -> Result<(), RangeMismatch> {
-    let expected = requested.end - requested.start;
-    match u64::try_from(received) {
-        Ok(received) if received == expected => Ok(()),
-        Ok(received) => Err(RangeMismatch { expected, received }),
-        Err(_) => Err(RangeMismatch {
-            expected,
-            received: u64::MAX,
-        }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_range_answer_of_another_length_is_stale() {
-        assert!(check_range_answer(&(0..10), 10).is_ok());
-        let short = check_range_answer(&(1_048_576..2_097_152), 4).unwrap_err();
-        assert_eq!((short.expected, short.received), (1_048_576, 4));
-        assert!(check_range_answer(&(0..10), 11).is_err());
-    }
+/// The content hash of an empty file, which an immediate claim creates.
+fn empty_content_hash() -> ContentHash {
+    ContentHasher::new().finish().0
 }

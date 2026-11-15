@@ -107,7 +107,6 @@ request_kinds! {
     Get => "get",
     Range => "range",
     Put => "put",
-    Append => "append",
     Delete => "delete",
     Move => "move",
     ReadBatch => "read_batch",
@@ -503,22 +502,6 @@ impl Remote {
             .map(Fresh)
     }
 
-    pub async fn append(
-        &self,
-        path: &FsPath,
-        bytes: Bytes,
-        base_size: u64,
-        if_match: &ETag,
-        key: Uuid,
-    ) -> RemoteResult<Fresh<EntryMeta>> {
-        self.call(
-            RequestKind::Append,
-            self.client.append(path, bytes, base_size, if_match, key),
-        )
-        .await
-        .map(Fresh)
-    }
-
     pub async fn delete(
         &self,
         path: &FsPath,
@@ -604,7 +587,7 @@ mod tests {
         counters.record(RequestKind::ReadBatch);
         assert_eq!(
             counters.snapshot().to_string(),
-            "stat=0 list=0 get=0 range=0 put=0 append=0 delete=0 move=2 read_batch=1 batch=0 total=3"
+            "stat=0 list=0 get=0 range=0 put=0 delete=0 move=2 read_batch=1 batch=0 total=3"
         );
     }
 

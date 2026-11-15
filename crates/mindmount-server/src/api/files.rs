@@ -3,8 +3,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::stream::{self, BoxStream};
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::stream;
+use futures::{Stream, TryStreamExt};
 use mindmount_proto::ids::{ChangeId, ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::wire::{At, EXTERNAL_KEY_HEADER, METADATA_HEADER};
@@ -33,7 +33,7 @@ use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
 use crate::store::at::{self as past, VersionRow};
 use crate::store::external_key::validate_external_key;
-use crate::store::files::{InlineContent, delete_file, read_inline_content};
+use crate::store::files::{delete_file, read_inline_content};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::ids::TenantId;
 use crate::store::media::guess_media_type;
@@ -98,7 +98,7 @@ fn reject_oversize(declared_size: Option<u64>, max_file_bytes: u64) -> AppResult
 }
 
 /// A write's fields other than its content.
-struct WriteFields {
+pub(super) struct WriteFields {
     kind: WriteKind,
     precondition: Precondition,
     media_type: Option<String>,
@@ -161,14 +161,12 @@ impl WriteFields {
         }
     }
 
-    /// An append keeps everything but the content of the version it extends.
-    fn for_append(base: AppendBase) -> Self {
+    /// A delta write keeps everything but the content of the version `If-Match` names. Its
+    /// expected content was checked while the result was built.
+    pub(super) fn for_patch(node_id: NodeId, version: Version) -> Self {
         Self {
-            kind: WriteKind::Append,
-            precondition: Precondition::IfMatch {
-                node_id: base.node_id,
-                version: base.version,
-            },
+            kind: WriteKind::Patch,
+            precondition: Precondition::IfMatch { node_id, version },
             media_type: None,
             metadata: None,
             external_key: None,
@@ -190,7 +188,7 @@ async fn ingest_and_commit<S>(
 where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
-    let mut ingested = ingest(
+    let ingested = ingest(
         content,
         &state.db,
         state.blobs.as_ref(),
@@ -200,6 +198,19 @@ where
         &state.upload_slots,
     )
     .await?;
+    commit_ingested(state, op, path, ingested, fields).await
+}
+
+/// Commits `ingested` as the file's new content and answers with the entry: the tail a `PUT`
+/// and a delta write share. An upload whose write does not commit is queued for deletion by
+/// its guard.
+pub(super) async fn commit_ingested(
+    state: &AppState,
+    op: &Operation,
+    path: &FsPath,
+    mut ingested: Ingested,
+    fields: WriteFields,
+) -> AppResult<Response> {
     let outcome = commit_write(state, op, &fields.into_request(path, &ingested)).await?;
     ingested.adopted();
     Ok(written_response(path, outcome))
@@ -667,140 +678,4 @@ pub async fn delete_file_handler(
         .await
         .map(|()| StatusCode::NO_CONTENT.into_response());
     or_replay(&state, &op, KeyedOperation::Delete(&path), deleted).await
-}
-
-#[derive(Deserialize, Default)]
-pub struct AppendQuery {
-    /// Present (with any value, or none) on an append.
-    pub append: Option<String>,
-}
-
-/// The version an append was asked to extend.
-#[derive(Clone, Copy)]
-struct AppendBase {
-    node_id: NodeId,
-    version: Version,
-}
-
-struct AppendRequest<'a> {
-    path: &'a FsPath,
-    base: AppendBase,
-    suffix: Body,
-    suffix_length: Option<u64>,
-}
-
-/// Where the bytes an append extends are: they are only streamed, so text and binary inline
-/// content are alike here.
-enum CurrentContent {
-    Inline(Bytes),
-    Object(BlobKey),
-}
-
-/// Loads the file under the caller's write checks and compares it with their `If-Match`
-/// before any byte is read. The read transaction ends before the caller streams anything.
-async fn load_for_append(
-    state: &AppState,
-    op: &Operation,
-    path: &FsPath,
-    base: AppendBase,
-) -> AppResult<(NodeRow, CurrentContent, EffectiveSettings)> {
-    let (mut tx, resolved, mut access) =
-        resolve_in_read_tx(state, op.tenant, &op.caller, path).await?;
-    let (node, _) = access
-        .check_existing_file(&mut tx, &resolved, Need::Write)
-        .await?;
-    if (node.id, node.version) != (base.node_id, base.version) {
-        return Err(AppError::changed_since_read());
-    }
-    let content = match &node.object_key {
-        None => match read_inline_content(&mut tx, op.tenant, node.id).await? {
-            InlineContent::Text(text) => CurrentContent::Inline(Bytes::from(text)),
-            InlineContent::Bytes(bytes) => CurrentContent::Inline(Bytes::from(bytes)),
-        },
-        Some(key) => CurrentContent::Object(key.clone()),
-    };
-    let settings =
-        settings::effective(&mut tx, op.tenant, &state.config.limits.tenant_defaults).await?;
-    tx.rollback().await?;
-    Ok((node.clone(), content, settings))
-}
-
-/// Streams the current content. A failed read is the storage's `AppError`, so `ingest`
-/// reports it as it is, not as an interrupted upload.
-fn current_content_stream(
-    state: &AppState,
-    content: CurrentContent,
-) -> BoxStream<'static, AppResult<Bytes>> {
-    match content {
-        CurrentContent::Inline(bytes) => stream::once(async move { Ok(bytes) }).boxed(),
-        CurrentContent::Object(key) => {
-            let blobs = state.blobs.clone();
-            stream::once(async move {
-                match blobs.get(&key, None).await.map_err(AppError::from) {
-                    Ok(object) => object.map_err(AppError::from).boxed(),
-                    Err(error) => stream::once(async move { Err(error) }).boxed(),
-                }
-            })
-            .flatten()
-            .boxed()
-        }
-    }
-}
-
-/// Writes the current content followed by the request's body, as a `PUT` of the whole would.
-async fn append_to(
-    state: &AppState,
-    op: &Operation,
-    append: AppendRequest<'_>,
-) -> AppResult<Response> {
-    let AppendRequest {
-        path,
-        base,
-        suffix,
-        suffix_length,
-    } = append;
-    let (node, current, settings) = load_for_append(state, op, path, base).await?;
-    let current_size = node.size();
-    reject_oversize(
-        suffix_length.map(|length| current_size.saturating_add(length)),
-        state.config.limits.upload.max_file_bytes,
-    )?;
-    let head = current_content_stream(state, current);
-    let tail = suffix.into_data_stream().map_err(interrupted);
-    let content = Box::pin(head.chain(tail));
-    let fields = WriteFields::for_append(base);
-    ingest_and_commit(state, op, path, content, fields, settings.inline_max_bytes).await
-}
-
-#[utoipa::path(
-    post, path = "/v1/files/{path}",
-    params(FilePath, ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), IdempotencyHeader, ContextHeader),
-    request_body(content = Vec<u8>, description = "Bytes to append", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Appended", body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, Unavailable),
-    tag = "files"
-)]
-pub async fn append_file(
-    State(state): State<AppState>,
-    Mutation(op): Mutation,
-    FsPathParam(path): FsPathParam,
-    IdempotencyKey(key): IdempotencyKey,
-    ApiQuery(query): ApiQuery<AppendQuery>,
-    headers: HeaderMap,
-    body: Body,
-) -> AppResult<Response> {
-    if query.append.is_none() {
-        return Err(AppError::invalid_request("POST on a file needs ?append"));
-    }
-    let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
-        return Err(AppError::invalid_request("append needs If-Match"));
-    };
-    let op = op.with_idempotency_key(key);
-    let append = AppendRequest {
-        path: &path,
-        base: AppendBase { node_id, version },
-        suffix: body,
-        suffix_length: content_length(&headers),
-    };
-    let appended = append_to(&state, &op, append).await;
-    or_replay(&state, &op, KeyedOperation::Append(&path), appended).await
 }

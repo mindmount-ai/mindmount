@@ -308,7 +308,8 @@ Conditional and retried requests:
   request may be 8 MiB larger for the item list and part headers): `413` beyond that. A
   malformed request (a missing part, the same path twice, a path above another item's) is
   refused whole with `400`.
-- `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
+- `PATCH /v1/files/{path}` with `If-Match` applies a librsync delta to that version (a delta
+  write); `x-mindmount-content-hash` names the hash the result must have.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's

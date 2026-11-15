@@ -1,0 +1,218 @@
+//! The partial buffer (large-file writes spec, "The mount: one partial buffer"): opening for
+//! writing fetches nothing, reads fill the holes they cover from the base version, and every
+//! save in this form is a full upload of the whole file.
+
+use crate::common;
+
+use bytes::Bytes;
+use common::{Harness, PAST_FRESHNESS, append_mode, write_mode};
+use mindmount_mount::errno::Errno;
+use mindmount_mount::remote::RequestKind;
+use mindmount_mount::{OpenMode, SetAttr};
+
+const MIB: usize = 1024 * 1024;
+
+/// Three range chunks of a pattern with no zero byte, so a zero read back is never a base
+/// byte. Over the inline limit, so a save is a direct `PUT`; written through the API, so
+/// never in the mount's content cache.
+fn base_bytes() -> Vec<u8> {
+    (0..3 * MIB)
+        .map(|i| u8::try_from(i % 251 + 1).unwrap())
+        .collect()
+}
+
+fn read_write() -> OpenMode {
+    OpenMode {
+        read: true,
+        write: true,
+        ..OpenMode::default()
+    }
+}
+
+#[tokio::test]
+async fn opening_for_write_fetches_no_content() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/f.bin", base_bytes()).await;
+    let ino = h.ino("/f.bin").await;
+    let modes = [
+        ("r+", read_write()),
+        ("w (no truncate)", write_mode()),
+        ("a", append_mode()),
+        (
+            "a+",
+            OpenMode {
+                read: true,
+                ..append_mode()
+            },
+        ),
+    ];
+    for (name, mode) in modes {
+        // A stale record: the open makes its one metadata lookup.
+        tokio::time::sleep(PAST_FRESHNESS).await;
+        let before = h.counts();
+        let opened = h.core.open(ino, mode).await.unwrap();
+        let used = h.counts().since(&before);
+        assert_eq!(
+            (
+                used[RequestKind::Stat],
+                used[RequestKind::Get],
+                used[RequestKind::Range]
+            ),
+            (1, 0, 0),
+            "{name}: one metadata lookup, no content"
+        );
+        assert_eq!(used.total(), 1, "{name}: {used}");
+        h.core.release(opened.fh).await;
+    }
+}
+
+#[tokio::test]
+async fn reads_fill_holes_and_never_overwrite_writes() {
+    let h = Harness::new().await;
+    let base = base_bytes();
+    h.put("/f.bin", base.clone()).await;
+    let ino = h.ino("/f.bin").await;
+    let opened = h.core.open(ino, read_write()).await.unwrap();
+    let at = (MIB + 10) as u64;
+    h.core
+        .write(opened.fh, at, Bytes::from_static(b"XYZ"))
+        .await
+        .unwrap();
+    let before = h.counts();
+    let read = h.core.read(opened.fh, at - 5, 16).await.unwrap();
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Range],
+        1,
+        "one range chunk"
+    );
+    let mut expected = base.clone();
+    expected[MIB + 10..MIB + 13].copy_from_slice(b"XYZ");
+    let from = MIB + 5;
+    assert_eq!(&read[..], &expected[from..from + 16], "the write survives");
+    let again = h.counts();
+    let read = h.core.read(opened.fh, at - 5, 16).await.unwrap();
+    assert_eq!(&read[..], &expected[from..from + 16]);
+    assert_eq!(
+        h.counts().since(&again).total(),
+        0,
+        "a filled range is local"
+    );
+    h.core.fsync(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    assert!(h.server_bytes("/f.bin").await == expected, "saved whole");
+}
+
+/// Review focus: the bytes between a cut and a later write past it are zeros, never the
+/// base's bytes that were there before the cut.
+#[tokio::test]
+async fn cut_then_regrow_saves_zeros_not_base_bytes() {
+    let h = Harness::new().await;
+    let base = base_bytes();
+    h.put("/f.bin", base.clone()).await;
+    let ino = h.ino("/f.bin").await;
+    let opened = h.core.open(ino, read_write()).await.unwrap();
+    let cut = 100;
+    h.core
+        .setattr(ino, Some(opened.fh), SetAttr { size: Some(cut) })
+        .await
+        .unwrap();
+    let regrow_at = 2 * MIB as u64;
+    h.core
+        .write(opened.fh, regrow_at, Bytes::from_static(b"END"))
+        .await
+        .unwrap();
+    let mut expected = base[..100].to_vec();
+    expected.resize(2 * MIB, 0);
+    expected.extend_from_slice(b"END");
+    let around_the_cut = h.core.read(opened.fh, 50, 100).await.unwrap();
+    assert_eq!(&around_the_cut[..], &expected[50..150]);
+    h.core.fsync(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    assert!(
+        h.server_bytes("/f.bin").await == expected,
+        "zeros, not base"
+    );
+}
+
+/// Spec decision 3: a hole read pinned to a version another writer replaced fails, and the
+/// write state is lost, as a rejected save's is.
+#[tokio::test]
+async fn a_hole_read_after_another_writer_is_estale_and_marks_lost() {
+    let h = Harness::new().await;
+    h.put("/f.bin", base_bytes()).await;
+    let ino = h.ino("/f.bin").await;
+    let opened = h.core.open(ino, read_write()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    h.put("/f.bin", "replaced elsewhere").await;
+    assert_eq!(
+        h.core.read(opened.fh, 2 * MIB as u64, 64).await,
+        Err(Errno::ESTALE)
+    );
+    assert_eq!(
+        h.core.read(opened.fh, 0, 4).await,
+        Err(Errno::ESTALE),
+        "the state is lost: even its written bytes"
+    );
+    assert_eq!(
+        h.core.write(opened.fh, 4, Bytes::from_static(b"!")).await,
+        Err(Errno::ESTALE)
+    );
+    assert!(h.core.error_log_text().contains("ESTALE"));
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/f.bin").await, b"replaced elsewhere");
+}
+
+#[tokio::test]
+async fn truncate_of_a_closed_file_loads_nothing() {
+    let h = Harness::new().await;
+    h.put("/f.bin", base_bytes()).await;
+    let ino = h.ino("/f.bin").await;
+    let before = h.counts();
+    h.core
+        .setattr(ino, None, SetAttr { size: Some(0) })
+        .await
+        .unwrap();
+    let used = h.counts().since(&before);
+    assert_eq!(
+        (
+            used[RequestKind::Get],
+            used[RequestKind::Range],
+            used[RequestKind::Put]
+        ),
+        (0, 0, 1),
+        "one save, nothing read"
+    );
+    assert!(h.server_bytes("/f.bin").await.is_empty());
+}
+
+/// Spec "Accepted limitations": `>>` on a file within the inline limit fills its one hole and
+/// saves the whole file through group commit.
+#[tokio::test]
+async fn small_file_append_saves_whole_through_group_commit() {
+    let h = Harness::new().await;
+    h.put("/log.txt", "a\n").await;
+    let ino = h.ino("/log.txt").await;
+    let opened = h.core.open(ino, append_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 2, Bytes::from_static(b"b\n"))
+        .await
+        .unwrap();
+    let before = h.counts();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!(
+        (
+            used[RequestKind::Range],
+            used[RequestKind::Batch],
+            used[RequestKind::Put]
+        ),
+        (1, 1, 0),
+        "its hole, then one batch"
+    );
+    assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
+}

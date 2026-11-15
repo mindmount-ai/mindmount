@@ -14,11 +14,9 @@ chrono.workspace = true
 fast_rsync = "0.2.0"
 futures.workspace = true
 globset.workspace = true
-hex.workspace = true
 libc = "0.2.191"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "fs", "macros", "signal", "io-util"] }
 tracing.workspace = true

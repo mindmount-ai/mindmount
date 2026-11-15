@@ -245,16 +245,6 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         ErrorCode::NotFound,
     )
     .await;
-    let append = b
-        .request(
-            Method::POST,
-            "/v1/files/{*path}",
-            &format!("{}?append", Actor::file_url(SECRET_PATH)),
-        )
-        .header("if-match", a.secret.etag.as_ref().unwrap().as_str())
-        .body("x");
-    // append to A's file
-    common::assert_refused(sent(append).await, 404, ErrorCode::NotFound).await;
     let delta = [&DELTA_MAGIC[..], &[END]].concat();
     let patch = b
         .file(Method::PATCH, SECRET_PATH)
@@ -789,14 +779,13 @@ async fn the_route_list_is_read_from_the_router() {
     for expected in [
         "GET /v1/files/{*path}",
         "HEAD /v1/files/{*path}",
-        "POST /v1/files/{*path}",
         "PATCH /v1/files/{*path}",
         "PATCH /v1/metadata",
         "DELETE /v1/acl",
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 33, "{operations:?}");
+    assert_eq!(operations.len(), 32, "{operations:?}");
 }
 
 #[tokio::test]

@@ -6,9 +6,9 @@ use mindmount_proto::types::EntryMeta;
 use uuid::Uuid;
 
 use crate::attr::file_size;
-use crate::buffer::{BufferMode, PendingUpload, WriteState};
-use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
+use crate::buffer::{PendingUpload, WriteState};
 use crate::content::ContentKey;
+use crate::core::file_table::ServedVersion;
 use crate::core::{Binding, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op, errno_for, is_no_answer};
 use crate::locks::InodeGuard;
@@ -31,10 +31,8 @@ pub(in crate::core) fn outcome_unknown(error: &ClientError) -> bool {
 /// answered.
 pub(in crate::core) struct Attempt {
     pub result: Result<Fresh<EntryMeta>, ClientError>,
-    /// An append's byte count, or the whole size that was uploaded.
-    pub sent_len: u64,
-    /// The content hash of a whole-file upload's body.
-    pub sent_hash: Option<ContentHash>,
+    /// The content hash of the body.
+    pub sent_hash: ContentHash,
 }
 
 /// What an upload did to the file on the server.
@@ -58,9 +56,7 @@ impl Attempt {
         match self.result {
             Ok(meta) => {
                 let replayed_older = retried
-                    && self.sent_hash.is_some_and(|sent| {
-                        meta.content_hash.as_deref() != Some(sent.to_hex().as_str())
-                    });
+                    && meta.content_hash.as_deref() != Some(self.sent_hash.to_hex().as_str());
                 if replayed_older {
                     UploadOutcome::ReplayedOlder(meta)
                 } else {
@@ -75,10 +71,11 @@ impl Attempt {
 }
 
 impl MountCore {
-    /// Uploads a dirty buffer, conditional on the base ETag (spec "When uploads happen"),
-    /// under the file's InodeLock (Concurrency model rule 1). An upload whose response was
-    /// lost keeps its key (`SaveStatus::OutcomeUnknown`), and the next commit reuses it
-    /// (rule 4). A buffer a refused batch carried, unchanged since, is `EIO`.
+    /// Uploads a dirty buffer whole, conditional on the base ETag (spec "When uploads
+    /// happen"), under the file's InodeLock (Concurrency model rule 1): its holes are fetched
+    /// first. An upload whose response was lost keeps its key (`SaveStatus::OutcomeUnknown`),
+    /// and the next commit reuses it (rule 4). A buffer a refused batch carried, unchanged
+    /// since, is `EIO`.
     pub(crate) async fn commit(
         &self,
         inode: &InodeGuard,
@@ -108,32 +105,16 @@ impl MountCore {
         Ok(())
     }
 
-    /// One upload of the buffer (or, for a lost append, of exactly the bytes that append sent).
+    /// One upload of the whole buffer.
     async fn upload_once(&self, state: &mut WriteState, path: &FsPath) -> Result<(), Errno> {
         let retrying = state.pending();
-        let too_big_for_an_append = state.buffer().len() > IN_MEMORY_UPLOAD_MAX_BYTES;
-        if retrying.is_none() && too_big_for_an_append {
-            // An append body is sent from memory; more bytes than that go as a streamed
-            // whole-file upload instead.
-            self.switch_to_whole(state).await?;
-        }
+        let len = state.size();
+        self.fill_from_base(state, 0..len).await?;
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
-        let attempt = match state.mode().clone() {
-            BufferMode::Append {
-                base_size,
-                base_etag,
-            } => {
-                self.send_append(state, path, base_size, &base_etag, retrying, key)
-                    .await?
-            }
-            BufferMode::Whole { base } => {
-                self.send_whole(state, path, base.condition(), key).await?
-            }
-        };
-        let sent_len = attempt.sent_len;
+        let condition = state.base().condition();
+        let attempt = self.send_whole(state, path, condition, key).await?;
         let outcome = attempt.outcome(retrying.is_some());
-        self.apply_upload_outcome(state, path, outcome, sent_len)
-            .await
+        self.apply_upload_outcome(state, path, outcome).await
     }
 
     /// Applies what an upload did, under the file's InodeLock: a direct upload's and a batch
@@ -143,15 +124,11 @@ impl MountCore {
         state: &mut WriteState,
         path: &FsPath,
         outcome: UploadOutcome,
-        sent_len: u64,
     ) -> Result<(), Errno> {
         match outcome {
-            UploadOutcome::Saved(meta) => {
-                self.after_upload(state, path, meta, sent_len, true);
-                Ok(())
-            }
+            UploadOutcome::Saved(meta) => self.after_upload(state, path, meta, true),
             UploadOutcome::ReplayedOlder(meta) => {
-                self.after_upload(state, path, meta, sent_len, false);
+                self.after_upload(state, path, meta, false)?;
                 state.mark_unsaved_after_replay();
                 Ok(())
             }
@@ -179,34 +156,6 @@ impl MountCore {
         }
     }
 
-    /// Appended bytes never change: a retry re-sends exactly the bytes the lost append sent.
-    async fn send_append(
-        &self,
-        state: &mut WriteState,
-        path: &FsPath,
-        base_size: u64,
-        base_etag: &ETag,
-        retrying: Option<PendingUpload>,
-        key: Uuid,
-    ) -> Result<Attempt, Errno> {
-        let sent_len = retrying.map_or(state.buffer().len(), |pending| pending.sent_len);
-        let bytes = state
-            .buffer()
-            .read_prefix(sent_len)
-            .map_err(|error| self.buffer_failure(path, &error))?;
-        state.start_upload(PendingUpload { key, sent_len });
-        let result = self
-            .inner
-            .remote
-            .append(path, bytes, base_size, base_etag, key)
-            .await;
-        Ok(Attempt {
-            result,
-            sent_len,
-            sent_hash: None,
-        })
-    }
-
     /// Uploads the whole buffer on `condition` (see `SaveBase::condition`). The key is
     /// recorded as pending before the request, so a lost answer is retried with it (rule 4).
     async fn send_whole(
@@ -221,77 +170,57 @@ impl MountCore {
             .upload_body()
             .await
             .map_err(|error| self.buffer_failure(path, &error))?;
-        let sent_len = state.size();
-        state.start_upload(PendingUpload { key, sent_len });
+        state.start_upload(PendingUpload { key });
         let result = self
             .inner
             .remote
-            .put(path, body, Some(sent_len), condition, key, Some(hash))
+            .put(path, body, Some(state.size()), condition, key, Some(hash))
             .await;
         Ok(Attempt {
             result,
-            sent_len,
-            sent_hash: Some(hash),
+            sent_hash: hash,
         })
     }
 
-    /// `sent_len`: an append's byte count (those bytes leave the buffer; any written since
-    /// stay dirty), or the whole size that was uploaded. `buffer_is_this_version`: false when
-    /// the server replayed an older attempt, so neither the content cache nor the kernel's
-    /// pages hold `meta`'s version.
+    /// The save's answer `meta` becomes the buffer's base (`WriteState::rebase`, spec
+    /// "Saving"). `buffer_is_this_version`: false when the server replayed an older attempt,
+    /// so neither the content cache nor the kernel's pages hold `meta`'s version. An answer
+    /// that names no version leaves nothing a later save or hole read could be pinned to:
+    /// these handles refuse further changes (`EIO`, logged).
     fn after_upload(
         &self,
         state: &mut WriteState,
         path: &FsPath,
         meta: Fresh<EntryMeta>,
-        sent_len: u64,
         buffer_is_this_version: bool,
-    ) {
+    ) -> Result<(), Errno> {
         let changed_at = state.facts().unsaved_change_at();
-        state.mark_saved(meta.etag.clone());
-        let version = ContentKey::whole_of(&meta);
-        if state.is_appending() {
-            self.rebase_after_append(state, path, &meta, sent_len);
-        } else if buffer_is_this_version {
-            self.cache_saved(state, &meta);
-        }
-        if buffer_is_this_version {
-            self.inner
-                .files
-                .note_saved_from_kernel(state.ino(), meta.etag.clone(), version);
-            if let (Some(etag), Some(changed_at)) = (meta.etag.clone(), changed_at) {
-                self.inner
-                    .files
-                    .remember_saved_change(state.ino(), etag, changed_at);
-            }
-        } else {
-            self.inner
-                .files
-                .set_served_etag(state.ino(), meta.etag.clone());
-        }
-        self.apply_own_change(path, OwnChange::Wrote { meta });
-    }
-
-    /// The saved bytes leave an append buffer, whose base becomes the version just saved.
-    /// When that cannot happen (the answer names no version, or the local disk failed), a
-    /// later append could not be conditional or would send the bytes twice: these handles
-    /// refuse further changes instead.
-    fn rebase_after_append(
-        &self,
-        state: &mut WriteState,
-        path: &FsPath,
-        meta: &EntryMeta,
-        sent_len: u64,
-    ) {
+        state.mark_saved();
         let Some(etag) = meta.etag.clone() else {
             state.mark_lost();
-            self.log_failure(Op::Append, path, Errno::EIO, SAVED_WITHOUT_ETAG);
-            return;
+            return Err(self.log_failure(Op::Save, path, Errno::EIO, SAVED_WITHOUT_ETAG));
         };
-        if let Err(error) = state.rebase_append(file_size(meta), etag, sent_len) {
-            state.mark_lost();
-            self.buffer_failure(path, &error);
+        let size = file_size(&meta);
+        state.rebase(etag.clone(), size);
+        let version = ContentKey::whole_of(&meta);
+        let served = ServedVersion { etag, size };
+        if buffer_is_this_version {
+            self.cache_saved(state, &meta);
+            if let Some(changed_at) = changed_at {
+                self.inner.files.remember_saved_change(
+                    state.ino(),
+                    served.etag.clone(),
+                    changed_at,
+                );
+            }
+            self.inner
+                .files
+                .note_saved_from_kernel(state.ino(), Some(served), version);
+        } else {
+            self.inner.files.set_served(state.ino(), Some(served));
         }
+        self.apply_own_change(path, OwnChange::Wrote { meta });
+        Ok(())
     }
 
     /// Keeps a just-saved small file in the content cache, so the next open needs no `GET`.

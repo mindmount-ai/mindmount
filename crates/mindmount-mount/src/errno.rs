@@ -56,10 +56,8 @@ pub enum Op {
     Read,
     /// A version-pinned read into a write buffer.
     Load,
-    /// An upload or append conditional on the base ETag.
+    /// An upload conditional on the base ETag.
     Save,
-    /// An append whose outcome or base is unknown; maps like `Save`.
-    Append,
     /// An `O_EXCL` create (`If-None-Match: *`).
     ExclusiveCreate,
     Delete,
@@ -77,7 +75,6 @@ impl Op {
             Op::Read => "read",
             Op::Load => "load",
             Op::Save => "save",
-            Op::Append => "append",
             Op::ExclusiveCreate => "create",
             Op::Delete => "delete",
             Op::Move => "rename",
@@ -136,7 +133,7 @@ pub fn errno_for(error: &ClientError, op: Op) -> Errno {
 fn api_errno(status: u16, error: Option<&ApiError>, op: Op) -> Errno {
     let conflict = || match op {
         Op::ExclusiveCreate => Errno::EEXIST,
-        Op::Read | Op::Load | Op::Save | Op::Append | Op::Delete | Op::Move => Errno::ESTALE,
+        Op::Read | Op::Load | Op::Save | Op::Delete | Op::Move => Errno::ESTALE,
         Op::Lookup | Op::Fetch | Op::List | Op::RmdirCheck => Errno::EIO,
     };
     match error.map(|e| e.code) {
@@ -305,7 +302,6 @@ mod tests {
             (Op::Fetch, Op::Lookup),
             (Op::RmdirCheck, Op::List),
             (Op::Load, Op::Read),
-            (Op::Append, Op::Save),
         ];
         for error in &errors {
             for (split, origin) in splits {
@@ -329,7 +325,6 @@ mod tests {
             (Op::Read, "read"),
             (Op::Load, "load"),
             (Op::Save, "save"),
-            (Op::Append, "append"),
             (Op::ExclusiveCreate, "create"),
             (Op::Delete, "delete"),
             (Op::Move, "rename"),
