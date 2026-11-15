@@ -114,9 +114,26 @@ pub struct NodeBelow {
     pub path: FsPath,
 }
 
-/// For each new physical path with nodes under it, one such node. Bounds are computed in
-/// Rust and passed as columns: under row-level security an index condition must compare
-/// against a parameter or column, never an expression like `p || '/'`.
+/// SQL: for each new physical path with nodes under it, one such node, preferring one the
+/// caller can read. `$1` the tenant, `$2` the paths, `$3` and `$4` their descendant bounds,
+/// `$5` the readable carriers. A literal, so the batch's prefetch statement holds it
+/// unchanged (`concat!`). Bounds are computed in Rust and passed as columns: under row-level
+/// security an index condition must compare against a parameter or column, never an
+/// expression like `p || '/'`.
+macro_rules! nodes_below_sql {
+    () => {
+        "SELECT u.p AS new_path, d.acl_node_id AS carrier_id, d.path
+         FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
+         CROSS JOIN LATERAL (
+             SELECT n.acl_node_id, n.path FROM nodes n
+             WHERE n.tenant_id = $1 AND n.path > u.lo AND n.path < u.hi
+             ORDER BY n.acl_node_id = ANY($5::uuid[]) DESC LIMIT 1
+         ) d"
+    };
+}
+pub(crate) use nodes_below_sql;
+
+/// For each new physical path with nodes under it, one such node (`nodes_below_sql!`).
 pub async fn nodes_below(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -130,29 +147,16 @@ pub async fn nodes_below(
         .iter()
         .map(|path| path.descendant_bounds())
         .unzip();
-    // Only orders the candidates: under `All` every node is readable, so none is preferred.
-    let preferred: &[CarrierId] = match readable {
-        Readable::All => &[],
-        Readable::Only(ids) => ids.as_slice(),
-    };
     let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
-    let rows: Vec<NodeBelowRow> = sqlx::query_as(
-        "SELECT u.p AS new_path, d.acl_node_id AS carrier_id, d.path
-         FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
-         CROSS JOIN LATERAL (
-             SELECT n.acl_node_id, n.path FROM nodes n
-             WHERE n.tenant_id = $1 AND n.path > u.lo AND n.path < u.hi
-             ORDER BY n.acl_node_id = ANY($5::uuid[]) DESC LIMIT 1
-         ) d",
-    )
-    .bind(tenant)
-    .bind(&raw)
-    .bind(&lowers)
-    .bind(&uppers)
-    .bind(preferred)
-    .fetch_all(&mut *conn)
-    .await
-    .db("nodes_below")?;
+    let rows: Vec<NodeBelowRow> = sqlx::query_as(nodes_below_sql!())
+        .bind(tenant)
+        .bind(&raw)
+        .bind(&lowers)
+        .bind(&uppers)
+        .bind(preferred_carriers(readable))
+        .fetch_all(&mut *conn)
+        .await
+        .db("nodes_below")?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -165,6 +169,15 @@ pub async fn nodes_below(
             )
         })
         .collect())
+}
+
+/// The carriers `nodes_below_sql!` prefers. Only orders the candidates: under `All` every
+/// node is readable, so none is preferred.
+pub(crate) fn preferred_carriers(readable: &Readable) -> &[CarrierId] {
+    match readable {
+        Readable::All => &[],
+        Readable::Only(ids) => ids.as_slice(),
+    }
 }
 
 /// `nodes_below` for one path.

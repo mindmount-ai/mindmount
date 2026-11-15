@@ -3,9 +3,9 @@
 //! under one savepoint, and one by one only when one of those statements fails.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, Version};
 use mindmount_proto::path::FsPath;
@@ -13,11 +13,11 @@ use mindmount_proto::types::{EntryMeta, NodeKind};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
+use super::prefetch::{LinkToFile, PrefetchInput, prefetch_rows};
 use super::run::{ItemDone, if_match_precondition, put_precondition, run_one_by_one};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::Stored;
-use crate::jobs::database_cutoff;
 use crate::store::access::{Access, Need, Readable, check_requested_path};
 use crate::store::audit::{
     ChangeRecord, SnapshotRecord, record_changes_and_keys, record_snapshots,
@@ -26,30 +26,18 @@ use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::LINK_AT_PATH_MESSAGE;
 use crate::store::idempotency::{
-    KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, recall_keys,
-    to_json,
+    KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, to_json,
 };
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::media::guess_media_type;
 use crate::store::node::{FILE_RETURNING, NodeRow};
 use crate::store::operation::Operation;
 use crate::store::resolver::Resolved;
-use crate::store::write::{
-    NEW_FILE_COLUMNS, NodeBelow, WriteKind, nodes_below, reject_nodes_below,
-};
-
-/// The current versions of the files a batch replaces or deletes, row-locked as
-/// `locked_version` locks one.
-pub const LOCK_VERSIONS_SQL: &str =
-    "SELECT id, version FROM nodes WHERE tenant_id = $1 AND id = ANY($2) FOR UPDATE";
+use crate::store::write::{NEW_FILE_COLUMNS, NodeBelow, WriteKind, reject_nodes_below};
 
 /// The node holding each of the external keys in `$2`.
 pub const KEY_HOLDERS_SQL: &str =
     "SELECT external_key, path FROM nodes WHERE tenant_id = $1 AND external_key = ANY($2)";
-
-/// The links to the files in `$2`, which the foreign-key cascade removes with them.
-pub const LINKS_TO_SQL: &str = "SELECT id, path, acl_node_id, target_id FROM nodes
- WHERE tenant_id = $1 AND target_id = ANY($2)";
 
 pub const DELETE_NODES_SQL: &str = "DELETE FROM nodes WHERE tenant_id = $1 AND id = ANY($2)";
 
@@ -76,6 +64,19 @@ struct Prefetched {
     below: HashMap<String, NodeBelow>,
     versions: HashMap<NodeId, Version>,
     recorded: RecordedKeys,
+    /// The links to the files the deletes reach.
+    links: Vec<LinkToFile>,
+}
+
+impl Prefetched {
+    /// The links the foreign-key cascade removes with `file`.
+    fn links_to(&self, file: NodeId) -> Vec<LinkToFile> {
+        self.links
+            .iter()
+            .filter(|link| link.target_id == file)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Runs the items in bulk under locks the caller holds: one result per item, in order. An
@@ -89,21 +90,14 @@ pub(super) async fn run_in_bulk(
     bodies: &HashMap<String, Bytes>,
     inline_max_bytes: usize,
 ) -> AppResult<Vec<AppResult<ItemDone>>> {
-    let keys: Vec<Uuid> = items.iter().filter_map(BatchItem::key).collect();
-    let cutoff = if keys.is_empty() {
-        None
-    } else {
-        let retention = state.config.jobs.idempotency_retention;
-        Some(database_cutoff(conn, retention).await?)
-    };
+    let retention = state.config.jobs.idempotency_retention;
     let checks = ItemChecks {
         op,
         inline_max_bytes,
         metadata_max_bytes: state.config.limits.metadata.metadata_header_max_bytes,
+        retention,
     };
-    let checked = checks
-        .check_all(conn, items, resolved, bodies, &keys, cutoff)
-        .await?;
+    let checked = checks.check_all(conn, items, resolved, bodies).await?;
     let writes: Vec<&Checked> = checked
         .iter()
         .filter_map(|outcome| match outcome {
@@ -111,10 +105,17 @@ pub(super) async fn run_in_bulk(
             Checking::Answered(_) => None,
         })
         .collect();
-    let mut written =
-        write_or_fall_back(conn, state, op, &writes, bodies, inline_max_bytes, cutoff)
-            .await?
-            .into_iter();
+    let mut written = write_or_fall_back(
+        conn,
+        state,
+        op,
+        &writes,
+        bodies,
+        inline_max_bytes,
+        retention,
+    )
+    .await?
+    .into_iter();
     checked
         .into_iter()
         .map(|outcome| match outcome {
@@ -137,13 +138,13 @@ async fn write_or_fall_back(
     writes: &[&Checked<'_>],
     bodies: &HashMap<String, Bytes>,
     inline_max_bytes: usize,
-    cutoff: Option<DateTime<Utc>>,
+    retention: Duration,
 ) -> AppResult<Vec<AppResult<ItemDone>>> {
     if writes.is_empty() {
         return Ok(Vec::new());
     }
     let mut savepoint = conn.begin().await?;
-    match write_checked(&mut savepoint, op, writes, cutoff).await {
+    match write_checked(&mut savepoint, op, writes, retention).await {
         Ok(done) => {
             savepoint.commit().await?;
             Ok(done.into_iter().map(Ok).collect())
@@ -234,6 +235,8 @@ struct CheckedDelete<'a> {
     delete: &'a BatchDelete,
     resolved: &'a Resolved,
     node: &'a NodeRow,
+    /// The links to the file, which the foreign-key cascade removes with it.
+    links: Vec<LinkToFile>,
 }
 
 /// The rules every item is checked against.
@@ -241,6 +244,8 @@ struct ItemChecks<'o> {
     op: &'o Operation,
     inline_max_bytes: usize,
     metadata_max_bytes: usize,
+    /// How long a recorded idempotency key is replayed.
+    retention: Duration,
 }
 
 impl ItemChecks<'_> {
@@ -252,8 +257,6 @@ impl ItemChecks<'_> {
         items: &'a [BatchItem],
         resolved: &'a [AppResult<Resolved>],
         bodies: &'a HashMap<String, Bytes>,
-        keys: &[Uuid],
-        cutoff: Option<DateTime<Utc>>,
     ) -> AppResult<Vec<Checking<'a>>> {
         // The token's paths come first, as on the single-file routes, so an item outside
         // them learns nothing from how its path resolved.
@@ -266,9 +269,7 @@ impl ItemChecks<'_> {
             })
             .collect();
         let mut access = self.op.access();
-        let prefetched = self
-            .prefetch(conn, &mut access, items, &routed, keys, cutoff)
-            .await?;
+        let prefetched = self.prefetch(conn, &mut access, items, &routed).await?;
         let mut ledger = Ledger {
             holders: key_holders(conn, self.op.tenant, items).await?,
             claimed: HashSet::new(),
@@ -296,17 +297,16 @@ impl ItemChecks<'_> {
         Ok(checked)
     }
 
-    /// One query each, for all items: the caller's permissions on every carrier the items
-    /// reach (and the links on the way), the readable carriers, the nodes below new paths,
-    /// the current versions (row-locked), and the recorded keys.
+    /// Reads for all items: the caller's permissions on every carrier the items reach (and
+    /// the links on the way) and the readable carriers, then in one statement
+    /// (`BATCH_PREFETCH_SQL`) the nodes below new paths, the current versions (row-locked),
+    /// the recorded keys and the links to the files the deletes reach.
     async fn prefetch(
         &self,
         conn: &mut PgConnection,
         access: &mut Access<'_>,
         items: &[BatchItem],
         routed: &[AppResult<&Resolved>],
-        keys: &[Uuid],
-        cutoff: Option<DateTime<Utc>>,
     ) -> AppResult<Prefetched> {
         let reached: Vec<&Resolved> = routed
             .iter()
@@ -329,17 +329,35 @@ impl ItemChecks<'_> {
                 _ => None,
             })
             .collect();
-        let below = nodes_below(conn, self.op.tenant, &new_paths, &readable).await?;
-        let versions = locked_versions(conn, self.op.tenant, &reached).await?;
-        let recorded = match cutoff {
-            Some(cutoff) => recall_keys(conn, self.op.tenant, keys, cutoff).await?,
-            None => RecordedKeys::default(),
-        };
+        let lock_ids: Vec<NodeId> = reached.iter().filter_map(|r| file_id(r)).collect();
+        let deleted_ids: Vec<NodeId> = items
+            .iter()
+            .zip(routed)
+            .filter_map(|(item, r)| match (item, r) {
+                (BatchItem::Delete(_), Ok(r)) => file_id(r),
+                _ => None,
+            })
+            .collect();
+        let keys: Vec<Uuid> = items.iter().filter_map(BatchItem::key).collect();
+        let rows = prefetch_rows(
+            conn,
+            self.op.tenant,
+            &PrefetchInput {
+                new_paths: &new_paths,
+                readable: &readable,
+                lock_ids: &lock_ids,
+                keys: &keys,
+                retention: self.retention,
+                deleted_ids: &deleted_ids,
+            },
+        )
+        .await?;
         Ok(Prefetched {
             readable,
-            below,
-            versions,
-            recorded,
+            below: rows.below,
+            versions: rows.versions,
+            recorded: rows.recorded,
+            links: rows.links,
         })
     }
 }
@@ -539,6 +557,7 @@ impl ItemCheck<'_, '_, '_> {
             delete,
             resolved,
             node,
+            links: self.prefetched.links_to(node.id),
         })))
     }
 
@@ -597,28 +616,13 @@ fn replayed(remembered: Remembered) -> AppResult<ItemDone> {
     })
 }
 
-/// The current version of every file the items reached, row-locked.
-async fn locked_versions(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    reached: &[&Resolved],
-) -> AppResult<HashMap<NodeId, Version>> {
-    let ids: Vec<NodeId> = reached
-        .iter()
-        .filter_map(|r| r.node.as_ref())
+/// The file at a resolved path, if a file is there.
+fn file_id(resolved: &Resolved) -> Option<NodeId> {
+    resolved
+        .node
+        .as_ref()
         .filter(|node| node.kind == NodeKind::File)
         .map(|node| node.id)
-        .collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows: Vec<(NodeId, Version)> = sqlx::query_as(LOCK_VERSIONS_SQL)
-        .bind(tenant)
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await
-        .db("locked_versions")?;
-    Ok(rows.into_iter().collect())
 }
 
 /// The physical path of the node holding each external key the puts name.
@@ -646,15 +650,6 @@ async fn key_holders(
     Ok(rows.into_iter().collect())
 }
 
-/// A link removed with the file it targets.
-#[derive(sqlx::FromRow)]
-struct LinkToFile {
-    id: NodeId,
-    path: FsPath,
-    acl_node_id: CarrierId,
-    target_id: NodeId,
-}
-
 /// Step 3 of the run: the deletes, the updates, the inserts (which return their rows), then
 /// one insert for the audit rows with the keys, and one for the snapshots. Each item is its
 /// own change, as if sent alone.
@@ -662,7 +657,7 @@ async fn write_checked(
     conn: &mut PgConnection,
     op: &Operation,
     writes: &[&Checked<'_>],
-    cutoff: Option<DateTime<Utc>>,
+    retention: Duration,
 ) -> AppResult<Vec<ItemDone>> {
     let tenant = op.tenant;
     let deletes: Vec<&CheckedDelete> = writes
@@ -679,7 +674,7 @@ async fn write_checked(
             Checked::Delete(_) => None,
         })
         .collect();
-    let links = delete_files(conn, tenant, &deletes).await?;
+    delete_files(conn, tenant, &deletes).await?;
     let (updates, inserts): (Vec<&CheckedPut>, Vec<&CheckedPut>) =
         puts.iter().partition(|put| put.existing.is_some());
     let updated = update_files(conn, tenant, &op.ctx.actor, &updates).await?;
@@ -746,9 +741,9 @@ async fn write_checked(
                     node.size_bytes,
                 ));
                 records.extend(
-                    links
+                    delete
+                        .links
                         .iter()
-                        .filter(|link| link.target_id == node.id)
                         .map(|link| ChangeRecord::unlink(link.id, &link.path, link.acl_node_id)),
                 );
                 done.push(ItemDone::Deleted);
@@ -757,7 +752,7 @@ async fn write_checked(
     }
     let keys = item_keys(writes, &done)?;
     let change_ids: HashMap<NodeId, ChangeId> =
-        record_changes_and_keys(conn, tenant, &op.ctx, &records, &keys, cutoff)
+        record_changes_and_keys(conn, tenant, &op.ctx, &records, &keys, retention)
             .await?
             .into_iter()
             .collect();
@@ -775,30 +770,24 @@ fn written_node<'n>(
         .ok_or_else(|| AppError::internal("a batch file is missing after its write"))
 }
 
-/// Deletes the files and returns the links that targeted them, which the foreign-key cascade
-/// removed with them.
+/// Deletes the files; the foreign-key cascade removes the links to them, which the checks
+/// read beforehand (`CheckedDelete::links`).
 async fn delete_files(
     conn: &mut PgConnection,
     tenant: TenantId,
     deletes: &[&CheckedDelete<'_>],
-) -> AppResult<Vec<LinkToFile>> {
+) -> AppResult<()> {
     if deletes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let ids: Vec<NodeId> = deletes.iter().map(|delete| delete.node.id).collect();
-    let links: Vec<LinkToFile> = sqlx::query_as(LINKS_TO_SQL)
-        .bind(tenant)
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await
-        .db("links_to_files")?;
     sqlx::query(DELETE_NODES_SQL)
         .bind(tenant)
         .bind(&ids)
         .execute(&mut *conn)
         .await
         .db("delete_files")?;
-    Ok(links)
+    Ok(())
 }
 
 async fn update_files(

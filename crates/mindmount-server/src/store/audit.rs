@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
 pub use mindmount_proto::types::ChangeOp;
@@ -328,21 +328,20 @@ pub static CHANGES_AND_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// Writes the audit rows of one request and the idempotency keys of its items in one
 /// statement, which saves a round trip over `record_changes` then `remember_keys`. Returns
-/// each row's `(node_id, change id)`. A key recorded within retention is left as it is, and
-/// then the request is refused, as `remember_keys` refuses it. With no keys it is
-/// `record_changes`.
+/// each row's `(node_id, change id)`. A key recorded within `retention` is left as it is, and
+/// then the request is refused, as `remember_keys` refuses it; the statement computes the
+/// cutoff itself (`REMEMBER_KEYS_SQL`). With no keys it is `record_changes`.
 pub async fn record_changes_and_keys(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
     records: &[ChangeRecord<'_>],
     keys: &[KeyRecord<'_>],
-    cutoff: Option<DateTime<Utc>>,
+    retention: Duration,
 ) -> AppResult<Vec<(NodeId, ChangeId)>> {
     if keys.is_empty() {
         return record_changes(conn, tenant, request, records).await;
     }
-    let cutoff = cutoff.ok_or_else(|| AppError::internal("keyed items without a cutoff"))?;
     let columns = ChangeColumns::new(records);
     let key_columns = KeyColumns::new(keys)?;
     let rows: Vec<(NodeId, ChangeId, i64)> =
@@ -354,7 +353,7 @@ pub async fn record_changes_and_keys(
             .bind(&key_columns.paths)
             .bind(&key_columns.outcomes)
             .bind(&key_columns.bodies)
-            .bind(cutoff)
+            .bind(retention)
             .bind(request.operation_id)
             .bind(&request.context)
             .bind(&columns.node_ids)

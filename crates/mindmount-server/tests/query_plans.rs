@@ -7,6 +7,8 @@
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
 use mindmount_proto::path::FsPath;
@@ -15,12 +17,12 @@ use mindmount_server::jobs::{
 };
 use mindmount_server::store::audit::CHANGES_AND_KEYS_SQL;
 use mindmount_server::store::batch::{
-    DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, update_files_returning_sql,
+    BATCH_PREFETCH_SQL, DELETE_NODES_SQL, KEY_HOLDERS_SQL, update_files_returning_sql,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use mindmount_server::store::history::{CHANGES_SQL, SNAPSHOT_SQL, VERSIONS_SQL};
-use mindmount_server::store::idempotency::{RECALL_KEYS_SQL, RECALL_SQL, REMEMBER_KEYS_SQL};
+use mindmount_server::store::idempotency::{RECALL_SQL, REMEMBER_KEYS_SQL};
 use mindmount_server::store::ids::TenantId;
 use mindmount_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
@@ -60,6 +62,10 @@ const CARRIER_REFERENCES_SQL: &str =
 const NODES_PATH_INDEX: &str = "tenant_id_path";
 /// Every index of `acl_entries` on a partition starts with the partition's name.
 const ACL_ENTRIES_INDEX: &str = "acl_entries_p";
+/// The `target_id` index on a partition: `nodes_p2_tenant_id_target_id_idx`.
+const TARGET_INDEX_COLUMN: &str = "target_id";
+/// The idempotency retention the batch statements are planned with.
+const RETENTION: Duration = Duration::from_secs(86_400);
 /// The caller of the planned stats: no ACL bypass, so the ACL part is planned.
 const STAT_PRINCIPAL: &str = "alice";
 
@@ -287,7 +293,6 @@ fn seq_scans(plan: &Value, relation_prefix: &str) -> bool {
     }
 }
 
-/// Whether some node of `plan` scans an index whose name contains `fragment`.
 /// The unique indexes an `INSERT … ON CONFLICT` plan names as its arbiters.
 fn arbiters(plan: &Value) -> Vec<String> {
     match plan {
@@ -304,16 +309,25 @@ fn arbiters(plan: &Value) -> Vec<String> {
     }
 }
 
+/// Whether some node of `plan` scans an index whose name contains `fragment`.
 fn uses_index(plan: &Value, fragment: &str) -> bool {
+    index_names(plan)
+        .iter()
+        .any(|index| index.contains(fragment))
+}
+
+/// The names of the indexes `plan` scans.
+fn index_names(plan: &Value) -> Vec<String> {
     match plan {
-        Value::Object(node) => {
-            node.get("Index Name")
-                .and_then(Value::as_str)
-                .is_some_and(|index| index.contains(fragment))
-                || node.values().any(|value| uses_index(value, fragment))
-        }
-        Value::Array(items) => items.iter().any(|value| uses_index(value, fragment)),
-        _ => false,
+        Value::Object(node) => node
+            .get("Index Name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .into_iter()
+            .chain(node.values().flat_map(index_names))
+            .collect(),
+        Value::Array(items) => items.iter().flat_map(index_names).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -659,19 +673,42 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         .await;
 
     // The bulk statements of `POST /v1/batch`.
-    planner
-        .check("batch: lock versions", LOCK_VERSIONS_SQL, |q| {
-            q.bind(tenant).bind(vec![doc])
+    let new_deep = FsPath::parse("/kb/f7/new/deep/file.md").unwrap();
+    let (new_lo, new_hi) = new_deep.descendant_bounds();
+    // The guard refuses a sequential scan on the tenant's partitions of `nodes` and
+    // `idempotency_keys`; each of the four reads must also reach its own index.
+    let plans = planner
+        .check("batch: prefetch", BATCH_PREFETCH_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec![new_deep.as_str().to_owned()])
+                .bind(vec![new_lo])
+                .bind(vec![new_hi])
+                .bind(vec![seeded.root])
+                .bind(vec![doc])
+                .bind(vec![Uuid::new_v4(), Uuid::new_v4()])
+                .bind(RETENTION)
+                .bind(vec![doc])
         })
         .await;
+    for plan in &plans {
+        let names = index_names(plan);
+        let uses = |table: &str, suffix: &str| {
+            names
+                .iter()
+                .any(|name| name.starts_with(&format!("{table}_p")) && name.ends_with(suffix))
+        };
+        assert!(
+            uses_index(plan, NODES_PATH_INDEX)
+                && uses("nodes", "_pkey")
+                && uses("idempotency_keys", "_pkey")
+                && uses_index(plan, TARGET_INDEX_COLUMN),
+            "the batch prefetch does not use the nodes path index, the nodes and \
+             idempotency_keys primary keys and the target_id index:\n{plan:#}"
+        );
+    }
     planner
         .check("batch: external key holders", KEY_HOLDERS_SQL, |q| {
             q.bind(tenant).bind(vec!["src:1".to_owned()])
-        })
-        .await;
-    planner
-        .check("batch: links to deleted files", LINKS_TO_SQL, |q| {
-            q.bind(tenant).bind(vec![doc])
         })
         .await;
     planner
@@ -694,11 +731,6 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
     planner
-        .check("batch: recall idempotency keys", RECALL_KEYS_SQL, |q| {
-            q.bind(tenant).bind(vec![Uuid::new_v4()]).bind(long_ago)
-        })
-        .await;
-    planner
         .check("batch: remember idempotency keys", REMEMBER_KEYS_SQL, |q| {
             q.bind(tenant)
                 .bind(vec![Uuid::new_v4()])
@@ -707,7 +739,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(vec!["/kb/doc1.md".to_owned()])
                 .bind(vec![201_i16])
                 .bind(vec![None::<Value>])
-                .bind(long_ago)
+                .bind(RETENTION)
         })
         .await;
 
@@ -720,7 +752,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(vec!["/kb/doc1.md".to_owned()])
                 .bind(vec![201_i16])
                 .bind(vec![None::<Value>])
-                .bind(long_ago)
+                .bind(RETENTION)
                 .bind(Uuid::new_v4())
                 .bind(None::<Value>)
                 .bind(vec![doc])

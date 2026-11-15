@@ -3,9 +3,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use mindmount_proto::path::FsPath;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -36,16 +35,11 @@ pub const RECALL_SQL: &str = "SELECT status AS outcome, body FROM idempotency_ke
  WHERE tenant_id = $1 AND key = $2 AND actor = $3 AND operation = $4 AND paths = $5
    AND created_at > $6";
 
-/// `RECALL_SQL` for many keys at once, whatever operation each names: `$2` the keys, `$3` the
-/// oldest `created_at` still replayed. A key recorded for another caller, operation or paths
-/// is returned too, since it is taken.
-pub const RECALL_KEYS_SQL: &str = "SELECT key, actor, operation, paths, status AS outcome, body
- FROM idempotency_keys
- WHERE tenant_id = $1 AND key = ANY($2) AND created_at > $3";
-
 /// `REMEMBER_SQL` for many keyed operations of one path each, in one statement: `$2` the
 /// keys, `$4` the operation names, `$5` the paths, `$6` the outcomes, `$7` the bodies, `$8`
-/// the retention cutoff. A key recorded after the cutoff updates nothing.
+/// the retention as an interval. A key recorded after the cutoff updates nothing. The cutoff
+/// is computed here from the database's `now()`, as a scalar sub-select (row-level security
+/// index rule), which saves the round trip of `database_cutoff`.
 pub const REMEMBER_KEYS_SQL: &str = "INSERT INTO idempotency_keys
      (tenant_id, key, actor, operation, paths, status, body)
  SELECT $1, r.key, $3, r.operation, ARRAY[r.path], r.status, r.body
@@ -54,7 +48,7 @@ pub const REMEMBER_KEYS_SQL: &str = "INSERT INTO idempotency_keys
  ON CONFLICT (tenant_id, key) DO UPDATE
    SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
        status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
-   WHERE idempotency_keys.created_at <= $8";
+   WHERE idempotency_keys.created_at <= (SELECT now() - $8::interval)";
 
 /// A row of `RECALL_SQL`: the stored outcome code and the recorded body.
 #[derive(sqlx::FromRow)]
@@ -212,7 +206,7 @@ pub async fn remember_keys(
     tenant: TenantId,
     request: &RequestContext,
     records: &[KeyRecord<'_>],
-    cutoff: DateTime<Utc>,
+    retention: Duration,
 ) -> AppResult<()> {
     if records.is_empty() {
         return Ok(());
@@ -226,7 +220,7 @@ pub async fn remember_keys(
         .bind(&columns.paths)
         .bind(&columns.outcomes)
         .bind(&columns.bodies)
-        .bind(cutoff)
+        .bind(retention)
         .execute(&mut *conn)
         .await
         .db("remember_keys")?
@@ -270,9 +264,10 @@ pub fn check_keys_recorded(recorded: u64, expected: usize) -> AppResult<()> {
     Ok(())
 }
 
-/// A row of `RECALL_KEYS_SQL`.
-#[derive(sqlx::FromRow)]
-struct RecordedRow {
+/// A key recorded within retention, as the batch's prefetch statement reads it: who recorded
+/// it, for which operation and paths, and the answer.
+#[derive(Deserialize)]
+pub(crate) struct RecordedRow {
     key: Uuid,
     actor: String,
     operation: String,
@@ -298,6 +293,15 @@ pub struct RecordedKeys {
 }
 
 impl RecordedKeys {
+    /// The keys among `rows`, which are recorded within retention. A key recorded for
+    /// another caller, operation or paths is among them too, since it is taken. The caller
+    /// decides access first, as `recall` does, before it answers with a recorded result.
+    pub(crate) fn from_rows(rows: impl IntoIterator<Item = RecordedRow>) -> Self {
+        Self {
+            rows: rows.into_iter().map(|row| (row.key, row)).collect(),
+        }
+    }
+
     /// What `key` means for `actor`'s `keyed` operation.
     pub fn state(&self, key: Uuid, actor: &str, keyed: KeyedOperation<'_>) -> AppResult<KeyState> {
         let Some(row) = self.rows.get(&key) else {
@@ -314,29 +318,6 @@ impl RecordedKeys {
             body: row.body.clone(),
         }))
     }
-}
-
-/// The rows of `keys` recorded after `cutoff` (`database_cutoff` of the retention). The
-/// caller decides access first, as `recall` does, before it answers with a recorded result.
-pub async fn recall_keys(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    keys: &[Uuid],
-    cutoff: DateTime<Utc>,
-) -> AppResult<RecordedKeys> {
-    if keys.is_empty() {
-        return Ok(RecordedKeys::default());
-    }
-    let rows: Vec<RecordedRow> = sqlx::query_as(RECALL_KEYS_SQL)
-        .bind(tenant)
-        .bind(keys)
-        .bind(cutoff)
-        .fetch_all(&mut *conn)
-        .await
-        .db("recall_keys")?;
-    Ok(RecordedKeys {
-        rows: rows.into_iter().map(|row| (row.key, row)).collect(),
-    })
 }
 
 /// A recorded answer: how the operation succeeded, and its JSON body if it had one.

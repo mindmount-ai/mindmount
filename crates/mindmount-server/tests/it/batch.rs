@@ -2111,6 +2111,72 @@ async fn a_recorded_key_replays_its_item() {
     );
 }
 
+/// The retention window applies in a batch as it does to a single write: a key recorded just
+/// inside it is replayed, one recorded just past it names the new operation and is recorded
+/// again, so a retry of that one replays it.
+#[tokio::test]
+async fn a_batch_replays_a_key_inside_retention_and_frees_one_past_it() {
+    let app = TestApp::spawn().await;
+    let (inside, past) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = batch_answer(
+        send_batch(
+            app.root(),
+            BatchForm::new(items_json(vec![
+                keyed(put_json("/inside.md", "i"), inside),
+                keyed(put_json("/past.md", "p"), past),
+            ]))
+            .part("i", "inside")
+            .part("p", "past"),
+        )
+        .await,
+    )
+    .await;
+    // The default retention is a day.
+    app.owner_sql(&format!(
+        "UPDATE idempotency_keys SET created_at = now() - interval '23 hours 59 minutes'
+         WHERE tenant_id = $1 AND key = '{inside}'"
+    ))
+    .await;
+    app.owner_sql(&format!(
+        "UPDATE idempotency_keys SET created_at = now() - interval '24 hours 1 minute'
+         WHERE tenant_id = $1 AND key = '{past}'"
+    ))
+    .await;
+
+    let retried = || {
+        BatchForm::new(items_json(vec![
+            keyed(put_json("/inside.md", "i"), inside),
+            keyed(put_json("/reused.md", "r"), past),
+        ]))
+        .part("i", "inside")
+        .part("r", "reused")
+    };
+    let again = batch_answer(send_batch(app.root(), retried()).await).await;
+    assert_eq!(again.items[0], first.items[0], "replayed inside retention");
+    assert_eq!(again.items[1].status, 201, "{:?}", again.items[1]);
+    let once_more = batch_answer(send_batch(app.root(), retried()).await).await;
+    assert_eq!(
+        once_more.items, again.items,
+        "the key past retention now names the new put"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE path = '/inside.md'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE path = '/reused.md'"
+        )
+        .await,
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_key_from_a_batch_replays_for_a_single_put() {
     let app = TestApp::spawn().await;
@@ -3142,7 +3208,7 @@ async fn a_batch_without_links_runs_few_statements() {
     let (deleted, deleted_listed) =
         batch_statements_listed(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
 
-    // 11 statements for new files, 11 for replaces, 12 for deletes (3 keyed items each).
+    // 9 statements for new files, 9 for replaces, 9 for deletes (3 keyed items each).
     assert_eq!(
         (created, replaced, deleted),
         (EXPECTED_CREATED, EXPECTED_REPLACED, EXPECTED_DELETED),
@@ -3150,6 +3216,6 @@ async fn a_batch_without_links_runs_few_statements() {
     );
 }
 
-const EXPECTED_CREATED: i64 = 11;
-const EXPECTED_REPLACED: i64 = 11;
-const EXPECTED_DELETED: i64 = 12;
+const EXPECTED_CREATED: i64 = 9;
+const EXPECTED_REPLACED: i64 = 9;
+const EXPECTED_DELETED: i64 = 9;
