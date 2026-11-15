@@ -1,5 +1,6 @@
 use crate::common;
 
+use crate::faults::{DEADLOCK, Fault};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{
@@ -2308,6 +2309,84 @@ async fn a_clash_found_late_falls_back_per_item() {
         2,
         "one change per written item"
     );
+}
+
+/// Fails if the batch took the one-by-one fallback since the statistics were reset: it runs
+/// each item under its own savepoint, through the single-file insert of a new file.
+async fn assert_no_one_by_one(app: &TestApp, role: u32) {
+    let statements = statements_of(app, role).await;
+    let listed = format!("{statements:#?}");
+    for (query, _) in &statements {
+        assert!(
+            !query.starts_with("SAVEPOINT") && !query.starts_with("INSERT INTO nodes ("),
+            "the batch ran item by item: {query}\n{listed}"
+        );
+    }
+}
+
+/// A deadlock in the bulk write reruns the whole batch in bulk in a fresh transaction; it
+/// never sends the items one by one.
+#[tokio::test]
+async fn a_deadlock_in_a_batch_reruns_it_in_bulk() {
+    let (app, role) = spawn_counting().await;
+    let fault = Fault::install(&app, "nodes", "INSERT", DEADLOCK, 1).await;
+
+    reset_statements_of(&app, role).await;
+    let statuses =
+        item_statuses(send_batch(app.root(), three_puts(["/a.md", "/b.md", "/c.md"], None)).await)
+            .await;
+    let fired = fault.fired(&app).await;
+    fault.remove(&app).await;
+
+    assert_eq!(statuses, [201, 201, 201]);
+    assert_eq!(
+        fired, 4,
+        "the deadlocked first row, then the three rows of the rerun"
+    );
+    assert_no_one_by_one(&app, role).await;
+    for (path, body) in [("/a.md", "body 0"), ("/c.md", "body 2")] {
+        assert_eq!(app.root().get_file(path).await.text().await.unwrap(), body);
+    }
+}
+
+/// A deadlock on the batch's history rows reruns the whole batch in bulk, and the rerun
+/// writes each file's version once: nothing of the failed attempt is left or carried over.
+#[tokio::test]
+async fn a_deadlock_in_a_versioned_batch_writes_history_once() {
+    use crate::history::{invariant, policy::history_on, write::versions_at};
+    let (app, role) = spawn_counting().await;
+    history_on(&app, "/docs", 30).await;
+    app.root().seed_text("/docs/gone.md", "g").await;
+    invariant::check(&app, None).await;
+    let before: i64 = count(&app, "SELECT coalesce(max(id), 0) FROM changes").await;
+    let fault = Fault::install(&app, "versions", "INSERT", DEADLOCK, 1).await;
+
+    reset_statements_of(&app, role).await;
+    let form = BatchForm::new(items_json(vec![
+        put_json("/docs/new.md", "n"),
+        delete_json("/docs/gone.md"),
+    ]))
+    .part("n", "new");
+    let outcomes = item_outcomes(send_batch(app.root(), form).await).await;
+    let fired = fault.fired(&app).await;
+    fault.remove(&app).await;
+
+    assert_eq!(outcomes, [(201, None), (204, None)]);
+    assert_eq!(
+        fired, 3,
+        "the deadlocked first version row, then the two of the rerun"
+    );
+    assert_no_one_by_one(&app, role).await;
+    invariant::check(&app, None).await;
+    for (path, kind) in [("/docs/new.md", "create"), ("/docs/gone.md", "delete")] {
+        let from_batch: Vec<String> = versions_at(&app, path)
+            .await
+            .into_iter()
+            .filter(|version| version.change_id > before)
+            .map(|version| version.kind)
+            .collect();
+        assert_eq!(from_batch, [kind], "{path}: one version from the batch");
+    }
 }
 
 /// The audit rows of keyed items, written in one statement with their keys, still take ids in
