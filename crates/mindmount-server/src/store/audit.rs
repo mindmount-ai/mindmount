@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::store::idempotency::{KeyColumns, KeyRecord, REMEMBER_KEYS_SQL, check_keys_recorded};
+use crate::store::idempotency::{KeyColumns, KeyRecord, check_keys_recorded};
 use crate::store::ids::{Sha256, TenantId};
 
 /// A node's carrier before and after a change. Named fields, because `moved` and `acl` took
@@ -251,40 +251,35 @@ impl<'a> ChangeColumns<'a> {
     }
 }
 
-/// The audit rows insert, with the parameters named by the caller: the tenant, the operation,
-/// the actor, the context, then the eight columns. Rows go in item order (`ORDER BY
-/// position`), because `changes.id` is an identity that readers take as the change order.
-macro_rules! insert_changes_sql {
-    ($tenant:literal, $operation:literal, $actor:literal, $context:literal,
-     $node_ids:literal, $ops:literal, $paths:literal, $old_paths:literal, $carriers:literal,
-     $old_carriers:literal, $shas:literal, $sizes:literal) => {
-        concat!(
-            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path,
-                              acl_node_id, old_acl_node_id, content_sha256, size_bytes, actor, context)
-         SELECT ", $tenant, ", ", $operation, ", r.node_id, r.op, r.path, r.old_path,
-                r.acl_node_id, r.old_acl_node_id, r.content_sha256, r.size_bytes, ", $actor, ", ",
-                $context, "
-         FROM unnest(", $node_ids, "::uuid[], ", $ops, "::text[], ", $paths, "::text[], ",
-                     $old_paths, "::text[], ", $carriers, "::uuid[], ", $old_carriers, "::uuid[], ",
-                     $shas, "::bytea[], ", $sizes, "::bigint[])
-              WITH ORDINALITY AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
-                                   content_sha256, size_bytes, position)
-         ORDER BY r.position"
-        )
-    };
-}
-
 /// `record_changes`' insert: `$1` the tenant, `$2` the operation, `$3` the actor, `$4` the
-/// context, `$5` to `$12` the columns.
-const INSERT_CHANGES_SQL: &str = insert_changes_sql!(
-    "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12"
-);
+/// context, `$5` to `$12` the columns. Rows go in item order (`ORDER BY position`), because
+/// `changes.id` is an identity that readers take as the change order.
+const INSERT_CHANGES_SQL: &str = "INSERT INTO changes (tenant_id, operation_id, node_id, op, path,
+                              old_path, acl_node_id, old_acl_node_id, content_sha256, size_bytes,
+                              actor, context)
+     SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
+            r.content_sha256, r.size_bytes, $3, $4
+     FROM unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[], $10::uuid[],
+                 $11::bytea[], $12::bigint[])
+          WITH ORDINALITY AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
+                               content_sha256, size_bytes, position)
+     ORDER BY r.position";
 
-/// The same insert in `CHANGES_AND_KEYS_SQL`, numbered after `REMEMBER_KEYS_SQL`'s `$1` to
-/// `$8`: `$9` the operation, `$10` the context, `$11` to `$18` the columns.
-const INSERT_CHANGES_AFTER_KEYS_SQL: &str = insert_changes_sql!(
-    "$1", "$9", "$3", "$10", "$11", "$12", "$13", "$14", "$15", "$16", "$17", "$18"
-);
+/// Records the idempotency keys of many keyed operations of one path each, numbered after
+/// `INSERT_CHANGES_SQL`'s parameters and sharing its `$1` tenant and `$3` actor: `$13` the
+/// keys, `$14` the operation names, `$15` the paths, `$16` the outcomes, `$17` the bodies,
+/// `$18` the retention as an interval. A key recorded after the cutoff updates nothing. The
+/// cutoff is computed here from the database's `now()`, as a scalar sub-select (row-level
+/// security index rule), which saves the round trip of `database_cutoff`.
+const REMEMBER_KEYS_SQL: &str = "INSERT INTO idempotency_keys
+     (tenant_id, key, actor, operation, paths, status, body)
+ SELECT $1, r.key, $3, r.operation, ARRAY[r.path], r.status, r.body
+ FROM unnest($13::uuid[], $14::text[], $15::text[], $16::smallint[], $17::jsonb[])
+      AS r(key, operation, path, status, body)
+ ON CONFLICT (tenant_id, key) DO UPDATE
+   SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
+       status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
+   WHERE idempotency_keys.created_at <= (SELECT now() - $18::interval)";
 
 /// Writes many audit rows of one request in a single statement. Returns each row's
 /// `(node_id, change id)`.
@@ -315,13 +310,13 @@ pub async fn record_changes(
     .db("record_changes")
 }
 
-/// The statement of `record_changes_and_keys`: `REMEMBER_KEYS_SQL` (`$1` to `$8`) and the audit
-/// rows insert (`$9` to `$18`) as the two parts of one statement, so neither rule is
+/// The statement of `record_changes_and_keys`: the audit rows insert (`$1` to `$12`) and
+/// `REMEMBER_KEYS_SQL` (`$13` to `$18`) as the two parts of one statement, so neither rule is
 /// written twice. Each row returned carries the count of key rows written.
 pub static CHANGES_AND_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH keys AS ({REMEMBER_KEYS_SQL} RETURNING 1),
-              written AS ({INSERT_CHANGES_AFTER_KEYS_SQL} RETURNING node_id, id)
+              written AS ({INSERT_CHANGES_SQL} RETURNING node_id, id)
          SELECT node_id, id, (SELECT count(*) FROM keys) AS keys_written FROM written"
     )
 });
@@ -330,7 +325,7 @@ pub static CHANGES_AND_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
 /// statement, which saves a round trip over `record_changes` then a separate write of the keys. Returns
 /// each row's `(node_id, change id)`. A key recorded within `retention` is left as it is, and
 /// then the request is refused, as `remember` refuses it; the statement computes the
-/// cutoff itself (`REMEMBER_KEYS_SQL`). With no keys it is `record_changes`.
+/// cutoff itself. With no keys it is `record_changes`.
 pub async fn record_changes_and_keys(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -347,14 +342,8 @@ pub async fn record_changes_and_keys(
     let rows: Vec<(NodeId, ChangeId, i64)> =
         sqlx::query_as(sqlx::AssertSqlSafe(CHANGES_AND_KEYS_SQL.as_str()))
             .bind(tenant)
-            .bind(&key_columns.keys)
-            .bind(&request.actor)
-            .bind(&key_columns.operations)
-            .bind(&key_columns.paths)
-            .bind(&key_columns.outcomes)
-            .bind(&key_columns.bodies)
-            .bind(retention)
             .bind(request.operation_id)
+            .bind(&request.actor)
             .bind(&request.context)
             .bind(&columns.node_ids)
             .bind(&columns.ops)
@@ -364,6 +353,12 @@ pub async fn record_changes_and_keys(
             .bind(&columns.old_carrier_ids)
             .bind(&columns.content_sha256s)
             .bind(&columns.sizes)
+            .bind(&key_columns.keys)
+            .bind(&key_columns.operations)
+            .bind(&key_columns.paths)
+            .bind(&key_columns.outcomes)
+            .bind(&key_columns.bodies)
+            .bind(retention)
             .fetch_all(&mut *conn)
             .await
             .db("record_changes_and_keys")?;

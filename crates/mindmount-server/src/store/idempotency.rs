@@ -35,21 +35,6 @@ pub const RECALL_SQL: &str = "SELECT status AS outcome, body FROM idempotency_ke
  WHERE tenant_id = $1 AND key = $2 AND actor = $3 AND operation = $4 AND paths = $5
    AND created_at > $6";
 
-/// `REMEMBER_SQL` for many keyed operations of one path each, in one statement: `$2` the
-/// keys, `$4` the operation names, `$5` the paths, `$6` the outcomes, `$7` the bodies, `$8`
-/// the retention as an interval. A key recorded after the cutoff updates nothing. The cutoff
-/// is computed here from the database's `now()`, as a scalar sub-select (row-level security
-/// index rule), which saves the round trip of `database_cutoff`.
-pub const REMEMBER_KEYS_SQL: &str = "INSERT INTO idempotency_keys
-     (tenant_id, key, actor, operation, paths, status, body)
- SELECT $1, r.key, $3, r.operation, ARRAY[r.path], r.status, r.body
- FROM unnest($2::uuid[], $4::text[], $5::text[], $6::smallint[], $7::jsonb[])
-      AS r(key, operation, path, status, body)
- ON CONFLICT (tenant_id, key) DO UPDATE
-   SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
-       status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
-   WHERE idempotency_keys.created_at <= (SELECT now() - $8::interval)";
-
 /// A row of `RECALL_SQL`: the stored outcome code and the recorded body.
 #[derive(sqlx::FromRow)]
 struct RecalledRow {
@@ -198,7 +183,7 @@ pub struct KeyRecord<'a> {
     pub body: Option<serde_json::Value>,
 }
 
-/// The columns of `REMEMBER_KEYS_SQL`'s `unnest`, one entry per key.
+/// The columns of the keys insert of `CHANGES_AND_KEYS_SQL`, one entry per key.
 pub struct KeyColumns<'a> {
     pub keys: Vec<Uuid>,
     pub operations: Vec<&'a str>,

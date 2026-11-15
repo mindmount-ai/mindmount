@@ -26,7 +26,7 @@ use mindmount_server::store::batch::{
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use mindmount_server::store::history::{CHANGES_SQL, SNAPSHOT_SQL, VERSIONS_SQL};
-use mindmount_server::store::idempotency::{RECALL_SQL, REMEMBER_KEYS_SQL};
+use mindmount_server::store::idempotency::RECALL_SQL;
 use mindmount_server::store::ids::TenantId;
 use mindmount_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
@@ -879,30 +879,11 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         "the batch update, as a batch runs it, does not reach nodes by its primary key and \
          prune at start:\n{plan:#}"
     );
-    planner
-        .check("batch: remember idempotency keys", REMEMBER_KEYS_SQL, |q| {
-            q.bind(tenant)
-                .bind(vec![Uuid::new_v4()])
-                .bind("s")
-                .bind(vec!["put".to_owned()])
-                .bind(vec!["/kb/doc1.md".to_owned()])
-                .bind(vec![201_i16])
-                .bind(vec![None::<Value>])
-                .bind(RETENTION)
-        })
-        .await;
-
     let plans = planner
         .check_batch("batch: changes and keys", &CHANGES_AND_KEYS_SQL, |q| {
             q.bind(tenant)
-                .bind(vec![Uuid::new_v4()])
-                .bind("s")
-                .bind(vec!["put".to_owned()])
-                .bind(vec!["/kb/doc1.md".to_owned()])
-                .bind(vec![201_i16])
-                .bind(vec![None::<Value>])
-                .bind(RETENTION)
                 .bind(Uuid::new_v4())
+                .bind("s")
                 .bind(None::<Value>)
                 .bind(vec![doc])
                 .bind(vec!["write".to_owned()])
@@ -912,6 +893,12 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(vec![None::<Uuid>])
                 .bind(vec![None::<Vec<u8>>])
                 .bind(vec![None::<i64>])
+                .bind(vec![Uuid::new_v4()])
+                .bind(vec!["put".to_owned()])
+                .bind(vec!["/kb/doc1.md".to_owned()])
+                .bind(vec![201_i16])
+                .bind(vec![None::<Value>])
+                .bind(RETENTION)
         })
         .await;
     for plan in &plans {
