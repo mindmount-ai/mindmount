@@ -46,6 +46,7 @@ async fn the_status_file_counts_dirty_buffers() {
     let fh = dirty_file(&h, "d.txt", b"x").await;
     assert!(h.status_text().await.contains("dirty_buffers: 1"));
     h.core.flush(fh).await.unwrap();
+    h.settle().await;
     assert!(h.status_text().await.contains("dirty_buffers: 0"));
     h.core.release(fh).await;
 }
@@ -97,7 +98,8 @@ async fn a_failed_upload_keeps_the_buffer_and_the_next_flush_saves_it() {
     let (h, proxy) = Harness::behind_proxy().await;
     let fh = dirty_file(&h, "kept.txt", b"precious").await;
     proxy.set(Mode::Refuse);
-    assert_eq!(h.core.flush(fh).await, Err(Errno::EIO));
+    // A flush only queues the save; fsync sends it and reports the failure.
+    assert_eq!(h.core.fsync(fh).await, Err(Errno::EIO));
     proxy.set(Mode::Pass);
     h.core.fsync(fh).await.unwrap();
     h.core.release(fh).await;
@@ -151,16 +153,18 @@ async fn shutdown_gives_up_at_the_deadline_while_a_flush_hangs() {
     let fh = dirty_file(&h, "slow.txt", b"slow").await;
     proxy.set(Mode::Hang);
     let core = h.core.clone();
-    let flushing = tokio::spawn(async move { core.flush(fh).await });
+    // A flush only queues the save; fsync sends it and waits.
+    let flushing = tokio::spawn(async move { core.fsync(fh).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let started = Instant::now();
     let report = h.core.shutdown(Duration::from_millis(300)).await;
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(report.failed.len(), 1);
+    // The save is in the batch on the wire: never saved beside it.
     assert!(
         h.core
             .error_log_text()
-            .contains("not saved before shutdown: the deadline passed"),
+            .contains("not saved before shutdown: still queued when the deadline passed"),
         "{}",
         h.core.error_log_text()
     );

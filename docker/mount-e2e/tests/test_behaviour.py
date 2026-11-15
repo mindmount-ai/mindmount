@@ -6,13 +6,15 @@ import os
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      delta, editor_save, errors_of, get, put, requests_of, wait_until, write_batch)
+                      delta, editor_save, errors_of, get, put, requests_of, run_bounded, sync_mount,
+                      toxiproxy, wait_until, wait_until_visible, batch_put)
 
 MIB = 1024 * 1024
 
@@ -38,12 +40,14 @@ def test_append_and_redirect(folder):
     os.makedirs(os.path.dirname(path))
     sh(f"echo a > {path}; echo b >> {path}")
     assert open(path).read() == "a\nb\n"
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/f") == b"a\nb\n"
 
 
 def test_partial_overwrite(folder):
     put(f"{folder}/f", "abcd")
     sh(f"printf XY | dd of={MOUNT_A}{folder}/f bs=1 seek=1 conv=notrunc status=none")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/f") == b"aXYd"
 
 
@@ -68,12 +72,14 @@ def test_cat_into_a_new_file_costs_one_upload(folder):
     put(f"{folder}/src", "content")
     before = requests_of(MOUNT_A)
     sh(f"cat {MOUNT_A}{folder}/src > {MOUNT_A}{folder}/dst")
-    assert delta(before, requests_of(MOUNT_A))["put"] == 1
+    sync_mount(MOUNT_A)
+    # The one save is an item of one `batch` request, not a `put`.
+    used = delta(before, requests_of(MOUNT_A))
+    assert used["batch"] == 1 and used["put"] == 0, used
     assert get(f"{folder}/dst") == b"content"
 
 
 def test_mkstemp_fchmod_replace(folder):
-    # Not "target": that name is on the rejected-names list (Rust build folders).
     put(f"{folder}/report.txt", "old")
     directory = f"{MOUNT_A}{folder}"
     fd, temp = tempfile.mkstemp(dir=directory)
@@ -81,6 +87,7 @@ def test_mkstemp_fchmod_replace(folder):
     os.write(fd, b"new")
     os.close(fd)
     os.replace(temp, f"{directory}/report.txt")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/report.txt") == b"new"
     assert sorted(os.listdir(directory)) == ["report.txt"]
 
@@ -93,12 +100,14 @@ def test_editor_style_save_costs_at_most_five_requests(folder):
     editor_save(target)
     used = delta(before, requests_of(MOUNT_A))
     assert used["total"] <= 5, used
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/doc.md") == b"v2"
 
 
 def test_sed_in_place(folder):
     put(f"{folder}/f", "hello world\n")
     sh(f"sed -i s/world/mount/ {MOUNT_A}{folder}/f")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/f") == b"hello mount\n"
 
 
@@ -109,6 +118,7 @@ def test_vim_saves_despite_swap_files_being_rejected(folder):
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/notes.txt") == b"line\nadded\n"
 
 
@@ -117,6 +127,7 @@ def test_openpyxl_style_truncating_write(folder):
     with open(f"{MOUNT_A}{folder}/book.xlsx", "wb") as book:
         for chunk in range(100):
             book.write(bytes([chunk]) * 4096)
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/book.xlsx") == b"".join(bytes([c]) * 4096 for c in range(100))
 
 
@@ -158,7 +169,7 @@ def test_reopening_a_large_file_after_its_record_expired_reads_ranges(folder):
 
 
 def test_twenty_thousand_entries_are_all_listed(folder):
-    write_batch([{"path": f"{folder}/f{i:05}", "content": "x"} for i in range(20000)])
+    batch_put([(f"{folder}/f{i:05}", "x") for i in range(20000)])
     assert len(os.listdir(f"{MOUNT_A}{folder}")) == 20000
 
 
@@ -174,8 +185,8 @@ def count_files(root):
 
 
 def test_a_recursive_walk_reads_a_subtree_and_a_local_change_relists_only_its_folders(folder):
-    write_batch([
-        {"path": f"{folder}/d{d:02}/f{f}", "content": "x"}
+    batch_put([
+        (f"{folder}/d{d:02}/f{f}", "x")
         for d in range(WALK_FOLDERS) for f in range(FILES_PER_FOLDER)
     ])
     root = f"{MOUNT_A}{folder}"
@@ -209,14 +220,68 @@ def test_folder_move_rm_r_and_mkdir_p(folder):
     assert get(f"{folder}/d2/x/a") == b"a"
     sh(f"rm -r {MOUNT_A}{folder}/d2")
     assert not os.path.exists(f"{MOUNT_A}{folder}/d2")
+    # The deletes are queued; after a sync the server has no such file.
+    sync_mount(MOUNT_A)
+    with pytest.raises(urllib.error.HTTPError) as missing:
+        get(f"{folder}/d2/x/a")
+    assert missing.value.code == 404
     sh(f"mkdir -p {MOUNT_A}{folder}/p/q && echo z > {MOUNT_A}{folder}/p/q/z")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/p/q/z") == b"z\n"
 
 
-def test_dependency_folders_are_rejected(folder):
+# Long enough that a listing is still in flight when the unlink beside it runs.
+LISTING_LATENCY_MS = 400
+UNLINK_DELAY_SECONDS = 0.1
+
+
+def test_npm_moves_a_package_aside_and_removes_it(folder):
+    """npm's reify: package files written and closed (no sync), the package folder renamed to
+    `.<name>-<random>`, then removed with `rm -r` while other files in it are removed. A
+    listing in the moved folder answered after an unlink beside it keeps its names, so the
+    removal leaves nothing behind and the same rename works again."""
+    pkg = f"{MOUNT_A}{folder}/node_modules/pkg"
+    os.makedirs(f"{pkg}/test")
+    names = [f"t{i}.js" for i in range(5)]
+    for name in ["index.js"] + [f"test/{n}" for n in names]:
+        with open(f"{pkg}/{name}", "w") as f:
+            f.write(name)
+    aside = f"{MOUNT_A}{folder}/node_modules/.pkg-x"
+    os.rename(pkg, aside)
+    os.stat(f"{aside}/index.js")
+    os.stat(f"{aside}/test")
+    unlinked = threading.Timer(UNLINK_DELAY_SECONDS, os.unlink, [f"{aside}/index.js"])
+    toxiproxy("POST", "/proxies/mindmount/toxics",
+              {"name": "slow-listing", "type": "latency",
+               "attributes": {"latency": LISTING_LATENCY_MS}})
+    try:
+        unlinked.start()
+        listed = sorted(os.listdir(f"{aside}/test"))
+        unlinked.join()
+    finally:
+        toxiproxy("DELETE", "/proxies/mindmount/toxics/slow-listing")
+    assert listed == names
+    sh(f"rm -r {aside}")
+    assert not os.path.exists(aside)
+    # npm's next install: the new version moved aside under the same name.
+    os.makedirs(pkg)
+    with open(f"{pkg}/index.js", "w") as f:
+        f.write("v2")
+    os.rename(pkg, aside)
+    sync_mount(MOUNT_A)
+    assert get(f"{folder}/node_modules/.pkg-x/index.js") == b"v2"
+    for name in names:
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            get(f"{folder}/node_modules/.pkg-x/test/{name}")
+        assert missing.value.code == 404
+    assert os.listdir(f"{MOUNT_A}{folder}/node_modules") == [".pkg-x"]
+    assert folder not in errors_of(MOUNT_A)
+
+
+def test_cache_folders_are_rejected(folder):
     os.makedirs(f"{MOUNT_A}{folder}")
     with pytest.raises(PermissionError) as raised:
-        os.mkdir(f"{MOUNT_A}{folder}/node_modules")
+        os.mkdir(f"{MOUNT_A}{folder}/__pycache__")
     assert raised.value.errno == errno.EPERM
 
 
@@ -232,6 +297,7 @@ def test_read_only_mount_shows_read_only_modes(folder):
 def test_links_are_symlinks(folder):
     put(f"{folder}/docs/a.md", "x")
     api("POST", "/v1/links", {"path": f"{folder}/l", "target": f"{folder}/docs", "traverse": False})
+    wait_until_visible(f"{folder}/l", (MOUNT_A,))
     assert os.readlink(f"{MOUNT_A}{folder}/l") == "docs"
     assert open(f"{MOUNT_A}{folder}/l/a.md").read() == "x"
     with pytest.raises(PermissionError):
@@ -240,7 +306,8 @@ def test_links_are_symlinks(folder):
 
 def test_a_link_outside_the_root_dangles_in_the_status_folder(folder):
     put(f"{folder}/target.txt", "host must not see this")
-    put(f"/rooted{folder}/.keep", "")
+    # Only the rooted mount sees it, and the test waits on that mount itself below.
+    put(f"/rooted{folder}/.keep", "", wait=False)
     api("POST", "/v1/links", {"path": f"/rooted{folder}/out", "target": f"{folder}/target.txt"})
     link = f"{MOUNT_ROOTED}{folder}/out"
     expected = f"../.mindmount/outside-root{folder}/target.txt"
@@ -263,6 +330,7 @@ def test_the_workload_user_owns_entries_and_others_cannot_write(folder):
     owner = subprocess.run(["setpriv", "--reuid", "1000", "--regid", "1000", "--clear-groups",
                             "sh", "-c", f"echo mine > {path}"], capture_output=True)
     assert owner.returncode == 0, owner.stderr
+    sync_mount(MOUNT_A)
     stranger = subprocess.run(["setpriv", "--reuid", "2000", "--regid", "2000", "--clear-groups",
                                "sh", "-c", f"echo theirs > {path}"], capture_output=True)
     assert stranger.returncode != 0
@@ -309,6 +377,7 @@ def mapped_edit_saved(folder, name):
 def test_writes_through_a_shared_mapping_are_saved_on_close_or_msync(folder, close_first, msync):
     put(f"{folder}/mapped", b"a" * MAPPED_SIZE)
     edit_through_a_shared_mapping(f"{MOUNT_A}{folder}/mapped", close_first, msync)
+    sync_mount(MOUNT_A)
     assert mapped_edit_saved(folder, "mapped")
 
 
@@ -334,3 +403,164 @@ def test_a_file_replaced_by_a_folder_shows_as_a_folder_and_its_handle_keeps_work
         assert os.pread(fd, 16, 0) == b"old"
     finally:
         os.close(fd)
+
+
+def test_two_mounts_race_for_a_lock_file(folder):
+    # A name on the immediate-claim list (`*.lock`) is claimed on the server at the create,
+    # so two `git commit`s on two machines cannot both take the git index lock.
+    put(f"{folder}/repo/HEAD", "ref: refs/heads/main\n")
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def claim(mount):
+        barrier.wait()
+        try:
+            fd = os.open(f"{mount}{folder}/repo/index.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except OSError as error:
+            outcomes[mount] = error.errno
+            return
+        os.write(fd, mount.encode())
+        os.close(fd)
+        outcomes[mount] = 0
+
+    threads = [threading.Thread(target=claim, args=(mount,)) for mount in (MOUNT_A, MOUNT_B)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes.values()) == [0, errno.EEXIST], outcomes
+    winner = next(mount for mount, outcome in outcomes.items() if outcome == 0)
+    wait_until(lambda: server_holds(f"{folder}/repo/index.lock", winner.encode()))
+
+
+def test_sync_of_a_read_handle_sends_the_queue(folder):
+    # `sync <file>` opens the file read-only; its fsync still sends what the mount queued, so
+    # other mounts and the API see the saves at once, with no wait for the 10 ms window.
+    names = [f"f{i}" for i in range(20)]
+    os.makedirs(f"{MOUNT_A}{folder}")
+    for name in names:
+        with open(f"{MOUNT_A}{folder}/{name}", "w") as f:
+            f.write(f"content of {name}")
+    sh(f"sync {MOUNT_A}{folder}/f0")
+    wait_until_visible(f"{folder}/f19", (MOUNT_B,))
+    for name in names:
+        assert get(f"{folder}/{name}") == f"content of {name}".encode()
+        assert open(f"{MOUNT_B}{folder}/{name}").read() == f"content of {name}"
+
+
+def test_rm_r_and_recreate(folder):
+    for name in ("a/b/one", "a/b/two", "a/three"):
+        put(f"{folder}/{name}", "old")
+    tree = f"{MOUNT_A}{folder}/a"
+    assert sorted(os.listdir(tree)) == ["b", "three"]
+    sh(f"rm -r {tree}")
+    sh(f"mkdir {tree}")
+    sh(f"echo new > {tree}/inside")
+    sync_mount(MOUNT_A)
+    assert os.listdir(tree) == ["inside"]
+    assert get(f"{folder}/a/inside") == b"new\n"
+    for name in ("a/b/one", "a/b/two", "a/three"):
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            get(f"{folder}/{name}")
+        assert missing.value.code == 404
+    assert os.listdir(f"{MOUNT_B}{folder}/a") == ["inside"]
+
+
+def test_rm_then_write_the_same_name(folder):
+    put(f"{folder}/f", "old")
+    path = f"{MOUNT_A}{folder}/f"
+    assert open(path).read() == "old"
+    sh(f"rm {path}; echo x > {path}")
+    assert open(path).read() == "x\n"
+    sync_mount(MOUNT_A)
+    assert get(f"{folder}/f") == b"x\n"
+    assert open(f"{MOUNT_B}{folder}/f").read() == "x\n"
+    assert f"{folder}/f" not in errors_of(MOUNT_A)
+
+
+# A package tree like an installed `node_modules`: packages nested deeper than the parent
+# folders GNU rm keeps open, so it opens `..` again on its way up and checks it.
+PACKAGES = 40
+PACKAGE_DEPTH = 6
+COPY_DEADLINE_SECONDS = 120
+
+
+def make_package_tree(root):
+    for package in range(PACKAGES):
+        folder = f"{root}/pkg-{package:03}"
+        for level in range(PACKAGE_DEPTH):
+            os.makedirs(folder)
+            for name in ("index.js", "package.json"):
+                with open(f"{folder}/{name}", "w") as f:
+                    f.write(f"{package} {level} {name}\n")
+            folder = f"{folder}/lib"
+
+
+def test_rm_rf_right_after_cp_r_removes_the_whole_copy(folder):
+    with tempfile.TemporaryDirectory() as source:
+        make_package_tree(f"{source}/node_modules")
+        copy = f"{MOUNT_A}{folder}/node_modules"
+        run_bounded(COPY_DEADLINE_SECONDS, ["mkdir", "-p", f"{MOUNT_A}{folder}"])
+        for _ in range(2):
+            run_bounded(COPY_DEADLINE_SECONDS, ["cp", "-r", f"{source}/node_modules", copy])
+            run_bounded(COPY_DEADLINE_SECONDS, ["rm", "-rf", copy])
+            run_bounded(COPY_DEADLINE_SECONDS, ["test", "!", "-e", copy])
+
+
+ABSENT_NAMES = 30
+
+
+def test_probing_absent_names_lists_the_folder_once(folder):
+    put(f"{folder}/existing", "x")
+    os.stat(f"{MOUNT_A}{folder}")
+    probes = "; ".join(f"test -e {MOUNT_A}{folder}/absent-{i} || true" for i in range(ABSENT_NAMES))
+    before = requests_of(MOUNT_A)
+    run_bounded(10, ["sh", "-c", probes])
+    used = delta(before, requests_of(MOUNT_A))
+    # The first miss stats, the second lists the folder, the rest answer from the listing.
+    assert used["list"] == 1 and used["stat"] <= 1, used
+
+
+DELETED_FILES = 200
+DELETE_WALK_MAX_STATS = 10
+
+
+def test_rm_r_of_a_big_folder_stats_a_few_times(folder):
+    batch_put([(f"{folder}/tree/f{i}", "x") for i in range(DELETED_FILES)])
+    wait_until_visible(f"{folder}/tree/f{DELETED_FILES - 1}", mounts=(MOUNT_A,))
+    before = requests_of(MOUNT_A)
+    run_bounded(60, ["rm", "-r", f"{MOUNT_A}{folder}/tree"])
+    used = delta(before, requests_of(MOUNT_A))
+    # A folder's record answers getattr through this mount's deletes below it, so the
+    # kernel's per-entry getattr storm sends about one stat per folder per second.
+    assert used["stat"] <= DELETE_WALK_MAX_STATS, used
+
+
+MISSING_NAMES = 50
+MISSING_NAMES_MAX_REQUESTS = 3
+
+
+def test_missing_names_in_a_folder_made_here_send_few_requests(folder):
+    made = f"{MOUNT_A}{folder}/made"
+    os.makedirs(made)
+    time.sleep(PAST_FRESHNESS_SECONDS)  # past the new folder's own "not found" answers
+    before = requests_of(MOUNT_A)
+    probes = "; ".join(f"test -e {made}/absent-{i} || true" for i in range(MISSING_NAMES))
+    run_bounded(10, ["sh", "-c", probes])
+    used = delta(before, requests_of(MOUNT_A))
+    # The first miss lists the folder, which answers every name in it not found for 1 s.
+    assert used["total"] <= MISSING_NAMES_MAX_REQUESTS, used
+
+
+NEW_FOLDERS = 20
+
+
+def test_mkdir_of_new_names_in_a_listed_folder_sends_no_stat(folder):
+    put(f"{folder}/existing", "x")
+    os.listdir(f"{MOUNT_A}{folder}")
+    before = requests_of(MOUNT_A)
+    for i in range(NEW_FOLDERS):
+        os.mkdir(f"{MOUNT_A}{folder}/new-{i}")
+    used = delta(before, requests_of(MOUNT_A))
+    # The listing's answer makes each name free for the kernel's lookup and for mkdir's own check.
+    assert used["stat"] == 0, used

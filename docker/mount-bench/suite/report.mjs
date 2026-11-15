@@ -9,7 +9,7 @@ import os from "node:os";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { GROUPS, PROFILES_IN_ORDER, REAL_S3, STEPS } from "./steps.mjs";
+import { GROUPS, REAL_S3, STEPS } from "./steps.mjs";
 
 const LOCAL_PASSES = 3;
 const BYTES_PER_GB = 2 ** 30;
@@ -29,6 +29,9 @@ const ROUNDING_EPSILON = 1e-9;
 const SUB_SECOND_DECIMALS = 3;
 const SECONDS_DECIMALS = 1;
 const NO_VALUE = "-";
+// A mount step whose counts settled this much later than the step ended did work after its sync.
+const WORK_AFTER_SYNC_SECONDS = 0.5;
+const WORK_AFTER_SYNC_MARK = " (work after the sync)";
 
 // --- the header -------------------------------------------------------------------------------
 
@@ -37,6 +40,7 @@ const REQUIRED_HEADER_VARIABLES = [
   "HEADER_DIRTY",
   "HEADER_STARTED_UTC",
   "HEADER_SMOKE",
+  "HEADER_PROFILES",
   "HEADER_INSTANCE_TYPE",
   "HEADER_OS",
   "HEADER_POSTGRES",
@@ -64,6 +68,7 @@ export function buildHeader(env, osInfo = os) {
     dirty: env.HEADER_DIRTY === "true",
     started_utc: env.HEADER_STARTED_UTC,
     smoke: env.HEADER_SMOKE === "true",
+    profiles_measured: env.HEADER_PROFILES.split(",").filter((name) => name !== ""),
     machine: {
       instance_type: env.HEADER_INSTANCE_TYPE,
       // lscpu on the host names ARM cores, which node reports as "unknown".
@@ -110,8 +115,8 @@ function median(values) {
 
 const ranOk = (line) => line && !line.skipped && line.exit_code === 0;
 
-// The profiles the run was expected to measure: every profile, and the real-S3 run when it ran.
-const expectedProfiles = (header) => [...PROFILES_IN_ORDER, ...(typeof header.s3?.real_s3 === "object" ? [REAL_S3] : [])];
+// The profiles the run was expected to measure, as run.sh recorded them (a run may measure one).
+const expectedProfiles = (header) => header.profiles_measured;
 
 function localEntry(steps, group, step) {
   const passes = Array.from({ length: LOCAL_PASSES }, (_, index) =>
@@ -253,12 +258,17 @@ function profileTable(results, profile) {
     const totals = routeTotals(entry.routes);
     const requests = ran ? `${formatCount(totals.count)}${entry.settled === false ? NOT_SETTLED_MARK : ""}` : NO_VALUE;
     const serverTime = ran ? formatSeconds(totals.seconds) : NO_VALUE;
-    lines.push(`| \`${entry.step}\` | ${localStatus(local)} | ${mountStatus(entry)} | ${ratio} | ${requests} | ${serverTime} |`);
+    lines.push(`| \`${entry.step}\` | ${localStatus(local)} | ${mountStatus(entry)}${workAfterSyncMark(entry)} | ${ratio} | ${requests} | ${serverTime} |`);
   });
   lines.push("", "Requests per route, by count (count, of which 404, and server time), and the time until the counts settled:", "");
   for (const entry of entries) lines.push(`- ${routeDetail(entry)}`);
   lines.push(...profileNotes(results, profile, entries));
   return [...lines, ""];
+}
+
+function workAfterSyncMark(entry) {
+  const late = ranOk(entry) && entry.settled && entry.settled_seconds - entry.seconds > WORK_AFTER_SYNC_SECONDS;
+  return late ? WORK_AFTER_SYNC_MARK : "";
 }
 
 function routeDetail(entry) {
@@ -309,6 +319,8 @@ export function renderReport(results) {
     "",
     "Local disk is the median of the three local passes. Ratio is mount ÷ local disk, rounded up. " +
       "Server time stops when a handler returns, so it leaves out sending a streamed body (a large file's content).",
+    "",
+    "Each step ends with `sync` on a marker file, so a mount step ends when the server holds its work.",
     "",
     ...warmColdGrepNote(results),
   ];

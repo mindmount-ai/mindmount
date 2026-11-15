@@ -2,11 +2,14 @@ mod binding;
 mod chunk_fetches;
 mod dir;
 mod file_table;
+mod group_commit;
+mod listings;
 mod lookup;
 mod namespace;
 mod own_changes;
 mod prefetcher;
 mod read;
+mod recent_listings;
 mod rename_gate;
 mod rename_plan;
 mod shutdown;
@@ -16,9 +19,12 @@ mod write;
 
 pub(crate) use binding::Binding;
 pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
-pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
+pub(crate) use file_table::{CachedWhole, FileTable, HandleEpoch, InstalledWrite, KernelCopy};
+use group_commit::GroupCommit;
+use listings::LastListings;
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
+use recent_listings::RecentListings;
 use rename_gate::{PathPass, RenameGate};
 pub use shutdown::ShutdownReport;
 use tables::{HandleTable, Inodes, Metadata};
@@ -89,6 +95,12 @@ pub(crate) struct Inner {
     pub released_writes: ReleasedWrites,
     /// Spec "Lock order": saves and creates below a path being renamed wait for the rename.
     pub renames: RenameGate,
+    /// Spec "Mount: group commit": saves after `close` wait here and go in batches.
+    pub group_commit: GroupCommit,
+    /// Spec "The queue in the mount's view": what `rmdir` answers locally from.
+    pub listings: LastListings,
+    /// Spec "Folder prefetch": recent folder listings and lookup-miss counts.
+    pub recent_listings: RecentListings,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -111,13 +123,26 @@ pub(crate) enum Handle {
     Read {
         ino: Ino,
         source: read::ReadSource,
+        /// When it was opened: a kept error goes only to an older handle.
+        opened_at: HandleEpoch,
     },
     Write {
         ino: Ino,
         state: Arc<tokio::sync::Mutex<WriteState>>,
         /// Opened with read access too (`O_RDWR`).
         readable: bool,
+        opened_at: HandleEpoch,
     },
+}
+
+impl Handle {
+    /// The file it is open on; none for a virtual file.
+    fn ino(&self) -> Option<Ino> {
+        match self {
+            Handle::Virtual(_) => None,
+            Handle::Read { ino, .. } | Handle::Write { ino, .. } => Some(*ino),
+        }
+    }
 }
 
 impl MountCore {
@@ -158,6 +183,9 @@ impl MountCore {
             refreshing_root: AtomicBool::new(false),
             released_writes: ReleasedWrites::default(),
             renames: RenameGate::default(),
+            group_commit: GroupCommit::default(),
+            listings: LastListings::default(),
+            recent_listings: RecentListings::new(config.metadata_freshness),
             config,
         };
         Ok(Self {
@@ -196,6 +224,30 @@ impl MountCore {
         }
     }
 
+    /// A pass for a change of `parent`'s child `name` (an `unlink`), taken before its mount
+    /// file lock (spec "Lock order"): no entry at or below a rename root joins the queue
+    /// while the rename runs. Taken again until it names the child's current path.
+    pub(crate) async fn pass_for_child(
+        &self,
+        parent: Ino,
+        name: &str,
+    ) -> Result<(PathPass, FsPath), Errno> {
+        loop {
+            let path = self.child_path(parent, name)?;
+            let pass = self.inner.renames.pass(&path).await;
+            if self.child_path(parent, name).is_ok_and(|now| now == path) {
+                return Ok((pass, path));
+            }
+        }
+    }
+
+    /// Test seam: waits for the direct saves of files the batch could not carry (they run in
+    /// their own tasks, so `send_queue_and_wait` does not wait for them).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn wait_for_direct_saves(&self) {
+        self.inner.group_commit.wait_for_direct_saves().await;
+    }
+
     /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.
     #[cfg(any(test, feature = "test-seams"))]
     pub fn hold_requests(&self, kind: RequestKind) -> Arc<Hold> {
@@ -207,6 +259,27 @@ impl MountCore {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn hold_answers(&self, kind: RequestKind) -> Arc<Hold> {
         self.inner.remote.hold_answers(kind)
+    }
+
+    /// Test seam (see `remote::Hold`): requests of `kind` are applied and their answers lost
+    /// until the hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn lose_answers(&self, kind: RequestKind) -> Arc<Hold> {
+        self.inner.remote.lose_answers(kind)
+    }
+
+    /// Test seam (see `remote::Hold`): requests of `kind` are applied and answered with the
+    /// HTTP error `status` until the hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn answer_status(&self, kind: RequestKind, status: u16) -> Arc<Hold> {
+        self.inner.remote.answer_status(kind, status)
+    }
+
+    /// Spec "Waiting": waits for the batch in flight, sends what is queued at once, and waits
+    /// for its answer. The error is that of a batch that failed as a whole meanwhile. Callers
+    /// hold no mount file lock and no path pass: the sender needs the locks.
+    pub async fn send_queue_and_wait(&self) -> Result<(), Errno> {
+        self.inner.group_commit.send_and_wait().await
     }
 
     pub fn request_counts(&self) -> RequestCounts {
@@ -281,6 +354,11 @@ impl MountCore {
         fh
     }
 
+    /// Some handle is open on `ino`.
+    pub(crate) fn has_open_handle(&self, ino: Ino) -> bool {
+        self.inner.handles.any(|handle| handle.ino() == Some(ino))
+    }
+
     /// The open handle `fh`, cloned out of the table: no std mutex is held across an await.
     pub(crate) fn handle(&self, fh: Fh) -> Result<Handle, Errno> {
         self.inner.handles.get_cloned(fh).ok_or(Errno::EBADF)
@@ -305,9 +383,30 @@ impl MountCore {
     }
 
     /// The attributes of an entry this mount answers for without a server record: writable,
-    /// changed now.
+    /// changed now, or, for a folder, when this mount last changed what it holds.
     pub(crate) fn local_attr(&self, ino: Ino, kind: Kind, size: u64) -> Attr {
-        Attr::new(ino, kind, size, SystemTime::now(), true, self.owner())
+        let changed = self.folder_changed_here(ino, kind);
+        let mtime = changed.unwrap_or_else(SystemTime::now);
+        Attr::new(ino, kind, size, mtime, true, self.owner())
+    }
+
+    /// When this mount last changed what folder `ino` holds; `None` for a file.
+    fn folder_changed_here(&self, ino: Ino, kind: Kind) -> Option<SystemTime> {
+        if kind != Kind::Dir {
+            return None;
+        }
+        self.inner.inodes.lock().get(ino)?.changed_here
+    }
+
+    /// Spec "Times of a pending change": a create, unlink, rename or `mkdir` changes the
+    /// folder that holds `path`, now.
+    pub(crate) fn note_change_above(&self, path: &FsPath) {
+        if let Some(folder) = path.parent() {
+            self.inner
+                .inodes
+                .lock()
+                .note_change_in(&folder, SystemTime::now());
+        }
     }
 
     /// The attributes of a record (assigning the inode), without storing it. A local entry
@@ -329,6 +428,9 @@ impl MountCore {
         // the change was made here, not the server's time of the upload.
         if let Some(changed_at) = self.inner.files.saved_change_at(ino, meta.etag.as_ref()) {
             attr.mtime = changed_at;
+        }
+        if let Some(changed_here) = self.folder_changed_here(ino, attr.kind) {
+            attr.mtime = attr.mtime.max(changed_here);
         }
         self.show_unsaved_write(&mut attr);
         self.inner.inodes.lock().remember_attr(attr);
@@ -359,21 +461,61 @@ impl MountCore {
         Binding::is_orphaned_in(&self.inner.inodes.lock(), ino)
     }
 
-    /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
-    /// An answer older than this mount's own change of the path is asked for again once.
-    /// A path the server has needs no keeping (`keep_emptied_folder`), nor do the folders
-    /// above it: server truth wins. Those folders are on the server too, so a local one among
-    /// them is listed from it and refuses `rmdir` from now on.
+    /// A fresh record or absence, or `stat` (whose answer is stored). `Ok(None)` for a real
+    /// `404` (kept for the freshness window, spec "A not found answer is kept for 1 s"), and
+    /// at once for a path the queue hides (spec "The queue in the mount's view": a queued
+    /// delete, or a folder a local `rmdir` removed). An answer older than this mount's own
+    /// change of the path is asked for again once. A path the server has needs no keeping
+    /// (`keep_emptied_folder`), nor do the folders above it: server truth wins. Those folders
+    /// are on the server too, so a local one among them is listed from it and refuses `rmdir`
+    /// from now on.
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
+        if self.inner.group_commit.hides(path) {
+            return Ok(None);
+        }
         let meta = self.fetch_record(path).await?;
         if meta.is_some() {
-            let mut inodes = self.inner.inodes.lock();
-            inodes.forget_emptied_up_to(path);
-            for folder in path.ancestors() {
-                inodes.mark_folder_on_server(&folder);
-            }
+            self.note_on_server(path);
         }
         Ok(meta)
+    }
+
+    /// `fetch_meta` for `unlink`: a file or link record with an ETag is used whatever its age,
+    /// with no stat, because the queued delete carries `IfMatch` on that ETag and the server
+    /// refuses it if the file changed since (spec "`unlink` uses an older record"). A folder
+    /// record, or one without an ETag, is asked for again, so `EISDIR` never comes from an old
+    /// record and no delete goes without a condition.
+    pub(crate) async fn meta_for_unlink(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
+        if self.inner.group_commit.hides(path) {
+            return Ok(None);
+        }
+        let held = self.inner.meta.lock().latest(path).cloned();
+        match held {
+            Some(meta) if Kind::of(&meta) != Kind::Dir && meta.etag.is_some() => {
+                self.note_on_server(path);
+                Ok(Some(meta))
+            }
+            _ => self.fetch_meta(path).await,
+        }
+    }
+
+    /// The server has `path`: what `fetch_meta` notes for a path it found (see there).
+    fn note_on_server(&self, path: &FsPath) {
+        self.forget_emptied_unless_deleting(path);
+        let mut inodes = self.inner.inodes.lock();
+        for folder in path.ancestors() {
+            inodes.mark_folder_on_server(&folder);
+        }
+    }
+
+    /// The server has `path`, so the folders up to it are not emptied, unless a delete below
+    /// `path` is still queued or in flight: the server lists what this mount removed until
+    /// that delete is applied, and the folder this mount emptied must stay once it is.
+    pub(crate) fn forget_emptied_unless_deleting(&self, path: &FsPath) {
+        let noted = self.inner.inodes.lock().has_emptied_up_to(path);
+        if noted && !self.inner.group_commit.deletes_at_or_below(path) {
+            self.inner.inodes.lock().forget_emptied_up_to(path);
+        }
     }
 
     /// `fetch_meta` for a path that must exist: a real `404` is `ENOENT`.
@@ -382,8 +524,14 @@ impl MountCore {
     }
 
     async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
-        if let Some(meta) = self.inner.meta.lock().fresh(path).cloned() {
-            return Ok(Some(meta));
+        {
+            let meta = self.inner.meta.lock();
+            if let Some(found) = meta.fresh(path) {
+                return Ok(Some(found.clone()));
+            }
+            if meta.fresh_absent(path).is_some() {
+                return Ok(None);
+            }
         }
         for attempt in 1..=STAT_ATTEMPTS {
             let sent_at = Instant::now();

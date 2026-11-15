@@ -4,7 +4,7 @@ use common::{TestApp, p};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::NodeId;
 use mindmount_proto::types::NodeKind;
-use mindmount_server::store::resolver::{FollowFinal, resolve, resolve_batch};
+use mindmount_server::store::resolver::{FollowFinal, resolve, resolve_each};
 
 const HOPS: u8 = 8;
 
@@ -194,8 +194,9 @@ async fn batch_resolution_matches_single_resolution() {
         p("/l"),
         p("/projects/p-1/new.md"),
     ];
-    let batch = resolve_batch(&mut tx, tenant, &paths, HOPS).await.unwrap();
-    for (path, batched) in paths.iter().zip(&batch) {
+    let batch = resolve_each(&mut tx, tenant, &paths, HOPS).await.unwrap();
+    for (path, batched) in paths.iter().zip(batch) {
+        let batched = batched.unwrap();
         let single = resolve(&mut tx, tenant, path, FollowFinal::Yes, HOPS)
             .await
             .unwrap();
@@ -216,7 +217,7 @@ async fn batch_resolution_matches_single_resolution() {
 }
 
 #[tokio::test]
-async fn batch_resolution_errors_keep_their_obstruction_and_name_the_item() {
+async fn batch_resolution_errors_keep_their_obstruction_and_their_item() {
     let app = TestApp::spawn().await;
     app.db_insert_file("/a.md").await;
     app.db_insert_anchor("/loop").await;
@@ -228,25 +229,27 @@ async fn batch_resolution_errors_keep_their_obstruction_and_name_the_item() {
     let root = node_id(&app, "/").await.as_carrier();
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
 
-    let error = resolve_batch(&mut tx, tenant, &[p("/ok.md"), p("/a.md/x")], HOPS)
+    let mut items = resolve_each(&mut tx, tenant, &[p("/ok.md"), p("/a.md/x")], HOPS)
         .await
-        .unwrap_err();
+        .unwrap();
+    assert!(items[0].is_ok());
+    let error = items.remove(1).unwrap_err();
     assert_eq!(error.code, ErrorCode::NotADirectory);
-    assert_eq!(error.item_index, Some(1));
     let obstruction = error.obstruction.expect("obstruction attached");
     assert_eq!(obstruction.node_carrier, root);
     assert_eq!(obstruction.path, p("/a.md"));
 
-    let error = resolve_batch(
+    let mut items = resolve_each(
         &mut tx,
         tenant,
         &[p("/ok.md"), p("/x.md"), p("/loop/x")],
         HOPS,
     )
     .await
-    .unwrap_err();
+    .unwrap();
+    assert!(items[0].is_ok() && items[1].is_ok());
+    let error = items.remove(2).unwrap_err();
     assert_eq!(error.code, ErrorCode::LinkLoop);
-    assert_eq!(error.item_index, Some(2));
     let obstruction = error.obstruction.expect("the loop names the first link");
     assert_eq!(obstruction.path, p("/loop"));
 }

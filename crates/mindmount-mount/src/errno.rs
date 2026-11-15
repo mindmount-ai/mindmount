@@ -79,7 +79,7 @@ impl Op {
             Op::Save => "save",
             Op::Append => "append",
             Op::ExclusiveCreate => "create",
-            Op::Delete => "unlink",
+            Op::Delete => "delete",
             Op::Move => "rename",
         }
     }
@@ -165,6 +165,12 @@ fn api_errno(status: u16, error: Option<&ApiError>, op: Op) -> Errno {
 /// A real `404`: the only error that may be cached as absence.
 pub fn is_not_found(error: &ClientError) -> bool {
     matches!(error, ClientError::Api { status: 404, .. })
+}
+
+/// The request got no HTTP answer: it timed out, or the connection failed. Any other request
+/// to an unreachable or hung server fails the same way.
+pub fn is_no_answer(error: &ClientError) -> bool {
+    matches!(error, ClientError::Timeout | ClientError::Http(_))
 }
 
 /// A name that cannot become a path: too long is `ENAMETOOLONG`, any other invalid name
@@ -323,7 +329,7 @@ mod tests {
             (Op::Save, "save"),
             (Op::Append, "append"),
             (Op::ExclusiveCreate, "create"),
-            (Op::Delete, "unlink"),
+            (Op::Delete, "delete"),
             (Op::Move, "rename"),
         ];
         for (op, label) in cases {
@@ -346,6 +352,13 @@ mod tests {
         assert!(is_not_found(&api(404, Some(ErrorCode::NotFound))));
         assert!(!is_not_found(&api(503, None)));
         assert!(!is_not_found(&ClientError::Timeout));
+    }
+
+    #[test]
+    fn only_a_timeout_or_a_transport_error_is_no_answer() {
+        assert!(is_no_answer(&ClientError::Timeout));
+        assert!(!is_no_answer(&api(503, None)));
+        assert!(!is_no_answer(&api(404, Some(ErrorCode::NotFound))));
     }
 
     #[test]

@@ -6,7 +6,8 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 
 use super::MountCore;
-use crate::attr::Ino;
+use super::listings::ListingChange;
+use crate::attr::{Ino, Kind};
 use crate::meta::Scope;
 use crate::remote::Fresh;
 
@@ -59,6 +60,22 @@ impl MountCore {
             .chain(destination.clone())
             .collect();
         let may_empty_folders = change.may_empty_folders_above();
+        let moves_a_folder = destination.is_some() && self.is_folder_here(path);
+        let listing_change = match &change {
+            OwnChange::Removed => ListingChange::Removed(path.clone()),
+            OwnChange::Created { .. } | OwnChange::Wrote { .. } => {
+                ListingChange::Added(path.clone())
+            }
+            OwnChange::Moved { to } | OwnChange::MovedLocalFolder { to } if moves_a_folder => {
+                ListingChange::FolderMoved {
+                    from: path.clone(),
+                    to: to.clone(),
+                }
+            }
+            OwnChange::Moved { to } | OwnChange::MovedLocalFolder { to } => {
+                ListingChange::Added(to.clone())
+            }
+        };
         let orphaned = self.apply_to_inodes(path, &change);
         self.apply_to_meta(path, change, &changed);
         if may_empty_folders {
@@ -70,9 +87,22 @@ impl MountCore {
         for changed_path in &changed {
             self.inner.prefetcher.invalidate(changed_path);
         }
+        // Spec "Folder prefetch": a folder listed before this change may hold an entry its
+        // listing never had, and a moved folder's recent listings describe neither folder.
+        self.listings_changed(listing_change);
         if let Some(ino) = orphaned {
             self.forget_orphaned_file(ino);
         }
+    }
+
+    /// Whether this mount knows `path` as a folder, by its inode or else its last record.
+    fn is_folder_here(&self, path: &FsPath) -> bool {
+        let inode_kind = {
+            let inodes = self.inner.inodes.lock();
+            inodes.get_at(path).map(|inode| inode.kind)
+        };
+        let kind = inode_kind.or_else(|| self.inner.meta.lock().latest(path).map(Kind::of));
+        kind == Some(Kind::Dir)
     }
 
     /// Records and logs the change (and the folders above it) under one metadata lock.

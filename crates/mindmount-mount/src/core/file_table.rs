@@ -2,6 +2,7 @@
 //! kernel may hold, the cached whole version, and the file's write state.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -10,6 +11,21 @@ use mindmount_proto::ids::ETag;
 use crate::attr::Ino;
 use crate::buffer::{WriteFacts, WriteState};
 use crate::content::ContentKey;
+use crate::errno::Errno;
+
+/// A point in this mount's order of opens and failures: each handle is stamped when it is
+/// opened, each kept error when it is recorded. A kept error goes only to a handle opened
+/// before it (spec "Failures of one item"): a program that opens the file afterwards never
+/// wrote what failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HandleEpoch(u64);
+
+/// A failed save no program has been told of yet.
+#[derive(Debug, Clone, Copy)]
+struct KeptError {
+    errno: Errno,
+    at: HandleEpoch,
+}
 
 /// A whole version in the content cache, with its ETag (for If-None-Match).
 #[derive(Clone)]
@@ -55,15 +71,52 @@ struct FileState {
     /// This mount's pending changes to the file, shared by every write handle on it
     /// (Concurrency model rules 1 and 3).
     write: Option<InstalledWrite>,
+    /// A save that failed after its `close` returned (a queued save), for the next `fsync`
+    /// or `close` of a handle opened before the failure.
+    kept_error: Option<KeptError>,
 }
 
 /// Per-file facts by inode, behind one lock that is never held while another is taken.
 #[derive(Default)]
 pub(crate) struct FileTable {
     files: Mutex<HashMap<Ino, FileState>>,
+    epoch: AtomicU64,
 }
 
 impl FileTable {
+    /// The next point in the order of opens and failures; each call gets a later one.
+    pub fn next_epoch(&self) -> HandleEpoch {
+        HandleEpoch(self.epoch.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Keeps `errno` for the file until a handle opened before `at` takes it. A later
+    /// failure replaces an earlier one not yet taken: one error per file is reported.
+    pub fn keep_error(&self, ino: Ino, errno: Errno, at: HandleEpoch) {
+        self.files
+            .lock()
+            .unwrap()
+            .entry(ino)
+            .or_default()
+            .kept_error = Some(KeptError { errno, at });
+    }
+
+    /// Drops the file's kept error: no handle that could take it is left.
+    pub fn drop_kept_error(&self, ino: Ino) {
+        if let Some(file) = self.files.lock().unwrap().get_mut(&ino) {
+            file.kept_error = None;
+        }
+    }
+
+    /// The file's kept error, once, for a handle opened at `opened_at`: none for a handle
+    /// opened after the failure, which leaves it for an older one.
+    pub fn take_error(&self, ino: Ino, opened_at: HandleEpoch) -> Option<Errno> {
+        let mut files = self.files.lock().unwrap();
+        let file = files.get_mut(&ino)?;
+        let kept = file.kept_error.filter(|kept| opened_at < kept.at)?;
+        file.kept_error = None;
+        Some(kept.errno)
+    }
+
     /// Records that the program was served version `key` with `etag` (the base of a later
     /// save), and says whether the kernel's copy is still that version.
     pub fn note_served(&self, ino: Ino, key: ContentKey, etag: &ETag) -> KernelCopy {
@@ -113,6 +166,14 @@ impl FileTable {
             .entry(ino)
             .or_default()
             .saved_change = Some(SavedChange { etag, changed_at });
+    }
+
+    /// Forgets the version this mount saved: the file changed since in another way (a
+    /// move), so the server's time describes it.
+    pub fn forget_saved_change(&self, ino: Ino) {
+        if let Some(file) = self.files.lock().unwrap().get_mut(&ino) {
+            file.saved_change = None;
+        }
     }
 
     /// When the content of version `etag` changed, if this mount's own save produced it.
@@ -192,11 +253,23 @@ impl FileTable {
         installed
     }
 
-    /// Forgets the file, unless a write state still needs its facts.
+    /// Forgets the file, unless a write state still needs its facts. A kept error stays
+    /// for the handles still open on it (a failed first save of a file that is gone).
     pub fn forget_unless_written(&self, ino: Ino) {
         let mut files = self.files.lock().unwrap();
-        if files.get(&ino).is_some_and(|file| file.write.is_none()) {
-            files.remove(&ino);
+        let Some(file) = files.get_mut(&ino).filter(|file| file.write.is_none()) else {
+            return;
+        };
+        match file.kept_error {
+            Some(kept) => {
+                *file = FileState {
+                    kept_error: Some(kept),
+                    ..FileState::default()
+                }
+            }
+            None => {
+                files.remove(&ino);
+            }
         }
     }
 
@@ -318,6 +391,17 @@ mod tests {
         assert!(table.live_write(INO).is_some());
         assert!(table.uninstall_write(INO, &newer.state));
         assert!(table.live_write(INO).is_none());
+    }
+
+    #[test]
+    fn a_kept_error_goes_once_and_only_to_a_handle_opened_before_it() {
+        let table = FileTable::default();
+        let before = table.next_epoch();
+        table.keep_error(INO, Errno::ESTALE, table.next_epoch());
+        let after = table.next_epoch();
+        assert_eq!(table.take_error(INO, after), None);
+        assert_eq!(table.take_error(INO, before), Some(Errno::ESTALE));
+        assert_eq!(table.take_error(INO, before), None, "returned once");
     }
 
     #[test]

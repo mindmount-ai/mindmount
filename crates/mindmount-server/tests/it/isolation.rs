@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use mindmount_proto::api::{
-    AclEntry, AclResponse, ChangesResponse, CreateLinkRequest, DeleteFolderRequest, EditRequest,
-    GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest, LookupRequest, LookupResponse,
-    MoveRequest, PrincipalType, PutAnchorRequest, ReadBatchLine, ReadBatchRequest,
+    AclEntry, AclResponse, BatchResponse, ChangesResponse, CreateLinkRequest, DeleteFolderRequest,
+    EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest, LookupRequest,
+    LookupResponse, MoveRequest, PrincipalType, PutAnchorRequest, ReadBatchLine, ReadBatchRequest,
     ReadableIdsResponse, RestoreRequest, SetAclRequest, SetMetadataRequest, TenantSettings,
-    TreeResponse, VersionsResponse, WriteBatchItem, WriteBatchRequest,
+    TreeResponse, VersionsResponse,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{CarrierId, ChangeId};
@@ -58,6 +58,19 @@ impl Probe<'_> {
     fn file(&self, method: Method, fs_path: &str) -> RequestBuilder {
         self.request(method, "/v1/files/{*path}", &Actor::file_url(fs_path))
     }
+}
+
+/// A batch of one put of `content` at `path` that holds `EXTERNAL_KEY`.
+fn keyed_put(path: &str, content: &str) -> reqwest::multipart::Form {
+    let items = serde_json::json!({"items": [
+        {"op": "put", "path": path, "body": "b", "external_key": EXTERNAL_KEY}
+    ]});
+    let body = reqwest::multipart::Part::bytes(content.as_bytes().to_vec())
+        .mime_str("application/octet-stream")
+        .unwrap();
+    reqwest::multipart::Form::new()
+        .text("items", items.to_string())
+        .part("b", body)
 }
 
 async fn sent(request: RequestBuilder) -> Response {
@@ -125,19 +138,9 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
         .json()
         .await
         .unwrap();
-    let batch = WriteBatchRequest {
-        items: vec![WriteBatchItem {
-            path: p(KEYED_PATH),
-            content: "keyed".into(),
-            media_type: None,
-            external_key: Some(EXTERNAL_KEY.into()),
-            metadata: None,
-            if_version: None,
-        }],
-    };
-    let written: mindmount_proto::api::WriteBatchResponse = json_of(
-        a.request(Method::POST, "/v1/write-batch", "/v1/write-batch")
-            .json(&batch),
+    let written: BatchResponse = json_of(
+        a.request(Method::POST, "/v1/batch", "/v1/batch")
+            .multipart(keyed_put(KEYED_PATH, "keyed")),
     )
     .await;
     let link = CreateLinkRequest {
@@ -179,7 +182,10 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
     let changes = changes_of(a).await;
     TenantAState {
         secret,
-        keyed: written.items[0].clone(),
+        keyed: written.items[0]
+            .entry
+            .clone()
+            .expect("the keyed put's entry"),
         blob,
         change_id: versions.versions[0].change_id,
         carrier_ids: vec![acl.carrier_id, root_acl.carrier_id],
@@ -519,6 +525,14 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     let settings: TenantSettings =
         json_of(b.request(Method::GET, "/v1/tenant/settings", "/v1/tenant/settings")).await;
     assert_eq!(settings, TenantSettings::default());
+    let items = serde_json::json!({"items": [{"op": "delete", "path": SECRET_PATH}]});
+    let form = reqwest::multipart::Form::new().text("items", items.to_string());
+    let answer: BatchResponse = json_of(
+        b.request(Method::POST, "/v1/batch", "/v1/batch")
+            .multipart(form),
+    )
+    .await;
+    assert_eq!(answer.items[0].status, 404, "B cannot delete A's file");
 }
 
 /// Tenant B writes at the same paths and keys as A. Each write lands in B's tenant; an
@@ -541,20 +555,12 @@ async fn write_same_names_in_b(b: &Probe<'_>) {
         .await,
         200
     );
-    let batch = WriteBatchRequest {
-        items: vec![WriteBatchItem {
-            path: p("/elsewhere.md"),
-            content: "b".into(),
-            media_type: None,
-            external_key: Some(EXTERNAL_KEY.into()),
-            metadata: None,
-            if_version: None,
-        }],
-    };
-    let written = b
-        .request(Method::POST, "/v1/write-batch", "/v1/write-batch")
-        .json(&batch);
-    assert_eq!(status_of(written).await, 200, "the key is free in tenant B");
+    let written: BatchResponse = json_of(
+        b.request(Method::POST, "/v1/batch", "/v1/batch")
+            .multipart(keyed_put("/elsewhere.md", "b")),
+    )
+    .await;
+    assert_eq!(written.items[0].status, 201, "the key is free in tenant B");
     let acl = SetAclRequest {
         path: p("/kept"),
         entries: vec![],

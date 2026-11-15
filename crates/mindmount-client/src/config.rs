@@ -5,7 +5,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// returns its truncated result instead of timing out here.
 const DEFAULT_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Above the server's default waits for a buffered-body slot (10 s) and an upload slot
-/// (30 s), so an edit or write-batch the server holds gets its answer, a `503` included.
+/// (30 s), so an edit or batch the server holds gets its answer, a `503` included.
 const DEFAULT_QUEUED_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,7 +42,7 @@ pub struct ClientConfig {
     /// Total deadline of a search (glob, tree, changes). Must exceed the server's
     /// `search_time_budget_ms`.
     pub search_timeout: Duration,
-    /// Total deadline of an edit or write-batch, which the server may hold until a slot
+    /// Total deadline of an edit or batch, which the server may hold until a slot
     /// frees; also how long an upload of unknown length may wait for its answer after its
     /// body ends.
     pub queued_timeout: Duration,

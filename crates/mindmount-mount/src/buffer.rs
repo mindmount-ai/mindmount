@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,18 +20,29 @@ use crate::errno::Errno;
 const COPY_CHUNK_BYTES_U32: u32 = 1 << 20;
 const COPY_CHUNK_BYTES: usize = COPY_CHUNK_BYTES_U32 as usize;
 
-/// A file being written, held in an unnamed temp file in the mount's storage.
+/// A file being written, held in an unnamed temp file in the mount's storage. A queued file
+/// with no handle left holds its content in memory instead (`hold_in_memory`): up to two full
+/// batches of files are held after their last close (spec "Holding the file"), and an open
+/// temp file each would pass the usual limit of 1,024 open files per process.
 pub struct WriteBuffer {
-    file: File,
+    content: Content,
     len: u64,
+    /// Where a buffer held in memory gets a temp file again at its next change.
+    dir: PathBuf,
+}
+
+enum Content {
+    File(File),
+    /// Never changed in place: a change moves the content back into a temp file first.
+    Memory(Bytes),
 }
 
 impl WriteBuffer {
     pub fn new(dir: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
         Ok(Self {
-            file: tempfile::tempfile_in(dir)?,
+            content: Content::File(temp_file_in(dir)?),
             len: 0,
+            dir: dir.to_owned(),
         })
     }
 
@@ -43,12 +54,38 @@ impl WriteBuffer {
         self.len == 0
     }
 
-    pub fn file(&self) -> &File {
-        &self.file
+    /// The temp file; none while the content is held in memory.
+    pub fn file(&self) -> Option<&File> {
+        match &self.content {
+            Content::File(file) => Some(file),
+            Content::Memory(_) => None,
+        }
+    }
+
+    /// Reads the content into memory and closes the temp file. For a small buffer no handle
+    /// writes to (a queued file after its last close).
+    pub fn hold_in_memory(&mut self) -> io::Result<()> {
+        if let Content::File(_) = self.content {
+            self.content = Content::Memory(self.read_all()?);
+        }
+        Ok(())
+    }
+
+    /// The temp file to change, made again from the content held in memory if need be.
+    fn writable(&mut self) -> io::Result<&File> {
+        if let Content::Memory(bytes) = &self.content {
+            let file = temp_file_in(&self.dir)?;
+            file.write_all_at(bytes, 0)?;
+            self.content = Content::File(file);
+        }
+        match &self.content {
+            Content::File(file) => Ok(file),
+            Content::Memory(_) => unreachable!("moved into a temp file above"),
+        }
     }
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.file.write_all_at(data, offset)?;
+        self.writable()?.write_all_at(data, offset)?;
         self.len = self.len.max(offset + data.len() as u64);
         Ok(())
     }
@@ -58,13 +95,21 @@ impl WriteBuffer {
         if offset >= end {
             return Ok(Bytes::new());
         }
+        let file = match &self.content {
+            Content::File(file) => file,
+            Content::Memory(bytes) => {
+                let range = usize::try_from(offset).map_err(io::Error::other)?
+                    ..usize::try_from(end).map_err(io::Error::other)?;
+                return Ok(bytes.slice(range));
+            }
+        };
         let mut out = vec![0u8; usize::try_from(end - offset).map_err(io::Error::other)?];
-        self.file.read_exact_at(&mut out, offset)?;
+        file.read_exact_at(&mut out, offset)?;
         Ok(Bytes::from(out))
     }
 
     pub fn set_len(&mut self, len: u64) -> io::Result<()> {
-        self.file.set_len(len)?;
+        self.writable()?.set_len(len)?;
         self.len = len;
         Ok(())
     }
@@ -115,6 +160,7 @@ impl WriteBuffer {
     /// Appends another buffer's content, 1 MiB at a time (turning an append-only buffer into
     /// a whole-file buffer without holding either in memory).
     pub async fn append_from(&mut self, other: &WriteBuffer) -> io::Result<()> {
+        self.writable()?;
         let mut target = self.try_clone()?;
         let source = other.try_clone()?;
         off_runtime(move || target.append_chunks(&source)).await?;
@@ -124,17 +170,23 @@ impl WriteBuffer {
 
     /// Appends the first `len` bytes of `source` (a cached version), 1 MiB at a time.
     pub async fn append_file(&mut self, source: File, len: u64) -> io::Result<()> {
+        self.writable()?;
         let mut target = self.try_clone()?;
         off_runtime(move || target.copy_prefix_of(&source, len)).await?;
         self.len += len;
         Ok(())
     }
 
-    /// The same temp file and length: a copy that blocking work can own.
-    fn try_clone(&self) -> io::Result<Self> {
+    /// The same temp file (or bytes in memory) and length: a copy that blocking work can own.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        let content = match &self.content {
+            Content::File(file) => Content::File(file.try_clone()?),
+            Content::Memory(bytes) => Content::Memory(bytes.clone()),
+        };
         Ok(Self {
-            file: self.file.try_clone()?,
+            content,
             len: self.len,
+            dir: self.dir.clone(),
         })
     }
 
@@ -150,10 +202,17 @@ impl WriteBuffer {
     /// saved), shifting the rest down 1 MiB at a time.
     pub fn drop_front(&mut self, count: u64) -> io::Result<()> {
         let count = count.min(self.len);
+        if let Content::Memory(bytes) = &self.content {
+            let kept = bytes.slice(usize::try_from(count).map_err(io::Error::other)?..);
+            self.content = Content::Memory(kept);
+            self.len -= count;
+            return Ok(());
+        }
+        let file = self.writable()?.try_clone()?;
         let mut moved = 0;
         for chunk in self.chunks_from(count) {
             let chunk = chunk?;
-            self.file.write_all_at(&chunk, moved)?;
+            file.write_all_at(&chunk, moved)?;
             moved += chunk.len() as u64;
         }
         self.set_len(self.len - count)
@@ -163,18 +222,25 @@ impl WriteBuffer {
     /// (so the client can retry it) up to 64 MiB, else streamed from the temp file (sent
     /// once; a failed upload keeps its buffer for the next `flush`/`fsync`).
     pub async fn upload_body(&self) -> io::Result<(reqwest::Body, String)> {
-        let content = self.try_clone()?;
         if self.len <= IN_MEMORY_UPLOAD_MAX_BYTES {
-            let (bytes, sha) = off_runtime(move || {
-                let bytes = content.read_all()?;
-                let sha = hex::encode(Sha256::digest(&bytes));
-                Ok((bytes, sha))
-            })
-            .await?;
+            let (bytes, sha) = self.bytes_and_sha256().await?;
             return Ok((reqwest::Body::from(bytes), sha));
         }
+        let content = self.try_clone()?;
         let sha = off_runtime(move || content.sha256()).await?;
         Ok((reqwest::Body::wrap_stream(self.streamed_chunks()?), sha))
+    }
+
+    /// The whole content in memory and its SHA-256 (lowercase hex), read on the blocking
+    /// pool. Only for a buffer known to be small (an upload body, a batch item).
+    pub async fn bytes_and_sha256(&self) -> io::Result<(Bytes, String)> {
+        let content = self.try_clone()?;
+        off_runtime(move || {
+            let bytes = content.read_all()?;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            Ok((bytes, sha))
+        })
+        .await
     }
 
     /// The content as a body stream, 1 MiB at a time, each read on the blocking pool. It
@@ -208,6 +274,11 @@ impl WriteBuffer {
         }
         Ok(hex::encode(hasher.finalize()))
     }
+}
+
+fn temp_file_in(dir: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    tempfile::tempfile_in(dir)
 }
 
 /// Runs blocking file work on tokio's blocking pool. FUSE requests are answered from the
@@ -349,7 +420,38 @@ pub struct WriteState {
     /// A flush found the file changed only by a truncate or a plain create, and left its
     /// save to the last release. Cleared by a successful upload and by a later `write`.
     save_at_release: bool,
+    /// `WriteFacts::changes` when a batch carrying this buffer was refused as a whole: the
+    /// mount never saves that content again on its own (spec "A whole batch refused"); only
+    /// a change after it makes the file unsaved again.
+    refused_at: Option<u64>,
+    /// An exclusive create (`O_EXCL`) not saved yet: its first save claims the name, and a
+    /// conflict means the name was created elsewhere (spec "Exclusive create and the
+    /// immediate-claim list").
+    exclusive_create: bool,
+    /// Where the file's save stands in the group-commit queue.
+    group: GroupSave,
     facts: Arc<WriteFacts>,
+}
+
+/// A save through the group-commit queue (spec "Mount: group commit"): queued, and the copy
+/// the batch in flight carries. Both can hold at once: a write during the send queues the
+/// file again.
+#[derive(Debug, Default)]
+struct GroupSave {
+    queued: bool,
+    sending: Option<GroupSend>,
+}
+
+/// The copy of the buffer a batch in flight carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupSend {
+    /// The item's key: an answer that never arrives leaves it pending for the next commit
+    /// (Concurrency model rule 4).
+    pub key: Uuid,
+    pub sent_len: u64,
+    /// `WriteFacts::changes` when the copy was taken: if it moved, the answer saved an older
+    /// buffer than this one.
+    pub changes: u64,
 }
 
 impl WriteState {
@@ -365,6 +467,18 @@ impl WriteState {
         let mut state = Self::start(ino, buffer, BufferMode::Whole { base });
         state.mark_dirty();
         state
+    }
+
+    /// An exclusive create claimed by its first save: a plain create that must not exist.
+    pub fn exclusive_create(ino: Ino, buffer: WriteBuffer) -> Self {
+        let mut state = Self::plain_create(ino, buffer);
+        state.exclusive_create = true;
+        state
+    }
+
+    /// An exclusive create whose first save has not landed yet.
+    pub fn is_exclusive_create(&self) -> bool {
+        self.exclusive_create
     }
 
     /// `O_TRUNC`: an empty whole file, dirty, replacing `base_etag` on save.
@@ -394,6 +508,9 @@ impl WriteState {
             status: SaveStatus::Clean,
             written_since_upload: false,
             save_at_release: false,
+            refused_at: None,
+            exclusive_create: false,
+            group: GroupSave::default(),
             facts: Arc::default(),
         };
         state.publish_size();
@@ -421,6 +538,57 @@ impl WriteState {
         matches!(self.mode, BufferMode::Append { .. })
     }
 
+    /// Some handle still has this state open.
+    pub fn has_handles(&self) -> bool {
+        self.handles > 0
+    }
+
+    /// The save is queued, or a batch in flight carries it: the sender, not the last
+    /// release, lets go of this state (spec "Holding the file").
+    pub fn in_group_commit(&self) -> bool {
+        self.group.queued || self.group.sending.is_some()
+    }
+
+    /// Changes neither the queue nor the batch in flight holds: a flush has something to
+    /// queue.
+    pub fn has_unqueued_changes(&self) -> bool {
+        if self.group.queued {
+            return false;
+        }
+        self.group
+            .sending
+            .is_none_or(|send| send.changes != self.facts.changes())
+    }
+
+    /// The save went into the group-commit queue.
+    pub fn mark_queued(&mut self) {
+        self.group.queued = true;
+    }
+
+    /// The queue's entry for this file was taken into a batch: whether the save was still
+    /// queued (a save made some other way meanwhile leaves nothing to send).
+    pub fn leave_queue(&mut self) -> bool {
+        std::mem::take(&mut self.group.queued)
+    }
+
+    /// The sender copied the buffer into the batch it is about to send.
+    pub fn start_group_send(&mut self, key: Uuid) -> GroupSend {
+        let send = GroupSend {
+            key,
+            sent_len: self.size(),
+            changes: self.facts.changes(),
+        };
+        self.group.sending = Some(send);
+        send
+    }
+
+    /// The batch's answer for this file arrived (or never will): the copy is no longer in
+    /// flight. Whether the buffer changed since the copy was taken.
+    pub fn finish_group_send(&mut self, send: GroupSend) -> bool {
+        self.group.sending = None;
+        send.changes != self.facts.changes()
+    }
+
     /// Another handle opened on this state.
     pub fn join_handle(&mut self) {
         self.handles += 1;
@@ -441,6 +609,11 @@ impl WriteState {
 
     pub fn buffer(&self) -> &WriteBuffer {
         &self.buffer
+    }
+
+    /// See `WriteBuffer::hold_in_memory`: not a change to the content.
+    pub fn hold_in_memory(&mut self) -> io::Result<()> {
+        self.buffer.hold_in_memory()
     }
 
     pub fn mode(&self) -> &BufferMode {
@@ -512,6 +685,7 @@ impl WriteState {
         }
         self.written_since_upload = false;
         self.save_at_release = false;
+        self.exclusive_create = false;
     }
 
     /// Dirty only from a truncate or a plain create, with no upload in flight: a flush may
@@ -600,6 +774,18 @@ impl WriteState {
         if let SaveStatus::OutcomeUnknown(_) = self.status {
             self.status = SaveStatus::Dirty;
         }
+    }
+
+    /// A batch carrying the copy `send` was refused as a whole. A change made after the
+    /// copy was not refused: it stays unsaved, for its handle's next save.
+    pub fn mark_refused(&mut self, send: GroupSend) {
+        self.refused_at = Some(send.changes);
+    }
+
+    /// The buffer is what a refused batch carried, unchanged since: nothing to save until a
+    /// new write or truncate.
+    pub fn is_refused(&self) -> bool {
+        self.refused_at == Some(self.facts.changes())
     }
 
     /// A save was rejected: the buffer is discarded (spec "Lost saves").
@@ -831,6 +1017,30 @@ mod tests {
     }
 
     #[test]
+    fn a_buffer_held_in_memory_reads_the_same_and_changes_in_a_new_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, b"hello world").unwrap();
+        buffer.hold_in_memory().unwrap();
+        assert!(buffer.file().is_none(), "no temp file is held");
+        assert_eq!(&buffer.read_at(6, 5).unwrap()[..], b"world");
+        let copy = buffer.try_clone().unwrap();
+        buffer.write_at(0, b"HELLO").unwrap();
+        assert!(buffer.file().is_some());
+        assert_eq!(&buffer.read_all().unwrap()[..], b"HELLO world");
+        assert_eq!(
+            &copy.read_all().unwrap()[..],
+            b"hello world",
+            "a copy keeps its bytes"
+        );
+        buffer.hold_in_memory().unwrap();
+        buffer.drop_front(6).unwrap();
+        assert_eq!(&buffer.read_all().unwrap()[..], b"world");
+        buffer.set_len(2).unwrap();
+        assert_eq!(&buffer.read_all().unwrap()[..], b"wo");
+    }
+
+    #[test]
     fn an_empty_buffer_has_no_chunks() {
         let dir = tempfile::tempdir().unwrap();
         let (buffer, _) = buffer_holding(&dir, 0);
@@ -908,7 +1118,7 @@ mod tests {
         buffer.write_at(0, &data).unwrap();
         let mut stream = std::pin::pin!(buffer.streamed_chunks().unwrap());
         let mut sent = stream.try_next().await.unwrap().unwrap().to_vec();
-        let mut shared = buffer.file();
+        let mut shared = buffer.file().unwrap();
         shared.seek(SeekFrom::Start(5)).unwrap();
         while let Some(chunk) = stream.try_next().await.unwrap() {
             sent.extend_from_slice(&chunk);

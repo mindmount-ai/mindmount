@@ -3,7 +3,7 @@
 
 use crate::common;
 
-use common::{Harness, PAST_FRESHNESS, p};
+use common::{Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, is_missing, p};
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::{Ino, Kind, ROOT_INO};
 use mindmount_mount::errno::Errno;
@@ -13,16 +13,14 @@ fn is_folder(found: Lookup) -> bool {
     matches!(found, Lookup::Found(entry) if entry.attr.kind == Kind::Dir)
 }
 
-fn is_missing(found: Lookup) -> bool {
-    matches!(found, Lookup::NotFound { .. })
-}
-
-/// `/d/f` on the server, looked up by the mount, then unlinked by it.
+/// `/d/f` on the server, looked up by the mount, then unlinked by it (the queued delete
+/// applied).
 async fn emptied_by_unlink(h: &Harness) -> Ino {
     h.put("/d/f", "x").await;
     let d = h.ino("/d").await;
     h.ino("/d/f").await;
     h.core.unlink(d, "f").await.unwrap();
+    h.settle().await;
     d
 }
 
@@ -51,6 +49,7 @@ async fn a_file_created_in_an_emptied_folder_makes_it_a_server_folder_again() {
     let d = emptied_by_unlink(&h).await;
     assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
     h.write_file("/d/g", b"new").await.unwrap();
+    h.settle().await;
     assert_eq!(h.server_bytes("/d/g").await, b"new");
     // Listed from the server again: a file added elsewhere shows up.
     h.put("/d/h", "x").await;
@@ -69,15 +68,17 @@ async fn rmdir_removes_a_folder_this_mount_emptied() {
         (1, 1),
         "one stat"
     );
-    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "d").await.unwrap()));
 
     // The same after the kernel looked it up again (it is a mount-local folder by then).
+    // `/d` comes back through the API: the root's listing from the misses above must end first.
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
     emptied_by_unlink(&h).await;
     assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
     let before = h.counts();
     h.core.rmdir(ROOT_INO, "d").await.unwrap();
     assert_eq!(h.counts().since(&before).total(), 0, "a local folder");
-    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "d").await.unwrap()));
 }
 
 #[tokio::test]
@@ -113,7 +114,7 @@ async fn a_folder_emptied_by_another_client_vanishes() {
     h.api().delete(&p("/d/f")).await.unwrap();
     // The other client's delete is invisible until the record expires.
     tokio::time::sleep(PAST_FRESHNESS).await;
-    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "d").await.unwrap()));
 }
 
 #[tokio::test]
@@ -125,7 +126,7 @@ async fn a_folder_refilled_elsewhere_is_listed_from_the_server_and_can_vanish_ag
     assert_eq!(h.names_in(d).await, [".", "..", "g"]);
     h.api().delete(&p("/d/g")).await.unwrap();
     tokio::time::sleep(PAST_FRESHNESS).await;
-    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "d").await.unwrap()));
 }
 
 #[tokio::test]
@@ -162,12 +163,15 @@ async fn keeping_an_emptied_folder_costs_no_extra_request() {
     h.ino("/d/f").await;
     let before = h.counts();
     h.core.unlink(d, "f").await.unwrap();
+    h.settle().await;
     let unlink = h.counts().since(&before);
     assert_eq!(
-        (unlink.total(), unlink[RequestKind::Delete]),
+        (unlink.total(), unlink[RequestKind::Batch]),
         (1, 1),
         "the delete only"
     );
+    // Not a second miss in the root within a window, which would list it: this counts the stat.
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
     let before = h.counts();
     h.core.lookup(ROOT_INO, "d").await.unwrap();
     let lookup = h.counts().since(&before);
@@ -188,6 +192,7 @@ async fn an_emptied_folder_keeps_its_parent_non_empty_and_moves_with_it() {
     let b = h.ino("/a/b").await;
     h.ino("/a/b/f").await;
     h.core.unlink(b, "f").await.unwrap();
+    h.settle().await;
     assert_eq!(h.core.rmdir(ROOT_INO, "a").await, Err(Errno::ENOTEMPTY));
     let before = h.counts();
     h.core
@@ -206,7 +211,7 @@ async fn an_emptied_folder_keeps_its_parent_non_empty_and_moves_with_it() {
     );
     assert_eq!(h.names_at("/z").await, [".", "..", "b"]);
     assert_eq!(h.ino("/z/b").await, b);
-    assert!(is_missing(h.core.lookup(ROOT_INO, "a").await.unwrap()));
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "a").await.unwrap()));
 }
 
 #[tokio::test]
@@ -221,7 +226,7 @@ async fn a_folder_listed_with_other_entries_vanishes_once_another_client_empties
     h.api().delete(&p("/d/g")).await.unwrap();
     tokio::time::sleep(PAST_FRESHNESS).await;
     assert_eq!(h.names_in(ROOT_INO).await, [".", ".."]);
-    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "d").await.unwrap()));
 }
 
 #[tokio::test]
@@ -265,5 +270,19 @@ async fn a_listing_that_shows_a_folder_on_the_server_drops_the_notes_above_it_to
     h.api().delete(&p("/a/b/g")).await.unwrap();
     tokio::time::sleep(PAST_FRESHNESS).await;
     assert_eq!(h.names_in(ROOT_INO).await, [".", ".."]);
-    assert!(is_missing(h.core.lookup(ROOT_INO, "a").await.unwrap()));
+    assert!(is_missing(&h.core.lookup(ROOT_INO, "a").await.unwrap()));
+}
+
+/// A listing asked for while the batch deleting `f` was in flight, answered before the
+/// server applied it, does not show `f` once the delete's result is applied.
+#[tokio::test]
+async fn a_listing_answered_while_a_delete_lands_leaves_the_file_out() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/d/f", "x").await;
+    let d = h.ino("/d").await;
+    h.ino("/d/f").await;
+    h.core.unlink(d, "f").await.unwrap();
+    h.put("/d/g", "x").await;
+    assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert_eq!(h.names_in(d).await, [".", "..", "g"]);
 }

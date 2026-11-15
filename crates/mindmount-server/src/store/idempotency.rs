@@ -1,10 +1,12 @@
 //! Results of keyed writes, replayed to a retry whose first attempt already succeeded.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use mindmount_proto::path::FsPath;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 use super::access::{Access, Need};
 use super::audit::RequestContext;
@@ -68,6 +70,14 @@ impl KeyedOperation<'_> {
         match *self {
             Self::Put(path) | Self::Append(path) | Self::Delete(path) => vec![path],
             Self::Move { from, to } => vec![from, to],
+        }
+    }
+
+    /// The one path of an operation that names one, as a batch item does.
+    fn single_path(&self) -> AppResult<&FsPath> {
+        match *self {
+            Self::Put(path) | Self::Append(path) | Self::Delete(path) => Ok(path),
+            Self::Move { .. } => Err(AppError::internal("a move names two paths")),
         }
     }
 
@@ -163,6 +173,106 @@ pub async fn remember(
         return Err(AppError::version_conflict("idempotency key already used"));
     }
     Ok(())
+}
+
+/// One keyed operation of a batch, as `record_changes_and_keys` records it: an operation on one path.
+pub struct KeyRecord<'a> {
+    pub key: Uuid,
+    pub keyed: KeyedOperation<'a>,
+    pub outcome: KeyedOutcome,
+    pub body: Option<serde_json::Value>,
+}
+
+/// The columns of the keys insert of `CHANGES_AND_KEYS_SQL`, one entry per key.
+pub struct KeyColumns<'a> {
+    pub keys: Vec<Uuid>,
+    pub operations: Vec<&'a str>,
+    pub paths: Vec<&'a str>,
+    pub outcomes: Vec<i16>,
+    pub bodies: Vec<Option<&'a serde_json::Value>>,
+}
+
+impl<'a> KeyColumns<'a> {
+    pub fn new(records: &'a [KeyRecord<'_>]) -> AppResult<Self> {
+        Ok(Self {
+            keys: records.iter().map(|record| record.key).collect(),
+            operations: records.iter().map(|record| record.keyed.name()).collect(),
+            paths: records
+                .iter()
+                .map(|record| record.keyed.single_path().map(FsPath::as_str))
+                .collect::<AppResult<_>>()?,
+            outcomes: records
+                .iter()
+                .map(|record| record.outcome.stored())
+                .collect(),
+            bodies: records.iter().map(|record| record.body.as_ref()).collect(),
+        })
+    }
+}
+
+/// A key recorded within retention is left as it is, so fewer rows written than keys means
+/// another request used one first.
+pub fn check_keys_recorded(recorded: u64, expected: usize) -> AppResult<()> {
+    if recorded != expected as u64 {
+        return Err(AppError::version_conflict("idempotency key already used"));
+    }
+    Ok(())
+}
+
+/// A key recorded within retention, as the batch's prefetch statement reads it: who recorded
+/// it, for which operation and paths, and the answer.
+#[derive(Deserialize)]
+pub(crate) struct RecordedRow {
+    key: Uuid,
+    actor: String,
+    operation: String,
+    paths: Vec<String>,
+    outcome: i16,
+    body: Option<serde_json::Value>,
+}
+
+/// What a key means for an operation that carries it.
+pub enum KeyState {
+    /// Not recorded within retention: the operation records it.
+    Free,
+    /// Recorded for this same operation by the same caller: its answer.
+    Recorded(Remembered),
+    /// Recorded for something else: the operation is refused, as `remember` refuses it.
+    Taken,
+}
+
+/// The keys recorded within retention among those a batch carries, read in one query.
+#[derive(Default)]
+pub struct RecordedKeys {
+    rows: HashMap<Uuid, RecordedRow>,
+}
+
+impl RecordedKeys {
+    /// The keys among `rows`, which are recorded within retention. A key recorded for
+    /// another caller, operation or paths is among them too, since it is taken. The caller
+    /// decides access first, as `recall` does, before it answers with a recorded result.
+    pub(crate) fn from_rows(rows: impl IntoIterator<Item = RecordedRow>) -> Self {
+        Self {
+            rows: rows.into_iter().map(|row| (row.key, row)).collect(),
+        }
+    }
+
+    /// What `key` means for `actor`'s `keyed` operation.
+    pub fn state(&self, key: Uuid, actor: &str, keyed: KeyedOperation<'_>) -> AppResult<KeyState> {
+        let Some(row) = self.rows.get(&key) else {
+            return Ok(KeyState::Free);
+        };
+        let same = row.actor == actor
+            && row.operation == keyed.name()
+            && row.paths == keyed.stored_paths();
+        if !same {
+            return Ok(KeyState::Taken);
+        }
+        Ok(KeyState::Recorded(Remembered {
+            outcome: KeyedOutcome::from_stored(row.outcome)?,
+            body: row.body.clone(),
+        }))
+    }
 }
 
 /// A recorded answer: how the operation succeeded, and its JSON body if it had one.

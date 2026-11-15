@@ -1,28 +1,20 @@
 use crate::common;
 
+use std::time::Duration;
+
 use common::{Harness, p, write_mode};
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::{Fh, Kind, ROOT_INO, STATUS_DIR_INO};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
-use mindmount_proto::api::WriteBatchItem;
 
 #[tokio::test]
 async fn lists_every_entry_in_name_order_across_pages_and_fills_their_records() {
     let h = Harness::new().await;
-    let items: Vec<WriteBatchItem> = (0..2500)
-        .map(|i| WriteBatchItem {
-            path: p(&format!("/big/f{i:05}.txt")),
-            content: "x".into(),
-            media_type: None,
-            external_key: None,
-            metadata: None,
-            if_version: None,
-        })
+    let files = (0..2500)
+        .map(|i| (p(&format!("/big/f{i:05}.txt")), "x".to_owned()))
         .collect();
-    for chunk in items.chunks(1000) {
-        h.api().write_batch(chunk.to_vec()).await.unwrap();
-    }
+    h.put_many(files).await;
     let big = h.ino("/big").await;
     let before = h.counts();
     let listed = h.names_in(big).await;
@@ -108,6 +100,7 @@ async fn a_listing_answered_before_this_mounts_save_never_rolls_the_file_back() 
     h.core.releasedir(listing.await.unwrap().unwrap());
     assert_eq!(h.read_file("/d/f.txt").await.unwrap(), b"two");
     h.write_file("/d/f.txt", b"three").await.unwrap();
+    h.settle().await;
     assert_eq!(h.server_bytes("/d/f.txt").await, b"three");
 }
 
@@ -202,14 +195,19 @@ async fn opendir_on_a_file_is_not_a_directory() {
     assert_eq!(h.counts().since(&before).total(), 0);
 }
 
+const NEW_FOLDER_NOTE: Duration = Duration::from_millis(200);
+
 #[tokio::test]
 async fn a_local_folder_lists_another_mounts_files_after_a_lookup_inside() {
-    let h = Harness::new().await;
+    let h = Harness::with_config(|c| c.negative_ttl = NEW_FOLDER_NOTE).await;
     let other = h.second_mount();
     let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
     other.core.mkdir(ROOT_INO, "d").await.unwrap();
     other.write_file("/d/f", b"x").await.unwrap();
+    other.settle().await;
 
+    // Another machine's file shows once the new folder's note has run out.
+    tokio::time::sleep(NEW_FOLDER_NOTE + Duration::from_millis(50)).await;
     assert!(matches!(
         h.core.lookup(d_on_a, "f").await.unwrap(),
         Lookup::Found(_)
@@ -221,14 +219,17 @@ async fn a_local_folder_lists_another_mounts_files_after_a_lookup_inside() {
 
 #[tokio::test]
 async fn nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside() {
-    let h = Harness::new().await;
+    let h = Harness::with_config(|c| c.negative_ttl = NEW_FOLDER_NOTE).await;
     let other = h.second_mount();
     let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
     let e_on_a = h.core.mkdir(d_on_a, "e").await.unwrap().attr.ino;
     let d_on_b = other.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
     other.core.mkdir(d_on_b, "e").await.unwrap();
     other.write_file("/d/e/f", b"x").await.unwrap();
+    other.settle().await;
 
+    // Another machine's file shows once the new folder's note has run out.
+    tokio::time::sleep(NEW_FOLDER_NOTE + Duration::from_millis(50)).await;
     assert!(matches!(
         h.core.lookup(e_on_a, "f").await.unwrap(),
         Lookup::Found(_)

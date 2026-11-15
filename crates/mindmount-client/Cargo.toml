@@ -9,7 +9,7 @@ rust-version.workspace = true
 mindmount-proto = { version = "0.1.0", path = "../mindmount-proto" }
 bytes.workspace = true
 http-body = "1.1.0"
-reqwest = { workspace = true, features = ["json", "query", "stream"] }
+reqwest = { workspace = true, features = ["json", "multipart", "query", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -3,7 +3,9 @@ use crate::common;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{Harness, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mode};
+use common::{
+    Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mode,
+};
 use mindmount_mount::MountCore;
 use mindmount_mount::attr::{Fh, Ino, ROOT_INO};
 use mindmount_mount::errno::Errno;
@@ -27,7 +29,8 @@ async fn an_editor_save_is_one_upload_and_one_move() {
     let before = h.counts();
     editor_save(&h, "/doc.md", b"v2").await.unwrap();
     let used = h.counts().since(&before);
-    assert_eq!((used[RequestKind::Put], used[RequestKind::Move]), (1, 1));
+    // The rename sends the queued save first: one batch, then the move.
+    assert_eq!((used[RequestKind::Batch], used[RequestKind::Move]), (1, 1));
     assert!(
         used.total() <= 5,
         "spec: an editor-style save costs at most 5 requests ({used:?})"
@@ -79,6 +82,7 @@ async fn a_folder_rename_moves_the_subtree_and_open_files_follow() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/e/a.txt").await, b"new");
     assert!(h.server_lacks("/d/a.txt").await);
 }
@@ -101,6 +105,7 @@ async fn unlinking_an_open_file_never_recreates_it() {
     );
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert!(h.server_lacks("/f.txt").await);
 }
 
@@ -130,8 +135,14 @@ async fn unlinking_a_file_changed_elsewhere_is_rejected() {
     h.put("/f.txt", "v2").await;
     tokio::time::sleep(PAST_FRESHNESS).await;
     h.ino("/f.txt").await;
-    assert_eq!(h.core.unlink(ROOT_INO, "f.txt").await, Err(Errno::ESTALE));
+    // The delete is queued at once; the server rejects it in the batch, and the file shows
+    // again (spec "Failures of one item").
+    h.core.unlink(ROOT_INO, "f.txt").await.unwrap();
+    h.settle().await;
+    let errors = h.core.error_log_text();
+    assert!(errors.contains("delete /f.txt ESTALE"), "{errors}");
     assert_eq!(h.server_bytes("/f.txt").await, b"v2");
+    assert_eq!(h.read_file("/f.txt").await.unwrap(), b"v2");
 }
 
 #[tokio::test]
@@ -154,6 +165,9 @@ async fn mkdir_is_local_until_a_file_lands_inside() {
         Lookup::NotFound { .. }
     ));
     h.write_file("/out/a.txt", b"x").await.unwrap();
+    h.settle().await;
+    // The other mount keeps its 404 for one window, as it keeps a record.
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
     assert!(matches!(
         other.core.lookup(ROOT_INO, "out").await.unwrap(),
         Lookup::Found(_)
@@ -167,6 +181,8 @@ async fn mkdir_is_local_until_a_file_lands_inside() {
 #[tokio::test]
 async fn rmdir_follows_the_folder_rules() {
     let h = Harness::new().await;
+    // On the server before the mount looks: a listing of the root answers for a while.
+    h.server.anchor("/anchor", None).await;
     // A local empty folder is simply forgotten.
     h.core.mkdir(ROOT_INO, "empty").await.unwrap();
     h.core.rmdir(ROOT_INO, "empty").await.unwrap();
@@ -183,7 +199,6 @@ async fn rmdir_follows_the_folder_rules() {
     h.core.unlink(full, "a").await.unwrap();
     h.core.rmdir(ROOT_INO, "full").await.unwrap();
     // An empty anchor is managed through the API.
-    h.server.anchor("/anchor", None).await;
     h.ino("/anchor").await;
     assert_eq!(h.core.rmdir(ROOT_INO, "anchor").await, Err(Errno::EPERM));
 }
@@ -200,7 +215,7 @@ async fn renaming_onto_a_rejected_name_is_eperm() {
         Err(Errno::EPERM)
     );
     assert_eq!(
-        h.core.mkdir(ROOT_INO, "node_modules").await.unwrap_err(),
+        h.core.mkdir(ROOT_INO, "__pycache__").await.unwrap_err(),
         Errno::EPERM
     );
 }
@@ -230,7 +245,7 @@ async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_
         .write(opened.fh, 0, Bytes::from_static(b"v2"))
         .await
         .unwrap();
-    let hold = h.core.hold_requests(RequestKind::Put);
+    let hold = h.core.hold_requests(RequestKind::Batch);
     let flush = tokio::spawn({
         let core = h.core.clone();
         let fh = opened.fh;
@@ -270,7 +285,7 @@ async fn a_folder_rename_waits_for_an_upload_inside_it() {
         .write(opened.fh, 0, Bytes::from_static(b"new"))
         .await
         .unwrap();
-    let hold = h.core.hold_requests(RequestKind::Put);
+    let hold = h.core.hold_requests(RequestKind::Batch);
     let flush = tokio::spawn({
         let core = h.core.clone();
         let fh = opened.fh;
@@ -332,12 +347,14 @@ async fn a_save_opened_during_a_folder_rename_lands_at_the_new_path() {
     };
     assert_eq!(flushed, Ok(()));
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/e/x").await, b"new");
     assert!(h.server_lacks("/d/x").await);
 }
 
-/// Spec X-8: an `O_EXCL` create in a folder being renamed waits for the rename and claims
-/// its name under the new path, instead of re-creating the old folder on the server.
+/// Spec X-8: an immediate claim (`O_EXCL` of a lock file) in a folder being renamed waits
+/// for the rename and claims its name under the new path, instead of re-creating the old
+/// folder on the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exclusive_create_during_a_folder_rename_lands_at_the_new_path() {
     let h = Harness::with_config(|c| c.metadata_freshness = LONG_FRESHNESS).await;
@@ -351,7 +368,7 @@ async fn an_exclusive_create_during_a_folder_rename_lands_at_the_new_path() {
     hold.entered().await;
     let mut create = tokio::spawn({
         let core = h.core.clone();
-        async move { core.create(d, "n", exclusive_mode()).await }
+        async move { core.create(d, "n.lock", exclusive_mode()).await }
     });
     let early = tokio::time::timeout(EARLY, &mut create).await;
     hold.release();
@@ -363,10 +380,10 @@ async fn an_exclusive_create_during_a_folder_rename_lands_at_the_new_path() {
     let (_, opened) = created.expect("the create succeeds");
     h.core.release(opened.fh).await;
     assert!(
-        h.server_lacks("/d/n").await,
+        h.server_lacks("/d/n.lock").await,
         "nothing re-created at the old path"
     );
-    assert_eq!(h.server_bytes("/e/n").await, b"");
+    assert_eq!(h.server_bytes("/e/n.lock").await, b"");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -378,7 +395,7 @@ async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server(
         .write(opened.fh, 0, Bytes::from_static(b"scratch"))
         .await
         .unwrap();
-    let hold = h.core.hold_requests(RequestKind::Put);
+    let hold = h.core.hold_requests(RequestKind::Batch);
     let flush = tokio::spawn({
         let core = h.core.clone();
         let fh = opened.fh;
@@ -398,6 +415,7 @@ async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server(
     flush.await.unwrap().unwrap();
     unlink.await.unwrap().unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert!(
         h.server_lacks("/temp.txt").await,
         "the uploaded file was deleted after all"
@@ -433,6 +451,7 @@ async fn releasing_an_unlinked_pending_create_leaves_a_new_file_of_the_same_name
         .unwrap();
     h.core.flush(new.fh).await.unwrap();
     h.core.release(new.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/scratch.txt").await, b"kept");
 }
 
@@ -735,6 +754,7 @@ async fn truncating_an_unlinked_open_file_cuts_its_buffer() {
         .attr;
     assert_eq!((attr.ino, attr.size), (ino, 2));
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert!(h.server_lacks("/f.txt").await);
 }
 

@@ -15,6 +15,9 @@ English. A new internal term is added here first.
   limited by the token's paths.
 - **Anchor**: a stored folder row. Folders are normally implicit; an anchor exists only
   where a folder needs to carry an ACL or a snapshot setting, or to be a link target.
+- **Batch**: one `POST /v1/batch` request: an ordered list of puts and deletes of small files,
+  run in one transaction, with one result per item. A rejected item is rolled back alone; the
+  others are written.
 - **Benchmark profile**: the network delays a mount benchmark run adds with toxiproxy. Three
   exist: local (no delay), cloud-like (about 1 ms to Postgres and 20 ms to S3) and remote mount
   (cloud-like plus 50 ms between the mount and the server). The real-S3 run is the cloud-like
@@ -30,9 +33,17 @@ English. A new internal term is added here first.
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
-  yet. Example: after `write()` and before `close()`.
+  yet. Example: after `write()` and before `close()`. After `close()` a new file's save, a save left to the last
+  release, or a save whose close wait failed may still wait in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
+- **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
+  within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
+- **Group commit**: the mount's way of saving: saves and deletes wait in a queue for up to
+  `group_commit_window_ms` (10 ms by default) and go to the server together, as one batch.
+- **Immediate-claim list**: the mount's list of name patterns (default `*.lock`) whose exclusive
+  create claims the name on the server at once, so lock files stay exclusive across machines.
+  Other exclusive creates are checked when their first save reaches the server.
 - **Implicit folder**: a folder that exists only because something is stored under it. It
   has no row of its own and disappears when its last entry goes.
 - **Inline content**: any file, text or binary, whose body ends within the tenant's inline
@@ -74,7 +85,9 @@ English. A new internal term is added here first.
   and always keep the last M of each file. A background job removes the rest.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
-  released. A save succeeds only if the file is still the version the mount last saw.
+  released. `close` of an edited file waits for its save; a new file's save may wait in the group commit
+  queue for a few milliseconds after `close` returns.
+  A save succeeds only if the file is still the version the mount last saw.
 - **Searchable text**: the text server grep searches for a file, kept in the file's
   `content_text` column. Today it is the content of a small text file; later it will also
   be text extracted from a binary document (a docx turned into markdown). By the read rule

@@ -3,13 +3,18 @@ pub mod proxy;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mindmount_client::{Auth, Client, ClientConfig, ClientError, RetryPolicy, reqwest};
+use bytes::Bytes;
+use mindmount_client::{
+    Auth, BatchRequest, Client, ClientConfig, ClientError, RetryPolicy, reqwest,
+};
 use mindmount_mount::attr::{Ino, ROOT_INO};
 use mindmount_mount::core::MountCore;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::notify::RecordingNotifier;
 use mindmount_mount::remote::{RequestCounts, RequestKind};
 use mindmount_mount::{EntryOwner, Lookup, MountConfig, OpenMode};
+use mindmount_proto::BATCH_MAX_ITEMS;
+use mindmount_proto::api::{BatchItem, BatchPut};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use mindmount_testkit::TestServer;
@@ -40,7 +45,8 @@ pub fn truncate_mode() -> OpenMode {
     }
 }
 
-/// `O_CREAT|O_EXCL`: the create claims the name on the server at once.
+/// `O_CREAT|O_EXCL`: the first save claims the name, or the create itself for a name on the
+/// immediate-claim list (`*.lock`).
 pub fn exclusive_mode() -> OpenMode {
     OpenMode {
         write: true,
@@ -53,6 +59,18 @@ pub fn exclusive_mode() -> OpenMode {
 pub const SHORT_FRESHNESS: Duration = Duration::from_millis(250);
 /// Past `SHORT_FRESHNESS` with room for a loaded box: the next lookup or getattr asks again.
 pub const PAST_FRESHNESS: Duration = Duration::from_millis(500);
+
+/// Past the default 1 s freshness with room for a loaded box: a record or a recent folder
+/// listing taken before it answers nothing any more.
+pub const PAST_DEFAULT_FRESHNESS: Duration = Duration::from_millis(1_200);
+
+pub fn is_found(answer: &Lookup) -> bool {
+    matches!(answer, Lookup::Found(_))
+}
+
+pub fn is_missing(answer: &Lookup) -> bool {
+    matches!(answer, Lookup::NotFound { .. })
+}
 
 /// Gives the mount `SHORT_FRESHNESS`, for tests that wait for a record to expire.
 pub fn short_freshness(config: &mut MountConfig) {
@@ -165,6 +183,37 @@ impl Harness {
         self.api().put(&p(path), content, None).await.unwrap()
     }
 
+    /// Writes many small files through `POST /v1/batch`, `BATCH_MAX_ITEMS` per batch, and
+    /// fails unless each one is created.
+    pub async fn put_many(&self, files: Vec<(FsPath, String)>) {
+        for chunk in files.chunks(BATCH_MAX_ITEMS) {
+            let mut request = BatchRequest {
+                items: Vec::with_capacity(chunk.len()),
+                bodies: Vec::with_capacity(chunk.len()),
+            };
+            for (index, (path, content)) in chunk.iter().enumerate() {
+                let part = index.to_string();
+                request.items.push(BatchItem::Put(BatchPut {
+                    path: path.clone(),
+                    body: part.clone(),
+                    if_match: None,
+                    if_none_match: None,
+                    key: None,
+                    media_type: None,
+                    metadata: None,
+                    external_key: None,
+                }));
+                request.bodies.push((part, Bytes::from(content.clone())));
+            }
+            let answer = self.api().batch(request).await.unwrap();
+            assert!(
+                answer.items.iter().all(|item| item.status == 201),
+                "every put creates its file: {:?}",
+                answer.items.iter().find(|item| item.status != 201)
+            );
+        }
+    }
+
     pub async fn server_bytes(&self, path: &str) -> Vec<u8> {
         self.api().read(&p(path)).await.unwrap().to_vec()
     }
@@ -175,6 +224,14 @@ impl Harness {
             self.api().stat(&p(path)).await,
             Err(ClientError::Api { status: 404, .. })
         )
+    }
+
+    /// Sends the mount's queued saves and waits for their answers (spec "Waiting"), and for
+    /// the direct saves of files a batch could not carry: a test that checks the server after
+    /// `close` settles first.
+    pub async fn settle(&self) {
+        self.core.send_queue_and_wait().await.unwrap();
+        self.core.wait_for_direct_saves().await;
     }
 
     pub fn counts(&self) -> RequestCounts {

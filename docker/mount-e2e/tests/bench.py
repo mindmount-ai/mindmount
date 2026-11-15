@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 sys.path.insert(0, "/tests")
 from conftest import (  # noqa: E402
-    MOUNT_B, PAST_FRESHNESS_SECONDS, delta, editor_save, put, request_counts, write_batch,
+    MOUNT_B, PAST_FRESHNESS_SECONDS, delta, editor_save, put, request_counts, batch_put,
 )
 
 ASSERT = os.environ.get("BENCH_ASSERT", "1") == "1"
@@ -48,13 +48,15 @@ def allowed(most, seconds):
 
 
 # 20,000 entries are 20 pages of 1,000; each started second, the path walk (mount root,
-# bench folder, listed folder) is revalidated once. Nothing else may be sent.
+# bench folder, listed folder) is revalidated once. One more listing is the folder prefetch,
+# which lists a folder in place of the stats a second lookup miss would send. Nothing else may be sent.
 LS_LONG_PAGES = 20
+LS_LONG_PREFETCH_LISTINGS = 1
 LS_LONG_REVALIDATIONS = PerStartedSecond(3)
 LS_LONG_LIMITS = {
-    "list": LS_LONG_PAGES,
+    "list": LS_LONG_PAGES + LS_LONG_PREFETCH_LISTINGS,
     "stat": LS_LONG_REVALIDATIONS,
-    "total": PerStartedSecond(LS_LONG_REVALIDATIONS.count, base=LS_LONG_PAGES),
+    "total": PerStartedSecond(LS_LONG_REVALIDATIONS.count, base=LS_LONG_PAGES + LS_LONG_PREFETCH_LISTINGS),
 }
 
 
@@ -104,9 +106,9 @@ def run(command):
 
 
 def seed():
-    write_batch([{"path": f"{ROOT}/big/f{i:05}.txt", "content": "x" * 200} for i in range(20000)])
-    write_batch([
-        {"path": f"{ROOT}/tree/{a}/{b}/{c}/f{n}.txt", "content": ("NEEDLE\n" if n == 0 else "") + "y" * 2000}
+    batch_put([(f"{ROOT}/big/f{i:05}.txt", "x" * 200) for i in range(20000)])
+    batch_put([
+        (f"{ROOT}/tree/{a}/{b}/{c}/f{n}.txt", ("NEEDLE\n" if n == 0 else "") + "y" * 2000)
         for a in range(8) for b in range(8) for c in range(8) for n in range(10)
     ])
     put(f"{ROOT}/mixed/50mb.bin", os.urandom(50 * 1024 * 1024))
@@ -162,7 +164,9 @@ def main():
         lambda: run(f"grep -r NEEDLE {mounted}/tree > /dev/null"), NO_CONTENT_RETRANSFER,
     )
     open(f"{mounted}/doc.md").read()
-    measure("editor-style save", None, 5, lambda: editor_save(f"{mounted}/doc.md"))
+    # The temp file's save and the rename's wait for the queue go as `batch` requests, not
+    # `put`s: the count can only fall, so the budget stays 5 and `put` must be 0.
+    measure("editor-style save", None, 5, lambda: editor_save(f"{mounted}/doc.md"), {"put": 0})
     measure("50 MB read, cold", 50 * 1024 * 1024 / (150 * 1024 * 1024), None, lambda: run(f"cat {mounted}/mixed/50mb.bin > /dev/null"))
     os.stat(f"{mounted}/mixed/50mb.bin")
     measure("50 MB read, repeat", None, None, lambda: run(f"cat {mounted}/mixed/50mb.bin > /dev/null"), CACHED_REPEAT_READ)

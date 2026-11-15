@@ -14,8 +14,8 @@ use chrono::{DateTime, Utc};
 use common::{Actor, TestApp, assert_carrier_invariant, etag_of, p};
 use futures::future::join_all;
 use mindmount_proto::api::{
-    AclEntry, EditRequest, MoveRequest, PrincipalType, RestoreRequest, SetAclRequest,
-    VersionsResponse, WriteBatchItem, WriteBatchRequest,
+    AclEntry, BatchResponse, EditRequest, MoveRequest, PrincipalType, RestoreRequest,
+    SetAclRequest, VersionsResponse,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ChangeId, ETag, Version};
@@ -429,36 +429,36 @@ async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
     for round in 0..RACE_ROUNDS {
         let key = format!("src:race-{round}");
         let batches = (0..WRITERS).map(|writer| {
-            let body = WriteBatchRequest {
-                items: vec![WriteBatchItem {
-                    path: p(&format!("/kb/{round}/{writer}.md")),
-                    content: "x".into(),
-                    media_type: None,
-                    external_key: Some(key.clone()),
-                    metadata: None,
-                    if_version: None,
-                }],
-            };
+            let items = serde_json::json!({"items": [{
+                "op": "put",
+                "path": format!("/kb/{round}/{writer}.md"),
+                "body": "b",
+                "external_key": key,
+            }]});
+            let form = reqwest::multipart::Form::new()
+                .text("items", items.to_string())
+                .part("b", reqwest::multipart::Part::bytes(b"x".to_vec()));
             let actor = app.root();
             async move {
                 let response = actor
-                    .request(Method::POST, "/v1/write-batch")
-                    .json(&body)
+                    .request(Method::POST, "/v1/batch")
+                    .multipart(form)
                     .send()
                     .await
                     .unwrap();
-                let status = response.status().as_u16();
-                let body: serde_json::Value = response.json().await.unwrap();
-                (status, body["code"].as_str().map(str::to_owned))
+                assert_eq!(response.status(), 200);
+                let answer: BatchResponse = response.json().await.unwrap();
+                let item = &answer.items[0];
+                (item.status, item.error.as_ref().map(|error| error.code))
             }
         });
         let outcomes = join_all(batches).await;
-        let winners = outcomes.iter().filter(|(status, _)| *status == 200).count();
+        let winners = outcomes.iter().filter(|(status, _)| *status == 201).count();
         assert_eq!(winners, 1, "{outcomes:?}");
         let conflicts = outcomes
             .iter()
             .filter(|(status, code)| {
-                *status == 409 && code.as_deref() == Some("external_key_conflict")
+                *status == 409 && *code == Some(ErrorCode::ExternalKeyConflict)
             })
             .count();
         assert_eq!(conflicts, WRITERS - 1, "{outcomes:?}");

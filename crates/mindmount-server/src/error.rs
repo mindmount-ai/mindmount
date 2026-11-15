@@ -250,6 +250,25 @@ impl AppError {
 }
 
 impl AppError {
+    /// The API's error body for this error, with the request's id.
+    fn api_error(&self) -> ApiError {
+        ApiError {
+            code: self.code,
+            message: self.public_message(),
+            path: self.path.clone(),
+            request_id: REQUEST_ID.try_with(Clone::clone).unwrap_or_default(),
+            item_index: self.item_index,
+        }
+    }
+
+    /// The error body of one batch item, which is rendered inside a `200` rather than as a
+    /// response; a system failure is logged here, as `into_response` logs it. The caller
+    /// settles concealment first: an obstruction is not carried.
+    pub fn into_item_error(self) -> ApiError {
+        self.log_system_failure();
+        self.api_error()
+    }
+
     /// A system failure is logged here, once, with its cause chain; conversions into
     /// `AppError` never log, so a failure is not logged twice or, when it ends in a 503, not
     /// at all. An internal error is a bug (`error`); a 503 is expected under load (`warn`).
@@ -270,16 +289,9 @@ const WWW_AUTHENTICATE_CHALLENGE: &str = "Bearer";
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         self.log_system_failure();
-        let request_id = REQUEST_ID.try_with(Clone::clone).unwrap_or_default();
         let status = self.status();
         let retry_after = self.retry_after_secs;
-        let body = ApiError {
-            code: self.code,
-            message: self.public_message(),
-            path: self.path,
-            request_id,
-            item_index: self.item_index,
-        };
+        let body = self.api_error();
         let mut response = (status, Json(body)).into_response();
         if let Some(seconds) = retry_after {
             response
@@ -329,6 +341,11 @@ const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
 /// can succeed when retried.
 const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", STATEMENT_TIMEOUT_SQLSTATE];
 
+/// SQLSTATEs of a connection that is gone: terminated by an administrator, crashed, not yet
+/// accepting connections, or a connection exception (08000 general, 08003 does not exist,
+/// 08006 failure). Not all of class 08: 08P01 is a protocol violation, which a retry repeats.
+const CONNECTION_LOST_SQLSTATES: [&str; 6] = ["57P01", "57P02", "57P03", "08000", "08003", "08006"];
+
 fn sqlstate(error: &sqlx::Error) -> Option<String> {
     error
         .as_database_error()
@@ -338,6 +355,15 @@ fn sqlstate(error: &sqlx::Error) -> Option<String> {
 
 fn is_retryable(error: &sqlx::Error) -> bool {
     sqlstate(error).is_some_and(|code| RETRYABLE_SQLSTATES.contains(&code.as_str()))
+}
+
+/// The connection to the database broke: a socket error, or the server ended the session.
+/// Only `Db` uses it, to decide the one retry of a tenant transaction's opening statement.
+pub(crate) fn is_connection_lost(error: &sqlx::Error) -> bool {
+    if matches!(error, sqlx::Error::Io(_)) {
+        return true;
+    }
+    sqlstate(error).is_some_and(|code| CONNECTION_LOST_SQLSTATES.contains(&code.as_str()))
 }
 
 /// The statement ran past `statement_timeout`: the search time budget ran out.
@@ -408,6 +434,14 @@ mod tests {
 
     use super::*;
     use crate::log_capture::capture_logs;
+
+    #[test]
+    fn a_socket_error_is_a_lost_connection_and_other_errors_are_not() {
+        let socket = sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert!(is_connection_lost(&socket));
+        assert!(!is_connection_lost(&sqlx::Error::RowNotFound));
+        assert!(!is_connection_lost(&sqlx::Error::PoolTimedOut));
+    }
 
     #[test]
     fn unauthenticated_answers_carry_www_authenticate() {

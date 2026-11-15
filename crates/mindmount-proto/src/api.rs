@@ -5,7 +5,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::error::ErrorCode;
+use crate::error::{ApiError, ErrorCode};
 use crate::ids::{CarrierId, ChangeId, ETag, NodeId, OperationId, Version};
 use crate::path::FsPath;
 use crate::types::{ChangeOp, EntryMeta, NodeKind};
@@ -159,32 +159,102 @@ pub struct DeleteFolderResponse {
     pub deleted: u64,
 }
 
-/// One file of a `write-batch`: inline UTF-8 text, written like a `PUT`.
+/// One item of a `POST /v1/batch`: a put or a delete, answered as the single-file route
+/// would answer it.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BatchItem {
+    Put(BatchPut),
+    Delete(BatchDelete),
+}
+
+impl BatchItem {
+    /// The requested path.
+    pub fn path(&self) -> &FsPath {
+        match self {
+            Self::Put(put) => &put.path,
+            Self::Delete(delete) => &delete.path,
+        }
+    }
+
+    /// The item's idempotency key.
+    pub fn key(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Put(put) => put.key,
+            Self::Delete(delete) => delete.key,
+        }
+    }
+}
+
+/// A `PUT` in a batch: its fields are the `PUT` headers, its content the part named `body`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WriteBatchItem {
+pub struct BatchPut {
     pub path: FsPath,
-    pub content: String,
+    /// The name of the `application/octet-stream` part that holds the content.
+    pub body: String,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<ETag>,
+    /// Only `*`: the file must not exist. Never with `if_match`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_none_match: Option<String>,
+    /// As the `Idempotency-Key` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
-    pub external_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
-    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
-    pub if_version: Option<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key: Option<String>,
 }
 
+/// A `DELETE` in a batch.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WriteBatchRequest {
-    pub items: Vec<WriteBatchItem>,
+pub struct BatchDelete {
+    pub path: FsPath,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<ETag>,
+    /// As the `Idempotency-Key` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<uuid::Uuid>,
+}
+
+/// The `items` part of a batch.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchItems {
+    pub items: Vec<BatchItem>,
+}
+
+/// One item's answer: the status the single-file route would give, with its entry (a put)
+/// or its error body. Unlike the rule above for responses, an empty `entry` or `error` is
+/// left out rather than sent as `null`, as the batch's documented answer shows
+/// (`{"status": 204}`).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchItemResult {
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WriteBatchResponse {
-    /// One entry per item, in request order, shown at the requested path.
-    pub items: Vec<EntryMeta>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchResponse {
+    /// The tenant's inline limit, as read in the batch's transaction.
+    pub inline_max_bytes: u64,
+    /// One result per item, in request order.
+    pub items: Vec<BatchItemResult>,
 }
 
 /// Exactly one of `paths` and `prefix`.
@@ -597,12 +667,18 @@ mod tests {
                 misspelled_field_error::<DeleteFolderRequest>(json!({"path": "/a"})),
             ),
             (
-                "WriteBatchItem",
-                misspelled_field_error::<WriteBatchItem>(json!({"path": "/a", "content": "x"})),
+                "BatchItem put",
+                misspelled_field_error::<BatchItem>(
+                    json!({"op": "put", "path": "/a", "body": "a"}),
+                ),
             ),
             (
-                "WriteBatchRequest",
-                misspelled_field_error::<WriteBatchRequest>(json!({"items": []})),
+                "BatchItem delete",
+                misspelled_field_error::<BatchItem>(json!({"op": "delete", "path": "/a"})),
+            ),
+            (
+                "BatchItems",
+                misspelled_field_error::<BatchItems>(json!({"items": []})),
             ),
             (
                 "ReadBatchRequest",

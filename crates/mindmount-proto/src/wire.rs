@@ -47,7 +47,7 @@ pub mod routes {
     pub const METADATA: &str = "/v1/metadata";
     pub const MOVE: &str = "/v1/move";
     pub const DELETE_FOLDER: &str = "/v1/delete-folder";
-    pub const WRITE_BATCH: &str = "/v1/write-batch";
+    pub const BATCH: &str = "/v1/batch";
     pub const READ_BATCH: &str = "/v1/read-batch";
     pub const LOOKUP: &str = "/v1/lookup";
 }

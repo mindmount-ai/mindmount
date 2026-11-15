@@ -10,13 +10,15 @@ use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{Lookup, OpenMode, SetAttr};
 use mindmount_proto::api::PrincipalType;
+use mindmount_proto::ids::Version;
 
 #[tokio::test]
 async fn a_python_style_write_creates_the_file_with_one_upload() {
     let h = Harness::new().await;
     let before = h.counts();
     h.write_file("/new.txt", b"hello").await.unwrap();
-    assert_eq!(h.counts().since(&before)[RequestKind::Put], 1);
+    h.settle().await;
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 1);
     assert_eq!(h.server_bytes("/new.txt").await, b"hello");
 }
 
@@ -37,7 +39,8 @@ async fn shell_redirection_into_a_new_file_uploads_once() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
-    assert_eq!(h.counts().since(&before)[RequestKind::Put], 1);
+    h.settle().await;
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 1);
     assert_eq!(h.server_bytes("/out.txt").await, b"data");
 }
 
@@ -55,7 +58,8 @@ async fn shell_redirection_over_an_existing_file_uploads_once() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
-    assert_eq!(h.counts().since(&before)[RequestKind::Put], 1);
+    h.settle().await;
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 1);
     assert_eq!(h.server_bytes("/f.txt").await, b"new");
 }
 
@@ -68,6 +72,7 @@ async fn truncating_without_writing_saves_at_release() {
     h.core.flush(opened.fh).await.unwrap();
     assert_eq!(h.server_bytes("/f.txt").await, b"content");
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/f.txt").await, b"");
 }
 
@@ -127,6 +132,7 @@ async fn a_truncate_keeps_its_time_when_its_save_lands_at_release() {
 async fn another_writers_version_shows_its_own_time_after_our_save() {
     let h = Harness::with_short_freshness().await;
     h.write_file("/f.txt", b"mine").await.unwrap();
+    h.settle().await;
     let ino = h.ino("/f.txt").await;
     let ours = h.core.getattr(ino).await.unwrap().attr.mtime;
     let theirs = h.put("/f.txt", "theirs").await;
@@ -156,6 +162,8 @@ async fn a_deferred_save_that_fails_at_release_is_logged() {
     h.core.flush(opened.fh).await.unwrap();
     proxy.set(Mode::Refuse);
     h.core.release(opened.fh).await;
+    // The release queued the save: it fails when the queue is sent.
+    assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::EIO));
     proxy.set(Mode::Pass);
     let log = h.core.error_log_text();
     assert!(log.contains("save /f.txt EIO"), "{log}");
@@ -172,6 +180,7 @@ async fn touch_creates_an_empty_file_at_release() {
     h.core.flush(opened.fh).await.unwrap();
     assert!(h.server_lacks("/empty").await);
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(
         h.api().stat(&p("/empty")).await.unwrap().size_bytes,
         Some(0)
@@ -190,6 +199,7 @@ async fn a_partial_overwrite_keeps_the_rest_of_the_file() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/f.txt").await, b"aXYd");
 }
 
@@ -200,10 +210,15 @@ async fn saving_over_a_version_this_mount_did_not_see_is_rejected_and_logged() {
     assert_eq!(h.read_file("/a.txt").await.unwrap(), b"v1");
     h.put("/a.txt", "v2 from elsewhere").await;
     tokio::time::sleep(PAST_FRESHNESS).await;
-    assert_eq!(
-        h.write_file("/a.txt", b"my edit of v1").await,
-        Err(Errno::ESTALE)
-    );
+    // A close only queues the save; fsync sends it and reports the conflict.
+    let ino = h.ino("/a.txt").await;
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"my edit of v1"))
+        .await
+        .unwrap();
+    assert_eq!(h.core.fsync(opened.fh).await, Err(Errno::ESTALE));
+    h.core.release(opened.fh).await;
     assert_eq!(
         h.server_bytes("/a.txt").await,
         b"v2 from elsewhere",
@@ -220,17 +235,18 @@ async fn overwriting_without_reading_is_last_writer_wins() {
     h.put("/a.txt", "v1").await;
     h.put("/a.txt", "v2").await;
     h.write_file("/a.txt", b"mine").await.unwrap();
+    h.settle().await;
     assert_eq!(h.server_bytes("/a.txt").await, b"mine");
 }
 
 #[tokio::test]
-async fn an_exclusive_create_of_a_taken_name_is_eexist() {
+async fn an_immediate_claim_of_a_taken_name_is_eexist() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
-    h.put("/lock", "held").await; // another mount took it after our lookup said "absent"
+    h.put("/held.lock", "held").await; // another mount took it after our lookup said "absent"
     assert_eq!(
         h.core
-            .create(root, "lock", exclusive_mode())
+            .create(root, "held.lock", exclusive_mode())
             .await
             .unwrap_err(),
         Errno::EEXIST
@@ -238,15 +254,15 @@ async fn an_exclusive_create_of_a_taken_name_is_eexist() {
 }
 
 #[tokio::test]
-async fn an_exclusive_create_exists_on_the_server_at_once() {
+async fn an_immediate_claim_exists_on_the_server_at_once() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
     let (_, opened) = h
         .core
-        .create(root, "tmpfile", exclusive_mode())
+        .create(root, "tmpfile.lock", exclusive_mode())
         .await
         .unwrap();
-    assert!(h.api().stat(&p("/tmpfile")).await.is_ok());
+    assert!(h.api().stat(&p("/tmpfile.lock")).await.is_ok());
     h.core.release(opened.fh).await;
 }
 
@@ -357,6 +373,7 @@ async fn closing_a_deleted_files_last_handle_keeps_a_new_file_at_its_name() {
         .unwrap();
     h.core.flush(new.fh).await.unwrap();
     h.core.release(new.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/a.txt").await, b"new");
 }
 
@@ -446,6 +463,7 @@ async fn concurrent_opens_for_write_share_one_buffer() {
     h.core.flush(second.fh).await.unwrap();
     h.core.release(first.fh).await;
     h.core.release(second.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/shared.txt").await, b"abcd");
     assert!(!h.core.error_log_text().contains("ESTALE"));
 }
@@ -463,8 +481,9 @@ async fn a_lost_save_response_retried_without_changes_is_one_replay() {
         .await
         .unwrap();
     proxy.set(Mode::DropResponse);
+    // A flush only queues the save; fsync sends it and reports the lost answer.
     assert_eq!(
-        h.core.flush(opened.fh).await,
+        h.core.fsync(opened.fh).await,
         Err(Errno::EIO),
         "the response never arrived"
     );
@@ -473,11 +492,17 @@ async fn a_lost_save_response_retried_without_changes_is_one_replay() {
     h.core.fsync(opened.fh).await.unwrap();
     assert_eq!(
         h.counts().since(&before)[RequestKind::Put],
-        1,
-        "the server replays the saved result"
+        0,
+        "the queue resends it with its key"
     );
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/notes.txt").await, b"first");
+    let record = h.api().stat(&p("/notes.txt")).await.unwrap();
+    assert_eq!(
+        record.version,
+        Some(Version::new(2)),
+        "the server replays the saved result: one new version"
+    );
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
         "no false conflict"
@@ -495,7 +520,8 @@ async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() 
         .await
         .unwrap();
     proxy.set(Mode::DropResponse);
-    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
+    // A flush only queues the save; fsync sends it and reports the lost answer.
+    assert_eq!(h.core.fsync(opened.fh).await, Err(Errno::EIO));
     proxy.set(Mode::Pass);
     assert_eq!(
         h.server_bytes("/notes.txt").await,
@@ -510,11 +536,17 @@ async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() 
     h.core.fsync(opened.fh).await.unwrap();
     assert_eq!(
         h.counts().since(&before)[RequestKind::Put],
-        2,
-        "the replayed result, then the newer content"
+        0,
+        "the queue resends it with its key"
     );
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/notes.txt").await, b"first+more");
+    let record = h.api().stat(&p("/notes.txt")).await.unwrap();
+    assert_eq!(
+        record.version,
+        Some(Version::new(3)),
+        "the replayed result, then the newer content"
+    );
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
         "no false conflict"
@@ -531,7 +563,8 @@ async fn lose_a_save_response(h: &Harness, proxy: &common::proxy::Proxy, path: &
         .await
         .unwrap();
     proxy.set(Mode::DropResponse);
-    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
+    // A flush only queues the save; fsync sends it and reports the lost answer.
+    assert_eq!(h.core.fsync(opened.fh).await, Err(Errno::EIO));
     proxy.set(Mode::Pass);
     opened.fh
 }
@@ -589,6 +622,7 @@ async fn an_unlink_after_a_lost_save_response_settles_it_first() {
     let root = mindmount_mount::attr::ROOT_INO;
     h.core.unlink(root, "notes.txt").await.unwrap();
     h.core.release(fh).await;
+    h.settle().await;
     assert!(h.server_lacks("/notes.txt").await);
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
@@ -624,6 +658,7 @@ async fn truncating_settles_a_lost_append_first() {
     h.core.flush(truncated.fh).await.unwrap();
     h.core.release(truncated.fh).await;
     h.core.release(appender.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/log.txt").await, b"new");
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
@@ -654,6 +689,7 @@ async fn seeking_while_an_appends_outcome_is_unknown_is_eio_until_fsync() {
     seek_write().await.unwrap();
     h.core.flush(appender.fh).await.unwrap();
     h.core.release(appender.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/log.txt").await, b"X\nb\n");
 }
 
@@ -758,7 +794,7 @@ async fn getattr_during_an_upload_reports_the_size_being_written() {
         .write(opened.fh, 0, Bytes::from_static(b"0123456789"))
         .await
         .unwrap();
-    let hold = h.core.hold_requests(RequestKind::Put);
+    let hold = h.core.hold_requests(RequestKind::Batch);
     let flush = tokio::spawn({
         let core = h.core.clone();
         async move { core.flush(opened.fh).await }
@@ -790,7 +826,8 @@ async fn lose_a_save(h: &Harness, path: &str) -> Fh {
         .write(opened.fh, 0, Bytes::from_static(b"my edit of v1"))
         .await
         .unwrap();
-    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::ESTALE));
+    // A flush only queues the save; fsync sends it and reports the conflict.
+    assert_eq!(h.core.fsync(opened.fh).await, Err(Errno::ESTALE));
     opened.fh
 }
 
@@ -824,6 +861,7 @@ async fn a_write_open_after_a_rejected_save_starts_a_fresh_buffer() {
     h.core.release(lost).await; // must not drop the fresh buffer
     h.core.flush(redo.fh).await.unwrap();
     h.core.release(redo.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/a.txt").await, b"redone on v2");
 }
 
@@ -850,6 +888,7 @@ async fn a_read_write_open_saves_over_the_version_it_loaded() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/a.txt").await, b"v8+mine");
 }
 
@@ -866,7 +905,8 @@ async fn a_write_only_partial_overwrite_after_an_unseen_change_is_rejected() {
         .write(opened.fh, 0, Bytes::from_static(b"V"))
         .await
         .unwrap();
-    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::ESTALE));
+    // A flush only queues the save; fsync sends it and reports the conflict.
+    assert_eq!(h.core.fsync(opened.fh).await, Err(Errno::ESTALE));
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/a.txt").await, b"v8");
 }
@@ -943,7 +983,8 @@ async fn a_listing_of_a_file_at_a_local_folder_keeps_the_unsaved_file_below() {
     tokio::time::sleep(PAST_FRESHNESS).await;
     assert!(h.names_in(ROOT_INO).await.contains(&"d".to_owned()));
 
-    let flushed = h.core.flush(opened.fh).await;
+    // A flush only queues the save; fsync sends it and reports the failure.
+    let flushed = h.core.fsync(opened.fh).await;
     h.core.release(opened.fh).await;
     assert!(
         flushed.is_err(),
@@ -964,7 +1005,8 @@ async fn a_listing_of_a_folder_at_a_pending_create_keeps_its_unsaved_bytes() {
     tokio::time::sleep(PAST_FRESHNESS).await;
     assert!(h.names_in(ROOT_INO).await.contains(&"g".to_owned()));
 
-    let flushed = h.core.flush(opened.fh).await;
+    // A flush only queues the save; fsync sends it and reports the failure.
+    let flushed = h.core.fsync(opened.fh).await;
     h.core.release(opened.fh).await;
     assert!(flushed.is_err(), "the save meets the folder and says so");
 }
@@ -979,6 +1021,7 @@ async fn a_listing_of_a_file_at_an_emptied_folder_keeps_the_unsaved_file_below()
     let folder = h.ino("/d").await;
     h.ino("/d/old").await;
     h.core.unlink(folder, "old").await.unwrap(); // `/d` is kept as a local folder
+    h.settle().await;
     let (_, opened) = h.core.create(folder, "f", write_mode()).await.unwrap();
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"unsaved"))
@@ -995,7 +1038,8 @@ async fn a_listing_of_a_file_at_an_emptied_folder_keeps_the_unsaved_file_below()
         "a local folder now (not adopted): listed without asking the server"
     );
 
-    let flushed = h.core.flush(opened.fh).await;
+    // A flush only queues the save; fsync sends it and reports the failure.
+    let flushed = h.core.fsync(opened.fh).await;
     h.core.release(opened.fh).await;
     assert!(
         flushed.is_err(),
@@ -1023,6 +1067,7 @@ async fn an_unsaved_file_deep_below_a_folder_replaced_by_a_file_stays_reachable(
         .unwrap();
     let (parent, name) = other.parent_and_name("/d/e/x").await;
     other.core.unlink(parent, &name).await.unwrap();
+    other.settle().await;
     h.put("/d", "another client's file").await;
     tokio::time::sleep(PAST_FRESHNESS).await;
     assert!(h.names_in(ROOT_INO).await.contains(&"d".to_owned()));
@@ -1033,7 +1078,8 @@ async fn an_unsaved_file_deep_below_a_folder_replaced_by_a_file_stays_reachable(
         h.core.lookup(folder, "e").await.unwrap(),
         Lookup::Found(entry) if entry.attr.ino == middle
     ));
-    let flushed = h.core.flush(opened.fh).await;
+    // A flush only queues the save; fsync sends it and reports the failure.
+    let flushed = h.core.fsync(opened.fh).await;
     h.core.release(opened.fh).await;
     assert!(flushed.is_err(), "the save cannot land below a file");
 }

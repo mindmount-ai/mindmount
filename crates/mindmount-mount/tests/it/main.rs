@@ -8,6 +8,8 @@ mod append;
 mod dirs;
 mod emptied_folders;
 mod failures;
+mod folder_prefetch;
+mod group_commit;
 mod lookup;
 mod namespace;
 mod prefetch;

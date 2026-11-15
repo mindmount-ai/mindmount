@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant, SystemTime};
 
 use mindmount_proto::path::FsPath;
 
@@ -25,6 +26,15 @@ pub struct Inode {
     /// The attributes last reported for this inode: an orphan answers `getattr` with them,
     /// since its path names another file or nothing.
     pub last_attr: Option<Attr>,
+    /// A folder this mount created: until then, a name in it that the mount does not know is
+    /// absent without asking the server (spec "New folders answer not found locally"). It
+    /// belongs to the inode, so a rename of the folder carries it.
+    pub names_known_until: Option<Instant>,
+    /// A folder: when this mount last created, removed or renamed an entry in it, or made
+    /// it. The server gives an implicit folder no time, and a folder flips between local
+    /// and server while its first file's save is queued: without this its time would jump
+    /// at an unrelated moment (spec "Times of a pending change").
+    pub changed_here: Option<SystemTime>,
 }
 
 /// Inode numbers ↔ server paths. Inodes live for the mount's lifetime (`forget` is
@@ -64,6 +74,8 @@ impl InodeTable {
                 origin: Origin::Server,
                 orphaned: false,
                 last_attr: None,
+                names_known_until: None,
+                changed_here: None,
             },
         );
         table
@@ -187,6 +199,8 @@ impl InodeTable {
                 origin: Origin::Server,
                 orphaned: false,
                 last_attr: None,
+                names_known_until: None,
+                changed_here: None,
             },
         );
         ino
@@ -202,12 +216,53 @@ impl InodeTable {
         ino
     }
 
+    /// Notes that this mount just created the folder `ino`: until `until` it knows every name
+    /// in it.
+    pub fn note_created(&mut self, ino: Ino, until: Instant) {
+        if let Some(inode) = self.by_ino.get_mut(&ino) {
+            inode.names_known_until = Some(until);
+        }
+    }
+
+    /// This mount changed what `folder` holds at `at` (or made it).
+    pub fn note_change_in(&mut self, folder: &FsPath, at: SystemTime) {
+        if let Some(ino) = self.by_path.get(folder)
+            && let Some(inode) = self.by_ino.get_mut(ino)
+        {
+            inode.changed_here = Some(at);
+        }
+    }
+
+    /// The server's listing counts from now on.
+    pub fn end_note(&mut self, ino: Ino) {
+        if let Some(inode) = self.by_ino.get_mut(&ino) {
+            inode.names_known_until = None;
+        }
+    }
+
+    /// How long `folder`'s note still holds, when `child` has no inode: the name is absent.
+    pub fn absent_for(&self, folder: &FsPath, child: &FsPath, now: Instant) -> Option<Duration> {
+        let inode = self.by_ino.get(self.by_path.get(folder)?)?;
+        let until = inode.names_known_until?;
+        if self.by_path.contains_key(child) {
+            return None;
+        }
+        until
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
+    }
+
     pub fn get(&self, ino: Ino) -> Option<&Inode> {
         self.by_ino.get(&ino)
     }
 
     pub fn find(&self, path: &FsPath) -> Option<Ino> {
         self.by_path.get(path).copied()
+    }
+
+    /// The inode bound to `path`.
+    pub fn get_at(&self, path: &FsPath) -> Option<&Inode> {
+        self.find(path).and_then(|ino| self.get(ino))
     }
 
     pub fn remember_attr(&mut self, attr: Attr) {
@@ -252,6 +307,15 @@ impl InodeTable {
     /// Drops the note on `folder`; returns whether there was one.
     pub fn take_emptied(&mut self, folder: &FsPath) -> bool {
         self.emptied_by_this_mount.remove(folder)
+    }
+
+    /// A folder at or above `path` is noted as emptied by this mount.
+    pub fn has_emptied_up_to(&self, path: &FsPath) -> bool {
+        !self.emptied_by_this_mount.is_empty()
+            && path
+                .ancestors_and_self()
+                .iter()
+                .any(|candidate| self.emptied_by_this_mount.contains(candidate))
     }
 
     /// The server has `path`, so it has every folder above it too: none needs keeping.

@@ -5,7 +5,7 @@ use std::time::Duration;
 use mindmount_proto::path::FsPath;
 use serde::Deserialize;
 
-use crate::names::RejectedNames;
+use crate::names::NamePatterns;
 
 pub const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(1);
 pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(1);
@@ -22,6 +22,8 @@ pub const DEFAULT_PREFETCH_INLINE_MAX_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 64;
 pub const DEFAULT_SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(20);
 pub const DEFAULT_ERROR_LOG_CAPACITY: usize = 100;
+/// How long the first queued entry waits for company before a batch is sent (0: no window).
+pub const DEFAULT_GROUP_COMMIT_WINDOW: Duration = Duration::from_millis(10);
 pub const DEFAULT_RECURSIVE_WINDOW: Duration = Duration::from_secs(2);
 pub const DEFAULT_RECURSIVE_MIN_OPENDIRS: usize = 3;
 /// Subtree reads longer than this many pages are abandoned.
@@ -106,7 +108,12 @@ pub struct MountConfig {
     pub recursive_window: Duration,
     pub recursive_min_opendirs: usize,
     pub subtree_max_pages: usize,
-    pub rejected_names: RejectedNames,
+    pub rejected_names: NamePatterns,
+    /// How long the first queued entry waits for company before the sender builds a batch;
+    /// zero sends as soon as no batch is in flight.
+    pub group_commit_window: Duration,
+    /// Exclusive creates of these names are claimed on the server at once, not queued.
+    pub immediate_claim_names: NamePatterns,
     /// Shown in the status file (server URL); informational.
     pub server_label: String,
     /// Read only to report the token's expiry in the status file.
@@ -134,7 +141,9 @@ impl MountConfig {
             recursive_window: DEFAULT_RECURSIVE_WINDOW,
             recursive_min_opendirs: DEFAULT_RECURSIVE_MIN_OPENDIRS,
             subtree_max_pages: DEFAULT_SUBTREE_MAX_PAGES,
-            rejected_names: RejectedNames::default(),
+            rejected_names: NamePatterns::default_rejected(),
+            group_commit_window: DEFAULT_GROUP_COMMIT_WINDOW,
+            immediate_claim_names: NamePatterns::default_immediate_claim(),
             server_label: String::new(),
             token_file: None,
         }
@@ -177,7 +186,13 @@ impl MountConfig {
             self.shutdown_flush_deadline = Duration::from_secs(secs);
         }
         if let Some(patterns) = settings.rejected_names {
-            self.rejected_names = RejectedNames::new(&patterns)?;
+            self.rejected_names = NamePatterns::new(&patterns)?;
+        }
+        if let Some(ms) = settings.group_commit_window_ms {
+            self.group_commit_window = Duration::from_millis(ms);
+        }
+        if let Some(patterns) = settings.immediate_claim_names {
+            self.immediate_claim_names = NamePatterns::new(&patterns)?;
         }
         Ok(())
     }
@@ -213,6 +228,9 @@ pub struct MountSettings {
     /// 0: dirty buffers get no time to upload when the mount stops.
     pub shutdown_flush_deadline_secs: Option<u64>,
     pub rejected_names: Option<Vec<String>>,
+    /// 0: no window; the sender sends as soon as no batch is in flight.
+    pub group_commit_window_ms: Option<u64>,
+    pub immediate_claim_names: Option<Vec<String>>,
     /// Hides the mount's start, stop and save-report lines. Read by the CLI's logging setup,
     /// not by the mount.
     pub quiet: Option<bool>,
@@ -287,7 +305,7 @@ mod tests {
 
     #[test]
     fn a_bad_rejected_names_pattern_keeps_the_glob_error() {
-        let glob_error = RejectedNames::new(&["a[".to_owned()]).unwrap_err();
+        let glob_error = NamePatterns::new(&["a[".to_owned()]).unwrap_err();
         let refused = config()
             .apply(MountSettings {
                 rejected_names: Some(vec!["a[".to_owned()]),
@@ -296,6 +314,27 @@ mod tests {
             .unwrap_err();
         assert!(matches!(refused, ConfigError::RejectedNames(_)));
         assert_eq!(refused.to_string(), glob_error.to_string());
+    }
+
+    #[test]
+    fn a_window_of_zero_is_accepted() {
+        let mut c = config();
+        assert_eq!(c.group_commit_window, Duration::from_millis(10));
+        let settings = toml_from_str("group_commit_window_ms = 0").unwrap();
+        c.apply(settings).unwrap();
+        assert_eq!(c.group_commit_window, Duration::ZERO);
+    }
+
+    #[test]
+    fn immediate_claim_names_default_is_lock_files() {
+        let mut c = config();
+        assert_eq!(c.immediate_claim_names.patterns(), ["*.lock"]);
+        assert!(c.immediate_claim_names.matches("index.lock"));
+        assert!(!c.immediate_claim_names.matches("index.txt"));
+        let settings = toml_from_str(r#"immediate_claim_names = ["*.pid"]"#).unwrap();
+        c.apply(settings).unwrap();
+        assert!(c.immediate_claim_names.matches("a.pid"));
+        assert!(!c.immediate_claim_names.matches("a.lock"));
     }
 
     #[test]

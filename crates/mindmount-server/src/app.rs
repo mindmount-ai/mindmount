@@ -19,7 +19,7 @@ use tower_http::trace::TraceLayer;
 use tracing::Span;
 use uuid::Uuid;
 
-use crate::auth::{Authenticate, Identity, build_authenticator};
+use crate::auth::{Authenticate, Caller, Identity, build_authenticator};
 use crate::blobs::{BlobStore, build_blob_store};
 use crate::config::Config;
 use crate::db::Db;
@@ -220,10 +220,26 @@ async fn answer_for_caller(
     obstruction: &Obstruction,
 ) -> AppResult<Option<AppError>> {
     let tenant = state.tenant_id(&identity.tenant_external_id).await?;
+    let answers = answers_for_caller(state, tenant, &identity.caller, &[obstruction]).await?;
+    Ok(answers.into_iter().next().flatten())
+}
+
+/// `Access::obstruction_answer` for each of `obstructions`, in one read transaction: what
+/// the concealment middleware decides for one request, and the batch handler for each of
+/// its items.
+pub(crate) async fn answers_for_caller(
+    state: &AppState,
+    tenant: TenantId,
+    caller: &Caller,
+    obstructions: &[&Obstruction],
+) -> AppResult<Vec<Option<AppError>>> {
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    Access::new(tenant, &identity.caller)
-        .obstruction_answer(&mut tx, obstruction)
-        .await
+    let mut access = Access::new(tenant, caller);
+    let mut answers = Vec::with_capacity(obstructions.len());
+    for obstruction in obstructions {
+        answers.push(access.obstruction_answer(&mut tx, obstruction).await?);
+    }
+    Ok(answers)
 }
 
 /// Runs inside `request_id`, which has set the header by then. The requested URI is not

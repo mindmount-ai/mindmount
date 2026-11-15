@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
+use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
 use reqwest::Url;
 use serde::{Deserialize, Deserializer};
 
@@ -21,8 +22,9 @@ pub enum ConfigError {
     ZeroJobInterval,
     #[error("jobs.orphan_sweep_interval_secs must be at least 1")]
     ZeroOrphanSweepInterval,
-    /// Write-batch checks items against the ceiling before it takes any lock, so a default above
-    /// it would refuse items the tenant's effective limit allows.
+    /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
+    /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
+    /// and every `PUT` body read into memory.
     #[error(
         "limits.inline_max_bytes ({inline_max_bytes}) must not exceed limits.max_inline_setting ({max_inline_setting})"
     )]
@@ -341,8 +343,8 @@ impl UploadLimits {
     }
 }
 
-/// A buffered body costs about twice its size in memory (up to 50 MB for a `write-batch`), so
-/// only a few run at once.
+/// A buffered body costs about twice its size in memory (up to 72 MiB for a batch: its put
+/// bodies and the `items` part), so only a few run at once.
 const BUFFERED_BODY_CONCURRENCY: usize = 8;
 /// Long enough to ride out a few large batches; a client queued for longer is better told to
 /// retry than left hanging.
@@ -351,8 +353,6 @@ const BUFFERED_BODY_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct BatchLimits {
-    pub write_batch_max_items: usize,
-    pub write_batch_max_bytes: usize,
     pub read_batch_max_bytes: usize,
     pub batch_max_paths: usize,
     pub buffered_body_concurrency: usize,
@@ -366,8 +366,6 @@ pub struct BatchLimits {
 impl Default for BatchLimits {
     fn default() -> Self {
         Self {
-            write_batch_max_items: 1_000,
-            write_batch_max_bytes: 50_000_000,
             read_batch_max_bytes: 32 * MIB,
             batch_max_paths: 1_000,
             buffered_body_concurrency: BUFFERED_BODY_CONCURRENCY,
@@ -377,10 +375,8 @@ impl Default for BatchLimits {
 }
 
 impl BatchLimits {
-    fn positive_limits(&self) -> [NamedLimit; 6] {
+    fn positive_limits(&self) -> [NamedLimit; 4] {
         [
-            ("write_batch_max_items", widen(self.write_batch_max_items)),
-            ("write_batch_max_bytes", widen(self.write_batch_max_bytes)),
             ("read_batch_max_bytes", widen(self.read_batch_max_bytes)),
             ("batch_max_paths", widen(self.batch_max_paths)),
             (
@@ -558,7 +554,7 @@ pub struct TenantDefaults {
 impl Default for TenantDefaults {
     fn default() -> Self {
         Self {
-            inline_max_bytes: 256 * KIB,
+            inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
             snapshot_retention_days: 90,
             snapshot_keep_last: 20,
             max_inline_setting: MIB,
@@ -851,12 +847,10 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 39] = [
+        const KEYS: [&str; 37] = [
             "max_file_bytes",
             "inline_max_bytes",
             "edit_blob_max_bytes",
-            "write_batch_max_items",
-            "write_batch_max_bytes",
             "read_batch_max_bytes",
             "list_max",
             "large_upload_concurrency",
@@ -903,42 +897,40 @@ mod tests {
             assert_eq!(limits.upload.max_file_bytes, 101);
             assert_eq!(limits.tenant_defaults.inline_max_bytes, 102);
             assert_eq!(limits.upload.edit_blob_max_bytes, 103);
-            assert_eq!(limits.batch.write_batch_max_items, 104);
-            assert_eq!(limits.batch.write_batch_max_bytes, 105);
-            assert_eq!(limits.batch.read_batch_max_bytes, 106);
-            assert_eq!(limits.listing.list_max, 107);
-            assert_eq!(limits.upload.large_upload_concurrency, 108);
-            assert_eq!(limits.upload.upload_part_bytes, 109);
-            assert_eq!(limits.upload.upload_parts_in_flight, 110);
-            assert_eq!(limits.links.max_link_hops, 111);
-            assert_eq!(limits.metadata.metadata_header_max_bytes, 112);
-            assert_eq!(limits.metadata.context_header_max_bytes, 113);
-            assert_eq!(limits.upload.presign_ttl, Duration::from_secs(114));
-            assert_eq!(limits.tenant_defaults.snapshot_retention_days, 115);
-            assert_eq!(limits.tenant_defaults.snapshot_keep_last, 116);
-            assert_eq!(limits.tenant_defaults.max_inline_setting, 117);
-            assert_eq!(limits.metadata.metadata_max_bytes, 118);
-            assert_eq!(limits.batch.batch_max_paths, 119);
-            assert_eq!(limits.search.search_link_depth, 120);
-            assert_eq!(limits.search.search_max_scopes, 121);
-            assert_eq!(limits.search.glob_max, 122);
-            assert_eq!(limits.search.glob_default, 123);
-            assert_eq!(limits.search.search_time_budget, Duration::from_millis(124));
-            assert_eq!(limits.search.grep_max, 125);
-            assert_eq!(limits.search.grep_default, 126);
-            assert_eq!(limits.search.grep_max_scan_bytes, 127);
-            assert_eq!(limits.search.grep_max_context, 128);
-            assert_eq!(limits.search.regex_size_limit, 129);
-            assert_eq!(limits.listing.tree_default_depth, 130);
-            assert_eq!(limits.listing.tree_max_depth, 131);
-            assert_eq!(limits.listing.tree_per_dir, 132);
-            assert_eq!(limits.listing.tree_max_entries, 133);
-            assert_eq!(limits.database.db_max_connections, 134);
-            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(135));
-            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(136));
-            assert_eq!(limits.batch.buffered_body_concurrency, 137);
-            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(138));
-            assert_eq!(limits.listing.max_subtree_nodes, 139);
+            assert_eq!(limits.batch.read_batch_max_bytes, 104);
+            assert_eq!(limits.listing.list_max, 105);
+            assert_eq!(limits.upload.large_upload_concurrency, 106);
+            assert_eq!(limits.upload.upload_part_bytes, 107);
+            assert_eq!(limits.upload.upload_parts_in_flight, 108);
+            assert_eq!(limits.links.max_link_hops, 109);
+            assert_eq!(limits.metadata.metadata_header_max_bytes, 110);
+            assert_eq!(limits.metadata.context_header_max_bytes, 111);
+            assert_eq!(limits.upload.presign_ttl, Duration::from_secs(112));
+            assert_eq!(limits.tenant_defaults.snapshot_retention_days, 113);
+            assert_eq!(limits.tenant_defaults.snapshot_keep_last, 114);
+            assert_eq!(limits.tenant_defaults.max_inline_setting, 115);
+            assert_eq!(limits.metadata.metadata_max_bytes, 116);
+            assert_eq!(limits.batch.batch_max_paths, 117);
+            assert_eq!(limits.search.search_link_depth, 118);
+            assert_eq!(limits.search.search_max_scopes, 119);
+            assert_eq!(limits.search.glob_max, 120);
+            assert_eq!(limits.search.glob_default, 121);
+            assert_eq!(limits.search.search_time_budget, Duration::from_millis(122));
+            assert_eq!(limits.search.grep_max, 123);
+            assert_eq!(limits.search.grep_default, 124);
+            assert_eq!(limits.search.grep_max_scan_bytes, 125);
+            assert_eq!(limits.search.grep_max_context, 126);
+            assert_eq!(limits.search.regex_size_limit, 127);
+            assert_eq!(limits.listing.tree_default_depth, 128);
+            assert_eq!(limits.listing.tree_max_depth, 129);
+            assert_eq!(limits.listing.tree_per_dir, 130);
+            assert_eq!(limits.listing.tree_max_entries, 131);
+            assert_eq!(limits.database.db_max_connections, 132);
+            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(133));
+            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(134));
+            assert_eq!(limits.batch.buffered_body_concurrency, 135);
+            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(136));
+            assert_eq!(limits.listing.max_subtree_nodes, 137);
             Ok(())
         });
     }
@@ -966,7 +958,7 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 26] = [
+        const POSITIVE: [&str; 24] = [
             "max_file_bytes",
             "upload_part_bytes",
             "upload_parts_in_flight",
@@ -974,8 +966,6 @@ mod tests {
             "presign_ttl_secs",
             "body_idle_timeout_secs",
             "upload_slot_wait_secs",
-            "write_batch_max_items",
-            "write_batch_max_bytes",
             "read_batch_max_bytes",
             "batch_max_paths",
             "buffered_body_concurrency",

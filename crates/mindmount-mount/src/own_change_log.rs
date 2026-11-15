@@ -68,6 +68,20 @@ impl OwnChangeLog {
             })
     }
 
+    /// Whether this mount changed `path` itself (not merely something below it), or a
+    /// subtree above it, after `t`. A subtree above counts by the time of its own change (a
+    /// move), not by its latest note: a change elsewhere below a moved folder leaves `path`
+    /// as it was, and a listing that takes it for removed loses names the server still has.
+    pub fn path_changed_since(&self, path: &FsPath, t: Instant) -> bool {
+        let changed_after = |noted: &Noted| noted.changed_at.is_some_and(|changed| changed > t);
+        self.noted.get(path).is_some_and(changed_after)
+            || path.ancestors().iter().any(|ancestor| {
+                self.noted
+                    .get(ancestor)
+                    .is_some_and(|noted| noted.scope == Scope::Subtree && changed_after(noted))
+            })
+    }
+
     /// The paths this mount changed at or after `t`, as a subtree read sees them: it looks
     /// back one subtree window from the latest change, since a read taken before that has
     /// expired.
@@ -141,6 +155,37 @@ mod tests {
             .collect();
         paths.sort();
         paths
+    }
+
+    #[test]
+    fn a_change_below_a_folder_is_not_a_change_of_the_folder_itself() {
+        let mut log = OwnChangeLog::new(SUBTREE_WINDOW);
+        let before = Instant::now();
+        let at = before + Duration::from_millis(10);
+        log.note(&p("/d/f"), Scope::Path, at);
+        log.note_folders_above(&p("/d/f"), at);
+        assert!(log.changed_since(&p("/d"), before));
+        assert!(!log.path_changed_since(&p("/d"), before));
+        assert!(log.path_changed_since(&p("/d/f"), before));
+        log.note(&p("/e"), Scope::Subtree, at);
+        assert!(
+            log.path_changed_since(&p("/e/x"), before),
+            "a subtree above"
+        );
+    }
+
+    #[test]
+    fn a_change_below_a_moved_folder_is_not_a_change_of_its_other_paths() {
+        let mut log = OwnChangeLog::new(SUBTREE_WINDOW);
+        let before = Instant::now();
+        let moved_at = before + Duration::from_millis(10);
+        let removed_at = moved_at + Duration::from_millis(10);
+        log.note(&p("/e"), Scope::Subtree, moved_at);
+        log.note(&p("/e/x"), Scope::Path, removed_at);
+        log.note_folders_above(&p("/e/x"), removed_at);
+        assert!(!log.path_changed_since(&p("/e/sub/a"), moved_at));
+        assert!(log.path_changed_since(&p("/e/sub/a"), before), "the move");
+        assert!(log.path_changed_since(&p("/e/x"), moved_at));
     }
 
     #[test]

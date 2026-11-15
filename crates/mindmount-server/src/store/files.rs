@@ -1,21 +1,26 @@
+use std::time::Duration;
+
 use futures::TryStreamExt;
 use mindmount_proto::ids::NodeId;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
-use super::access::Need;
+use super::access::{Access, Need};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::blob_rows::blob_object_key;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{LinkRow, NodeRow, delete_node, locked_version};
 use super::preconditions::Precondition;
-use super::resolver::FollowFinal;
+use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
+
+/// A delete names a link at its path: links are removed through their own route.
+pub(crate) const LINK_AT_PATH_MESSAGE: &str = "path is a link; use DELETE /v1/links";
 
 pub const READ_CONTENT_SQL: &str =
     "SELECT content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
@@ -120,35 +125,46 @@ pub async fn delete_file(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 let mut access = op.access();
-                if resolved
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| node.kind == NodeKind::Link)
-                {
-                    access.check(tx, resolved, Need::Write).await?;
-                    return Err(AppError::invalid_request(
-                        "path is a link; use DELETE /v1/links",
-                    ));
-                }
-                let (node, _) = access
-                    .check_existing_file(tx, resolved, Need::Write)
-                    .await?;
-                let version = locked_version(tx, op.tenant, node.id).await?;
-                precondition.check(Some((node.id, version)))?;
-                delete_file_locked(tx, op.tenant, &op.ctx, node, &resolved.physical).await?;
-                let keyed = KeyedOperation::Delete(path);
-                remember(
-                    tx,
-                    op.tenant,
-                    &op.ctx,
-                    keyed,
-                    KeyedOutcome::Deleted,
-                    None,
-                    retention,
-                )
-                .await
+                delete_and_remember(tx, op, &mut access, resolved, precondition, retention).await
             })
         },
+    )
+    .await
+}
+
+/// `delete_file` under locks the caller holds on `resolved` (resolved without following a
+/// link at the path): the access check, the precondition, the delete, and the answer under
+/// the operation's idempotency key.
+pub(crate) async fn delete_and_remember(
+    conn: &mut PgConnection,
+    op: &Operation,
+    access: &mut Access<'_>,
+    resolved: &Resolved,
+    precondition: Precondition,
+    retention: Duration,
+) -> AppResult<()> {
+    if resolved
+        .node
+        .as_ref()
+        .is_some_and(|node| node.kind == NodeKind::Link)
+    {
+        access.check(conn, resolved, Need::Write).await?;
+        return Err(AppError::invalid_request(LINK_AT_PATH_MESSAGE));
+    }
+    let (node, _) = access
+        .check_existing_file(conn, resolved, Need::Write)
+        .await?;
+    let version = locked_version(conn, op.tenant, node.id).await?;
+    precondition.check(Some((node.id, version)))?;
+    delete_file_locked(conn, op.tenant, &op.ctx, node, &resolved.physical).await?;
+    remember(
+        conn,
+        op.tenant,
+        &op.ctx,
+        KeyedOperation::Delete(&resolved.requested),
+        KeyedOutcome::Deleted,
+        None,
+        retention,
     )
     .await
 }

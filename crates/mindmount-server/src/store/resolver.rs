@@ -178,6 +178,30 @@ fn evaluate_chain(
     })
 }
 
+/// `resolve`'s first hop over the already-loaded rows of `requested`'s chain, for callers
+/// that loaded them with more in one query. `None` when a link on the way must be followed:
+/// the caller then runs `resolve`, which loads each hop.
+pub fn resolve_loaded(
+    requested: &FsPath,
+    mut rows: HashMap<FsPath, NodeRow>,
+    follow_final: FollowFinal,
+) -> AppResult<Option<Resolved>> {
+    match evaluate_chain(requested, requested, &[], &rows, follow_final)? {
+        ChainOutcome::Follow { .. } => Ok(None),
+        ChainOutcome::Done {
+            carrier_id,
+            keeps_snapshots,
+        } => Ok(Some(Resolved {
+            requested: requested.clone(),
+            physical: requested.clone(),
+            node: rows.remove(requested),
+            carrier_id,
+            keeps_snapshots,
+            traversed_links: Vec::new(),
+        })),
+    }
+}
+
 /// One query per hop: load every ancestor row, follow the first link on the way down,
 /// reject file ancestors, and pick the nearest carrier and snapshot policy.
 pub async fn resolve(
@@ -230,41 +254,39 @@ pub async fn resolve(
 }
 
 /// Resolves many paths, following a final link too, with one query for all their chains.
-/// Only items that cross a link fall back to `resolve`, which costs one query per hop. An
-/// error carries the failing item's index (its obstruction too).
-pub async fn resolve_batch(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    paths: &[FsPath],
-    max_hops: u8,
-) -> AppResult<Vec<Resolved>> {
-    resolve_each(conn, tenant, paths, max_hops)
-        .await?
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| item.map_err(|error| error.with_item_index(index)))
-        .collect()
-}
-
-/// `resolve_batch` with every item's outcome kept, for batches that report errors per item.
-/// The outer error is a failure of the batch itself (a database error), never of one item.
+/// Only items that cross a link fall back to `resolve`, which costs one query per hop. Each
+/// item keeps its own outcome, for batches that report errors per item; the outer error is a
+/// failure of the batch itself (a database error), never of one item.
 pub async fn resolve_each(
     conn: &mut PgConnection,
     tenant: TenantId,
     paths: &[FsPath],
     max_hops: u8,
 ) -> AppResult<Vec<AppResult<Resolved>>> {
-    let chains: BTreeSet<String> = paths
+    let targets: Vec<(&FsPath, FollowFinal)> =
+        paths.iter().map(|path| (path, FollowFinal::Yes)).collect();
+    resolve_targets(conn, tenant, &targets, max_hops).await
+}
+
+/// `resolve_each` with a follow mode per path: one query for all the chains, and `resolve`
+/// only for an item that crosses a link (one query per hop).
+pub async fn resolve_targets(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    targets: &[(&FsPath, FollowFinal)],
+    max_hops: u8,
+) -> AppResult<Vec<AppResult<Resolved>>> {
+    let chains: BTreeSet<String> = targets
         .iter()
-        .flat_map(FsPath::ancestors_and_self)
+        .flat_map(|(path, _)| path.ancestors_and_self())
         .map(|step| step.as_str().to_owned())
         .collect();
     let chains: Vec<String> = chains.into_iter().collect();
     let rows = rows_at(conn, tenant, &chains).await?;
 
-    let mut resolved = Vec::with_capacity(paths.len());
-    for path in paths {
-        let item = match evaluate_chain(path, path, &[], &rows, FollowFinal::Yes) {
+    let mut resolved = Vec::with_capacity(targets.len());
+    for &(path, follow) in targets {
+        let item = match evaluate_chain(path, path, &[], &rows, follow) {
             Ok(ChainOutcome::Done {
                 carrier_id,
                 keeps_snapshots,
@@ -277,7 +299,7 @@ pub async fn resolve_each(
                 traversed_links: Vec::new(),
             }),
             Ok(ChainOutcome::Follow { .. }) => {
-                match resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await {
+                match resolve(conn, tenant, path, follow, max_hops).await {
                     Err(error) if error.is_system_failure() => return Err(error),
                     outcome => outcome,
                 }
@@ -291,44 +313,13 @@ pub async fn resolve_each(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use mindmount_proto::error::ErrorCode;
-    use mindmount_proto::ids::{NodeId, Version};
 
     use super::*;
-    use crate::store::node::LinkTarget;
+    use crate::store::node::{LinkTarget, test_node as node};
 
     fn p(raw: &str) -> FsPath {
         FsPath::parse(raw).unwrap()
-    }
-
-    fn node(
-        path: &str,
-        kind: NodeKind,
-        carrier_id: CarrierId,
-        snapshots: SnapshotPolicy,
-    ) -> NodeRow {
-        NodeRow {
-            id: NodeId::new_v4(),
-            path: p(path),
-            kind,
-            target_id: None,
-            target: None,
-            traverse: None,
-            carrier_id,
-            external_key: None,
-            blob_sha256: None,
-            content_sha256: None,
-            size_bytes: None,
-            media_type: None,
-            version: Version::new(1),
-            snapshots,
-            metadata: serde_json::Value::Null,
-            created_by: "t".into(),
-            modified_by: "t".into(),
-            created_at: Utc::now(),
-            modified_at: Utc::now(),
-        }
     }
 
     fn rows(nodes: Vec<NodeRow>) -> HashMap<FsPath, NodeRow> {
@@ -412,5 +403,65 @@ mod tests {
             panic!("no link, no file: done");
         };
         assert!(!keeps_snapshots, "the nearest set policy is Off");
+    }
+
+    #[test]
+    fn loaded_rows_with_a_link_on_the_way_are_left_to_resolve() {
+        let root = CarrierId::new_v4();
+        let mut link = node("/l", NodeKind::Link, root, SnapshotPolicy::Inherit);
+        link.target = Some(LinkTarget {
+            path: p("/t"),
+            carrier_id: root,
+            kind: NodeKind::Dir,
+        });
+        let rows = rows(vec![
+            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
+            link,
+        ]);
+        assert!(matches!(
+            resolve_loaded(&p("/l/x"), rows, FollowFinal::No),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn loaded_rows_give_the_same_resolved_as_one_hop() {
+        let (root, team) = (CarrierId::new_v4(), CarrierId::new_v4());
+        let rows = rows(vec![
+            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
+            node("/team", NodeKind::Dir, team, SnapshotPolicy::On),
+            node("/team/f.md", NodeKind::File, team, SnapshotPolicy::Inherit),
+        ]);
+        let file = rows[&p("/team/f.md")].id;
+
+        let resolved = resolve_loaded(&p("/team/f.md"), rows.clone(), FollowFinal::No)
+            .unwrap()
+            .expect("no link: resolved");
+        assert_eq!(resolved.physical, p("/team/f.md"));
+        assert_eq!(resolved.node.map(|node| node.id), Some(file));
+        assert_eq!(
+            (resolved.carrier_id, resolved.keeps_snapshots),
+            (team, true)
+        );
+
+        let missing = resolve_loaded(&p("/team/new.md"), rows.clone(), FollowFinal::No)
+            .unwrap()
+            .expect("no link: resolved");
+        assert_eq!(missing.physical, p("/team/new.md"));
+        assert!(missing.node.is_none());
+        assert_eq!((missing.carrier_id, missing.keeps_snapshots), (team, true));
+
+        let Err(error) = resolve_loaded(&p("/team/f.md/x"), rows.clone(), FollowFinal::No) else {
+            panic!("a file on the way is refused");
+        };
+        let Err(one_hop) = evaluate("/team/f.md/x", &rows, FollowFinal::No) else {
+            panic!("a file on the way is refused");
+        };
+        assert_eq!(error.code, one_hop.code);
+        assert_eq!(
+            format!("{:?}", error.obstruction),
+            format!("{:?}", one_hop.obstruction),
+            "the same obstruction"
+        );
     }
 }

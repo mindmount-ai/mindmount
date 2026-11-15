@@ -2,9 +2,9 @@ use std::str::FromStr;
 
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 
-use crate::error::{AppResult, DbContext};
+use crate::error::{AppResult, DbContext, is_connection_lost};
 use crate::store::ids::TenantId;
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
@@ -36,12 +36,16 @@ pub struct Db {
 }
 
 impl Db {
+    /// The pool does not ping a connection before handing it out (`test_before_acquire`): the
+    /// ping is a round trip on every request. A connection that died while idle fails the
+    /// opening statement instead, which `begin_tenant_tx` sends once more.
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, sqlx::Error> {
         // PgBouncer refuses start-up parameters it does not know, and sqlx would send
         // `extra_float_digits=2`; `None` leaves it out.
         let options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
+            .test_before_acquire(false)
             .connect_with(options)
             .await?;
         Ok(Self { pool })
@@ -69,9 +73,21 @@ impl Db {
 
     /// A transaction scoped to one tenant: row-level security sees only that tenant's rows.
     pub async fn tenant_tx(&self, tenant: TenantId) -> AppResult<Transaction<'static, Postgres>> {
-        let mut tx = self.pool.begin().await?;
-        scope_to_tenant(&mut tx, tenant).await?;
-        Ok(tx)
+        self.tenant_tx_opened(tenant, Opening::Plain).await
+    }
+
+    /// `tenant_tx` opened as `opening` says.
+    pub(crate) async fn tenant_tx_opened(
+        &self,
+        tenant: TenantId,
+        opening: Opening,
+    ) -> AppResult<Transaction<'static, Postgres>> {
+        self.begin_tenant_tx(tenant_scope_sql(
+            tenant,
+            WRITE_BEGIN,
+            opening.plan_setting(),
+        ))
+        .await
     }
 
     /// A read-only tenant transaction on one snapshot. Reads take metadata (version, size,
@@ -81,16 +97,71 @@ impl Db {
         &self,
         tenant: TenantId,
     ) -> AppResult<Transaction<'static, Postgres>> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
+        self.begin_tenant_tx(tenant_scope_sql(tenant, READ_ONLY_BEGIN, ""))
             .await
-            .db("tenant_read_tx")?;
-        scope_to_tenant(&mut tx, tenant).await?;
-        Ok(tx)
+    }
+
+    /// Opens the transaction and scopes it in one round trip. A lost connection is retried
+    /// once on another: nothing of the request has run yet, so the retry is safe, and sqlx
+    /// closes the broken connection when it is released. A second loss is returned.
+    async fn begin_tenant_tx(
+        &self,
+        opening_sql: AssertSqlSafe<String>,
+    ) -> AppResult<Transaction<'static, Postgres>> {
+        let opened = match self
+            .pool
+            .begin_with(AssertSqlSafe(opening_sql.0.clone()))
+            .await
+        {
+            Err(error) if is_connection_lost(&error) => self.pool.begin_with(opening_sql).await,
+            opened => opened,
+        };
+        opened.db("open tenant transaction")
     }
 }
 
+const WRITE_BEGIN: &str = "BEGIN";
+const READ_ONLY_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
+/// How a write transaction plans its prepared statements.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Opening {
+    /// Postgres chooses between custom and generic plans, as by default.
+    Plain,
+    /// Generic plans from the first call (`SET LOCAL plan_cache_mode = force_generic_plan`,
+    /// in the same opening statement). A batch's statements look rows up by key on
+    /// `tenant_id`'s partition, which a generic plan prunes at run time, so planning them
+    /// again for every call's values buys nothing and costs about 2 ms a batch. The setting
+    /// reaches every statement the transaction runs, the foreign-key checks Postgres makes
+    /// among them, so a transaction that deletes nodes must not use it: a generic plan of
+    /// the carrier check reads the tenant's whole partition (`Batch::opening`). The setting
+    /// ends with the transaction: other requests on the connection, the listings among them,
+    /// keep their custom plans.
+    GenericPlans,
+}
+
+impl Opening {
+    fn plan_setting(self) -> &'static str {
+        match self {
+            Self::Plain => "",
+            Self::GenericPlans => "; SET LOCAL plan_cache_mode = force_generic_plan",
+        }
+    }
+}
+
+/// The opening statement of a tenant transaction: `begin`, the tenant setting that
+/// row-level security reads, transaction-local as `scope_to_tenant` sets it, and the plan
+/// setting (`Opening::plan_setting`, empty or starting with `;`). The tenant is formatted
+/// into the SQL text, which is safe only because the argument is a `TenantId`, never a
+/// string: it prints as a hyphenated UUID, hex digits and dashes, never caller text.
+fn tenant_scope_sql(tenant: TenantId, begin: &str, plan_setting: &str) -> AssertSqlSafe<String> {
+    AssertSqlSafe(format!(
+        "{begin}; SELECT set_config('mindmount.tenant', '{tenant}', true){plan_setting}"
+    ))
+}
+
+/// Scopes a transaction that `Db` did not open (tenant creation starts one before the tenant
+/// exists) to `tenant`.
 pub(crate) async fn scope_to_tenant(
     tx: &mut Transaction<'static, Postgres>,
     tenant: TenantId,
@@ -106,6 +177,27 @@ pub(crate) async fn scope_to_tenant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tenant_scope_sql_is_one_statement_with_the_hyphenated_tenant() {
+        let tenant = TenantId::new(uuid::Uuid::from_u128(
+            0x0123_4567_89ab_cdef_0123_4567_89ab_cdef,
+        ));
+        let set_tenant =
+            "SELECT set_config('mindmount.tenant', '01234567-89ab-cdef-0123-456789abcdef', true)";
+        assert_eq!(
+            tenant_scope_sql(tenant, READ_ONLY_BEGIN, "").0,
+            format!("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; {set_tenant}")
+        );
+        assert_eq!(
+            tenant_scope_sql(tenant, WRITE_BEGIN, Opening::Plain.plan_setting()).0,
+            format!("BEGIN; {set_tenant}")
+        );
+        assert_eq!(
+            tenant_scope_sql(tenant, WRITE_BEGIN, Opening::GenericPlans.plan_setting()).0,
+            format!("BEGIN; {set_tenant}; SET LOCAL plan_cache_mode = force_generic_plan")
+        );
+    }
 
     #[test]
     fn a_plain_role_has_no_bypass_reasons() {

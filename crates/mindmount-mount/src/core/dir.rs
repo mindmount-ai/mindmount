@@ -4,12 +4,13 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Fh, Ino, Kind, ROOT_INO};
-use crate::errno::{Errno, Op, is_not_found};
+use crate::errno::{Errno, Op, is_no_answer, is_not_found};
 use crate::inodes::Origin;
 use crate::names::STATUS_DIR_NAME;
 use crate::remote::Fresh;
 
-use super::{MountCore, RecordOnFailure, VirtualNode};
+use super::recent_listings::{Covers, ListTicket};
+use super::{Binding, MountCore, RecordOnFailure, VirtualNode};
 
 /// One entry of a folder listing, before `opendir` numbers it.
 struct Listed {
@@ -115,6 +116,11 @@ impl MountCore {
         if kind != Kind::Dir {
             return Err(Errno::ENOTDIR);
         }
+        let locals_before = {
+            let mut inodes = self.inner.inodes.lock();
+            inodes.end_note(ino);
+            inodes.local_children(&path)
+        };
         let local_only = origin == Origin::LocalFolder;
         let mut entries = if local_only {
             Vec::new()
@@ -122,6 +128,9 @@ impl MountCore {
             self.prefetch_for_walk(&path).await;
             self.list_server_folder(&path).await?
         };
+        if !local_only {
+            self.remember_listing(&path, &entries);
+        }
         if self.lists_anything_on_server(&path, &entries) {
             // The folder, and so every folder above it, holds something on the server now:
             // should another client empty them later, they vanish (spec "Folders").
@@ -129,11 +138,84 @@ impl MountCore {
         }
         self.keep_emptied_children(&path, &entries);
         self.adopt_local_folders_on_server(&path, &entries);
-        self.merge_local_children(&path, &mut entries);
+        self.merge_local_children(&path, &mut entries, locals_before);
         Ok(entries)
     }
 
-    /// Every entry of a server folder, page by page, recording metadata (READDIRPLUS).
+    /// Spec "The queue in the mount's view": the server entries of an implicit folder's
+    /// listing, so `rmdir` answers locally once this mount removed each of them. An anchor
+    /// (or a folder whose record is not known) is not remembered.
+    fn remember_listing(&self, folder: &FsPath, entries: &[Listed]) {
+        let implicit = self
+            .inner
+            .meta
+            .lock()
+            .latest(folder)
+            .is_some_and(|meta| meta.implicit);
+        if !implicit {
+            self.inner.listings.forget(folder);
+            return;
+        }
+        let names = entries
+            .iter()
+            .filter(|listed| listed.server_kind.is_some())
+            .map(|listed| listed.name.clone());
+        self.inner.listings.record(folder, names);
+    }
+
+    /// Spec "Folder prefetch": one page of `folder`, stored as an opendir listing stores its
+    /// entries, and its names reported on the ticket so lookups in the folder answer from it.
+    /// A `404` is a listing without names (spec "A missing folder answers not found"): the
+    /// server answers it only when the caller can see nothing at or below the folder. A
+    /// listing that got no answer is the lookup's error, the one a stat would get: a stat
+    /// after it would only wait for the same timeout again. After any other HTTP error the
+    /// lookups stat, and report what fails for them.
+    pub(crate) async fn prefetch_folder(
+        &self,
+        folder: &FsPath,
+        ticket: ListTicket,
+    ) -> Result<(), Errno> {
+        let sent_at = Instant::now();
+        let page = match self.inner.remote.list_page(folder, None).await {
+            Ok(page) => page,
+            Err(error) if is_no_answer(&error) => {
+                let errno = self.remote_failure(Op::List, folder, &error, RecordOnFailure::Keep);
+                ticket.got_no_answer(errno);
+                return Err(errno);
+            }
+            Err(error) if is_not_found(&error) => {
+                ticket.listed(sent_at, Vec::new(), Covers::All);
+                return Ok(());
+            }
+            Err(_) => {
+                ticket.failed();
+                return Ok(());
+            }
+        };
+        let names: Vec<String> = page.entries.iter().map(|meta| meta.name.clone()).collect();
+        let covers = match (&page.next_cursor, names.last()) {
+            (None, _) => Covers::All,
+            (Some(_), last) => Covers::UpTo(last.cloned().unwrap_or_default()),
+        };
+        let mut entries = Vec::with_capacity(names.len());
+        for meta in page.map(|page| page.entries) {
+            if self
+                .push_listed(folder, meta, sent_at, &mut entries)
+                .is_err()
+            {
+                ticket.failed();
+                return Ok(());
+            }
+        }
+        ticket.listed(sent_at, names, covers);
+        Ok(())
+    }
+
+    /// Every entry of a server folder, page by page, recording metadata (READDIRPLUS). A
+    /// complete listing also answers lookups in the folder for a while (spec "Folder
+    /// prefetch"), from when its first page was asked for; so does a `404` on the first page,
+    /// as a listing without names. A `404` on a later page says nothing about the pages
+    /// before it, and answers nothing.
     async fn list_server_folder(&self, path: &FsPath) -> Result<Vec<Listed>, Errno> {
         if let Some(snapshot) = self.inner.prefetcher.fresh_snapshot(path)
             && let Some(children) = snapshot.children(path)
@@ -141,24 +223,42 @@ impl MountCore {
             return self.entries_from_snapshot(path, children, snapshot.taken());
         }
         let mut entries = Vec::new();
+        let mut names = Vec::new();
         let mut cursor: Option<String> = None;
+        let first_sent_at = Instant::now();
         loop {
             let sent_at = Instant::now();
             let page = match self.inner.remote.list_page(path, cursor.as_deref()).await {
                 Ok(page) => page,
                 // A folder removed remotely lists as empty instead of failing `ls`.
-                Err(error) if is_not_found(&error) => return Ok(entries),
+                Err(error) if is_not_found(&error) => {
+                    if cursor.is_none() {
+                        self.inner.recent_listings.record(
+                            path,
+                            first_sent_at,
+                            Vec::new(),
+                            Covers::All,
+                        );
+                    }
+                    return Ok(entries);
+                }
                 Err(error) => {
                     return Err(self.remote_failure(Op::List, path, &error, RecordOnFailure::Keep));
                 }
             };
             let next_cursor = page.next_cursor.clone();
+            names.extend(page.entries.iter().map(|meta| meta.name.clone()));
             for meta in page.map(|page| page.entries) {
                 self.push_listed(path, meta, sent_at, &mut entries)?;
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
-                None => return Ok(entries),
+                None => {
+                    self.inner
+                        .recent_listings
+                        .record(path, first_sent_at, names, Covers::All);
+                    return Ok(entries);
+                }
             }
         }
     }
@@ -173,6 +273,10 @@ impl MountCore {
         for meta in children.iter().cloned() {
             self.push_listed(path, meta, taken, &mut entries)?;
         }
+        let names = children.iter().map(|meta| meta.name.clone()).collect();
+        self.inner
+            .recent_listings
+            .record(path, taken, names, Covers::All);
         Ok(entries)
     }
 
@@ -191,6 +295,11 @@ impl MountCore {
             return Ok(());
         }
         let child = folder.join(&meta.name)?;
+        // Removed by this mount, not applied yet (spec "The queue in the mount's view"), or
+        // removed after this listing was asked for: a delete applied while it was answered.
+        if self.inner.group_commit.hides(&child) || self.removed_since(&child, sent_at) {
+            return Ok(());
+        }
         let name = meta.name.clone();
         let server_kind = Some(Kind::of(&meta));
         if let Some(local) = self.local_entry(&child)
@@ -212,6 +321,12 @@ impl MountCore {
         Ok(())
     }
 
+    /// This mount removed (or moved away) `path` after `sent_at` and holds no newer record.
+    fn removed_since(&self, path: &FsPath, sent_at: Instant) -> bool {
+        let meta = self.inner.meta.lock();
+        meta.own_changes().path_changed_since(path, sent_at) && meta.latest(path).is_none()
+    }
+
     fn is_status_folder(&self, folder: &FsPath, name: &str) -> bool {
         folder == &self.inner.config.root && name == STATUS_DIR_NAME
     }
@@ -228,7 +343,7 @@ impl MountCore {
                 continue;
             }
             if self.has_record(&child) {
-                self.inner.inodes.lock().forget_emptied_up_to(&child);
+                self.forget_emptied_unless_deleting(&child);
             }
         }
     }
@@ -239,11 +354,15 @@ impl MountCore {
         self.inner.meta.lock().latest(path).is_some()
     }
 
+    /// An entry stays on the server: listed with a record stored, and no delete of this
+    /// mount's queued at or below it. A folder whose files this mount is deleting may vanish
+    /// once they are applied: `rm -r` lists each folder again on its way back up (the kernel
+    /// opens `..`), and that listing must not drop the notes of the folders it is emptying.
     fn lists_anything_on_server(&self, folder: &FsPath, entries: &[Listed]) -> bool {
         entries.iter().any(|listed| {
-            folder
-                .join(&listed.name)
-                .is_ok_and(|child| self.has_record(&child))
+            folder.join(&listed.name).is_ok_and(|child| {
+                self.has_record(&child) && !self.inner.group_commit.deletes_at_or_below(&child)
+            })
         })
     }
 
@@ -266,22 +385,40 @@ impl MountCore {
         }
     }
 
-    fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<Listed>) {
-        let locals = self.inner.inodes.lock().local_children(path);
+    /// Adds the local entries the server listing lacks: those local now, and those that were
+    /// local when the listing was asked for. A new folder (or a pending create) whose first
+    /// save lands while the listing is on its way is in neither half otherwise: the server
+    /// answered without it, and it is no longer local once the save is applied.
+    fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<Listed>, before: Vec<Ino>) {
+        let mut locals = self.inner.inodes.lock().local_children(path);
+        for ino in before {
+            if !locals.contains(&ino) {
+                locals.push(ino);
+            }
+        }
         for ino in locals {
-            let Ok(child) = self.path_of(ino) else {
+            let Binding::Live { path: child, .. } = self.binding(ino) else {
                 continue;
             };
-            if entries.iter().any(|listed| listed.name == child.name()) {
+            if child.parent().as_ref() != Some(path)
+                || entries.iter().any(|listed| listed.name == child.name())
+                || self.inner.group_commit.hides(&child)
+            {
                 continue;
             }
-            if let Some(entry) = self.local_entry(&child) {
-                entries.push(Listed {
-                    name: child.name().to_owned(),
-                    attr: entry.attr,
-                    server_kind: None,
-                });
-            }
+            let attr = match self.local_entry(&child) {
+                Some(entry) => entry.attr,
+                // Landed on the server during the listing: its last known attributes.
+                None => match self.orphan_attr(ino) {
+                    Ok(attr) => attr,
+                    Err(_) => continue,
+                },
+            };
+            entries.push(Listed {
+                name: child.name().to_owned(),
+                attr,
+                server_kind: None,
+            });
         }
     }
 

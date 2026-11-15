@@ -17,6 +17,9 @@ NPM_CACHE=/npm-cache
 OUT=/out
 LOG="$OUT/steps.jsonl"
 PASSES=3
+# Each step ends with a sync of this file under BENCH_ROOT, inside the timing: on the mount it
+# returns once the server holds the step's work. A file, not a folder: the mount has no fsyncdir.
+SYNC_MARKER_NAME=.bench-sync
 # A step still running after this long is killed and logged failed (exit code TIMEOUT_EXIT_CODE).
 # Long enough for a remote-mount `cp -r`, tens of thousands of requests each with 50 ms added.
 STEP_LIMIT_SECONDS=10800
@@ -48,6 +51,7 @@ case $place in
     if ! [[ ${BENCH_PASS:-} =~ ^[1-9]$ ]] || ((BENCH_PASS > PASSES)); then fail "BENCH_PASS must be 1 to $PASSES"; fi
     log_pass=$BENCH_PASS
     log_profile=null
+    place_label="local disk"
     ;;
   mount)
     [[ -n ${BENCH_METRICS_URL:-} ]] || fail "BENCH_METRICS_URL is required on the mount"
@@ -57,6 +61,7 @@ case $place in
     ' "${BENCH_PROFILE:-}" || fail "unknown BENCH_PROFILE '${BENCH_PROFILE:-}'"
     log_pass=null
     log_profile="\"$BENCH_PROFILE\""
+    place_label=$BENCH_PROFILE
     ;;
   *) fail "BENCH_PLACE must be local or mount, not '$place'" ;;
 esac
@@ -204,6 +209,15 @@ run_limited() {
   return "$status"
 }
 
+# step_then_sync CMD...: CMD, then the sync that ends the step. The exit code is CMD's; a failed
+# sync fails the step with its own message.
+step_then_sync() {
+  local status=0
+  "$@" || status=$?
+  sync "$root/$SYNC_MARKER_NAME" || { echo "run-suite.sh: sync of $root/$SYNC_MARKER_NAME failed" >&2; ((status != 0)) || status=1; }
+  return "$status"
+}
+
 # step NAME DIR CMD...: times CMD in DIR and logs it, with the mount's requests on the mount.
 # After a failed step the group's later steps here are logged skipped: they would measure a
 # broken tree. step_extra (set by the caller) adds fields to the line.
@@ -219,8 +233,9 @@ step() {
     node "$suite/metrics.mjs" "$BENCH_METRICS_URL" > "$work/before.json" \
       || fail "$group / $name: cannot read $BENCH_METRICS_URL before the step"
   fi
+  echo "starting $place_label / $group / $name"
   start=$(micros_now)
-  run_limited "$dir" "$@" || exit_code=$?
+  run_limited "$dir" step_then_sync "$@" || exit_code=$?
   end=$(micros_now)
   seconds=$(format_seconds $((end - start)))
   fields="\"seconds\":$seconds,\"exit_code\":$exit_code$step_extra"
@@ -327,6 +342,8 @@ prepare_group() {
 }
 
 mkdir "$root"
+# Untimed, and outside every folder a step removes.
+: > "$root/$SYNC_MARKER_NAME"
 mapfile -t groups < <(steps_mjs -e 'console.log((await import(process.env.STEPS_MJS)).GROUPS.join("\n"))')
 ((${#groups[@]} > 0)) || fail "steps.mjs lists no groups"
 for group in "${groups[@]}"; do

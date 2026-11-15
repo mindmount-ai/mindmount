@@ -15,6 +15,14 @@ pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS tar
      t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
      n.version, n.snapshots, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
 
+/// `NODE_COLUMNS` for a file row just written by `INSERT INTO nodes AS n` or `UPDATE nodes n`
+/// with `RETURNING`: a file is no link, so the link-target columns are `NULL` of their types,
+/// and `NodeRow`'s `FromRow` reads the row unchanged. It saves the read-back of the rows.
+pub const FILE_RETURNING: &str = "n.id, n.path, n.kind, n.target_id, NULL::text AS target_path, \
+     NULL::uuid AS target_carrier, NULL::text AS target_kind, n.traverse, n.acl_node_id, \
+     n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
+     n.version, n.snapshots, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
+
 pub const NODE_FROM: &str =
     "nodes n LEFT JOIN nodes t ON t.tenant_id = n.tenant_id AND t.id = n.target_id";
 
@@ -182,6 +190,37 @@ impl NodeRow {
     }
 }
 
+/// A node row for unit tests, with placeholder values for everything a test does not set.
+#[cfg(test)]
+pub(crate) fn test_node(
+    path: &str,
+    kind: NodeKind,
+    carrier_id: CarrierId,
+    snapshots: SnapshotPolicy,
+) -> NodeRow {
+    NodeRow {
+        id: NodeId::new_v4(),
+        path: FsPath::parse(path).unwrap(),
+        kind,
+        target_id: None,
+        target: None,
+        traverse: None,
+        carrier_id,
+        external_key: None,
+        blob_sha256: None,
+        content_sha256: None,
+        size_bytes: None,
+        media_type: None,
+        version: Version::new(1),
+        snapshots,
+        metadata: serde_json::Value::Null,
+        created_by: "t".into(),
+        modified_by: "t".into(),
+        created_at: Utc::now(),
+        modified_at: Utc::now(),
+    }
+}
+
 /// A `SELECT` of `NODE_COLUMNS` over the tenant's (`$1`) nodes. `condition` follows the tenant
 /// filter and may end with `ORDER BY` or `LIMIT`.
 pub(crate) fn select_nodes(condition: &str) -> String {
@@ -205,20 +244,6 @@ pub async fn fetch_node(
         .fetch_one(&mut *conn)
         .await
         .db("fetch_node")
-}
-
-/// The node rows with the ids in `ids`, in no order; an id with no row is left out.
-pub(crate) async fn fetch_nodes(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    ids: &[NodeId],
-) -> AppResult<Vec<NodeRow>> {
-    sqlx::query_as(sqlx::AssertSqlSafe(select_nodes("n.id = ANY($2)")))
-        .bind(tenant)
-        .bind(ids)
-        .fetch_all(&mut *conn)
-        .await
-        .db("fetch_nodes")
 }
 
 /// The node rows at `paths` (stored physical paths), in no order; a path with no row is left

@@ -1,3 +1,5 @@
+use std::time::{Instant, SystemTime};
+
 use mindmount_proto::api::MoveRequest;
 use mindmount_proto::path::FsPath;
 use uuid::Uuid;
@@ -7,6 +9,8 @@ use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
 
+use super::group_commit::{Condition, DeleteQueued};
+use super::listings::ListingChange;
 use super::rename_plan::{RenameSource, RenameTarget, ReplacePlan, replace_plan};
 use super::virtual_node::refuse_virtual;
 use super::{MountCore, OwnChange, RecordOnFailure};
@@ -23,42 +27,68 @@ impl MountCore {
         self.check_create_name(&parent_path, name)?;
         self.check_parent_writable(&parent_path)?;
         let path = parent_path.join(name)?;
-        if self.local_entry(&path).is_some()
-            || self.fetch_meta(&path).await?.is_some()
-            || self.keep_emptied_folder(&path).is_some()
-        {
+        if self.local_entry(&path).is_some() {
             return Err(Errno::EEXIST);
         }
-        let ino = self
-            .inner
-            .inodes
-            .lock()
-            .add_local(&path, Kind::Dir, Origin::LocalFolder);
+        // Inside a new folder, or one a recent listing lacks the name in, the server is known
+        // not to have the name: no `stat`. Free of queued saves too: both check the queue for
+        // an entry at or below it. A folder this mount emptied and keeps still takes the name,
+        // as it does for `lookup`.
+        let known_absent =
+            self.absent_in_new_folder(&path).is_some() || self.not_listed_here(&path).is_some();
+        let on_server = !known_absent && self.fetch_meta(&path).await?.is_some();
+        if on_server || self.keep_emptied_folder(&path).is_some() {
+            return Err(Errno::EEXIST);
+        }
+        let ino = {
+            let mut inodes = self.inner.inodes.lock();
+            let ino = inodes.add_local(&path, Kind::Dir, Origin::LocalFolder);
+            inodes.note_created(ino, Instant::now() + self.inner.config.negative_ttl);
+            inodes.note_change_in(&path, SystemTime::now());
+            ino
+        };
+        self.note_change_above(&path);
         Ok(self.entry(self.local_attr(ino, Kind::Dir, 0)))
     }
 
     /// Spec "Folders": a local empty folder is forgotten; a server folder with files is
-    /// `ENOTEMPTY`; an anchor is managed through the API (`EPERM`).
+    /// `ENOTEMPTY`; an anchor is managed through the API (`EPERM`). Spec "The queue in the
+    /// mount's view": a server folder whose last listing this mount emptied (`rm -r`) is
+    /// forgotten at once and nothing is sent; any other sends the queue and waits first.
     pub async fn rmdir(&self, parent: Ino, name: &str) -> Result<(), Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
-        let (known, origin, has_local_entries) = {
-            let inodes = self.inner.inodes.lock();
-            let ino = inodes.find(&path);
-            (
-                ino.is_some(),
-                ino.and_then(|ino| inodes.get(ino))
-                    .map(|inode| inode.origin),
-                inodes.has_local_descendants(&path),
-            )
-        };
+        let (known, origin, has_local_entries) = self.folder_facts(&path);
         if has_local_entries {
             return Err(Errno::ENOTEMPTY);
         }
         if origin == Some(Origin::LocalFolder) {
             self.inner.inodes.lock().remove_local(&path);
+            self.listings_changed(ListingChange::Removed(path.clone()));
+            self.note_change_above(&path);
             return Ok(());
+        }
+        if self.inner.group_commit.hides(&path) {
+            return Err(Errno::ENOENT);
+        }
+        if self.inner.listings.all_removed(&path) {
+            self.forget_folder(&path);
+            self.inner.group_commit.hide_folder(&path);
+            return Ok(());
+        }
+        // Holding nothing: the sender needs the locks. While entries below are sent again
+        // after a lost answer the server may still hold them: the wait's error is the answer
+        // (as for rename and unlink). Otherwise the check below finds what is left.
+        if let Err(errno) = self.send_queue_and_wait().await
+            && self.inner.group_commit.retrying_at_or_below(&path)
+        {
+            return Err(errno);
+        }
+        let (known_now, _, has_local_entries) = self.folder_facts(&path);
+        let known = known || known_now;
+        if has_local_entries {
+            return Err(Errno::ENOTEMPTY);
         }
         let Some(meta) = self.fetch_meta(&path).await? else {
             return self.forget_vanished_folder(&path, known);
@@ -84,47 +114,115 @@ impl MountCore {
         }
     }
 
+    /// Whether this mount knows `path`, its origin, and whether it holds local entries (or
+    /// folders it emptied) below it.
+    fn folder_facts(&self, path: &FsPath) -> (bool, Option<Origin>, bool) {
+        let inodes = self.inner.inodes.lock();
+        let ino = inodes.find(path);
+        (
+            ino.is_some(),
+            ino.and_then(|ino| inodes.get(ino))
+                .map(|inode| inode.origin),
+            inodes.has_local_descendants(path),
+        )
+    }
+
     /// `rmdir` of a folder the server no longer has: one this mount emptied (`rm -r`), or
     /// one the kernel still knows that was emptied elsewhere, is simply forgotten.
     fn forget_vanished_folder(&self, path: &FsPath, known: bool) -> Result<(), Errno> {
-        let mut inodes = self.inner.inodes.lock();
-        let emptied_here = inodes.take_emptied(path);
+        let emptied_here = self.inner.inodes.lock().take_emptied(path);
         if !emptied_here && !known {
             return Err(Errno::ENOENT);
         }
-        inodes.detach(path);
+        self.forget_folder(path);
         Ok(())
     }
 
-    /// Spec "Folders": a `DELETE` with `If-Match` of the base ETag. Concurrency model rule 1:
-    /// an upload of this file finishes first, so a new file is either still local (forgotten
-    /// here) or on the server (deleted there) — never left behind.
+    /// A folder removed by `rmdir`: out of the inode table and its parent's listing.
+    fn forget_folder(&self, path: &FsPath) {
+        {
+            let mut inodes = self.inner.inodes.lock();
+            inodes.take_emptied(path);
+            inodes.detach(path);
+        }
+        self.inner.meta.lock().invalidate(path);
+        self.listings_changed(ListingChange::FolderForgotten(path.clone()));
+        self.note_change_above(path);
+    }
+
+    /// Spec "What enters the queue": the file is checked as before (a fresh record or one
+    /// `stat`), then a delete conditional on its base is queued, its name hidden, its inode
+    /// orphaned (open handles keep their buffer) and the change applied here at once. A
+    /// file whose first save is queued and not sent yet sends nothing at all.
     pub async fn unlink(&self, parent: Ino, name: &str) -> Result<(), Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
-        let path = self.child_path(parent, name)?;
-        let ino = self.inner.inodes.lock().find(&path);
-        // The file's InodeLock is held until the unlink is done (Concurrency model rule 1).
+        loop {
+            // Spec "Lock order": the pass before the mount file lock.
+            let (_pass, path) = self.pass_for_child(parent, name).await?;
+            let group = &self.inner.group_commit;
+            // While its save is sent again after a lost answer, the server may hold the file
+            // already: the unlink fails and changes nothing (spec "Keys and lost answers").
+            if group.retrying_at_or_below(&path) {
+                drop(_pass);
+                self.send_queue_and_wait().await?;
+                continue;
+            }
+            match self.unlink_at(&path).await? {
+                Unlinked::Done => {
+                    self.note_change_above(&path);
+                    return Ok(());
+                }
+                // The batch in flight carries the file: its result is the delete's base.
+                Unlinked::InFlight => {
+                    drop(_pass);
+                    group.wait_for_in_flight().await;
+                }
+                // A save of it sent once is queued: its outcome is the delete's base.
+                Unlinked::AfterTheQueue => {
+                    drop(_pass);
+                    self.send_queue_and_wait().await?;
+                }
+            }
+        }
+    }
+
+    /// `unlink` under its path pass. The file's mount file lock is held until the delete
+    /// is queued (Concurrency model rule 1).
+    async fn unlink_at(&self, path: &FsPath) -> Result<Unlinked, Errno> {
+        let ino = self.inner.inodes.lock().find(path);
         let known = match ino {
             Some(ino) => {
                 let inode = self.lock_inode(ino).await;
-                let origin = self.binding(ino).origin_at(&path)?;
+                let origin = self.binding(ino).origin_at(path)?;
                 Some((inode, origin))
             }
             None => None,
         };
+        let group = &self.inner.group_commit;
         match &known {
             Some((_, Origin::LocalFolder)) => return Err(Errno::EISDIR),
             Some((inode, Origin::PendingCreate)) => {
-                self.inner.inodes.lock().detach(&path);
-                self.forget_orphaned_file(inode.ino());
-                return Ok(());
+                // Only a queued save of it (or of the server file it replaced) is on its way.
+                let ino = Some(inode.ino());
+                let queued = group.queue_delete(path, ino, Condition::None, false, self);
+                if let Some(wait) = Unlinked::waits(&queued) {
+                    return Ok(wait);
+                }
+                self.leave_queue_after_unlink(inode).await;
+                if queued == DeleteQueued::Queued {
+                    self.apply_own_change(path, OwnChange::Removed);
+                } else {
+                    self.inner.inodes.lock().detach(path);
+                    self.forget_orphaned_file(inode.ino());
+                }
+                return Ok(Unlinked::Done);
             }
             Some((inode, Origin::Server)) => self.settle_pending_upload(inode).await?,
             None => {}
         }
-        let Some(meta) = self.fetch_meta(&path).await? else {
-            return Err(match self.keep_emptied_folder(&path) {
+        let Some(meta) = self.meta_for_unlink(path).await? else {
+            return Err(match self.keep_emptied_folder(path) {
                 Some(_) => Errno::EISDIR,
                 None => Errno::ENOENT,
             });
@@ -136,15 +234,33 @@ impl MountCore {
             Some((inode, _)) => self.base_etag_for(inode.ino(), meta.etag.as_ref()),
             None => meta.etag.clone(),
         };
-        self.inner
-            .remote
-            .delete(&path, base, Uuid::new_v4())
-            .await
-            .map_err(|error| {
-                self.remote_failure(Op::Delete, &path, &error, RecordOnFailure::Keep)
-            })?;
-        self.apply_own_change(&path, OwnChange::Removed);
-        Ok(())
+        let condition = base.map_or(Condition::None, Condition::IfMatch);
+        let ino = known.as_ref().map(|(inode, _)| inode.ino());
+        let queued = group.queue_delete(path, ino, condition, true, self);
+        if let Some(wait) = Unlinked::waits(&queued) {
+            return Ok(wait);
+        }
+        if let Some((inode, _)) = &known {
+            self.leave_queue_after_unlink(inode).await;
+        }
+        self.apply_own_change(path, OwnChange::Removed);
+        Ok(Unlinked::Done)
+    }
+
+    /// The file's queued save became its delete (or was dropped with it): its write state
+    /// is no longer in the queue, and goes once no handle holds it. Open handles keep their
+    /// buffer, never saved again (spec "Writing").
+    async fn leave_queue_after_unlink(&self, inode: &InodeGuard) {
+        let Some(shared) = self.write_state(inode.ino()) else {
+            return;
+        };
+        let mut state = shared.lock().await;
+        state.leave_queue();
+        if state.has_handles() || state.in_group_commit() {
+            return;
+        }
+        drop(state);
+        self.inner.files.uninstall_write(inode.ino(), &shared);
     }
 
     /// Spec "Rename": a server move; replacing a file is conditional on the target's base
@@ -174,6 +290,16 @@ impl MountCore {
         // Spec "Lock order": held until the inode table names the new paths, so a save or
         // create below `from` that starts after the lock set is computed waits for the move.
         let _root = self.inner.renames.begin_rename(&from).await;
+        // Spec "Lock order": the queue is sent holding only the root, so no save is in
+        // flight under a name that is about to change. A refused batch leaves its files
+        // dirty, settled below like any other; saves sent again after a lost answer may be on
+        // the server under the old name already, so the rename fails and changes nothing.
+        if let Err(errno) = self.send_queue_and_wait().await {
+            let group = &self.inner.group_commit;
+            if group.retrying_at_or_below(&from) || group.retrying_at_or_below(&to) {
+                return Err(errno);
+            }
+        }
         let (source_ino, target_ino) = {
             let inodes = self.inner.inodes.lock();
             (inodes.find(&from), inodes.find(&to))
@@ -202,18 +328,31 @@ impl MountCore {
         let source = self.resolve_rename_source(&from, known_source).await?;
         let request = self.move_request(&from, &to, replace_plan(source.kind(), target)?);
         let change = match source {
-            RenameSource::LocalFolder => OwnChange::MovedLocalFolder { to },
+            RenameSource::LocalFolder => OwnChange::MovedLocalFolder { to: to.clone() },
             RenameSource::PendingCreate(ino) => {
                 self.upload_pending_create(guard_of(&inodes, ino)).await?;
                 self.move_on_server(&request).await?;
-                OwnChange::Moved { to }
+                OwnChange::Moved { to: to.clone() }
             }
             RenameSource::Server(_) => {
                 self.move_on_server(&request).await?;
-                OwnChange::Moved { to }
+                OwnChange::Moved { to: to.clone() }
             }
         };
+        let moved = matches!(change, OwnChange::Moved { .. });
         self.apply_own_change(&from, change);
+        // A move is a change of the moved entry: a file shows the server's time of the
+        // move, not that of the content this mount saved before; a folder, the move's.
+        let moved_ino = {
+            let mut inodes = self.inner.inodes.lock();
+            inodes.note_change_in(&to, SystemTime::now());
+            inodes.find(&to)
+        };
+        if moved && let Some(ino) = moved_ino {
+            self.inner.files.forget_saved_change(ino);
+        }
+        self.note_change_above(&from);
+        self.note_change_above(&to);
         Ok(())
     }
 
@@ -331,6 +470,26 @@ impl MountCore {
                 empty: !self.inner.inodes.lock().has_local_descendants(to),
             },
             Kind::File | Kind::Symlink => RenameTarget::LocalFile,
+        }
+    }
+}
+
+/// How `unlink_at` ended.
+enum Unlinked {
+    Done,
+    /// The batch in flight carries the file: wait for it and start again.
+    InFlight,
+    /// A save of the file sent once is queued: send the queue, wait, and start again.
+    AfterTheQueue,
+}
+
+impl Unlinked {
+    /// The wait a delete the queue did not take asks for.
+    fn waits(queued: &DeleteQueued) -> Option<Self> {
+        match queued {
+            DeleteQueued::InFlight => Some(Self::InFlight),
+            DeleteQueued::AfterTheQueue => Some(Self::AfterTheQueue),
+            DeleteQueued::Queued | DeleteQueued::Dropped | DeleteQueued::Nothing => None,
         }
     }
 }

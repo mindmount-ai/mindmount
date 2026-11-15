@@ -9,7 +9,7 @@ use crate::buffer::{BufferMode, PendingUpload, WriteState};
 use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
 use crate::content::ContentKey;
 use crate::core::{Binding, MountCore, OwnChange, RecordOnFailure};
-use crate::errno::{Errno, Op, errno_for};
+use crate::errno::{Errno, Op, errno_for, is_no_answer};
 use crate::locks::InodeGuard;
 use crate::remote::Fresh;
 
@@ -18,28 +18,26 @@ use crate::remote::Fresh;
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
 
 const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
+const EXCLUSIVE_CREATE_LOST: &str = "exclusive create lost: before its first save, the name was taken (or the file it replaces changed) elsewhere";
 
 /// The response never arrived, so the server may or may not have applied the upload: keep
 /// its key for the next commit (Concurrency model rule 4).
-fn outcome_unknown(error: &ClientError) -> bool {
-    match error {
-        ClientError::Api { status, .. } => *status >= 500,
-        ClientError::Timeout | ClientError::Http(_) => true,
-        _ => false,
-    }
+pub(in crate::core) fn outcome_unknown(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api { status, .. } if *status >= 500) || is_no_answer(error)
 }
 
-/// One upload request: what it sent and how the server answered.
-struct Attempt {
-    result: Result<Fresh<EntryMeta>, ClientError>,
+/// One upload request (a single request or a batch item): what it sent and how the server
+/// answered.
+pub(in crate::core) struct Attempt {
+    pub result: Result<Fresh<EntryMeta>, ClientError>,
     /// An append's byte count, or the whole size that was uploaded.
-    sent_len: u64,
+    pub sent_len: u64,
     /// The SHA-256 of a whole-file upload's body.
-    sent_sha: Option<String>,
+    pub sent_sha: Option<String>,
 }
 
 /// What an upload did to the file on the server.
-enum UploadOutcome {
+pub(in crate::core) enum UploadOutcome {
     /// The server holds the buffer as `meta`'s version.
     Saved(Fresh<EntryMeta>),
     /// A retried whole-file upload was answered with the *earlier* attempt's recorded
@@ -55,7 +53,7 @@ enum UploadOutcome {
 
 impl Attempt {
     /// `retried`: the request reused the key of an upload whose outcome was unknown.
-    fn outcome(self, retried: bool) -> UploadOutcome {
+    pub fn outcome(self, retried: bool) -> UploadOutcome {
         match self.result {
             Ok(meta) => {
                 let replayed_older = retried
@@ -78,7 +76,7 @@ impl MountCore {
     /// Uploads a dirty buffer, conditional on the base ETag (spec "When uploads happen"),
     /// under the file's InodeLock (Concurrency model rule 1). An upload whose response was
     /// lost keeps its key (`SaveStatus::OutcomeUnknown`), and the next commit reuses it
-    /// (rule 4).
+    /// (rule 4). A buffer a refused batch carried, unchanged since, is `EIO`.
     pub(crate) async fn commit(
         &self,
         inode: &InodeGuard,
@@ -86,6 +84,10 @@ impl MountCore {
     ) -> Result<(), Errno> {
         debug_assert_eq!(inode.ino(), state.ino());
         state.ensure_live()?;
+        // Spec "A whole batch refused": no second path for the content a batch carried.
+        if state.is_refused() {
+            return Err(Errno::EIO);
+        }
         for _ in 0..MAX_UPLOADS_PER_COMMIT {
             if !state.is_dirty() {
                 return Ok(());
@@ -127,7 +129,21 @@ impl MountCore {
             }
         };
         let sent_len = attempt.sent_len;
-        match attempt.outcome(retrying.is_some()) {
+        let outcome = attempt.outcome(retrying.is_some());
+        self.apply_upload_outcome(state, path, outcome, sent_len)
+            .await
+    }
+
+    /// Applies what an upload did, under the file's InodeLock: a direct upload's and a batch
+    /// item's results take the same path (spec "The sender").
+    pub(in crate::core) async fn apply_upload_outcome(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        outcome: UploadOutcome,
+        sent_len: u64,
+    ) -> Result<(), Errno> {
+        match outcome {
             UploadOutcome::Saved(meta) => {
                 self.after_upload(state, path, meta, sent_len, true);
                 Ok(())
@@ -140,6 +156,15 @@ impl MountCore {
             UploadOutcome::Conflict => {
                 state.mark_lost();
                 let detail = self.conflict_detail(path, state.base_etag()).await;
+                if state.is_exclusive_create() {
+                    let detail = format!("{EXCLUSIVE_CREATE_LOST}; {detail}");
+                    return Err(self.log_failure(
+                        Op::ExclusiveCreate,
+                        path,
+                        Errno::ESTALE,
+                        &detail,
+                    ));
+                }
                 Err(self.log_failure(Op::Save, path, Errno::ESTALE, &detail))
             }
             UploadOutcome::OutcomeUnknown(error) => {
@@ -282,7 +307,7 @@ impl MountCore {
         if !fits {
             return;
         }
-        let source = match state.buffer().file().try_clone() {
+        let source = match state.buffer().try_clone() {
             Ok(source) => source,
             Err(error) => {
                 tracing::debug!(%error, ?key, "caching a saved file failed");
@@ -293,7 +318,15 @@ impl MountCore {
         let saved = facts.changes();
         tokio::task::spawn_blocking(move || {
             let unchanged = || facts.changes() == saved;
-            match core.inner.content.insert_from(key, &source, len, unchanged) {
+            let content = &core.inner.content;
+            let cached = match source.file() {
+                Some(file) => content.insert_from(key, file, len, unchanged),
+                // Bytes held in memory never change: a change moves them to a new temp file.
+                None => source
+                    .read_all()
+                    .and_then(|bytes| content.insert(key, &bytes)),
+            };
+            match cached {
                 Ok(_) => core.inner.files.set_cached(ino, key, etag),
                 Err(error) => tracing::debug!(%error, ?key, "caching a saved file failed"),
             }

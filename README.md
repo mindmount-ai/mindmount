@@ -204,7 +204,7 @@ sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` operation:
 
 - files: `GET`/`PUT`/`DELETE /v1/files/{path}`, `/v1/stat`, `/v1/list`, `/v1/lookup`,
-  `/v1/edit`, `/v1/write-batch`, `/v1/read-batch`;
+  `/v1/edit`, `/v1/batch`, `/v1/read-batch`;
 - structure: `/v1/move`, `/v1/delete-folder`, `/v1/metadata`, `/v1/links`, `/v1/anchors`;
 - permissions and settings: `/v1/acl`, `/v1/acl/readable-ids`, `/v1/tenant/settings`;
 - search: `/v1/glob`, `/v1/grep`, `/v1/tree`;
@@ -221,10 +221,22 @@ Conditional and retried requests:
 - `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
-- `POST /v1/edit` and `POST /v1/write-batch` take no key. A `503` with
-  `x-mindmount-not-started: true` (the buffered-body cap) means the request did nothing, so the
-  client sends it again after its `Retry-After` (at most 5 s); any other failure of these two
-  is final. Other retries keep their backoff and do not read `Retry-After`.
+- `POST /v1/batch` takes a key per item (`key`, as `Idempotency-Key`), and the client retries
+  a batch whose every item has one like a keyed `PUT`. `POST /v1/edit` takes no key. A `503`
+  with `x-mindmount-not-started: true` (the buffered-body cap) means the request did nothing,
+  so the client sends an edit, or a batch with an unkeyed item, again after its `Retry-After`
+  (at most 5 s); any other failure of these is final. Other retries keep their backoff and do
+  not read `Retry-After`.
+- `POST /v1/batch` writes and deletes many files in one request (`multipart/form-data`): a
+  first part `items`, JSON `{"items": [...]}` with `{"op": "put", "path", "body"}` or
+  `{"op": "delete", "path"}` and the optional `if_match`, `if_none_match` (`"*"`), `key`,
+  `media_type`, `metadata` and `external_key`, then one `application/octet-stream` part per
+  put, named as its item's `body`. It answers `200` with one result per item, in order, each
+  the status and entry or error its single-file route would give, plus the tenant's
+  `inline_max_bytes`. At most 1,000 items, and put bodies of at most 64 MiB in all (the
+  request may be 8 MiB larger for the item list and part headers): `413` beyond that. A
+  malformed request (a missing part, the same path twice, a path above another item's) is
+  refused whole with `400`.
 - `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
@@ -295,21 +307,29 @@ compresses full-page images in the write-ahead log.
 2. **Lock table.** Writes take one transaction-scoped advisory lock per path: the written
    path exclusively and every ancestor folder shared, all in one statement in a global path
    order. A single-file write, move, link or ACL change needs only a few dozen. A
-   `write-batch` needs one per distinct path across its items, roughly
+   `POST /v1/batch` needs one per distinct path across its items, roughly
    `items × (ancestor folders not shared with other items + 1)`, plus a few hundred relation
-   locks. Measured on 1,000-item batches (`tests/bench.rs`):
+   locks. Measured on stock Postgres with 1,000-item batches holding their locks: the
+   first row by `two_npm_like_batches_fit_stock_postgres` (`tests/it/batch.rs`), two
+   batches at once; the second once, by a one-off run of the same measurement that is not
+   kept as a test:
 
-   | Batch | Advisory locks | Peak `pg_locks` entries |
-   |---|---|---|
-   | 1,000 files in 50 shared folders | 1,053 | 1,376 |
-   | 1,000 files, each in its own 4-folder chain | 5,003 | 5,109 |
+   | Batch | Advisory locks per batch |
+   |---|---|
+   | 1,000 files of an `npm ci` (100 packages in one `node_modules`) | 1,203 |
+   | 1,000 files, each 5 folders deep in its own chain (worst case) | 5,002 |
 
-   Postgres sizes its shared lock table as roughly `max_locks_per_transaction ×
-   (max_connections + max_prepared_transactions)`, about 7,700 entries with the defaults
-   (64 × ~120 backends). Two deep batches at once exhaust it ("out of shared memory").
-   Size it for your peak of concurrent batches: for example, four concurrent worst-case
-   batches need about 20,000 entries, so `max_locks_per_transaction = 256` with 100
-   connections. Shallow batches that share folders need far fewer.
+   Postgres sizes its shared lock table as `max_locks_per_transaction × (backend slots +
+   max_prepared_transactions)`, where the backend slots are `max_connections` plus the
+   autovacuum workers, background workers and WAL senders: about 7,800 entries with the
+   Postgres 17 defaults (64 × 122). Two `npm ci` batches at once (2,406) fill less than half of
+   it, even counted against `max_connections` alone (6,400). Size it for your peak of
+   concurrent worst-case batches, about 5,000 entries for each writer that sends one:
+   `max_locks_per_transaction ≥ 5,000 × writers / max_connections`, for example 256 with
+   100 connections for four at once. Two worst-case batches at once (10,004) held on the
+   stock test container only because a full lock table borrows from Postgres's unallocated
+   shared memory, which other uses share and nothing reserves; once that runs out, a batch
+   fails with "out of shared memory".
 
 3. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
@@ -360,14 +380,20 @@ compresses full-page images in the write-ahead log.
 6. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
    (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits
    at most `limits.upload_slot_wait_secs` (30) for one of `limits.large_upload_concurrency`
-   slots, then gets 503 with `Retry-After`. `write-batch` and `edit` read their whole body
+   slots, then gets 503 with `Retry-After`. `batch` and `edit` read their whole body
    before they run; at most `limits.buffered_body_concurrency` (8) of them run at once per
    server, and the next waits up to `limits.buffered_body_wait_secs` (10) for its turn, then
    gets 503 with `Retry-After` and `x-mindmount-not-started: true`. The client sends such a
    request again after at least its `Retry-After` (up to 5 s), and waits up to 60 s for an
-   `edit` or `write-batch` answer.
+   `edit` or `batch` answer.
 
-7. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
+7. **Reverse proxy.** A proxy in front of the server must let a request body of at least
+   72 MiB through: a `POST /v1/batch` carries up to 64 MiB of put bodies (`BATCH_MAX_BYTES`)
+   plus up to 8 MiB for its item list and part headers (`BATCH_OVERHEAD_BYTES`). nginx allows
+   1 MiB by default; set at least `client_max_body_size 72m;` (a `PUT` of a large file needs
+   up to `limits.max_file_bytes`). A smaller limit refuses large batches with `413`.
+
+8. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
    `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
    to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces.
 
@@ -377,21 +403,24 @@ compresses full-page images in the write-ahead log.
 tenant with 110,000 files (22,000 folders) and 20 neighbour tenants in the same partition,
 then times requests over loopback HTTP. The targets are steady-state: before sampling, the
 benchmark opens every pooled database connection and sends each kind of request across all
-of them, and every request is built before its timer starts. Results on an Apple-silicon Mac
-with Postgres in Docker Desktop (database round trip ≈ 0.28 ms), release build, two runs
-(the slower one shown):
+of them, and every request is built before its timer starts. Results on a 2-vCPU arm64 Linux
+box with Postgres in Docker (database round trip ≈ 0.23 ms), release build, one run:
 
 | Operation | Target | p50 | p99 | Met |
 |---|---|---|---|---|
-| stat | p99 < 10 ms | 1.0 ms | 1.5 ms | yes |
-| inline read | p99 < 10 ms | 1.0 ms | 3.2 ms | yes |
-| list, first page of 22k children | p50 < 5 ms | 3.1 ms | 6.0 ms | yes |
-| literal grep over 110k files | p50 < 500 ms | 170 ms | 190 ms | yes |
-| `write-batch`, 1,000 files | p50 < 300 ms | 139 ms | 149 ms | yes |
-| `write-batch`, 1,000 files, deep paths | — | 146 ms | 152 ms | — |
+| stat | p99 < 10 ms | 0.79 ms | 0.99 ms | yes |
+| inline read | p99 < 10 ms | 0.99 ms | 5.5 ms | yes |
+| list, first page of 22k children | p50 < 5 ms | 5.04 ms | 14.0 ms | no, by 0.04 ms |
+| literal grep over 110k files | p50 < 500 ms | 278 ms | 293 ms | yes |
+| `batch`, 1,000 files | p50 < 300 ms | 125.09 ms | 138.87 ms | yes |
+| `batch`, 1,000 files, deep paths | — | 133.25 ms | 148.31 ms | — |
 
-The first request on a fresh connection pool is slower and is not held to the targets:
-stat about 6 ms, inline read 4–5 ms, list about 39 ms. A batch takes all its advisory locks in
+The list code is unchanged since an earlier run on an Apple-silicon Mac with Postgres in
+Docker Desktop (round trip ≈ 0.28 ms, the slower of two runs), which met every target: stat
+p50 1.0 ms, inline read 1.0 ms, list 3.1 ms (p99 6.0 ms), grep 170 ms. The first request on a
+fresh connection pool is slower and is not held to the targets: stat about 32 ms, inline read
+about 5.5 ms, list about 171 ms on the Linux box (about 6 ms, 4–5 ms and 39 ms on the Mac).
+A batch takes all its advisory locks in
 one statement, so its time no longer grows with one database round trip per lock (before:
 1,000-file batch p50 359 ms, deep 927 ms, with a 0.33 ms round trip). The list query is
 planned for its actual parameters on every call: a cached generic plan made the list p50
@@ -452,11 +481,42 @@ How it behaves:
   (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
   reads. The conflict is listed in `/.mindmount/errors`; opening the file again reads the
   new version.
-- Written data is saved on `close` and `fsync`. A file only created or truncated is saved
-  at its last release (see below). Saves are conditional on the version this mount
+- Folder prefetch: when a program probes names that are not there (a package manager looking for
+  files), the second miss in a folder within 1 s lists the folder once (one page of up to 1,000
+  names) instead of asking the server about each name. For 1 s the listing answers lookups in
+  that folder, found or not found; the mount's own changes always win, and a failed listing is
+  never taken as "not found". A name another mount or an API client creates (or deletes) can take up to 1 s to show to a lookup
+  in a folder this mount just listed; an `ls` of the folder shows it at once, unless a recursive
+  walk is in progress.
+- A listing that answers `404` (nothing visible at or below the folder) answers every name in it "not found" for 1 s.
+- The first miss in a folder this mount made lists it at once, and `mkdir` takes a name a recent listing lacks as free, with no `stat`.
+- A `404` from `stat` is kept for 1 s like a found record, so the checks right after a lookup send no second `stat`; a lookup it answers is cached by the kernel only for the time it has left.
+- During `rm -r`, a folder's attributes come from its record (less than 1 s old) through this mount's deletes below it: about one `stat` per folder per second.
+- A recursive read does not start while this mount has a delete queued or in flight at or below its root.
+- Saves are grouped. Written data is queued on `close`, and `close()` of a queued new file returns
+  before the save, while `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; a file saved directly (see below: over the inline limit, `O_APPEND`, a
+  replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see
+  below). A closed file waiting in the queue keeps its content in memory, so the files the
+  queue holds use no open files in the mount process; that memory is at most about three full
+  batches, about 192 MiB (direct saves of files over the inline limit are not counted; each
+  holds its own upload body). The mount sends the queue as one batch request (`POST /v1/batch`) once
+  `group_commit_window_ms` (10 ms) has passed since the first entry, or when 1,000 entries or
+  64 MiB are waiting, with one batch in flight at a time. `unlink` of a file is queued the
+  same way, from the mount's record of the file whatever its age (no `stat` first), and hides
+  the name at once, so `rm -r` of a large tree sends a few batches, not a
+  request per file, and its `rmdir` answers locally. If the file changed on another mount since the
+  record, the server refuses the delete: a line goes to `/.mindmount/errors` and the file shows
+  again. `fsync` (on any descriptor, so `sync F`
+  works) sends the queue, waits, and saves directly what the queue does not take; a rename, an append, a truncate of a closed file and an `rmdir` that cannot answer
+  locally first send the queue and wait for the answer. A file the batch cannot carry (over the
+  tenant's inline limit, 256 KiB by default, or opened with `O_APPEND`) is saved directly.
+  Saves are conditional on the version this mount
   last read or saved for the file (else the version current when it was opened for
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
-  problem is listed in `/.mindmount/errors`. There are no conflict copies.
+  problem is listed in `/.mindmount/errors` (operation `save`, `delete`, or `create` for a
+  lost exclusive create). For a new file's queued save, an error reaches `close` only for a descriptor
+  opened before the failure, and once; otherwise the next `fsync` of the file reports it. There are no conflict
+  copies.
 - Within one mount, a reader sees writes that are not saved yet.
 - A file replaced by a folder (or the reverse) on another client shows as the new kind;
   descriptors already open on the old file keep reading it and save nothing. A folder made
@@ -465,18 +525,38 @@ How it behaves:
   the data. The unsaved file stays readable by name: copy it elsewhere (`cp`) and close it
   to save its contents. Once the file is closed, the folder shows the server's file.
 - The `mtime` and `ctime` of a change that waits for its save are the local change time.
-  This mount keeps that time for the version it saved. Other mounts, and this mount after
-  a restart, show the server's time, so `mtime` can differ across mounts and moves once
-  on remount.
-- `cat a > b` and `echo two > f` upload once. A file changed only by `O_TRUNC`, a plain
+  This mount keeps that time for the version it saved, until a rename, which shows the
+  server's time of the move. Other mounts, and this mount after a restart, show the
+  server's time, so `mtime` can differ across mounts and moves once on remount.
+- A folder's `mtime` and `ctime` are the time of this mount's last create, delete, rename,
+  `mkdir` or `rmdir` in it (or of its own `mkdir`) when that is later than the server's; the
+  server gives a folder that exists only through its files no time. A queued save landing
+  does not change it.
+- `cat a > b` and `echo two > f` save once. A file changed only by `O_TRUNC`, a plain
   create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
-  released, just after `close()` returns. A failed save there shows only in
-  `/.mindmount/errors`, and other mounts and API clients do not see the file until then
-  (not while another descriptor keeps it open). `>>` sends only the new bytes.
-- A save whose response was lost is retried with the same idempotency key on the next
-  `close` or `fsync` while another descriptor keeps the file open, so it is never applied
-  twice. A `rename` or `unlink` of the file settles it first. After the last close
-  unsaved written data is discarded and listed in `/.mindmount/errors`.
+  released, just after `close()` returns. Other mounts and API clients do not see the file
+  until its batch is answered (not while another descriptor keeps it open). `>>` sends only
+  the new bytes.
+- Exclusive create (`O_EXCL`): a name on `immediate_claim_names` (default `["*.lock"]`) claims
+  the name on the server at once with an empty file, and `EEXIST` if it exists, so lock files
+  stay exclusive across machines. Any other name is created locally and sent once with
+  "must not exist"; a name another machine created in the meantime makes that save fail with
+  `ESTALE` (an errors line, operation `create`).
+- A folder made with `mkdir` answers "not found" for names it does not know for
+  `negative_ttl_ms`, with no request; listing it ends that. Files another machine writes
+  inside show within about 1 s.
+- After a lost answer (timeout, dropped connection, `5xx`) the queued saves and deletes keep
+  their idempotency keys and are sent again in the background (100 ms, doubling, up to 5 s),
+  so a save is never applied twice. While one at or below a path is being retried, `rename`,
+  `unlink` and `rmdir` of that path fail with `EIO` or `ETIMEDOUT` and change nothing. A batch
+  that fails as a whole fails every `fsync` waiting on it, including that of a file still
+  queued behind it. A batch the server refuses as a whole (`400`, or `413`) fails its files
+  with `EIO`; they are not sent again by the mount, `fsync` returns `EIO` until the file is
+  written again, and the errors line for a `413` says "the request body is over a limit on the
+  path to the server (a proxy body-size limit?)". A `401` or `403` still refused after the
+  mount reloads its token fails the batch's files the same way, with the error a single save
+  would get: they are sent again only once written again. After the last close, unsaved
+  written data that was never queued is discarded and listed in `/.mindmount/errors`.
 - A save or create inside a folder being renamed waits for the rename and lands under the
   new name.
 - Empty folders exist only in the mount until a file is written inside them.
@@ -485,9 +565,12 @@ How it behaves:
   which never resolves, so it can never reach a file on the host.
 - There are no executable bits: run scripts with their interpreter.
 - Some names are rejected when creating a path below the mount root and return `EPERM`:
-  `node_modules`, `.venv`, `venv`, `__pycache__`, `.git`, `target`, `.tox`, `.mypy_cache`,
-  `.pytest_cache`, `.cache`, `*.swp`, `*.swo`, `*~`, `.#*` and `4913`. Install
-  dependencies outside the mount. Replace the list with `rejected_names`.
+  `__pycache__`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.cache`, `*.swp`, `*.swo`,
+  `*~`, `.#*` and `4913`. `node_modules`, `.venv`, `venv`, `target` and `.git` are allowed. Replace
+  the list with `rejected_names`.
+- A reverse proxy in front of the server must let a request body of at least 72 MiB through
+  (nginx: `client_max_body_size 72m;`, its default is 1 MiB), or large batches fail with `413`
+  (see Production setup).
 
 ### The status folder
 
@@ -495,7 +578,8 @@ How it behaves:
 `grep -r`, and a server entry with that name at the mount root is hidden.
 
 - `status`: `key: value` lines: server, root, read-only, `reachable`, last success, last
-  error, token expiry, dirty buffers, cache usage and request counts. `reachable` is
+  error, token expiry, dirty buffers, `queued: <entries>` (saves and deletes waiting for the
+  next batch), `batch in flight: <items or 0>`, cache usage and request counts. `reachable` is
   `unknown` before the first request, then `yes` or `no`. Reading the file fails if the
   mount process is gone, so it works as a health check (an empty folder does not).
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
@@ -507,13 +591,15 @@ How it behaves:
 ### Shutdown
 
 On `SIGTERM` or `SIGINT` the mount first lazily detaches itself (new opens stop; files
-that are open still save when they are closed), then uploads every dirty buffer at once
-within `shutdown_flush_deadline_secs` and logs any it could not save, then waits up to
+that are open still save when they are closed), then sends the queue, batch after batch, and
+uploads every other dirty buffer at once within `shutdown_flush_deadline_secs`, and logs any
+it could not save (entries still queued, and files whose batch was refused, included), then waits up to
 5 s for the FUSE session to end. If processes still hold the mount, it saves (or logs as
 not saved) the writes they made since, within at most 2 s, and exits regardless. A second
 `SIGTERM` or `SIGINT` during this stops the mount at once: it logs how many buffers were not
-saved and exits with status 1. The whole shutdown takes at most
-`shutdown_flush_deadline_secs` plus 5 s. If someone unmounts it instead, every file was
+saved and exits with status 1. A batch still in flight when the deadline passes is reported
+as not saved, yet the server may still apply it after the report. The whole shutdown takes at
+most `shutdown_flush_deadline_secs` plus 5 s. If someone unmounts it instead, every file was
 already closed: written data its own close did not save was discarded and listed in
 `/.mindmount/errors`, so there is nothing left to save and the mount exits.
 
@@ -525,7 +611,7 @@ Unknown keys are an error.
 | Key | Default | Meaning |
 |---|---|---|
 | `attr_ttl_ms` | `1000` | How long the kernel caches attributes and names (must be above 0) |
-| `negative_ttl_ms` | `1000` | How long the kernel caches "not found", only after a real `404` |
+| `negative_ttl_ms` | `1000` | How long the kernel caches "not found" after a real `404`, and how long a new folder answers "not found" itself |
 | `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted (must be above 0) |
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
@@ -533,6 +619,8 @@ Unknown keys are an error.
 | `read_ahead_chunks` | `4` | Chunks fetched ahead of a sequential reader of a large file (0: none) |
 | `max_in_flight` | `64` | Requests to the server at the same time |
 | `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |
+| `group_commit_window_ms` | `10` | How long saves wait in the queue before they are sent as one batch; `0` sends as soon as no batch is in flight |
+| `immediate_claim_names` | `["*.lock"]` | Name patterns (globs) whose exclusive create claims the name on the server at once |
 | `rejected_names` | the list above | Name patterns (globs) refused with `EPERM` |
 | `quiet` | `false` | Hide the mount's start, stop and save-report lines |
 

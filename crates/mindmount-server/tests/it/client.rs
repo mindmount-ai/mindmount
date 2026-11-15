@@ -9,24 +9,27 @@ use axum::body::Body as AxumBody;
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::IntoResponse;
+use bytes::Bytes;
 use common::{ADMIN_SCOPES, TestApp, p};
 use mindmount_client::{
-    Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy, SETTINGS_UPDATE_ATTEMPTS, Uuid,
-    WriteCondition, WriteOptions,
+    Auth, BatchRequest, Client, ClientConfig, ClientError, Fetched, RetryPolicy,
+    SETTINGS_UPDATE_ATTEMPTS, Uuid, WriteCondition, WriteOptions,
 };
 use mindmount_proto::api::{
-    EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest, ReadBatchRequest,
+    BatchDelete, BatchItem, BatchPut, EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest,
+    MoveRequest, ReadBatchRequest,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
+use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
 use mindmount_proto::wire::NOT_STARTED_HEADER;
 
 fn client(app: &TestApp) -> Client {
     Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
 }
 
-/// Every deadline ends a call to a server that never answers; `edit` and `write-batch` use
-/// the queued deadline.
+/// Every deadline ends a call to a server that never answers; `edit` and `batch` use the
+/// queued deadline.
 #[tokio::test]
 async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -69,7 +72,12 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
         })
         .await;
     let changes = fs.changes(&p("/"), true, None).await;
-    let write_batch = fs.write_batch(vec![]).await;
+    let batch = fs
+        .batch(BatchRequest {
+            items: vec![delete_item("/a.md", None)],
+            bodies: vec![],
+        })
+        .await;
     let grep = fs
         .grep(&GrepRequest {
             path: p("/"),
@@ -86,10 +94,7 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
     assert!(matches!(edit, Err(ClientError::Timeout)), "{edit:?}");
     assert!(matches!(glob, Err(ClientError::Timeout)), "{glob:?}");
     assert!(matches!(changes, Err(ClientError::Timeout)), "{changes:?}");
-    assert!(
-        matches!(write_batch, Err(ClientError::Timeout)),
-        "{write_batch:?}"
-    );
+    assert!(matches!(batch, Err(ClientError::Timeout)), "{batch:?}");
     assert!(matches!(grep, Err(ClientError::Timeout)), "{grep:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
@@ -1210,6 +1215,127 @@ async fn a_keyed_move_whose_response_is_lost_is_answered_by_the_retry() {
     assert_eq!(moved.to, p("/m-dst.md"));
     assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice, applied once");
     assert_eq!(direct.read(&p("/m-dst.md")).await.unwrap().as_ref(), b"new");
+}
+
+/// A put of `content` at `path`, its body part named after the item's place in the batch.
+fn put_item(path: &str, part: &str, key: Option<Uuid>) -> BatchItem {
+    BatchItem::Put(BatchPut {
+        path: p(path),
+        body: part.to_owned(),
+        if_match: None,
+        if_none_match: Some("*".to_owned()),
+        key,
+        media_type: None,
+        metadata: None,
+        external_key: None,
+    })
+}
+
+fn delete_item(path: &str, key: Option<Uuid>) -> BatchItem {
+    BatchItem::Delete(BatchDelete {
+        path: p(path),
+        if_match: None,
+        key,
+    })
+}
+
+#[tokio::test]
+async fn client_batch_round_trip() {
+    let app = TestApp::spawn().await;
+    let fs = client(&app);
+    fs.put(&p("/gone.md"), "old", None).await.unwrap();
+
+    let answer = fs
+        .batch(BatchRequest {
+            items: vec![
+                put_item("/a.md", "0", None),
+                delete_item("/gone.md", None),
+                put_item("/dir/b.bin", "2", None),
+            ],
+            bodies: vec![
+                ("0".to_owned(), Bytes::from_static(b"alpha")),
+                ("2".to_owned(), Bytes::from_static(&[0, 1, 2])),
+            ],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(answer.inline_max_bytes, DEFAULT_INLINE_MAX_BYTES as u64);
+    let statuses: Vec<u16> = answer.items.iter().map(|item| item.status).collect();
+    assert_eq!(statuses, [201, 204, 201]);
+    let paths: Vec<_> = answer
+        .items
+        .iter()
+        .filter_map(|item| item.entry.as_ref().map(|entry| entry.path.clone()))
+        .collect();
+    assert_eq!(paths, [p("/a.md"), p("/dir/b.bin")]);
+    assert_eq!(fs.read(&p("/a.md")).await.unwrap().as_ref(), b"alpha");
+    assert_eq!(fs.read(&p("/dir/b.bin")).await.unwrap().as_ref(), [0, 1, 2]);
+    assert!(matches!(
+        fs.stat(&p("/gone.md")).await,
+        Err(error) if error.code() == Some(ErrorCode::NotFound)
+    ));
+}
+
+/// The multipart body is built again for the retry, and the keys answer it with the first
+/// results: each file is written once, and its `if_none_match` does not fail the retry.
+#[tokio::test]
+async fn client_batch_retries_a_keyed_batch_after_a_lost_answer() {
+    let app = TestApp::spawn().await;
+    let (proxy, seen) = lossy_proxy(app.base_url.clone(), Method::POST, Loss::Status).await;
+    let fs = through(&proxy, &app);
+
+    let answer = fs
+        .batch(BatchRequest {
+            items: vec![
+                put_item("/k1.md", "0", Some(Uuid::new_v4())),
+                put_item("/k2.md", "1", Some(Uuid::new_v4())),
+            ],
+            bodies: vec![
+                ("0".to_owned(), Bytes::from_static(b"one")),
+                ("1".to_owned(), Bytes::from_static(b"two")),
+            ],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice");
+    for (item, path) in answer.items.iter().zip(["/k1.md", "/k2.md"]) {
+        assert_eq!(item.status, 201, "{item:?}");
+        let entry = item.entry.as_ref().unwrap();
+        assert_eq!(entry.version, Some(Version::new(1)), "{path} written once");
+    }
+    let direct = client(&app);
+    assert_eq!(direct.read(&p("/k1.md")).await.unwrap().as_ref(), b"one");
+    assert_eq!(direct.read(&p("/k2.md")).await.unwrap().as_ref(), b"two");
+}
+
+/// A lost answer may hide a write, and an item without a key cannot be answered by a retry:
+/// such a batch is sent once.
+#[tokio::test]
+async fn a_batch_with_an_unkeyed_item_is_not_sent_again_after_a_lost_answer() {
+    let app = TestApp::spawn().await;
+    let (proxy, seen) = lossy_proxy(app.base_url.clone(), Method::POST, Loss::Status).await;
+    let fs = through(&proxy, &app);
+
+    let sent = fs
+        .batch(BatchRequest {
+            items: vec![
+                put_item("/u1.md", "0", Some(Uuid::new_v4())),
+                put_item("/u2.md", "1", None),
+            ],
+            bodies: vec![
+                ("0".to_owned(), Bytes::from_static(b"one")),
+                ("1".to_owned(), Bytes::from_static(b"two")),
+            ],
+        })
+        .await;
+
+    assert!(
+        matches!(sent, Err(ClientError::Api { status: 502, .. })),
+        "{sent:?}"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "sent once");
 }
 
 fn subtree_page_request(prefix: &str, max_bytes: Option<usize>) -> ReadBatchRequest {

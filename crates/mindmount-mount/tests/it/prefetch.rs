@@ -8,29 +8,24 @@ use common::{Harness, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mo
 use mindmount_mount::OpenMode;
 use mindmount_mount::attr::{Ino, Kind};
 use mindmount_mount::remote::{Hold, RequestKind};
-use mindmount_proto::api::WriteBatchItem;
 use tokio::task::JoinHandle;
 
 /// 4 × 4 × 4 folders with 2 small text files each (128 files, 84 folders).
 async fn seed_tree(h: &Harness) {
-    let mut items = Vec::new();
+    let mut files = Vec::new();
     for a in 0..4 {
         for b in 0..4 {
             for c in 0..4 {
                 for f in 0..2 {
-                    items.push(WriteBatchItem {
-                        path: p(&format!("/tree/d{a}/d{b}/d{c}/f{f}.txt")),
-                        content: format!("line {a}{b}{c}{f}\nNEEDLE\n"),
-                        media_type: None,
-                        external_key: None,
-                        metadata: None,
-                        if_version: None,
-                    });
+                    files.push((
+                        p(&format!("/tree/d{a}/d{b}/d{c}/f{f}.txt")),
+                        format!("line {a}{b}{c}{f}\nNEEDLE\n"),
+                    ));
                 }
             }
         }
     }
-    h.api().write_batch(items).await.unwrap();
+    h.put_many(files).await;
 }
 
 /// `grep -r`: depth-first, opendir + readdir every folder, open + read every file.
@@ -198,6 +193,7 @@ async fn a_subtree_read_answered_before_this_mounts_save_never_rolls_the_file_ba
     h.names_at(DEEP_FOLDER).await;
     assert_eq!(h.read_file(&file).await.unwrap(), b"mine");
     h.write_file(&file, b"mine again").await.unwrap();
+    h.settle().await;
     assert_eq!(h.server_bytes(&file).await, b"mine again");
 }
 
@@ -211,6 +207,32 @@ async fn an_unlink_during_a_subtree_read_stays_unlisted() {
     hold.release();
     walk.await.unwrap();
     assert_eq!(h.names_at(DEEP_FOLDER).await, [".", "..", "f0.txt"]);
+}
+
+#[tokio::test]
+async fn a_walk_without_deletes_still_reads_the_subtree() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    start_walk(&h).await;
+}
+
+#[tokio::test]
+async fn a_walk_that_deletes_starts_no_subtree_read() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    let folder = h.ino(DEEP_FOLDER).await;
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    h.core.unlink(folder, "f1.txt").await.unwrap();
+    let before = h.counts();
+    for folder in ["/tree", "/tree/d0", "/tree/d0/d0"] {
+        let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
+        h.core.releasedir(fh);
+    }
+    let used = h.counts().since(&before);
+    assert_eq!(used[RequestKind::ReadBatch], 0, "{used:?}");
+    assert!(used[RequestKind::List] >= 1, "{used:?}");
+    hold.release();
+    h.settle().await;
 }
 
 #[tokio::test]
@@ -271,8 +293,8 @@ async fn a_change_inside_a_walk_relists_only_the_changed_folders() {
     let used = h.counts().since(&before);
     assert_eq!(
         (used[RequestKind::ReadBatch], used[RequestKind::List]),
-        (0, 0),
-        "{used:?}"
+        (0, 1),
+        "the lookup of `tree`, the second miss in the root, lists the root: {used:?}"
     );
 
     let changed = h.names_at(DEEP_FOLDER).await;
@@ -280,8 +302,8 @@ async fn a_change_inside_a_walk_relists_only_the_changed_folders() {
     let used = h.counts().since(&before);
     assert_eq!(
         (used[RequestKind::ReadBatch], used[RequestKind::List]),
-        (0, 1),
-        "{used:?}"
+        (0, 2),
+        "the root's listing above, and the changed folder's: {used:?}"
     );
 }
 
@@ -316,20 +338,10 @@ async fn a_flush_inside_a_walk_shows_in_the_next_listing() {
 async fn a_subtree_over_the_page_cap_is_abandoned_and_not_retried_during_the_backoff() {
     let h = Harness::with_config(|config| config.subtree_max_pages = 2).await;
     // The server pages a subtree read at 1000 entries: 2100 files take three pages.
-    for chunk in (0..2100).collect::<Vec<_>>().chunks(700) {
-        let items = chunk
-            .iter()
-            .map(|n| WriteBatchItem {
-                path: p(&format!("/big/a/b/f{n:04}.txt")),
-                content: "x".into(),
-                media_type: None,
-                external_key: None,
-                metadata: None,
-                if_version: None,
-            })
-            .collect();
-        h.api().write_batch(items).await.unwrap();
-    }
+    let files = (0..2100)
+        .map(|n| (p(&format!("/big/a/b/f{n:04}.txt")), "x".to_owned()))
+        .collect();
+    h.put_many(files).await;
     for _ in 0..2 {
         for folder in ["/big", "/big/a"] {
             let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
