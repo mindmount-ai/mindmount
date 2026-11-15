@@ -219,9 +219,6 @@ async fn serve(
             forwarded.heads.forwarded(&chunk[..read]);
             forwarded.bytes.fetch_add(read as u64, Ordering::SeqCst);
             if server_tx.write_all(&chunk[..read]).await.is_err() {
-                // The server closed after answering without reading the whole body: the rest
-                // is read and dropped, so the client gets that answer, not a reset.
-                while client_rx.read(&mut chunk).await.is_ok_and(|read| read > 0) {}
                 return;
             }
         }
@@ -229,14 +226,19 @@ async fn serve(
     let responses = async move {
         let mut chunk = vec![0u8; FORWARD_CHUNK_BYTES];
         loop {
-            let read = server_rx.read(&mut chunk).await.unwrap_or(0);
+            let read = match server_rx.read(&mut chunk).await {
+                Ok(read) => read,
+                // A reset from the server resets the client too.
+                Err(_) => return ServerSide::Lost,
+            };
             // The server answered, so it finished the request; the client never hears it.
             if lose_response.load(Ordering::SeqCst) {
                 return ServerSide::Lost;
             }
             if read == 0 {
-                // The server closed its side, as a server that answers before reading a whole
-                // body does: the client is told so, and may still finish sending.
+                // A clean close of the server's side is passed on as one (a TCP half-close):
+                // the client may still be sending. A send the server refuses then ends both
+                // connections, as a reset would.
                 let _ = client_tx.lock().await.shutdown().await;
                 return ServerSide::Closed;
             }
@@ -267,9 +269,10 @@ async fn serve(
 /// How the server's side of a forwarded connection ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerSide {
-    /// It closed its side after its last answer.
+    /// It closed its side cleanly.
     Closed,
-    /// Its answer was dropped, or could not reach the client: both connections go.
+    /// It reset the connection, or its answer was dropped or could not reach the client: both
+    /// connections go.
     Lost,
 }
 

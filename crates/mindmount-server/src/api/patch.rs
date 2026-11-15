@@ -2,11 +2,17 @@
 //! `If-Match` names; the result is stored and committed as a `PUT` of it would be (large-file
 //! writes spec, "The server's delta write").
 
-use axum::body::Body;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use futures::{StreamExt, TryStreamExt};
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt, TryStreamExt};
 use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::path::FsPath;
 
@@ -30,6 +36,57 @@ use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::settings;
 use crate::tenancy::EffectiveSettings;
+
+/// A delta write refused or replayed before its body is read (a `412`, a committed key's
+/// recorded answer, a bad header) is answered while the client is still sending. hyper then
+/// closes the connection with the body unread, and a close with unread bytes resets it, which
+/// can wipe out the answer on its way (a proxy that forwards the whole body before reading
+/// the answer, a large body in flight); a mount retrying a lost answer would never hear it. So
+/// the rest of the body is read and dropped before the answer, at most this much...
+const EARLY_ANSWER_DRAIN_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// ...and for at most this long: bounded, so a client cannot hold the server. Past either the
+/// answer goes anyway.
+const EARLY_ANSWER_DRAIN_MAX_TIME: Duration = Duration::from_secs(5);
+
+/// The request body, shared by the delta reader and the drain after the answer is decided.
+#[derive(Clone)]
+struct SharedBody(Arc<Mutex<BodyDataStream>>);
+
+impl SharedBody {
+    fn new(body: Body) -> Self {
+        Self(Arc::new(Mutex::new(body.into_data_stream())))
+    }
+
+    fn delta_stream(&self) -> BoxStream<'static, AppResult<Bytes>> {
+        self.clone().map_err(interrupted).boxed()
+    }
+
+    /// Reads and drops what is left of the body, within the drain's bounds. A body read to
+    /// its end already costs one poll.
+    async fn drain(mut self) {
+        let read_rest = async {
+            let mut read = 0;
+            while read < EARLY_ANSWER_DRAIN_MAX_BYTES {
+                match self.next().await {
+                    Some(Ok(chunk)) => read += chunk.len(),
+                    Some(Err(_)) | None => return,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(EARLY_ANSWER_DRAIN_MAX_TIME, read_rest).await;
+    }
+}
+
+impl Stream for SharedBody {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .poll_next_unpin(cx)
+    }
+}
 
 /// Loads the file under the caller's write checks, compares it with their `If-Match`, and
 /// reads its stored content in one read of its row, all in one read transaction that ends
@@ -63,12 +120,11 @@ async fn write_delta(
     op: &Operation,
     path: &FsPath,
     if_match: (NodeId, Version),
-    body: Body,
+    delta: BoxStream<'static, AppResult<Bytes>>,
     expected: ExpectedContent,
 ) -> AppResult<Response> {
     let (base, settings) = load_base(state, op, path, if_match).await?;
     let limits = IngestLimits::new(&state.config, settings.inline_max_bytes);
-    let delta = body.into_data_stream().map_err(interrupted).boxed();
     let ingested = apply_delta(state, op.tenant, &base, delta, &limits, expected).await?;
     let (node_id, version) = if_match;
     let fields = WriteFields::for_patch(node_id, version);
@@ -90,14 +146,21 @@ pub async fn patch_file(
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Response> {
-    let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
-        return Err(AppError::invalid_request("PATCH needs If-Match"));
-    };
-    let expected = ExpectedContent {
-        digest: content_digest(&headers)?,
-        hash: content_hash(&headers)?,
-    };
-    let op = op.with_idempotency_key(key);
-    let written = write_delta(&state, &op, &path, (node_id, version), body, expected).await;
-    or_replay(&state, &op, KeyedOperation::Patch(&path), written).await
+    let body = SharedBody::new(body);
+    let answer = async {
+        let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
+            return Err(AppError::invalid_request("PATCH needs If-Match"));
+        };
+        let expected = ExpectedContent {
+            digest: content_digest(&headers)?,
+            hash: content_hash(&headers)?,
+        };
+        let op = op.with_idempotency_key(key);
+        let delta = body.delta_stream();
+        let written = write_delta(&state, &op, &path, (node_id, version), delta, expected).await;
+        or_replay(&state, &op, KeyedOperation::Patch(&path), written).await
+    }
+    .await;
+    body.drain().await;
+    answer
 }

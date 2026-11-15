@@ -6,7 +6,7 @@ use crate::common;
 
 use bytes::Bytes;
 use common::proxy::Proxy;
-use common::{Harness, PAST_FRESHNESS, append_mode, p};
+use common::{Harness, append_mode, p};
 use mindmount_mount::attr::{Fh, Ino};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
@@ -22,7 +22,11 @@ const SAVE_OVERHEAD_BYTES: u64 = 64 * 1024;
 
 /// A pattern with no zero byte, so a zero read back is never a base byte.
 fn base_bytes() -> Vec<u8> {
-    (0..FILE_LEN)
+    base_of(FILE_LEN)
+}
+
+fn base_of(len: usize) -> Vec<u8> {
+    (0..len)
         .map(|i| u8::try_from(i % 251 + 1).unwrap())
         .collect()
 }
@@ -229,20 +233,25 @@ async fn no_expected_hash_on_range_deltas() {
 /// Review focus: a `PATCH` whose answer was lost is retried as a `PATCH` under its key, even
 /// once the change has grown past half the file. The server replays the first attempt's
 /// answer, so one more delta follows under a new key, on the answered version; the server
-/// ends up with the local file.
+/// ends up with the local file. The retry's body stays under the server's drain cap (8 MiB):
+/// the replay is answered before the body is read, and the proxy resets a refused send.
 #[tokio::test]
 async fn a_retried_patch_stays_a_patch_and_converges() {
+    const LEN: usize = 12 * MIB;
     let (h, proxy) = Harness::behind_proxy().await;
-    let (mut model, ino) = seeded(&h).await;
+    let mut model = base_of(LEN);
+    h.put("/f.bin", model.clone()).await;
+    let ino = h.ino("/f.bin").await;
     let base_etag = h.api().stat(&p("/f.bin")).await.unwrap().etag.unwrap();
     let opened = h.core.open(ino, read_write()).await.unwrap();
-    write(&h, opened.fh, FILE_LEN - 4096, b"first", &mut model).await;
+    write(&h, opened.fh, LEN - 4096, b"first", &mut model).await;
     let lose = h.core.lose_answers(RequestKind::Patch);
     assert!(h.core.fsync(opened.fh).await.is_err(), "the answer is lost");
     lose.release();
     let answered = h.api().stat(&p("/f.bin")).await.unwrap().etag.unwrap();
     assert_ne!(answered, base_etag, "the lost save was applied");
-    write(&h, opened.fh, 0, &vec![b'x'; 12 * MIB], &mut model).await;
+    // Over half the file: a save choosing freely would be a full upload.
+    write(&h, opened.fh, 0, &vec![b'x'; 7 * MIB], &mut model).await;
     let before = h.counts();
     let saved = h.core.fsync(opened.fh).await;
     assert_eq!(saved, Ok(()), "{}", h.core.error_log_text());
@@ -369,7 +378,12 @@ async fn a_hole_read_settles_a_lost_save_first() {
     let read = h.core.read(opened.fh, at as u64, 4096).await.unwrap();
     assert_eq!(&read[..], &model[at..at + 4096]);
     let used = h.counts().since(&before);
-    assert!(used[RequestKind::Patch] >= 1, "settled first: {used}");
+    assert_eq!(
+        used[RequestKind::Patch],
+        2,
+        "settled first: the retry, then the delta onto its answer: {used}"
+    );
+    assert!(!h.core.error_log_text().contains("ESTALE"));
     h.core.release(opened.fh).await;
     assert_same_bytes(&h.server_bytes("/f.bin").await, &model, "server");
 }
@@ -394,14 +408,29 @@ impl XorShift {
 /// on a local disk, and the server holds it.
 #[tokio::test]
 async fn parity_random_writes_cuts_and_saves() {
+    random_steps_match_a_local_file(0x9E37_79B9_7F4A_7C15, false).await;
+}
+
+/// The same with the answers of some saves lost: each is retried under its key and followed
+/// by one more delta, and the file still matches.
+#[tokio::test]
+async fn parity_random_writes_cuts_and_saves_with_lost_answers() {
+    random_steps_match_a_local_file(0xD1B5_4A32_D192_ED03, true).await;
+}
+
+/// Seeded random steps on a 20 MiB file through the mount and on `model`; with `lose_some`,
+/// every second save loses its `PATCH` answers (the save fails, its key stays pending).
+async fn random_steps_match_a_local_file(seed: u64, lose_some: bool) {
     const STEPS: usize = 60;
     const MAX_WRITE: usize = 64 * 1024;
     let h = Harness::new().await;
     let (mut model, ino) = seeded(&h).await;
     let opened = h.core.open(ino, read_write()).await.unwrap();
     let fh = opened.fh;
-    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let mut rng = XorShift(seed);
     let before = h.counts();
+    let mut saves = 0;
+    let mut lost = 0;
     for step in 0..STEPS {
         let len = model.len();
         match rng.below(10) {
@@ -425,13 +454,29 @@ async fn parity_random_writes_cuts_and_saves() {
                 let end = (at + size).min(len);
                 assert_same_bytes(&read, &model[at..end], &format!("read at step {step}"));
             }
-            _ => h.core.fsync(fh).await.unwrap(),
+            _ => {
+                saves += 1;
+                if lose_some && saves % 2 == 0 {
+                    let lose = h.core.lose_answers(RequestKind::Patch);
+                    if h.core.fsync(fh).await.is_err() {
+                        lost += 1;
+                    }
+                    lose.release();
+                } else {
+                    let saved = h.core.fsync(fh).await;
+                    assert_eq!(saved, Ok(()), "step {step}: {}", h.core.error_log_text());
+                }
+            }
         }
     }
     h.core.fsync(fh).await.unwrap();
     h.core.release(fh).await;
     let used = h.counts().since(&before);
     assert!(used[RequestKind::Patch] > 0, "deltas were sent: {used}");
+    if lose_some {
+        assert!(lost >= 2, "{lost} saves lost their answers");
+    }
+    assert!(!h.core.error_log_text().contains("ESTALE"));
     assert_same_bytes(&h.server_bytes("/f.bin").await, &model, "server");
 }
 
@@ -450,7 +495,5 @@ async fn a_file_saved_by_a_delta_reads_back_whole() {
     h.core.fsync(opened.fh).await.unwrap();
     assert_eq!(h.counts().since(&before)[RequestKind::Patch], 1);
     h.core.release(opened.fh).await;
-    // Room for a detached copy of the buffer into the content cache, were one made.
-    tokio::time::sleep(PAST_FRESHNESS).await;
     assert_same_bytes(&h.read_file("/f.bin").await.unwrap(), &model, "read back");
 }

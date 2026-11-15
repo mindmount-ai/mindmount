@@ -172,9 +172,9 @@ async fn reading_through_an_append_handle_fills_its_holes() {
     assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
 }
 
-/// Appends to a file over the inline limit, then loses the save's answer: the flush
-/// reports it (a direct upload). The handle reads the file first, so the save fetches no
-/// hole while answers are lost.
+/// Appends to a file over the inline limit, then loses the save's answer: the flush reports
+/// it, since the save is a range delta sent directly, not a batch item. The handle reads the
+/// file first and checks it.
 async fn lose_an_append_save(h: &Harness, proxy: &common::proxy::Proxy) -> (Vec<u8>, Fh) {
     let base = over_the_inline_limit();
     h.put("/log.txt", base.clone()).await;

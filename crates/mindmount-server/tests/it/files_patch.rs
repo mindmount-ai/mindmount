@@ -16,7 +16,7 @@ use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_hea
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::types::EntryMeta;
-use mindmount_proto::wire::{CONTENT_HASH_HEADER, IDEMPOTENCY_KEY_HEADER};
+use mindmount_proto::wire::{CONTENT_HASH_HEADER, IDEMPOTENCY_KEY_HEADER, TENANT_HEADER};
 use mindmount_server::app::AppState;
 use mindmount_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, ComposedUpload,
@@ -524,6 +524,66 @@ async fn a_committed_key_replays_after_412() {
         .await
         .unwrap();
     assert_refused(put_with_the_key, 412, ErrorCode::VersionConflict).await;
+}
+
+/// Under the server's drain cap, so the whole body is read before the answer.
+const STRICT_BODY_BYTES: usize = 6 * 1024 * 1024;
+
+/// A `PATCH` over a plain TCP connection that sends its whole body before it reads anything,
+/// as a proxy that forwards the request first does, and asks the server to close after its
+/// answer: the answer's head and body as text. A reset while sending fails the test.
+async fn strict_patch(
+    app: &TestApp,
+    path: &str,
+    if_match: &ETag,
+    key: &str,
+    body: &[u8],
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let address = app.base_url.trim_start_matches("http://");
+    let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "PATCH {} HTTP/1.1\r\nhost: {address}\r\n{TENANT_HEADER}: {}\r\nif-match: {}\r\n\
+         {IDEMPOTENCY_KEY_HEADER}: {key}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        Actor::file_url(path),
+        app.tenant,
+        if_match.as_str(),
+        body.len()
+    );
+    connection.write_all(head.as_bytes()).await.unwrap();
+    connection
+        .write_all(body)
+        .await
+        .expect("the whole body is sent: the server reads it before closing");
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), connection.read_to_end(&mut answer))
+        .await
+        .expect("the answer arrives")
+        .expect("the answer is read, not reset");
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// A retry of a committed key is answered before its body is read (the base changed, so the
+/// recorded answer is replayed). The server reads the rest of the body before answering, so
+/// a client that sends its whole body first still gets that answer, not a reset.
+#[tokio::test]
+async fn a_replayed_answer_reaches_a_client_that_sends_its_whole_body_first() {
+    let app = TestApp::spawn().await;
+    let etag = put_bytes(&app, "/log.md", b"a".to_vec()).await;
+    let key = uuid::Uuid::new_v4().to_string();
+    let delta = encode(&[copy(0, 1), literal(pattern(STRICT_BODY_BYTES))]);
+    let keyed = [(IDEMPOTENCY_KEY_HEADER, key.clone())];
+    let first = patch(&app, "/log.md", Some(&etag), delta.clone(), &keyed).await;
+    assert_eq!(first.status(), 200);
+    let answer = strict_patch(&app, "/log.md", &etag, &key, &delta).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let replayed_etag = format!("etag: {}", etag_of(&first).as_str());
+    assert!(
+        answer
+            .to_lowercase()
+            .contains(&replayed_etag.to_lowercase()),
+        "{answer}"
+    );
 }
 
 #[tokio::test]
