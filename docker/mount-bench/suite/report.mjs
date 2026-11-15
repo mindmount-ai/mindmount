@@ -52,6 +52,7 @@ const REQUIRED_HEADER_VARIABLES = [
   "HEADER_SMOKE",
   "HEADER_GROUPS",
   "HEADER_SQLITE_COMMITS",
+  "HEADER_S3_STORAGE",
   "HEADER_VERSIONED",
   "HEADER_HISTORY_WINDOW_DAYS",
   "HEADER_PROFILES",
@@ -105,7 +106,7 @@ export function buildHeader(env, osInfo = os) {
     database_role: env.HEADER_DATABASE_ROLE,
     jobs: env.HEADER_JOBS,
     toxics: JSON.parse(env.HEADER_TOXICS),
-    s3: { profiles: "rustfs", real_s3: realS3 },
+    s3: { profiles: `rustfs, objects on ${env.HEADER_S3_STORAGE}`, real_s3: realS3 },
     fixtures: JSON.parse(env.HEADER_FIXTURES),
     npm_flags: NPM_FLAGS,
     mount_config: nonEmptyLines(env.HEADER_MOUNT_CONFIG),
@@ -247,20 +248,22 @@ export const largeEntries = (entries) =>
   entries.filter((entry) => entry.group === LARGE_GROUP && ranOk(entry) && typeof entry.tx_bytes === "number");
 
 // One row per large step. Per-save columns divide by the step's saves, so a run of 3 SQLite
-// commits and a run of 100 compare; the time leaves out the waits for the byte counters.
+// commits and a run of 100 compare; the step's time already leaves out the waits for the byte counters. A SQLite step also shows
+// its per-commit figures, so runs with different commit counts compare.
 function bytesTable(entries) {
   const lines = [
     `Bytes the mount sent on its network interface, against its limit (${SENT_PER_CHANGED_BYTE} × changed + ${SENT_PER_SAVE_BYTES / KIB} KiB × saves), and what a full upload of the file sends per save:`,
     "",
-    "| Step | Sent | Changed | Saves | Limit | Gate | Open received | Full upload per save | Per save: time, bytes |",
-    "|---|---|---|---|---|---|---|---|---|",
+    "| Step | Sent | Changed | Saves | Limit | Gate | Open received | Full upload per save | Per save: time, bytes | Per commit: time, bytes |",
+    "|---|---|---|---|---|---|---|---|---|---|",
   ];
   for (const entry of largeEntries(entries)) {
     const { limit, pass } = bytesGate(entry);
     const open = entry.open_rx_bytes === null ? NO_VALUE : formatBytes(entry.open_rx_bytes);
-    const perSave = entry.saves > 0 ? `${formatSeconds((entry.seconds - entry.channel_seconds) / entry.saves)}, ${formatBytes(entry.tx_bytes / entry.saves)}` : NO_VALUE;
+    const perSave = entry.saves > 0 ? `${formatSeconds(entry.seconds / entry.saves)}, ${formatBytes(entry.tx_bytes / entry.saves)}` : NO_VALUE;
+    const perCommit = entry.commits ? `${formatSeconds(entry.seconds / entry.commits)}, ${formatBytes(entry.tx_bytes / entry.commits)}` : NO_VALUE;
     lines.push(
-      `| \`${entry.step}\` | ${formatBytes(entry.tx_bytes)} | ${formatBytes(entry.changed_bytes)} | ${formatCount(entry.saves)} | ${formatBytes(limit)} | ${pass ? "pass" : "miss"} | ${open} | ${formatBytes(entry.file_bytes)} | ${perSave} |`,
+      `| \`${entry.step}\` | ${formatBytes(entry.tx_bytes)} | ${formatBytes(entry.changed_bytes)} | ${formatCount(entry.saves)} | ${formatBytes(limit)} | ${pass ? "pass" : "miss"} | ${open} | ${formatBytes(entry.file_bytes)} | ${perSave} | ${perCommit} |`,
     );
   }
   return lines;
@@ -297,7 +300,7 @@ function headerList(header) {
     `- Database role: ${header.database_role}`,
     `- Background jobs: ${header.jobs}`,
     `- Toxics, as read back from toxiproxy: ${toxics.join("; ")}`,
-    `- S3: the RustFS container in every benchmark profile; ${
+    `- S3: the RustFS container in every benchmark profile (${header.s3.profiles}); ${
       typeof realS3 === "object" ? `real S3: bucket ${realS3.bucket}, region ${realS3.region}, prefix ${realS3.prefix}` : `real S3: ${realS3}`
     }`,
     `- Fixtures: npm ${formatCount(fixtures.npm.files)} files in node_modules (${formatCount(fixtures.npm.over_inline)} over the inline limit); ` +

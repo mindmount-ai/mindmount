@@ -90,6 +90,8 @@ versioned=false
 run_groups=""
 sqlite_commits=$DEFAULT_SQLITE_COMMITS
 suite_env=()
+# Where RustFS keeps its objects: memory (tmpfs), or a disk volume for the large group.
+s3_storage="memory (tmpfs)"
 # The profiles this run measures, comma-separated; set by main, recorded in the header.
 measured_profiles=""
 # The benchmark profile being measured, empty before the first; names the saved logs.
@@ -189,6 +191,7 @@ valid_bucket_name() { [[ $1 =~ $BUCKET_NAME_PATTERN ]]; }
 # An endpoint line only when there is an endpoint: an empty one fails the server's URL parse.
 write_server_env() {
   compose_files=(-f "$here/docker-compose.yaml")
+  [[ $s3_storage == memory* ]] || compose_files+=(-f "$here/large-data.yaml")
   case ${1:-} in
     rustfs)
       cat > "$BENCH_SERVER_ENV_FILE" << EOF
@@ -421,6 +424,7 @@ write_header() {
     HEADER_SMOKE="$smoke" \
     HEADER_GROUPS="$run_groups" \
     HEADER_SQLITE_COMMITS="$sqlite_commits" \
+    HEADER_S3_STORAGE="$s3_storage" \
     HEADER_VERSIONED="$versioned" \
     HEADER_HISTORY_WINDOW_DAYS="$HISTORY_WINDOW_DAYS" \
     HEADER_PROFILES="$measured_profiles" \
@@ -494,6 +498,8 @@ main() {
     echo "run.sh: BENCH_SQLITE_COMMITS must be a positive integer, not '$sqlite_commits'" >&2
     exit 2
   fi
+  # A full-size large run writes several GiB of objects, more than a small box has free in RAM.
+  [[ $run_groups != large ]] || s3_storage="a disk volume"
   local size_divisor=1
   ! $smoke || size_divisor=$SMOKE_SIZE_DIVISOR
   suite_env=(BENCH_GROUPS="$run_groups" BENCH_SQLITE_COMMITS="$sqlite_commits" BENCH_SIZE_DIVISOR="$size_divisor")

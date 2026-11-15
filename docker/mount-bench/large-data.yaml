@@ -1,0 +1,12 @@
+# Added by run.sh for the large group only: RustFS keeps its objects on a disk volume, not in
+# memory. A full-size run writes several GiB of objects that stay until the server's delete grace
+# ends, more than a small box has free in RAM. The other groups keep tmpfs, so their numbers stay
+# comparable. The volume is removed by the run's `down -v`.
+services:
+  s3:
+    tmpfs: !reset []
+    volumes:
+      - s3-data:/data
+
+volumes:
+  s3-data:

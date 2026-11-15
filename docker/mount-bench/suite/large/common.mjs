@@ -5,8 +5,8 @@ import { channelSeconds } from "./channel.mjs";
 export const GIB = 2 ** 30;
 export const MIB = 2 ** 20;
 export const PAGE_BYTES = 4096;
-// --smoke divides every size by this (run.sh sets BENCH_SIZE_DIVISOR; 1 otherwise).
-const divisor = Number(process.env.BENCH_SIZE_DIVISOR ?? 1);
+// --smoke divides every size by this (run.sh sets BENCH_SIZE_DIVISOR, 1 for a full run).
+const divisor = Number(process.env.BENCH_SIZE_DIVISOR);
 if (!Number.isInteger(divisor) || divisor < 1) throw new Error(`BENCH_SIZE_DIVISOR must be a positive integer, not ${process.env.BENCH_SIZE_DIVISOR}`);
 
 export const LOG_BYTES = GIB / divisor;
@@ -17,8 +17,12 @@ export const CSV_BYTES = 200_000_000 / divisor;
 // The step's file inside the scenario's folder, by fixture kind.
 export const FIXTURE_FILES = { log: "log.txt", random: "random.bin", sqlite: "data.db", csv: "data.csv" };
 
-// The runner's default is 100; run.sh checks it.
-export const sqliteCommits = () => Number(process.env.BENCH_SQLITE_COMMITS ?? 100);
+// Set by run.sh, which owns the default.
+export function sqliteCommits() {
+  const commits = Number(process.env.BENCH_SQLITE_COMMITS);
+  if (!Number.isInteger(commits) || commits < 1) throw new Error("BENCH_SQLITE_COMMITS must be a positive integer");
+  return commits;
+}
 
 // Counters are read through run.sh on the mount only; on local disk there is no mount to ask.
 export const countersWanted = () => process.env.BENCH_COUNTERS === "1";

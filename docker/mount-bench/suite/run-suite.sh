@@ -231,9 +231,11 @@ step_then_sync() {
 # step NAME DIR CMD...: times CMD in DIR and logs it, with the mount's requests on the mount.
 # After a failed step the group's later steps here are logged skipped: they would measure a
 # broken tree. step_extra (set by the caller) adds fields to the line; step_finish (a function name,
-# set by the caller) runs after the counts settled, gets the settle fields and prints more fields.
+# set by the caller) runs after the counts settled, gets the settle fields and the exit code, and
+# prints more fields (none is fine); step_excluded (a function name) prints microseconds to leave
+# out of the step's time.
 step() {
-  local name=$1 dir=$2 exit_code=0 start end seconds fields settled finished
+  local name=$1 dir=$2 exit_code=0 start end seconds fields settled finished excluded=0
   shift 2
   if $group_failed; then
     log_line "$name" '"skipped":true'
@@ -248,6 +250,9 @@ step() {
   start=$(micros_now)
   run_limited "$dir" step_then_sync "$@" || exit_code=$?
   end=$(micros_now)
+  # Time spent waiting on the harness (the large scenarios' counter requests) is not the step's.
+  [[ -z $step_excluded ]] || excluded=$("$step_excluded")
+  start=$((start + excluded))
   seconds=$(format_seconds $((end - start)))
   fields="\"seconds\":$seconds,\"exit_code\":$exit_code$step_extra"
   if [[ $place == mount ]]; then
@@ -256,14 +261,15 @@ step() {
     fields+=",$settled"
   fi
   if [[ -n $step_finish ]]; then
-    finished=$("$step_finish" "${settled:-}") || fail "$group / $name: $step_finish failed"
-    fields+=",$finished"
+    finished=$("$step_finish" "${settled:-}" "$exit_code") || fail "$group / $name: $step_finish failed"
+    [[ -z $finished ]] || fields+=",$finished"
   fi
   log_line "$name" "$fields"
   echo "$place / $group / $name: $seconds s, exit $exit_code"
   ((exit_code == 0)) || group_failed=true
   step_extra=""
   step_finish=""
+  step_excluded=""
 }
 
 # --- step commands ----------------------------------------------------------------------------
@@ -311,10 +317,13 @@ large_fixture() { node "$suite/large/setup.mjs" "$1" "$LARGE_FIXTURES"; }
 # fields (given as $1), and the mount's byte counters around the step (run.sh answers `counters`
 # with "<tx> <rx>"; local disk has none).
 large_finish() {
-  local after=""
+  local after="" exit_code=$2
+  # A failed scenario has no result line: the step is logged failed, with no byte fields.
+  ((exit_code == 0)) || return 0
   if [[ $place == mount ]]; then
     request counters
     after=$answer
+    [[ $after != failed ]] || fail "the counters request failed after the step"
   fi
   SCENARIO_FILE="$work/scenario.json" SETTLED="{$1}" COUNTERS_BEFORE="$counters_before" COUNTERS_AFTER="$after" \
     SAVE_ROUTES=$SAVE_ROUTES node -e '
@@ -338,7 +347,13 @@ large_finish() {
 large_cmd() {
   local script=$1
   shift
-  node "$suite/large/$script" "$@" > "$work/scenario.json"
+  node "$suite/large/$script" "$@" > "$work/scenario.json" || { rm -f "$work/scenario.json"; return 1; }
+}
+
+# The microseconds the scenario waited on counter requests (0 when it printed nothing).
+large_waited() {
+  [[ -s $work/scenario.json ]] || { echo 0; return; }
+  node -e 'console.log(Math.round(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).channel_seconds * 1e6))' "$work/scenario.json"
 }
 
 # The SQLite step's changed bytes come from a counting pass on local disk, run once (pass 1)
@@ -355,7 +370,7 @@ sqlite_changed_bytes() {
       writeFileSync(process.argv[1], JSON.stringify({ commits, changed_bytes }));
     ' "$SQLITE_CHANGED_BYTES_FILE" || return
   fi
-  BENCH_SQLITE_CHANGED_BYTES=$(COMMITS=${BENCH_SQLITE_COMMITS:-100} node -e '
+  BENCH_SQLITE_CHANGED_BYTES=$(COMMITS=$BENCH_SQLITE_COMMITS node -e '
     const { commits, changed_bytes } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
     if (commits !== Number(process.env.COMMITS)) throw new Error(`the counting pass ran ${commits} commits, not ${process.env.COMMITS}`);
     console.log(changed_bytes);
@@ -388,7 +403,9 @@ large_run() {
     counters_before=$answer
     [[ $counters_before != failed ]] || fail "the counters request failed"
   fi
+  rm -f "$work/scenario.json"
   step_finish=large_finish
+  step_excluded=large_waited
   step "$name" "$dir" large_cmd "$@"
   # Untimed: the mount then deletes the object, and the next set-up's settle waits for that.
   rm -f "$dir/$file" "$dir/$file-journal"
@@ -483,5 +500,6 @@ for group in "${groups[@]}"; do
   group_failed=false
   step_extra=""
   step_finish=""
+  step_excluded=""
   for name in "${names[@]}"; do "${group}_step" "$name" "$dir"; done
 done

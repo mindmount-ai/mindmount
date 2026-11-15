@@ -72,9 +72,15 @@ every size divides by 64.
   changed + 64 KiB × saves), `Gate` (`pass` or `miss`; the one verdict in the report, and it does
   not change the exit code; an open that receives more than 64 KiB is also a `miss`), `Open
   received`, the file size (what a full upload sends per save) and the time and bytes per save.
-  Per-save figures divide by the step's saves, so a 3-commit run and a 100-commit run compare; the
-  time leaves out the waits for the counters (the step line's `channel_seconds`). `compare` adds
-  `Sent before → after` for the group.
+  Per-save figures divide by the step's saves; the SQLite row also has per-commit figures (time
+  and bytes divided by its commits), so a 3-commit run and a 100-commit run compare. A step's
+  time leaves out the waits for the counters (the step line keeps them as `channel_seconds`).
+  `compare` adds `Sent before → after` for the group.
+- **A failed scenario** is logged as a failed step with no byte fields; the suite goes on.
+- **Object storage on disk.** With `--group large`, RustFS keeps its objects on a disk volume
+  instead of memory (`large-data.yaml`, removed with the run's `down -v`): a full-size run writes
+  several GiB of objects that stay until the server's delete grace ends. Other groups keep memory,
+  so their numbers stay comparable. The report header says where the objects were.
 - **A full upload's wall time** comes from the baseline run (the run at the commit before delta
   writes), not from a computation: the report's per-save size says what a full upload sends, not
   how long it takes.
