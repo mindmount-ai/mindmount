@@ -15,6 +15,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_server::jobs::{
     DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL, PRUNE_SNAPSHOTS_SQL,
 };
+use mindmount_server::store::advisory_locks::LOCK_PATHS_READING_SETTINGS_SQL;
 use mindmount_server::store::audit::CHANGES_AND_KEYS_SQL;
 use mindmount_server::store::batch::{
     BATCH_PREFETCH_SQL, DELETE_NODES_SQL, KEY_HOLDERS_SQL, update_files_returning_sql,
@@ -672,7 +673,19 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
 
-    // The bulk statements of `POST /v1/batch`.
+    // The bulk statements of `POST /v1/batch`. The lock statement reads `tenants`, which is
+    // tiny and not guarded: the guard's check is the only one.
+    planner
+        .check(
+            "batch: lock and read settings",
+            LOCK_PATHS_READING_SETTINGS_SQL,
+            |q| {
+                q.bind(vec![format!("{tenant}:/kb/doc1.md")])
+                    .bind(vec![true])
+                    .bind(tenant)
+            },
+        )
+        .await;
     let new_deep = FsPath::parse("/kb/f7/new/deep/file.md").unwrap();
     let (new_lo, new_hi) = new_deep.descendant_bounds();
     // The guard refuses a sequential scan on the tenant's partitions of `nodes` and

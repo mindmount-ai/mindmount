@@ -68,16 +68,50 @@ pub(crate) struct Locked<'c, 'env: 'c, V> {
     env: PhantomData<&'c &'env ()>,
 }
 
+/// How a body ends its transaction, with what it returns either way.
+pub(crate) enum TxEnd<T> {
+    Commit(T),
+    RollBack(T),
+}
+
+impl<T> TxEnd<T> {
+    /// Whether the transaction commits, and the body's value, which it returns either way.
+    fn split(self) -> (bool, T) {
+        match self {
+            Self::Commit(value) => (true, value),
+            Self::RollBack(value) => (false, value),
+        }
+    }
+}
+
 /// Runs `body` in a tenant transaction that holds the locks of `target`, and commits what it
 /// did. A path that changed before its locks were taken starts over in a fresh transaction,
 /// after a growing pause; `op` names the write in the error when every attempt saw a change.
 /// An error from `body` drops the transaction, which rolls it back.
-pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
+pub(crate) async fn with_locked_retry<'env, L: LockTarget, T: 'env>(
     state: &AppState,
     tenant: TenantId,
     target: L,
     op: &'static str,
     mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<T>>,
+) -> AppResult<T> {
+    with_locked_attempt(state, tenant, target, op, |locked| {
+        let outcome = body(locked);
+        Box::pin(async move { outcome.await.map(TxEnd::Commit) })
+    })
+    .await
+}
+
+/// `with_locked_retry` for a body that decides how its transaction ends: it commits on
+/// `TxEnd::Commit` and rolls back on `TxEnd::RollBack`, and returns the body's value either
+/// way. A body that finds it locked the wrong paths rolls back what it read and lets its
+/// caller try again another way.
+pub(crate) async fn with_locked_attempt<'env, L: LockTarget, T>(
+    state: &AppState,
+    tenant: TenantId,
+    target: L,
+    op: &'static str,
+    mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<TxEnd<T>>>,
 ) -> AppResult<T> {
     let max_hops = state.config.limits.links.max_link_hops;
     for attempt in 0..MAX_RESOLVE_ATTEMPTS {
@@ -87,13 +121,18 @@ pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
             tx.rollback().await?;
             continue;
         };
-        let outcome = body(Locked {
+        let end = body(Locked {
             tx: &mut tx,
             resolved: &locked,
             env: PhantomData,
         })
         .await?;
-        tx.commit().await?;
+        let (commits, outcome) = end.split();
+        if commits {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
         return Ok(outcome);
     }
     Err(AppError::unavailable(format!(
@@ -128,5 +167,11 @@ mod tests {
             .map(|attempt| resolve_retry_delay(attempt).as_millis())
             .collect();
         assert_eq!(delays, vec![0, 10, 20]);
+    }
+
+    #[test]
+    fn a_body_commits_or_rolls_back_and_keeps_its_value() {
+        assert_eq!(TxEnd::Commit("done").split(), (true, "done"));
+        assert_eq!(TxEnd::RollBack("again").split(), (false, "again"));
     }
 }

@@ -13,21 +13,23 @@ use sqlx::{Connection, PgConnection};
 use super::bulk::run_in_bulk;
 use super::first_nesting_ancestor;
 use crate::app::AppState;
+use crate::config::TenantDefaults;
 use crate::error::{AppError, AppResult};
 use crate::ingest::{Ingested, Stored};
 use crate::store::access::{Access, check_requested_path};
-use crate::store::advisory_locks::lock_paths;
+use crate::store::advisory_locks::{lock_paths, lock_paths_reading_settings};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::delete_and_remember;
 use crate::store::ids::{Sha256, TenantId};
-use crate::store::locking::{LockTarget, Locked, with_locked_retry};
+use crate::store::locking::{LockTarget, Locked, TxEnd, with_locked_attempt, with_locked_retry};
 use crate::store::media::guess_media_type;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve_targets};
 use crate::store::settings;
 use crate::store::write::{WriteKind, WriteRequest, write_and_remember};
+use crate::tenancy::EffectiveSettings;
 
 /// The only `if_none_match` a put takes: the file must not exist.
 const ANY_ETAG: &str = "*";
@@ -129,6 +131,11 @@ pub struct BatchRun {
 /// locked in one sorted pass, every item checked in bulk, and the items that pass written in
 /// bulk under one savepoint (`run_in_bulk`), so a refused item is left out alone and
 /// answered with its error.
+///
+/// The first attempt locks the requested paths before it resolves them, and resolves once
+/// (`LockRequested`). An item that crosses a link may reach a physical path that attempt did
+/// not lock, so the attempt rolls back and a fresh one resolves, locks the physical paths and
+/// resolves again (`LockItems`), as every batch did before.
 pub async fn run_batch(
     state: &AppState,
     op: &Operation,
@@ -139,27 +146,132 @@ pub async fn run_batch(
         .iter()
         .map(|item| (item.path(), follow_mode(item)))
         .collect();
-    with_locked_retry(
+    let batch = Batch {
         state,
-        op.tenant,
-        LockItems { targets: &targets },
-        "the batch",
-        |Locked { tx, resolved, .. }| {
-            Box::pin(async move {
-                let inline_max_bytes =
-                    settings::effective(tx, op.tenant, &state.config.limits.tenant_defaults)
-                        .await?
-                        .inline_max_bytes;
-                let results =
-                    run_in_bulk(tx, state, op, items, resolved, bodies, inline_max_bytes).await?;
-                Ok(BatchRun {
-                    inline_max_bytes: inline_max_bytes as u64,
-                    results,
-                })
-            })
-        },
-    )
-    .await
+        op,
+        items,
+        bodies,
+        targets: &targets,
+    };
+    let mut mode = LockMode::RequestedFirst;
+    loop {
+        match batch.attempt(mode).await? {
+            Attempt::Done(run) => return Ok(run),
+            Attempt::LinkCrossed => mode = LockMode::ResolveTwice,
+        }
+    }
+}
+
+/// How an attempt of a batch locks its paths.
+#[derive(Debug, Clone, Copy)]
+enum LockMode {
+    /// Lock the requested paths, then resolve once (`LockRequested`).
+    RequestedFirst,
+    /// Resolve, lock the physical paths, resolve again (`LockItems`).
+    ResolveTwice,
+}
+
+/// How an attempt ended: with the batch's answer, or rolled back because an item crossed a
+/// link.
+enum Attempt {
+    Done(BatchRun),
+    LinkCrossed,
+}
+
+/// What every attempt of one batch runs with.
+struct Batch<'a> {
+    state: &'a AppState,
+    op: &'a Operation,
+    items: &'a [BatchItem],
+    bodies: &'a HashMap<String, Bytes>,
+    targets: &'a [(&'a FsPath, FollowFinal)],
+}
+
+impl Batch<'_> {
+    /// One attempt in its own transaction.
+    async fn attempt(&self, mode: LockMode) -> AppResult<Attempt> {
+        let Self {
+            state,
+            op,
+            items,
+            bodies,
+            targets,
+        } = *self;
+        let defaults = &state.config.limits.tenant_defaults;
+        match mode {
+            LockMode::RequestedFirst => {
+                with_locked_attempt(
+                    state,
+                    op.tenant,
+                    LockRequested { targets, defaults },
+                    "the batch",
+                    |Locked { tx, resolved, .. }| {
+                        Box::pin(async move {
+                            if resolved.link_crossed {
+                                return Ok(TxEnd::RollBack(Attempt::LinkCrossed));
+                            }
+                            let run = run_resolved(
+                                tx,
+                                state,
+                                op,
+                                items,
+                                &resolved.items,
+                                bodies,
+                                resolved.settings.inline_max_bytes,
+                            )
+                            .await?;
+                            Ok(TxEnd::Commit(Attempt::Done(run)))
+                        })
+                    },
+                )
+                .await
+            }
+            LockMode::ResolveTwice => {
+                with_locked_retry(
+                    state,
+                    op.tenant,
+                    LockItems { targets },
+                    "the batch",
+                    |Locked { tx, resolved, .. }| {
+                        Box::pin(async move {
+                            let inline_max_bytes = settings::effective(tx, op.tenant, defaults)
+                                .await?
+                                .inline_max_bytes;
+                            let run = run_resolved(
+                                tx,
+                                state,
+                                op,
+                                items,
+                                resolved,
+                                bodies,
+                                inline_max_bytes,
+                            )
+                            .await?;
+                            Ok(Attempt::Done(run))
+                        })
+                    },
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Checks and writes the items in bulk, once their paths are locked and resolved.
+async fn run_resolved(
+    tx: &mut PgConnection,
+    state: &AppState,
+    op: &Operation,
+    items: &[BatchItem],
+    resolved: &[AppResult<Resolved>],
+    bodies: &HashMap<String, Bytes>,
+    inline_max_bytes: usize,
+) -> AppResult<BatchRun> {
+    let results = run_in_bulk(tx, state, op, items, resolved, bodies, inline_max_bytes).await?;
+    Ok(BatchRun {
+        inline_max_bytes: inline_max_bytes as u64,
+        results,
+    })
 }
 
 /// A put writes through a link at its path, as `PUT` does; a delete stops at it, as `DELETE`
@@ -335,6 +447,58 @@ fn inline_content(body: &Bytes) -> Ingested {
         sha256: Sha256::of(body),
         size: body.len() as u64,
     }
+}
+
+/// Every item's requested path locked exclusive and its folders shared, in one sorted pass
+/// that also reads the tenant's settings, then every item resolved once. Without a link on
+/// the way the requested paths are the physical paths, so the locks are the ones `LockItems`
+/// takes and nothing can change them before the resolve.
+struct LockRequested<'a> {
+    targets: &'a [(&'a FsPath, FollowFinal)],
+    defaults: &'a TenantDefaults,
+}
+
+/// What `LockRequested` locked and resolved.
+struct RequestedLocked {
+    items: Vec<AppResult<Resolved>>,
+    settings: EffectiveSettings,
+    /// An item followed a link, so its physical path may be unlocked: the attempt must roll
+    /// back and run as `LockItems`.
+    link_crossed: bool,
+}
+
+impl LockTarget for LockRequested<'_> {
+    type Locked = RequestedLocked;
+
+    /// Always `Some`: `None` would make `with_locked_attempt` retry this same target, and a
+    /// crossed link would cross again on every retry. The body reads `link_crossed` instead.
+    async fn resolve_and_lock(
+        &self,
+        conn: &mut PgConnection,
+        tenant: TenantId,
+        max_hops: u8,
+    ) -> AppResult<Option<Self::Locked>> {
+        let exclusive: Vec<FsPath> = self
+            .targets
+            .iter()
+            .map(|(path, _)| (*path).clone())
+            .collect();
+        let shared: Vec<FsPath> = exclusive.iter().flat_map(FsPath::ancestors).collect();
+        let stored = lock_paths_reading_settings(conn, tenant, &exclusive, &shared).await?;
+        let settings = settings::effective_from_stored(stored, self.defaults)?;
+        let items = resolve_targets(conn, tenant, self.targets, max_hops).await?;
+        let link_crossed = items.iter().flatten().any(followed_a_link);
+        Ok(Some(RequestedLocked {
+            items,
+            settings,
+            link_crossed,
+        }))
+    }
+}
+
+/// Whether resolving the item followed a link, final or on the way.
+fn followed_a_link(resolved: &Resolved) -> bool {
+    !resolved.traversed_links.is_empty() || resolved.physical != resolved.requested
 }
 
 /// Every item's path, each resolved with its own follow mode: exclusive locks on the

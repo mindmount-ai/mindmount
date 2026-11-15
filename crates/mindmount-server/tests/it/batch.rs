@@ -3115,6 +3115,12 @@ async fn batch_answers_for_each_kind_of_item() {
 async fn batch_statements(app: &TestApp, role: u32, form: BatchForm) -> i64 {
     reset_statements_of(app, role).await;
     item_statuses(send_batch(app.root(), form).await).await;
+    counted_statements(app, role).await
+}
+
+/// The statements `role` ran since the last reset, without a transaction's opening and
+/// `COMMIT`.
+async fn counted_statements(app: &TestApp, role: u32) -> i64 {
     let statements = statements_of(app, role).await;
     statements
         .iter()
@@ -3129,7 +3135,12 @@ async fn batch_statements(app: &TestApp, role: u32, form: BatchForm) -> i64 {
 }
 
 async fn batch_statements_listed(app: &TestApp, role: u32, form: BatchForm) -> (i64, String) {
-    let count = batch_statements(app, role, form).await;
+    batch_statements(app, role, form).await;
+    statements_listed(app, role).await
+}
+
+async fn statements_listed(app: &TestApp, role: u32) -> (i64, String) {
+    let count = counted_statements(app, role).await;
     let listed = format!("{:#?}", statements_of(app, role).await);
     (count, listed)
 }
@@ -3208,7 +3219,7 @@ async fn a_batch_without_links_runs_few_statements() {
     let (deleted, deleted_listed) =
         batch_statements_listed(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
 
-    // 9 statements for new files, 9 for replaces, 9 for deletes (3 keyed items each).
+    // 7 statements for new files, 7 for replaces, 7 for deletes (3 keyed items each).
     assert_eq!(
         (created, replaced, deleted),
         (EXPECTED_CREATED, EXPECTED_REPLACED, EXPECTED_DELETED),
@@ -3216,6 +3227,51 @@ async fn a_batch_without_links_runs_few_statements() {
     );
 }
 
-const EXPECTED_CREATED: i64 = 9;
-const EXPECTED_REPLACED: i64 = 9;
-const EXPECTED_DELETED: i64 = 9;
+const EXPECTED_CREATED: i64 = 7;
+const EXPECTED_REPLACED: i64 = 7;
+const EXPECTED_DELETED: i64 = 7;
+
+/// A batch whose put crosses a link answers as it did before the requested paths were locked
+/// first: the first attempt sees the link and rolls back, and a fresh attempt resolves, locks
+/// the physical paths and resolves again.
+#[tokio::test]
+async fn a_batch_crossing_a_link_takes_the_old_path() {
+    let (database_url, role) = counting_role().await;
+    let app = TestApp::spawn_with(|config| {
+        config.database_url = database_url;
+        // One connection, so the warm-up batch prepares what the counted one runs.
+        config.limits.database.db_max_connections = 1;
+    })
+    .await;
+    for (link, target) in [("/wl", "/w.md"), ("/l", "/a.md")] {
+        app.root().seed_text(target, "old").await;
+        app.db_insert_link(link, target, true).await;
+    }
+    let through_link = |link: &str, plain: &str| {
+        BatchForm::new(items_json(vec![put_json(link, "n"), put_json(plain, "p")]))
+            .part("n", "new")
+            .part("p", "plain")
+    };
+    batch_statements(&app, role, through_link("/wl", "/w-plain.md")).await;
+
+    reset_statements_of(&app, role).await;
+    let outcomes =
+        item_outcomes(send_batch(app.root(), through_link("/l", "/plain.md")).await).await;
+    let (counted, listed) = statements_listed(&app, role).await;
+
+    assert_eq!(outcomes, [(200, None), (201, None)]);
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "new"
+    );
+    // The old path's statements, plus the first attempt's: the lock and settings statement,
+    // the chains, one query per hop of the link (two), and its ROLLBACK.
+    assert_eq!(
+        counted,
+        EXPECTED_LINK_OLD_PATH + EXPECTED_LINK_FIRST_ATTEMPT,
+        "{listed}"
+    );
+}
+
+const EXPECTED_LINK_OLD_PATH: i64 = 14;
+const EXPECTED_LINK_FIRST_ATTEMPT: i64 = 5;
