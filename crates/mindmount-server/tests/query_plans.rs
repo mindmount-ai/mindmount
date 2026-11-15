@@ -13,6 +13,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_server::jobs::{
     DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL, PRUNE_SNAPSHOTS_SQL,
 };
+use mindmount_server::store::audit::CHANGES_AND_KEYS_SQL;
 use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
 };
@@ -693,6 +694,36 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(long_ago)
         })
         .await;
+
+    let [custom, generic] = planner
+        .check("batch: changes and keys", CHANGES_AND_KEYS_SQL, |q| {
+            q.bind(tenant)
+                .bind(Uuid::new_v4())
+                .bind("s")
+                .bind(None::<Value>)
+                .bind(vec![doc])
+                .bind(vec!["write".to_owned()])
+                .bind(vec!["/kb/doc1.md".to_owned()])
+                .bind(vec![None::<String>])
+                .bind(vec![doc])
+                .bind(vec![None::<Uuid>])
+                .bind(vec![None::<Vec<u8>>])
+                .bind(vec![None::<i64>])
+                .bind(vec![Uuid::new_v4()])
+                .bind(vec!["put".to_owned()])
+                .bind(vec!["/kb/doc1.md".to_owned()])
+                .bind(vec![201_i16])
+                .bind(vec![None::<Value>])
+                .bind(long_ago)
+        })
+        .await;
+    for plan in [&custom, &generic] {
+        assert!(
+            plan.to_string().contains("Conflict Arbiter Indexes")
+                && plan.to_string().contains("idempotency_keys_p"),
+            "the key insert has no unique-index arbiter:\n{plan:#}"
+        );
+    }
 
     // The foreign-key check a node delete makes: no node may name the deleted one as its
     // carrier. It must go through the carrier index, not read the tenant's partition.

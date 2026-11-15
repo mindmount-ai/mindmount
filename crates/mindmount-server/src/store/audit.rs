@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
 pub use mindmount_proto::types::ChangeOp;
@@ -7,6 +8,7 @@ use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::idempotency::{KeyColumns, KeyRecord, check_keys_recorded};
 use crate::store::ids::{Sha256, TenantId};
 
 /// A node's carrier before and after a change. Named fields, because `moved` and `acl` took
@@ -217,6 +219,48 @@ pub async fn record_change(
     .db("record_change")
 }
 
+/// The columns of the `unnest` that writes audit rows, one entry per row.
+struct ChangeColumns<'a> {
+    node_ids: Vec<NodeId>,
+    ops: Vec<ChangeOp>,
+    paths: Vec<&'a str>,
+    old_paths: Vec<Option<&'a str>>,
+    carrier_ids: Vec<CarrierId>,
+    old_carrier_ids: Vec<Option<CarrierId>>,
+    content_sha256s: Vec<Option<Sha256>>,
+    sizes: Vec<Option<i64>>,
+}
+
+impl<'a> ChangeColumns<'a> {
+    fn new(records: &'a [ChangeRecord<'_>]) -> Self {
+        Self {
+            node_ids: records.iter().map(|r| r.node_id).collect(),
+            ops: records.iter().map(|r| r.op).collect(),
+            paths: records.iter().map(|r| r.path.as_str()).collect(),
+            old_paths: records
+                .iter()
+                .map(|r| r.old_path.map(FsPath::as_str))
+                .collect(),
+            carrier_ids: records.iter().map(|r| r.carrier_id).collect(),
+            old_carrier_ids: records.iter().map(|r| r.old_carrier_id).collect(),
+            content_sha256s: records.iter().map(|r| r.content_sha256).collect(),
+            sizes: records.iter().map(|r| r.size_bytes).collect(),
+        }
+    }
+}
+
+/// The audit rows insert of `record_changes`; `$1` the tenant, `$2` the operation, `$3` the
+/// actor, `$4` the context, `$5` to `$12` the columns.
+const INSERT_CHANGES_SQL: &str = "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path,
+                              acl_node_id, old_acl_node_id, content_sha256, size_bytes, actor, context)
+         SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
+                r.content_sha256, r.size_bytes, $3, $4
+         FROM unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[], $10::uuid[],
+                     $11::bytea[], $12::bigint[])
+              WITH ORDINALITY AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
+                                   content_sha256, size_bytes, position)
+         ORDER BY r.position";
+
 /// Writes many audit rows of one request in a single statement. Returns each row's
 /// `(node_id, change id)`.
 pub async fn record_changes(
@@ -225,45 +269,99 @@ pub async fn record_changes(
     request: &RequestContext,
     records: &[ChangeRecord<'_>],
 ) -> AppResult<Vec<(NodeId, ChangeId)>> {
-    let node_ids: Vec<NodeId> = records.iter().map(|r| r.node_id).collect();
-    let ops: Vec<ChangeOp> = records.iter().map(|r| r.op).collect();
-    let paths: Vec<&str> = records.iter().map(|r| r.path.as_str()).collect();
-    let old_paths: Vec<Option<&str>> = records
-        .iter()
-        .map(|r| r.old_path.map(FsPath::as_str))
-        .collect();
-    let carrier_ids: Vec<CarrierId> = records.iter().map(|r| r.carrier_id).collect();
-    let old_carrier_ids: Vec<Option<CarrierId>> =
-        records.iter().map(|r| r.old_carrier_id).collect();
-    let content_sha256s: Vec<Option<Sha256>> = records.iter().map(|r| r.content_sha256).collect();
-    let sizes: Vec<Option<i64>> = records.iter().map(|r| r.size_bytes).collect();
-    sqlx::query_as(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path, acl_node_id,
-                              old_acl_node_id, content_sha256, size_bytes, actor, context)
-         SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
-                r.content_sha256, r.size_bytes, $3, $4
-         FROM unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[], $10::uuid[],
-                     $11::bytea[], $12::bigint[])
-              WITH ORDINALITY AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
-                                   content_sha256, size_bytes, position)
-         ORDER BY r.position
-         RETURNING node_id, id",
-    )
+    let columns = ChangeColumns::new(records);
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{INSERT_CHANGES_SQL} RETURNING node_id, id"
+    )))
     .bind(tenant)
     .bind(request.operation_id)
     .bind(&request.actor)
     .bind(&request.context)
-    .bind(&node_ids)
-    .bind(&ops)
-    .bind(&paths)
-    .bind(&old_paths)
-    .bind(&carrier_ids)
-    .bind(&old_carrier_ids)
-    .bind(&content_sha256s)
-    .bind(&sizes)
+    .bind(&columns.node_ids)
+    .bind(&columns.ops)
+    .bind(&columns.paths)
+    .bind(&columns.old_paths)
+    .bind(&columns.carrier_ids)
+    .bind(&columns.old_carrier_ids)
+    .bind(&columns.content_sha256s)
+    .bind(&columns.sizes)
     .fetch_all(&mut *conn)
     .await
     .db("record_changes")
+}
+
+/// `INSERT_CHANGES_SQL` with the keys of `REMEMBER_KEYS_SQL` in a data-modifying CTE beside
+/// it (`$13` to `$17` its columns, `$18` the retention cutoff), so a keyed request writes
+/// both in one round trip. Each row returned carries the count of key rows written.
+pub const CHANGES_AND_KEYS_SQL: &str = "WITH keys AS (
+         INSERT INTO idempotency_keys (tenant_id, key, actor, operation, paths, status, body)
+         SELECT $1, k.key, $3, k.operation, ARRAY[k.path], k.status, k.body
+         FROM unnest($13::uuid[], $14::text[], $15::text[], $16::smallint[], $17::jsonb[])
+              AS k(key, operation, path, status, body)
+         ON CONFLICT (tenant_id, key) DO UPDATE
+           SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
+               status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
+           WHERE idempotency_keys.created_at <= $18
+         RETURNING 1
+     ), written AS (
+         INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path,
+                              acl_node_id, old_acl_node_id, content_sha256, size_bytes, actor, context)
+         SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
+                r.content_sha256, r.size_bytes, $3, $4
+         FROM unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[], $10::uuid[],
+                     $11::bytea[], $12::bigint[])
+              AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
+                   content_sha256, size_bytes)
+         RETURNING node_id, id
+     )
+     SELECT node_id, id, (SELECT count(*) FROM keys) AS keys_written FROM written";
+
+/// Writes the audit rows of one request and the idempotency keys of its items in one
+/// statement, which saves a round trip over `record_changes` then `remember_keys`. Returns
+/// each row's `(node_id, change id)`. A key recorded within retention is left as it is, and
+/// then the request is refused, as `remember_keys` refuses it. With no keys it is
+/// `record_changes`.
+pub async fn record_changes_and_keys(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    request: &RequestContext,
+    records: &[ChangeRecord<'_>],
+    keys: &[KeyRecord<'_>],
+    cutoff: DateTime<Utc>,
+) -> AppResult<Vec<(NodeId, ChangeId)>> {
+    if keys.is_empty() {
+        return record_changes(conn, tenant, request, records).await;
+    }
+    let columns = ChangeColumns::new(records);
+    let key_columns = KeyColumns::new(keys)?;
+    let rows: Vec<(NodeId, ChangeId, i64)> = sqlx::query_as(CHANGES_AND_KEYS_SQL)
+        .bind(tenant)
+        .bind(request.operation_id)
+        .bind(&request.actor)
+        .bind(&request.context)
+        .bind(&columns.node_ids)
+        .bind(&columns.ops)
+        .bind(&columns.paths)
+        .bind(&columns.old_paths)
+        .bind(&columns.carrier_ids)
+        .bind(&columns.old_carrier_ids)
+        .bind(&columns.content_sha256s)
+        .bind(&columns.sizes)
+        .bind(&key_columns.keys)
+        .bind(&key_columns.operations)
+        .bind(&key_columns.paths)
+        .bind(&key_columns.outcomes)
+        .bind(&key_columns.bodies)
+        .bind(cutoff)
+        .fetch_all(&mut *conn)
+        .await
+        .db("record_changes_and_keys")?;
+    let written = rows.first().map_or(0, |(_, _, count)| *count);
+    check_keys_recorded(written.cast_unsigned(), keys.len())?;
+    Ok(rows
+        .into_iter()
+        .map(|(node, change, _)| (node, change))
+        .collect())
 }
 
 pub struct SnapshotRecord<'a> {

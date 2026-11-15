@@ -3015,7 +3015,7 @@ async fn batch_answers_for_each_kind_of_item() {
 }
 
 /// The statements a batch ran, by the counting rule: every statement the role ran since the
-/// reset, except the opening statement's parts and `COMMIT`. Prints them when `expected` differs.
+/// reset, except the opening statement's parts and `COMMIT`.
 async fn batch_statements(app: &TestApp, role: u32, form: BatchForm) -> i64 {
     reset_statements_of(app, role).await;
     item_statuses(send_batch(app.root(), form).await).await;
@@ -3112,7 +3112,7 @@ async fn a_batch_without_links_runs_few_statements() {
     let (deleted, deleted_listed) =
         batch_statements_listed(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
 
-    // Today: 13 statements for new files, 13 for replaces, 14 for deletes (3 keyed items each).
+    // 11 statements for new files, 11 for replaces, 12 for deletes (3 keyed items each).
     assert_eq!(
         (created, replaced, deleted),
         (EXPECTED_CREATED, EXPECTED_REPLACED, EXPECTED_DELETED),
@@ -3120,6 +3120,6 @@ async fn a_batch_without_links_runs_few_statements() {
     );
 }
 
-const EXPECTED_CREATED: i64 = 13;
-const EXPECTED_REPLACED: i64 = 13;
-const EXPECTED_DELETED: i64 = 14;
+const EXPECTED_CREATED: i64 = 11;
+const EXPECTED_REPLACED: i64 = 11;
+const EXPECTED_DELETED: i64 = 12;

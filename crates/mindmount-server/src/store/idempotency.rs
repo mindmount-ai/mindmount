@@ -217,32 +217,54 @@ pub async fn remember_keys(
     if records.is_empty() {
         return Ok(());
     }
-    let keys: Vec<Uuid> = records.iter().map(|record| record.key).collect();
-    let operations: Vec<&str> = records.iter().map(|record| record.keyed.name()).collect();
-    let paths: Vec<&str> = records
-        .iter()
-        .map(|record| record.keyed.single_path().map(FsPath::as_str))
-        .collect::<AppResult<_>>()?;
-    let outcomes: Vec<i16> = records
-        .iter()
-        .map(|record| record.outcome.stored())
-        .collect();
-    let bodies: Vec<Option<&serde_json::Value>> =
-        records.iter().map(|record| record.body.as_ref()).collect();
+    let columns = KeyColumns::new(records)?;
     let recorded = sqlx::query(REMEMBER_KEYS_SQL)
         .bind(tenant)
-        .bind(&keys)
+        .bind(&columns.keys)
         .bind(&request.actor)
-        .bind(&operations)
-        .bind(&paths)
-        .bind(&outcomes)
-        .bind(&bodies)
+        .bind(&columns.operations)
+        .bind(&columns.paths)
+        .bind(&columns.outcomes)
+        .bind(&columns.bodies)
         .bind(cutoff)
         .execute(&mut *conn)
         .await
         .db("remember_keys")?
         .rows_affected();
-    if recorded != records.len() as u64 {
+    check_keys_recorded(recorded, records.len())
+}
+
+/// The columns of `REMEMBER_KEYS_SQL`'s `unnest`, one entry per key.
+pub struct KeyColumns<'a> {
+    pub keys: Vec<Uuid>,
+    pub operations: Vec<&'a str>,
+    pub paths: Vec<&'a str>,
+    pub outcomes: Vec<i16>,
+    pub bodies: Vec<Option<&'a serde_json::Value>>,
+}
+
+impl<'a> KeyColumns<'a> {
+    pub fn new(records: &'a [KeyRecord<'_>]) -> AppResult<Self> {
+        Ok(Self {
+            keys: records.iter().map(|record| record.key).collect(),
+            operations: records.iter().map(|record| record.keyed.name()).collect(),
+            paths: records
+                .iter()
+                .map(|record| record.keyed.single_path().map(FsPath::as_str))
+                .collect::<AppResult<_>>()?,
+            outcomes: records
+                .iter()
+                .map(|record| record.outcome.stored())
+                .collect(),
+            bodies: records.iter().map(|record| record.body.as_ref()).collect(),
+        })
+    }
+}
+
+/// A key recorded within retention is left as it is, so fewer rows written than keys means
+/// another request used one first.
+pub fn check_keys_recorded(recorded: u64, expected: usize) -> AppResult<()> {
+    if recorded != expected as u64 {
         return Err(AppError::version_conflict("idempotency key already used"));
     }
     Ok(())

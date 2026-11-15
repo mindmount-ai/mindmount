@@ -19,17 +19,19 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::Stored;
 use crate::jobs::database_cutoff;
 use crate::store::access::{Access, Need, Readable, check_requested_path};
-use crate::store::audit::{ChangeRecord, SnapshotRecord, record_changes, record_snapshots};
+use crate::store::audit::{
+    ChangeRecord, SnapshotRecord, record_changes_and_keys, record_snapshots,
+};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::LINK_AT_PATH_MESSAGE;
 use crate::store::idempotency::{
     KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, recall_keys,
-    remember_keys, to_json,
+    to_json,
 };
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::media::guess_media_type;
-use crate::store::node::{NodeRow, fetch_nodes};
+use crate::store::node::{FILE_RETURNING, NodeRow};
 use crate::store::operation::Operation;
 use crate::store::resolver::Resolved;
 use crate::store::write::{
@@ -648,8 +650,8 @@ struct LinkToFile {
     target_id: NodeId,
 }
 
-/// Step 3 of the run: the deletes, the updates, the inserts, then one insert each for the
-/// audit rows, the snapshots and the keys. Each item is its own change, as if sent alone.
+/// Step 3 of the run: the deletes, the updates, the inserts (which return their rows), then
+/// one insert for the audit rows with the keys, and one for the snapshots. Each item is its own change, as if sent alone.
 async fn write_checked(
     conn: &mut PgConnection,
     op: &Operation,
@@ -674,21 +676,25 @@ async fn write_checked(
     let links = delete_files(conn, tenant, &deletes).await?;
     let (updates, inserts): (Vec<&CheckedPut>, Vec<&CheckedPut>) =
         puts.iter().partition(|put| put.existing.is_some());
-    update_files(conn, tenant, &op.ctx.actor, &updates).await?;
+    let updated = update_files(conn, tenant, &op.ctx.actor, &updates).await?;
     let inserted = insert_files(conn, tenant, &op.ctx.actor, &inserts).await?;
+    let inserted_ids: HashMap<String, NodeId> = inserted
+        .iter()
+        .map(|node| (node.path.as_str().to_owned(), node.id))
+        .collect();
     let put_ids: Vec<NodeId> = puts
         .iter()
         .map(|put| match put.existing {
             Some(id) => Ok(id),
-            None => inserted
+            None => inserted_ids
                 .get(put.resolved.physical.as_str())
                 .copied()
                 .ok_or_else(|| AppError::internal("an inserted batch file has no id")),
         })
         .collect::<AppResult<_>>()?;
-    let nodes: HashMap<NodeId, NodeRow> = fetch_nodes(conn, tenant, &put_ids)
-        .await?
+    let nodes: HashMap<NodeId, NodeRow> = updated
         .into_iter()
+        .chain(inserted)
         .map(|node| (node.id, node))
         .collect();
     let written: HashMap<&str, (NodeId, &NodeRow)> = puts
@@ -743,12 +749,18 @@ async fn write_checked(
             }
         }
     }
-    let change_ids: HashMap<NodeId, ChangeId> = record_changes(conn, tenant, &op.ctx, &records)
-        .await?
-        .into_iter()
-        .collect();
+    let keys = item_keys(writes, &done)?;
+    let cutoff = match cutoff {
+        Some(cutoff) => cutoff,
+        None if keys.is_empty() => Utc::now(),
+        None => return Err(AppError::internal("keyed items without a cutoff")),
+    };
+    let change_ids: HashMap<NodeId, ChangeId> =
+        record_changes_and_keys(conn, tenant, &op.ctx, &records, &keys, cutoff)
+            .await?
+            .into_iter()
+            .collect();
     record_put_snapshots(conn, tenant, &puts, &written, &change_ids).await?;
-    remember_items(conn, op, writes, &done, cutoff).await?;
     Ok(done)
 }
 
@@ -793,9 +805,9 @@ async fn update_files(
     tenant: TenantId,
     actor: &str,
     updates: &[&CheckedPut<'_>],
-) -> AppResult<()> {
+) -> AppResult<Vec<NodeRow>> {
     if updates.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ids: Vec<NodeId> = updates.iter().filter_map(|put| put.existing).collect();
     let texts: Vec<Option<&str>> = updates.iter().map(|put| put.text()).collect();
@@ -811,32 +823,33 @@ async fn update_files(
         .iter()
         .map(|put| put.put.external_key.as_deref())
         .collect();
-    sqlx::query(UPDATE_FILES_SQL)
-        .bind(tenant)
-        .bind(&ids)
-        .bind(&texts)
-        .bind(&bytes)
-        .bind(&shas)
-        .bind(&sizes)
-        .bind(&media)
-        .bind(&metadata)
-        .bind(&keys)
-        .bind(actor)
-        .execute(&mut *conn)
-        .await
-        .db("update_files")?;
-    Ok(())
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{UPDATE_FILES_SQL} RETURNING {FILE_RETURNING}"
+    )))
+    .bind(tenant)
+    .bind(&ids)
+    .bind(&texts)
+    .bind(&bytes)
+    .bind(&shas)
+    .bind(&sizes)
+    .bind(&media)
+    .bind(&metadata)
+    .bind(&keys)
+    .bind(actor)
+    .fetch_all(&mut *conn)
+    .await
+    .db("update_files")
 }
 
-/// Inserts every new file; returns its id by physical path.
+/// Inserts every new file; returns the rows as written, in no order.
 async fn insert_files(
     conn: &mut PgConnection,
     tenant: TenantId,
     actor: &str,
     inserts: &[&CheckedPut<'_>],
-) -> AppResult<HashMap<String, NodeId>> {
+) -> AppResult<Vec<NodeRow>> {
     if inserts.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Vec::new());
     }
     let paths: Vec<&str> = inserts
         .iter()
@@ -856,14 +869,14 @@ async fn insert_files(
         .iter()
         .map(|put| put.put.external_key.as_deref())
         .collect();
-    let rows: Vec<(String, NodeId)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO nodes ({NEW_FILE_COLUMNS})
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO nodes AS n ({NEW_FILE_COLUMNS})
          SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::bytea, u.sha, u.size,
                 u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bytea[],
                      $7::bigint[], $8::text[], $9::jsonb[], $10::text[])
               AS u(path, acl, text, bytes, sha, size, media, meta, ekey)
-         RETURNING path, id"
+         RETURNING {FILE_RETURNING}"
     )))
     .bind(tenant)
     .bind(&paths)
@@ -878,8 +891,7 @@ async fn insert_files(
     .bind(actor)
     .fetch_all(&mut *conn)
     .await
-    .db("insert_files")?;
-    Ok(rows.into_iter().collect())
+    .db("insert_files")
 }
 
 /// One insert for the snapshots of the puts under a snapshot setting.
@@ -909,14 +921,8 @@ async fn record_put_snapshots(
     record_snapshots(conn, tenant, &snapshots).await
 }
 
-/// One insert for the answers of the keyed items, as `remember` records each.
-async fn remember_items(
-    conn: &mut PgConnection,
-    op: &Operation,
-    writes: &[&Checked<'_>],
-    done: &[ItemDone],
-    cutoff: Option<DateTime<Utc>>,
-) -> AppResult<()> {
+/// The answers of the keyed items, as `remember` records each.
+fn item_keys<'a>(writes: &[&'a Checked<'_>], done: &[ItemDone]) -> AppResult<Vec<KeyRecord<'a>>> {
     let mut records = Vec::new();
     for (write, done) in writes.iter().zip(done) {
         let Some(key) = write.item().key() else {
@@ -951,9 +957,5 @@ async fn remember_items(
             body,
         });
     }
-    if records.is_empty() {
-        return Ok(());
-    }
-    let cutoff = cutoff.ok_or_else(|| AppError::internal("keyed items without a cutoff"))?;
-    remember_keys(conn, op.tenant, &op.ctx, &records, cutoff).await
+    Ok(records)
 }
