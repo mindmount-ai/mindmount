@@ -242,58 +242,51 @@ impl Batch<'_> {
 
     /// One attempt in its own transaction.
     async fn attempt(&self, lock: LockMode, write: WriteMode) -> AppResult<Attempt> {
-        let batch = *self;
-        let Self {
-            state, op, targets, ..
-        } = batch;
-        let defaults = &state.config.limits.tenant_defaults;
+        let targets = self.targets;
+        let defaults = &self.state.config.limits.tenant_defaults;
         match lock {
             LockMode::RequestedFirst => {
-                with_locked_attempt(
-                    state,
-                    op.tenant,
-                    LockRequested { targets, defaults },
-                    "the batch",
-                    batch.opening(),
-                    |Locked { tx, resolved, .. }| {
-                        Box::pin(async move {
-                            if resolved.link_crossed {
-                                return Ok(TxEnd::RollBack(Attempt::LinkCrossed));
-                            }
-                            batch
-                                .run_resolved(
-                                    tx,
-                                    &resolved.items,
-                                    resolved.settings.inline_max_bytes,
-                                    write,
-                                )
-                                .await
-                        })
-                    },
-                )
-                .await
+                self.attempt_locking(LockRequested { targets, defaults }, write)
+                    .await
             }
-            LockMode::ResolveTwice => {
-                with_locked_attempt(
-                    state,
-                    op.tenant,
-                    LockItems { targets },
-                    "the batch",
-                    batch.opening(),
-                    |Locked { tx, resolved, .. }| {
-                        Box::pin(async move {
-                            let inline_max_bytes = settings::effective(tx, op.tenant, defaults)
-                                .await?
-                                .inline_max_bytes;
-                            batch
-                                .run_resolved(tx, resolved, inline_max_bytes, write)
-                                .await
-                        })
-                    },
-                )
-                .await
-            }
+            LockMode::ResolveTwice => self.attempt_locking(LockItems { targets }, write).await,
         }
+    }
+
+    async fn attempt_locking(
+        &self,
+        target: impl LockTarget<Locked = BatchLocked>,
+        write: WriteMode,
+    ) -> AppResult<Attempt> {
+        let batch = *self;
+        let Self { state, op, .. } = batch;
+        let defaults = &state.config.limits.tenant_defaults;
+        with_locked_attempt(
+            state,
+            op.tenant,
+            target,
+            "the batch",
+            batch.opening(),
+            |Locked { tx, resolved, .. }| {
+                Box::pin(async move {
+                    if resolved.link_crossed {
+                        return Ok(TxEnd::RollBack(Attempt::LinkCrossed));
+                    }
+                    let inline_max_bytes = match &resolved.settings {
+                        Some(settings) => settings.inline_max_bytes,
+                        None => {
+                            settings::effective(tx, op.tenant, defaults)
+                                .await?
+                                .inline_max_bytes
+                        }
+                    };
+                    batch
+                        .run_resolved(tx, &resolved.items, inline_max_bytes, write)
+                        .await
+                })
+            },
+        )
+        .await
     }
 
     /// Checks and writes the items once their paths are locked and resolved. A failed bulk
@@ -517,17 +510,19 @@ struct LockRequested<'a> {
     defaults: &'a TenantDefaults,
 }
 
-/// What `LockRequested` locked and resolved.
-struct RequestedLocked {
+/// What a batch's lock target locked and resolved.
+struct BatchLocked {
     items: Vec<AppResult<Resolved>>,
-    settings: EffectiveSettings,
+    /// The tenant's settings when the lock read them (`LockRequested`); the body reads them
+    /// otherwise.
+    settings: Option<EffectiveSettings>,
     /// An item followed a link, so its physical path may be unlocked: the attempt must roll
     /// back and run as `LockItems`.
     link_crossed: bool,
 }
 
 impl LockTarget for LockRequested<'_> {
-    type Locked = RequestedLocked;
+    type Locked = BatchLocked;
 
     /// Always `Some`: `None` would make `with_locked_attempt` retry this same target, and a
     /// crossed link would cross again on every retry. The body reads `link_crossed` instead.
@@ -547,9 +542,9 @@ impl LockTarget for LockRequested<'_> {
         let settings = settings::effective_from_stored(stored, self.defaults)?;
         let items = resolve_targets(conn, tenant, self.targets, max_hops).await?;
         let link_crossed = items.iter().flatten().any(followed_a_link);
-        Ok(Some(RequestedLocked {
+        Ok(Some(BatchLocked {
             items,
-            settings,
+            settings: Some(settings),
             link_crossed,
         }))
     }
@@ -576,7 +571,7 @@ fn physical_paths(resolved: &[AppResult<Resolved>]) -> Vec<Option<&FsPath>> {
 }
 
 impl LockTarget for LockItems<'_> {
-    type Locked = Vec<AppResult<Resolved>>;
+    type Locked = BatchLocked;
 
     async fn resolve_and_lock(
         &self,
@@ -598,7 +593,11 @@ impl LockTarget for LockItems<'_> {
             return Ok(None);
         }
         refuse_link_clashes(&mut locked);
-        Ok(Some(locked))
+        Ok(Some(BatchLocked {
+            items: locked,
+            settings: None,
+            link_crossed: false,
+        }))
     }
 }
 
