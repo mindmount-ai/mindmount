@@ -18,7 +18,9 @@ use mindmount_proto::content_hash::{ContentHash, ContentHasher};
 use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::path::FsPath;
 
-use crate::buffer::{SignatureSlot, SignatureTask, WriteBuffer, WriteState, off_runtime};
+use crate::buffer::{
+    MappedBuffer, SignatureSlot, SignatureTask, WriteBuffer, WriteState, off_runtime,
+};
 use crate::content::ContentKey;
 use crate::core::MountCore;
 use crate::errno::Errno;
@@ -173,13 +175,12 @@ impl MountCore {
         };
         let len = state.size();
         let refuse_from = state.pending().is_none().then_some(len);
-        let buffer = state
-            .buffer()
-            .try_clone()
-            .map_err(|error| self.buffer_failure(path, &error))?;
+        // Mapped here, under the lock: the blocking diff may outlive it (see `WriteBuffer::map`).
+        let content =
+            BufferBytes::of(state.buffer()).map_err(|error| self.buffer_failure(path, &error))?;
         let dir = self.buffers_dir();
         let (signature, delta) = off_runtime(move || {
-            let delta = diff_buffer(&buffer, &signature, &dir, refuse_from)?;
+            let delta = diff_buffer(&content, &signature, &dir, refuse_from)?;
             Ok((signature, delta))
         })
         .await
@@ -236,18 +237,17 @@ fn push_file(
     Ok(())
 }
 
-/// Hashes the mapped buffer and diffs it against `signature` into an unnamed temp file in
+/// Hashes the buffer's bytes and diffs them against `signature` into an unnamed temp file in
 /// `dir`. With `refuse_from` (the file's length), a delta that reaches half of it is given up,
 /// and the hash goes to the full upload that replaces it.
 fn diff_buffer(
-    buffer: &WriteBuffer,
+    content: &BufferBytes,
     signature: &Signature,
     dir: &Path,
     refuse_from: Option<u64>,
 ) -> io::Result<Rewrite> {
-    let content = BufferBytes::of(buffer)?;
     let mut hasher = ContentHasher::new();
-    hasher.update(&content);
+    hasher.update(content);
     let hash = hasher.finish().0;
     std::fs::create_dir_all(dir)?;
     let mut out = HalfFileWriter {
@@ -256,7 +256,7 @@ fn diff_buffer(
         refuse_from,
         refused: false,
     };
-    match fast_rsync::diff(&signature.index(), &content, &mut out) {
+    match fast_rsync::diff(&signature.index(), content, &mut out) {
         Ok(()) => {}
         Err(_) if out.refused => return Ok(Rewrite::HalfTheFile { hash }),
         Err(DiffError::Io(error)) => return Err(error),
@@ -274,26 +274,20 @@ fn diff_buffer(
     }))
 }
 
-/// The buffer's bytes as one slice: its temp file mapped read-only (the page cache holds
-/// it, not the heap), or the bytes a buffer holds in memory.
+/// The buffer's bytes as one slice: its temp file mapped read-only, or the bytes a buffer
+/// holds in memory.
 enum BufferBytes {
-    Mapped(memmap2::Mmap),
+    Mapped(MappedBuffer),
     Memory(Bytes),
 }
 
 impl BufferBytes {
+    /// Called under the state's lock (see `WriteBuffer::map`).
     fn of(buffer: &WriteBuffer) -> io::Result<Self> {
-        let Some(file) = buffer.file().filter(|_| !buffer.is_empty()) else {
-            return Ok(Self::Memory(buffer.read_all()?));
-        };
-        let len = usize::try_from(buffer.len()).map_err(io::Error::other)?;
-        // SAFETY: a mapping is undefined behaviour if the file changes under it. The map lives
-        // only inside `diff_buffer`, which runs while `rewrite_delta`'s caller holds the write
-        // state's lock, so no handle of this mount writes the buffer while it is mapped; and
-        // the buffer is an unnamed temp file in this mount's own folder, which no other
-        // process can open, so only this mount ever writes it.
-        let map = unsafe { memmap2::MmapOptions::new().len(len).map(file)? };
-        Ok(Self::Mapped(map))
+        match buffer.map()? {
+            Some(map) => Ok(Self::Mapped(map)),
+            None => Ok(Self::Memory(buffer.read_all()?)),
+        }
     }
 }
 

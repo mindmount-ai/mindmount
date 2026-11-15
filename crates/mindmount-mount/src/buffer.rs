@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -34,6 +34,8 @@ pub struct WriteBuffer {
     len: u64,
     /// Where a buffer held in memory gets a temp file again at its next change.
     dir: PathBuf,
+    /// The maps of the temp file alive now (`map`), shared by the buffer's clones.
+    maps: Arc<AtomicUsize>,
 }
 
 enum Content {
@@ -48,6 +50,7 @@ impl WriteBuffer {
             content: Content::File(temp_file_in(dir)?),
             len: 0,
             dir: dir.to_owned(),
+            maps: Arc::default(),
         })
     }
 
@@ -76,12 +79,26 @@ impl WriteBuffer {
         Ok(())
     }
 
-    /// The temp file to change, made again from the content held in memory if need be.
+    /// The temp file to change, made again from the content held in memory if need be. A
+    /// file mapped now is never changed in place: its content moves to a new temp file first
+    /// (see `map`).
     fn writable(&mut self) -> io::Result<&File> {
         if let Content::Memory(bytes) = &self.content {
             let file = temp_file_in(&self.dir)?;
             file.write_all_at(bytes, 0)?;
             self.content = Content::File(file);
+            self.maps = Arc::default();
+        }
+        if self.maps.load(Ordering::Acquire) > 0 {
+            let file = temp_file_in(&self.dir)?;
+            for (offset, chunk) in (0..)
+                .step_by(COPY_CHUNK_BYTES_U32 as usize)
+                .zip(self.chunks_from(0))
+            {
+                file.write_all_at(&chunk?, offset)?;
+            }
+            self.content = Content::File(file);
+            self.maps = Arc::default();
         }
         match &self.content {
             Content::File(file) => Ok(file),
@@ -151,7 +168,30 @@ impl WriteBuffer {
             content,
             len: self.len,
             dir: self.dir.clone(),
+            maps: self.maps.clone(),
         })
+    }
+
+    /// The temp file mapped read-only (the page cache holds it, not the heap), for blocking
+    /// work that reads the whole buffer: a rewrite's diff. `None` for a buffer held in memory
+    /// or empty. The map can outlive the state's lock: blocking work runs on when the save
+    /// awaiting it is dropped (a shutdown's deadline), and the lock is released meanwhile. So
+    /// while a map lives, a change moves the content to a new temp file (`writable`) instead
+    /// of writing or truncating the mapped one, which would race the reads or end them with
+    /// `SIGBUS`.
+    pub fn map(&self) -> io::Result<Option<MappedBuffer>> {
+        let Some(file) = self.file().filter(|_| !self.is_empty()) else {
+            return Ok(None);
+        };
+        let len = usize::try_from(self.len).map_err(io::Error::other)?;
+        let lease = MapLease::take(&self.maps);
+        // SAFETY: a mapping is undefined behaviour if the file changes under it. The lease
+        // counted above makes every change of this buffer, and of its clones, go to a new
+        // temp file while the map lives (`writable`), and the caller holds the state's lock,
+        // so no change is running now. The file is unnamed, in this mount's own folder: no
+        // other process can open it.
+        let map = unsafe { memmap2::MmapOptions::new().len(len).map(file)? };
+        Ok(Some(MappedBuffer { map, _lease: lease }))
     }
 
     /// The upload body and the content hash of exactly what it sends, computed in the one
@@ -226,6 +266,38 @@ impl WriteBuffer {
             hasher.update(&chunk?);
         }
         Ok(hasher.finish().0)
+    }
+}
+
+/// A read-only map of a buffer's temp file (`WriteBuffer::map`); the file is not changed
+/// in place while it lives.
+pub struct MappedBuffer {
+    map: memmap2::Mmap,
+    _lease: MapLease,
+}
+
+impl std::ops::Deref for MappedBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.map
+    }
+}
+
+/// Counts one live map of a temp file, until dropped (after the map, as the field order of
+/// `MappedBuffer` drops it).
+struct MapLease(Arc<AtomicUsize>);
+
+impl MapLease {
+    fn take(maps: &Arc<AtomicUsize>) -> Self {
+        maps.fetch_add(1, Ordering::AcqRel);
+        Self(maps.clone())
+    }
+}
+
+impl Drop for MapLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -874,6 +946,42 @@ mod tests {
     use std::io::{Seek, SeekFrom};
 
     use super::*;
+
+    /// A rewrite's diff may read its map after the save awaiting it was dropped and the
+    /// state's lock released: a cut or a write meanwhile must not reach the mapped file.
+    #[test]
+    fn a_change_while_the_buffer_is_mapped_leaves_the_map_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        let before = vec![7u8; 3 * (1 << 20) + 5];
+        buffer.write_at(0, &before).unwrap();
+        let map = buffer.map().unwrap().expect("a buffer in a temp file maps");
+
+        buffer.set_len(0).unwrap();
+        buffer.write_at(0, b"new").unwrap();
+
+        assert_eq!(&map[..], &before[..]);
+        assert_eq!(buffer.read_all().unwrap(), Bytes::from_static(b"new"));
+        drop(map);
+        buffer.write_at(3, b"er").unwrap();
+        assert_eq!(buffer.read_all().unwrap(), Bytes::from_static(b"newer"));
+    }
+
+    #[test]
+    fn a_change_while_a_clone_is_mapped_keeps_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, b"hello world").unwrap();
+        let map = buffer.try_clone().unwrap().map().unwrap().unwrap();
+
+        buffer.write_at(0, b"HELLO").unwrap();
+
+        assert_eq!(&map[..], b"hello world");
+        assert_eq!(
+            buffer.read_all().unwrap(),
+            Bytes::from_static(b"HELLO world")
+        );
+    }
 
     #[test]
     fn writes_past_the_end_grow_the_buffer_and_truncate_shrinks_it() {

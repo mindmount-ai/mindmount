@@ -425,7 +425,8 @@ handle joins the state, as today.
   first: a hole read on a state with a pending key commits it (under the InodeLock, as
   `join_write_state` settles a pending append today) and then reads pinned to the version the
   server answered, so the mount's own committed save never turns into `ESTALE`. A read-only handle on a file this mount
-  writes reads through the same buffer (Concurrency model rule 3).
+  writes, opened while the write state exists, reads through the same buffer (Concurrency
+  model rule 3).
 - **Write:** local, recorded in `present` and `changed`. Past `MAX_FILE_BYTES` is `EFBIG`, as
   today.
 - **Truncate** (`setattr` size, `O_TRUNC`): sets `len`; a cut lowers `kept_base_len`. A file
@@ -459,7 +460,11 @@ mount picks one of:
     the end, so a rewrite with unrelated content is scanned once in full before the full
     upload. The buffer is hashed once, and that hash serves the delta's
     `x-mindmount-content-hash` or the full upload that replaces it, so no outcome hashes
-    twice. The hash is computed from the mapped buffer on the blocking pool.
+    twice. The hash is computed from the mapped buffer on the blocking pool. The map is made
+    under the state's lock, but the blocking diff can outlive it: a save dropped at the
+    shutdown deadline releases the lock while the diff still reads. So while a map lives, a
+    write or a cut moves the buffer's content to a new temp file instead of changing the
+    mapped one (a cut of a mapped file would end the diff with `SIGBUS`).
   - **Append or offset writes** (no signature): the delta is encoded from the range sets with
     the shared encoder, streamed: `COPY` for each kept range of the base not changed, `LITERAL`
     for each changed range read from the buffer. Its size is known before it is sent. No
@@ -499,7 +504,9 @@ is not copied into the content cache (it would cache zeros where the holes are).
   keeps `changed` (every byte not changed now was not changed in the lost attempt either, so
   the answered version holds the base's bytes there), and saves once more under a new key:
   - after a range delta: one more range delta, whatever its size. Those deltas write absolute
-    offsets, so applying them again gives the same bytes;
+    offsets, so applying them again gives the same bytes. A rewrite since (`O_TRUNC` with a
+    cached base) that started a signature goes first: the save is a rewrite delta with the
+    expected hash (or a full upload), never the whole file as a range delta without it;
   - after a rewrite delta: one full upload with the expected hash, since the signature
     described the old base and is dropped;
   - after a `PUT`: the next save chooses freely (a delta when the change is small), not a

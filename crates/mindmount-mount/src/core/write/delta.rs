@@ -177,7 +177,9 @@ impl DeltaPieces {
 /// 1. A pending key is resent as the request it was recorded with, whatever else holds: the
 ///    server replays a key only to the same operation; a `PATCH` diffs again when the state
 ///    has a signature. The save after a retried range delta's answer, which may be the
-///    earlier attempt's, sends the changes again as a delta.
+///    earlier attempt's, sends the changes again as a delta, unless a rewrite since started
+///    a signature: rules 2 and 3 then send it with the expected content hash, never as a
+///    whole-file range delta without it.
 /// 2. A full upload for a new file, a base not known, a base or result within the inline
 ///    limit (`inline_max`; none known: no such rule).
 /// 3. A rewrite delta when the state has a signature of its base.
@@ -190,7 +192,7 @@ pub(super) fn choose_save(state: &WriteState, inline_max: Option<u64>) -> SaveCh
             SaveKind::Patch => SaveChoice::RangeDelta(range_delta(state)),
         };
     }
-    if state.resends_delta() {
+    if state.resends_delta() && !state.has_signature() {
         return SaveChoice::RangeDelta(range_delta(state));
     }
     let base_known = matches!(state.base(), SaveBase::OnServer { etag: Some(_) });
@@ -436,6 +438,29 @@ mod tests {
             SaveChoice::Full,
             "a result within the inline limit"
         );
+    }
+
+    /// A range delta's lost answer, replayed as possibly the earlier attempt's: the next save
+    /// resends the changes as a delta. An `O_TRUNC` after it starts a signature: the rewrite
+    /// wins, sent with the expected content hash, never as a whole-file range delta without it.
+    #[test]
+    fn a_rewrite_after_a_replayed_range_delta_is_a_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = lazy(&dir, LARGE);
+        state.write_at(MIB, b"change").unwrap();
+        pending(&mut state, SaveKind::Patch);
+        state.mark_saved();
+        state.rebase_after_replay(ETag::from("\"7:2\""), LARGE, SaveKind::Patch);
+        assert!(state.resends_delta(), "the follow-up resends the delta");
+
+        state.truncate(0).unwrap();
+        state
+            .write_at(0, &vec![b'x'; usize::try_from(LARGE).unwrap()])
+            .unwrap();
+        let signature = crate::signature::SignatureBuilder::new(4096).finish();
+        *state.signature_slot() = SignatureSlot::Ready(signature);
+
+        assert_eq!(choose_save(&state, Some(INLINE_MAX)), SaveChoice::Rewrite);
     }
 
     /// A cut of a closed file keeps a prefix of its base: one `COPY`, no literal byte.
