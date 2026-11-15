@@ -1,6 +1,8 @@
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::TryStreamExt;
+use mindmount_proto::content_hash::{BlockHashes, ContentHash};
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
@@ -19,7 +21,9 @@ use super::versions::{HistoryWrites, end_newest, record_version};
 use super::write::{Locks, WriteSettings};
 use crate::app::AppState;
 use crate::blobs::BlobKey;
+use crate::delta::BaseStored;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::ingest::StoredObject;
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
@@ -73,6 +77,69 @@ pub async fn read_inline_content(
         (Some(bytes), _) => Ok(InlineContent::Bytes(bytes)),
         (None, Some(text)) => Ok(InlineContent::Text(text)),
         (None, None) => Err(AppError::internal("file row has no content in Postgres")),
+    }
+}
+
+/// Everything a delta write needs of its base, in one read of the row: the object with its
+/// block hashes, hash and size, or the inline content.
+pub const READ_BASE_SQL: &str = "SELECT object_key, content_blocks, content_hash, size_bytes, \
+     content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
+
+#[derive(sqlx::FromRow)]
+struct BaseRow {
+    object_key: Option<BlobKey>,
+    content_blocks: Option<Vec<u8>>,
+    content_hash: Option<ContentHash>,
+    size_bytes: Option<i64>,
+    content_bytes: Option<Vec<u8>>,
+    content_text: Option<String>,
+}
+
+/// The stored content of the file `node_id` as a delta write's base, by the read rule: the
+/// object when `object_key` is set (with the block hashes stored next to it), else
+/// `content_bytes`, else `content_text`.
+pub async fn read_base(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node_id: NodeId,
+) -> AppResult<BaseStored> {
+    let row: BaseRow = sqlx::query_as(READ_BASE_SQL)
+        .bind(tenant)
+        .bind(node_id)
+        .fetch_one(&mut *conn)
+        .await
+        .db("read_base")?;
+    match row {
+        BaseRow {
+            object_key: Some(key),
+            content_blocks: Some(packed),
+            content_hash: Some(hash),
+            size_bytes: Some(size),
+            ..
+        } => Ok(BaseStored::Object(StoredObject {
+            key,
+            size: u64::try_from(size)
+                .map_err(|_| AppError::internal("a file row has a negative size"))?,
+            hash,
+            blocks: BlockHashes::from_packed(&packed).map_err(|error| {
+                AppError::internal(format!("a file row's block hashes: {error}"))
+            })?,
+        })),
+        BaseRow {
+            object_key: Some(_),
+            ..
+        } => Err(AppError::internal(
+            "a file row in object storage has no block hashes, hash or size",
+        )),
+        BaseRow {
+            content_bytes: Some(bytes),
+            ..
+        } => Ok(BaseStored::Inline(Bytes::from(bytes))),
+        BaseRow {
+            content_text: Some(text),
+            ..
+        } => Ok(BaseStored::Inline(Bytes::from(text))),
+        _ => Err(AppError::internal("file row has no content")),
     }
 }
 

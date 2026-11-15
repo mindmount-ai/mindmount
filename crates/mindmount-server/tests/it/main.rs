@@ -23,6 +23,7 @@ mod edit;
 mod errors;
 mod faults;
 mod files_delete;
+mod files_patch;
 mod files_read;
 mod files_write;
 mod folders;

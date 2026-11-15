@@ -99,7 +99,8 @@ fn write_cases() -> Vec<ScopeCase> {
         ScopeCase::file(Method::DELETE, READ_ONLY),
         ScopeCase::file(Method::POST, READ_ONLY)
             .url(format!("{}?append", Actor::file_url(FILE_PATH)))
-            .header("if-match", if_match),
+            .header("if-match", if_match.clone()),
+        ScopeCase::file(Method::PATCH, READ_ONLY).header("if-match", if_match),
         ScopeCase::new(Method::POST, "/v1/edit", READ_ONLY)
             .json(json!({"path": FILE_PATH, "old": "a", "new": "b"})),
         ScopeCase::new(Method::PATCH, "/v1/metadata", READ_ONLY)

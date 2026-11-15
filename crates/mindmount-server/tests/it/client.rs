@@ -21,6 +21,8 @@ use mindmount_proto::api::{
     BatchDelete, BatchItem, BatchPut, EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest,
     HistorySetting, MoveRequest, PurgeRequest, ReadBatchRequest, RestoreRequest,
 };
+use mindmount_proto::content_hash::ContentHasher;
+use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_header};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
@@ -1251,10 +1253,33 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
     assert_eq!(appended.version, Some(Version::new(3)));
     assert_eq!(direct.read(&p("/l.md")).await.unwrap().as_ref(), b"v2+");
 
+    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::PATCH, Loss::Status).await;
+    let fs = through(&proxy, &app);
+    let mut delta = DELTA_MAGIC.to_vec();
+    put_copy_command(&mut delta, 0, 3);
+    put_literal_header(&mut delta, 1);
+    delta.extend_from_slice(b"!");
+    delta.push(END);
+    let mut hasher = ContentHasher::new();
+    hasher.update(b"v2+!");
+    let patched = fs
+        .patch(
+            &p("/l.md"),
+            delta.into(),
+            4,
+            appended.etag.as_ref().unwrap(),
+            Some(hasher.finish().0),
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.version, Some(Version::new(4)));
+    assert_eq!(direct.read(&p("/l.md")).await.unwrap().as_ref(), b"v2+!");
+
     let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::DELETE, Loss::Status).await;
     let fs = through(&proxy, &app);
     let delete = WriteOptions {
-        condition: WriteCondition::IfMatch(appended.etag.unwrap()),
+        condition: WriteCondition::IfMatch(patched.etag.unwrap()),
         idempotency_key: Some(Uuid::new_v4()),
         ..WriteOptions::default()
     };

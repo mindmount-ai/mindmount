@@ -36,17 +36,22 @@ English. A new internal term is added here first.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
+- **Content cache**: the mount's copy of file content on local disk, kept under
+  `--cache-dir` and checked against the file's ETag before use, so a file read twice is
+  downloaded once.
 - **Content hash**: a file's identity (`content_hash`): the Dropbox content hash, SHA-256 of
   each 4 MiB block, then SHA-256 of those block digests in order. It is not the `sha256sum` of
   the file. The server computes it for every write; a write that sends the expected hash
   (`x-mindmount-content-hash`) is refused with `422 content_mismatch` when it differs.
   `mindmount hash <file>` prints it for a local file. The block hashes of a blob are stored
   with its key, so a change to some blocks rehashes only those.
-- **Content cache**: the mount's copy of file content on local disk, kept under
-  `--cache-dir` and checked against the file's ETag before use, so a file read twice is
-  downloaded once.
 - **Delete queue**: S3 keys that no file and no version references any more (the
   `object_deletes` table), deleted by a background job after a grace period.
+- **Delta write**: a `PATCH` of a file whose body is a librsync delta against the version
+  `If-Match` names: literals carry new bytes, copies take ranges of that version. The server
+  builds the result and stores it as a `PUT` of the whole would be (inline or a new blob,
+  same history and idempotency rules), so a change to a large file sends only what
+  changed.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
   yet. Example: after `write()` and before `close()`. After `close()` a new file's save, a save left to the last
   release, or a save whose close wait failed may still wait in the group commit queue.

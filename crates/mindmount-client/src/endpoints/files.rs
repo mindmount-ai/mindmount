@@ -182,6 +182,33 @@ impl Client {
         self.json(builder, call).await
     }
 
+    /// Applies the librsync delta `body` to the version `if_match` names (a delta write). The
+    /// server writes the whole result, so the deadline covers its `result_len` bytes, not
+    /// just the delta's. `expected_hash`, when given, is the content hash the result must have
+    /// (`ContentMismatch` otherwise). Always keyed: a `Bytes` body is retried on transient
+    /// failures and a retry of a committed write gets its answer; a streamed body is sent
+    /// once. `VersionConflict` once the file is no longer at `if_match`.
+    pub async fn patch(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        result_len: u64,
+        if_match: &ETag,
+        expected_hash: Option<ContentHash>,
+        key: Uuid,
+    ) -> Result<EntryMeta> {
+        let mut builder = self
+            .request(Method::PATCH, &file_url(path))
+            .header(reqwest::header::IF_MATCH, if_match.as_str())
+            .idempotent(Some(key))
+            .body(body);
+        if let Some(hash) = expected_hash {
+            builder = builder.header(CONTENT_HASH_HEADER, hash.to_hex());
+        }
+        let call = Call::upload(Retry::Yes, Some(result_len));
+        self.json(builder, call).await
+    }
+
     /// Deletes the file under `opts.condition`. Retried on transient failures only with
     /// `opts.idempotency_key`; `VersionConflict` when the condition fails.
     pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()> {

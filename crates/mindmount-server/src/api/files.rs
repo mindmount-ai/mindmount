@@ -53,7 +53,7 @@ const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 
 /// Opens a read-only snapshot, resolves `path` in it (following a final link) and starts the
 /// caller's access checks, which each caller then runs for its own need.
-async fn resolve_in_read_tx<'t>(
+pub(super) async fn resolve_in_read_tx<'t>(
     state: &AppState,
     tenant: TenantId,
     caller: &'t Caller,
@@ -254,7 +254,7 @@ where
 }
 
 /// The answer to a committed write.
-fn written_response(path: &FsPath, outcome: WriteOutcome) -> Response {
+pub(super) fn written_response(path: &FsPath, outcome: WriteOutcome) -> Response {
     entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path))
 }
 

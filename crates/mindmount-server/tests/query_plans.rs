@@ -32,7 +32,7 @@ use mindmount_server::store::batch::{
     BATCH_PREFETCH_SQL, DELETE_NODES_SQL, KEY_HOLDERS_SQL, insert_files_returning_sql,
     update_files_returning_sql,
 };
-use mindmount_server::store::files::READ_CONTENT_SQL;
+use mindmount_server::store::files::{READ_BASE_SQL, READ_CONTENT_SQL};
 use mindmount_server::store::folder_versions::{REMOVE_EXPIRED_FOLDERS_SQL, UPDATE_FOLDERS_SQL};
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use mindmount_server::store::history::{
@@ -563,6 +563,11 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         .await;
     planner
         .check("read content", READ_CONTENT_SQL, |q| {
+            q.bind(tenant).bind(doc)
+        })
+        .await;
+    planner
+        .check("read a delta write's base", READ_BASE_SQL, |q| {
             q.bind(tenant).bind(doc)
         })
         .await;

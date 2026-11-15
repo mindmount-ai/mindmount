@@ -74,6 +74,8 @@ pub enum WriteKind {
     Replace,
     /// The body is added to the end of the file.
     Append,
+    /// The result of a delta against the file's version (a delta write): a save, as `Replace`.
+    Patch,
     /// A text edit of the file.
     Edit,
     /// The content a file had at a moment, written back (spec 9). Never merged into.
@@ -84,18 +86,19 @@ impl WriteKind {
     /// The audit op of a write that `created` the file or changed an existing one.
     pub fn change_op(self, created: bool) -> ChangeOp {
         match self {
-            Self::Replace | Self::Append if created => ChangeOp::Create,
-            Self::Replace | Self::Append => ChangeOp::Write,
+            Self::Replace | Self::Append | Self::Patch if created => ChangeOp::Create,
+            Self::Replace | Self::Append | Self::Patch => ChangeOp::Write,
             Self::Edit => ChangeOp::Edit,
             Self::Restore => ChangeOp::Restore,
         }
     }
 
-    /// An append answers as a `PUT` does, but is keyed as its own operation. A restore takes
-    /// no idempotency key; it answers as a `PUT` would.
+    /// An append or a delta write answers as a `PUT` does, but is keyed as its own operation.
+    /// A restore takes no idempotency key; it answers as a `PUT` would.
     fn keyed_operation(self, requested: &FsPath) -> KeyedOperation<'_> {
         match self {
             Self::Append => KeyedOperation::Append(requested),
+            Self::Patch => KeyedOperation::Patch(requested),
             Self::Replace | Self::Edit | Self::Restore => KeyedOperation::Put(requested),
         }
     }

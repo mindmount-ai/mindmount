@@ -7,6 +7,7 @@ pub mod files;
 pub mod headers;
 pub mod history;
 pub mod idempotency;
+pub mod patch;
 pub mod responses;
 pub mod search;
 pub mod tree_ops;
@@ -56,7 +57,8 @@ pub fn routes(state: &AppState) -> Router<AppState> {
                 .head(files::head_file)
                 .put(files::put_file)
                 .delete(files::delete_file_handler)
-                .post(files::append_file),
+                .post(files::append_file)
+                .patch(patch::patch_file),
         )
         .route(routes::STAT, get(browse::stat))
         .route(routes::LIST, get(browse::list))

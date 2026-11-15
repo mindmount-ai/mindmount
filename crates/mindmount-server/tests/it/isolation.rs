@@ -16,6 +16,7 @@ use mindmount_proto::api::{
     PutAnchorRequest, ReadBatchLine, ReadBatchRequest, ReadableIdsResponse, SetAclRequest,
     SetMetadataRequest, TenantSettings, TreeResponse, VersionsResponse,
 };
+use mindmount_proto::delta::{DELTA_MAGIC, END};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::CarrierId;
 use mindmount_proto::types::{EntryMeta, ListResponse};
@@ -254,6 +255,13 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         .body("x");
     // append to A's file
     common::assert_refused(sent(append).await, 404, ErrorCode::NotFound).await;
+    let delta = [&DELTA_MAGIC[..], &[END]].concat();
+    let patch = b
+        .file(Method::PATCH, SECRET_PATH)
+        .header("if-match", a.secret.etag.as_ref().unwrap().as_str())
+        .body(delta);
+    // a delta against A's file
+    common::assert_refused(sent(patch).await, 404, ErrorCode::NotFound).await;
 
     let stat = b
         .request(Method::GET, "/v1/stat", "/v1/stat")
@@ -782,12 +790,13 @@ async fn the_route_list_is_read_from_the_router() {
         "GET /v1/files/{*path}",
         "HEAD /v1/files/{*path}",
         "POST /v1/files/{*path}",
+        "PATCH /v1/files/{*path}",
         "PATCH /v1/metadata",
         "DELETE /v1/acl",
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 32, "{operations:?}");
+    assert_eq!(operations.len(), 33, "{operations:?}");
 }
 
 #[tokio::test]
