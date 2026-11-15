@@ -80,16 +80,21 @@ impl MountCore {
             let made_here = self.is_local_folder(&folder);
             let recent = &self.inner.recent_listings;
             let now = Instant::now();
-            match recent.note_miss(&folder, now, made_here) {
-                Miss::Stat => {}
-                Miss::List(ticket) => self.prefetch_folder(&folder, ticket).await?,
+            // After `Stat` nothing was awaited, so the answers are the ones just found missing.
+            let awaited = match recent.note_miss(&folder, now, made_here) {
+                Miss::Stat => false,
+                Miss::List(ticket) => {
+                    self.prefetch_folder(&folder, ticket).await?;
+                    true
+                }
                 Miss::Wait(wait) => {
                     if let Some(errno) = wait.done().await {
                         return Err(errno);
                     }
+                    true
                 }
-            }
-            if let Some(known) = self.known_without_asking(path).await? {
+            };
+            if awaited && let Some(known) = self.known_without_asking(path).await? {
                 return Ok(known);
             }
         }
