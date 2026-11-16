@@ -76,12 +76,14 @@ struct HeldCursor {
 ///
 /// A folder first used before any `hello` has no trust cursor yet: it waits in `unstarted`
 /// and is subscribed when `hello` arrives, with `hello`'s cursor as its trust cursor. Answers
-/// sent before then are never trusted beyond 1 s, since `hello` arrived after them.
+/// sent before then are trusted only within `metadata_freshness`, since `hello` arrived after
+/// them.
 #[derive(Debug)]
 pub struct FeedState {
     pub current: Option<ConnectionFeed>,
     /// The connection before `current`, during a reconnect: folders confirmed on it stay
-    /// trusted until 1 s after its last cursor's snapshot (decision 7).
+    /// trusted until `metadata_freshness` (default 1 s) after its last cursor's snapshot, never
+    /// longer (decision 7).
     pub previous: Option<ConnectionFeed>,
     /// `metadata_freshness`: an answer younger than this is valid with or without the feed.
     freshness: Duration,
@@ -207,34 +209,55 @@ impl FeedState {
     /// mount's set over (decision 7):
     /// - a folder confirmed on the connection before resubscribes from that connection's
     ///   last cursor, and keeps its trust cursor: the rows up to it arrived there;
-    /// - a folder only requested resubscribes from its own trust cursor, as its catch-up never
-    ///   ran; folders with the same cursor share a message.
+    /// - every other folder (only requested, or confirmed on a connection no longer known)
+    ///   resubscribes in one message from the earliest-arrived trust cursor among them, as its
+    ///   catch-up never ran here. One catch-up from there is as exact as one per cursor: that
+    ///   cursor arrived before every trusted request in those folders.
     ///
-    /// Folders stay confirmed on the old connection, trusted until 1 s after its last
-    /// cursor's snapshot, until the new connection confirms them.
+    /// Folders stay confirmed on the old connection, trusted until `metadata_freshness` after
+    /// its last cursor's snapshot, until the new connection confirms them.
     pub fn on_reconnect(&mut self, new_id: u64) -> Vec<Subscribe> {
         let old = self.current.replace(ConnectionFeed::new(new_id));
         // A connection lost before its `hello` holds nothing; the one before it still does.
         if let Some(old) = old.filter(|old| old.last_cursor.is_some()) {
             self.previous = Some(old);
         }
-        let mut by_cursor: BTreeMap<String, Vec<FsPath>> = BTreeMap::new();
+        let last_cursor = self
+            .previous
+            .as_ref()
+            .and_then(|previous| Some((previous.id, previous.last_cursor.clone()?)));
+        let mut caught_up = Vec::new();
+        let mut not_caught_up = Vec::new();
+        let mut oldest: Option<(Instant, String)> = None;
         for (path, folder) in &mut self.folders {
-            let cursor = match folder.feed.status {
-                FolderStatus::Refused => continue,
-                FolderStatus::Confirmed { connection } => self
-                    .previous
-                    .as_ref()
-                    .filter(|previous| previous.id == connection)
-                    .and_then(|previous| previous.last_cursor.clone()),
-                FolderStatus::Requested => None,
-            };
-            let cursor = cursor.unwrap_or_else(|| folder.feed.trust_cursor.clone());
+            let feed = &folder.feed;
+            match (feed.status, &last_cursor) {
+                (FolderStatus::Refused, _) => continue,
+                (FolderStatus::Confirmed { connection }, Some((previous, _)))
+                    if connection == *previous =>
+                {
+                    caught_up.push(path.clone());
+                }
+                _ => {
+                    not_caught_up.push(path.clone());
+                    if oldest
+                        .as_ref()
+                        .is_none_or(|(at, _)| feed.trust_cursor_at < *at)
+                    {
+                        oldest = Some((feed.trust_cursor_at, feed.trust_cursor.clone()));
+                    }
+                }
+            }
             folder.sent = true;
-            by_cursor.entry(cursor).or_default().push(path.clone());
         }
-        by_cursor
+        let groups = [
+            last_cursor.map(|(_, cursor)| cursor).zip(Some(caught_up)),
+            oldest.map(|(_, cursor)| cursor).zip(Some(not_caught_up)),
+        ];
+        groups
             .into_iter()
+            .flatten()
+            .filter(|(_, paths)| !paths.is_empty())
             .map(|(cursor, mut paths)| {
                 paths.sort();
                 (cursor, paths)
@@ -481,5 +504,31 @@ mod tests {
             assert_eq!(folder.status, FolderStatus::Requested);
         }
         assert_eq!(feed.take_subscribes(), vec![("fresh".into(), vec![a, b])]);
+    }
+
+    #[test]
+    fn a_reconnect_resubscribes_confirmed_folders_from_the_last_cursor_and_the_rest_in_one_message()
+    {
+        let t0 = Instant::now();
+        let mut feed = started(2_000, t0);
+        let (a, b, c) = (path("/a"), path("/b"), path("/c"));
+        feed.on_cursor("c1".into(), Duration::ZERO, t0 + ms(100));
+        feed.subscribe_on_use(&b, t0 + ms(150));
+        feed.on_cursor("c2".into(), Duration::ZERO, t0 + ms(200));
+        feed.subscribe_on_use(&c, t0 + ms(250));
+        feed.subscribe_on_use(&a, t0 + ms(260));
+        feed.take_subscribes();
+        feed.on_confirmed(std::slice::from_ref(&a), &[]);
+        feed.on_cursor("c3".into(), Duration::ZERO, t0 + ms(300));
+
+        assert_eq!(
+            feed.on_reconnect(2),
+            vec![("c3".into(), vec![a.clone()]), ("c1".into(), vec![b, c])]
+        );
+        assert_eq!(
+            feed.folder(&a).unwrap().status,
+            FolderStatus::Confirmed { connection: 1 }
+        );
+        assert!(feed.take_subscribes().is_empty());
     }
 }

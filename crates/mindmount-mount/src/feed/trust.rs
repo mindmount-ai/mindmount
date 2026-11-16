@@ -1,12 +1,8 @@
 //! Whether a cached answer is still valid (spec "5. The mount", "One trust check").
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::state::{FeedState, FolderFeed, FolderStatus};
-
-/// How long after its snapshot a connection's last cursor vouches for the folders confirmed on
-/// it (decision 8): every row committed before the snapshot reached the mount as a line.
-pub const TRUST_WINDOW: Duration = Duration::from_secs(1);
 
 /// What the trust check needs to know about a cached answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,21 +17,26 @@ pub struct RecordFacts {
 
 /// The one trust check: whether the answer `record`, cached in `folder`, is valid at `now`.
 ///
-/// It is valid when its request was sent less than `metadata_freshness` (1 s) ago, as without
-/// the feed. Past that, only when all of these hold:
+/// One window bounds both ages below: the mount's `metadata_freshness` (default 1 s). The feed
+/// never trusts an answer longer than that setting, and at 0 it trusts nothing.
+///
+/// It is valid when its request was sent less than `metadata_freshness` ago, as without the
+/// feed. Past that, only when all of these hold:
 /// - **It is not a link's entry.** A link shows only when the caller can see its target, and a
 ///   change of the target writes no row at the link's path, so no line would tell (decision 4).
 /// - **Its request was sent after the mount received the folder's trust cursor.** Its read
 ///   then started after the cursor's snapshot, and the folder's catch-up sends every row
 ///   committed after that snapshot (decision 5).
 /// - **No line covering the path arrived while the request was in flight.** The answer may
-///   hold the state from before that line's change; the 1 s rule bounds it (decision 5).
-/// - **The folder is confirmed on a connection whose last cursor's snapshot is less than 1 s
-///   old.** A confirmation means the catch-up ran on that connection, and its cursor means
-///   every row up to the snapshot arrived; counting from the snapshot (arrival − `age_ms`),
-///   not the arrival, keeps a slow check from stretching trust (decision 8). The connection is
-///   the current one or, during a reconnect, the previous one: a new connection's cursors do
-///   not cover a folder before it confirmed it (decision 7).
+///   hold the state from before that line's change; the freshness window bounds it (decision 5).
+/// - **The folder is confirmed on a connection whose last cursor's snapshot is younger than
+///   `metadata_freshness`.** A confirmation means the catch-up ran on that connection, and its
+///   cursor means every row up to the snapshot arrived; counting from the snapshot (arrival −
+///   `age_ms`), not the arrival, keeps a slow check from stretching trust (decision 8). A
+///   setting below about the check interval plus a check's age lets trust lapse between
+///   heartbeats: the user's choice. The connection is the current one or, during a reconnect,
+///   the previous one: a new connection's cursors do not cover a folder before it confirmed it
+///   (decision 7).
 pub fn is_valid(
     record: &RecordFacts,
     folder: Option<&FolderFeed>,
@@ -59,7 +60,7 @@ pub fn is_valid(
     };
     feed.connection(connection)
         .and_then(|connection| connection.last_snapshot_at)
-        .is_some_and(|snapshot_at| now.saturating_duration_since(snapshot_at) < TRUST_WINDOW)
+        .is_some_and(|snapshot_at| now.saturating_duration_since(snapshot_at) < feed.freshness())
 }
 
 #[cfg(test)]
@@ -67,6 +68,10 @@ mod tests {
     use super::*;
     use mindmount_proto::feed::{RefuseReason, Refused};
     use mindmount_proto::path::FsPath;
+    use std::time::Duration;
+
+    /// The default `metadata_freshness`.
+    const FRESHNESS: Duration = Duration::from_secs(1);
 
     fn ms(millis: u64) -> Duration {
         Duration::from_millis(millis)
@@ -79,7 +84,11 @@ mod tests {
     /// `/a` confirmed on connection 1, whose `hello` (the folder's trust cursor) arrived at
     /// `t0` and whose last cursor's snapshot was taken at `t0 + 2 s`.
     fn confirmed(t0: Instant) -> FeedState {
-        let mut feed = FeedState::new(TRUST_WINDOW);
+        confirmed_with(FRESHNESS, t0)
+    }
+
+    fn confirmed_with(freshness: Duration, t0: Instant) -> FeedState {
+        let mut feed = FeedState::new(freshness);
         feed.on_reconnect(1);
         feed.on_hello("hello".into(), 2_000, 20, t0);
         feed.subscribe_on_use(&folder(), t0);
@@ -89,7 +98,7 @@ mod tests {
         feed
     }
 
-    /// An answer to a request sent just after the trust cursor arrived: past the 1 s rule.
+    /// An answer to a request sent just after the trust cursor arrived: past the freshness window.
     fn answer(t0: Instant) -> RecordFacts {
         RecordFacts {
             sent_at: t0 + ms(10),
@@ -105,7 +114,7 @@ mod tests {
     #[test]
     fn recent_answers_are_valid_without_a_feed() {
         let t0 = Instant::now();
-        let feed = FeedState::new(TRUST_WINDOW);
+        let feed = FeedState::new(FRESHNESS);
         let record = RecordFacts {
             sent_at: t0,
             is_link: true,
@@ -155,7 +164,7 @@ mod tests {
     #[test]
     fn an_unconfirmed_or_refused_folder_is_not_trusted() {
         let t0 = Instant::now();
-        let mut feed = FeedState::new(TRUST_WINDOW);
+        let mut feed = FeedState::new(FRESHNESS);
         feed.on_reconnect(1);
         feed.on_hello("hello".into(), 2_000, 20, t0);
         feed.subscribe_on_use(&folder(), t0);
@@ -201,5 +210,26 @@ mod tests {
         feed.on_reconnect(2);
         assert!(valid(&answer(t0), &feed, t0 + ms(2_900)));
         assert!(!valid(&answer(t0), &feed, t0 + ms(3_000)));
+    }
+
+    #[test]
+    fn the_window_is_the_freshness_setting() {
+        let t0 = Instant::now();
+        let feed = confirmed_with(Duration::from_millis(300), t0);
+        let snapshot = t0 + ms(2_000);
+        assert!(valid(&answer(t0), &feed, snapshot + ms(299)));
+        assert!(!valid(&answer(t0), &feed, snapshot + ms(300)));
+    }
+
+    #[test]
+    fn a_zero_freshness_trusts_nothing() {
+        let t0 = Instant::now();
+        let feed = confirmed_with(Duration::ZERO, t0);
+        let fresh = RecordFacts {
+            sent_at: t0 + ms(2_000),
+            ..answer(t0)
+        };
+        assert!(!valid(&fresh, &feed, t0 + ms(2_000)));
+        assert!(!valid(&answer(t0), &feed, t0 + ms(2_000)));
     }
 }
