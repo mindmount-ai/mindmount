@@ -24,10 +24,14 @@ pub struct Matched {
 pub struct TenantMatches {
     /// Subscriptions that end, each once, in row order.
     pub endings: Vec<(ConnectionId, FsPath, EndReason)>,
-    /// Subscribed folders to list again, each once: after an access row (its parent and every
-    /// subscribed folder above), or after a row at the folder's own path.
+    /// Subscribed folders to list again, each once: after an access row or any `policy` row
+    /// (its parent and every subscribed folder above), or after a row at the folder's own
+    /// path.
     pub relists: Vec<FsPath>,
-    /// Paths to filter by carriers and stat, in row order.
+    /// Paths to filter by carriers and stat, in row order. One (folder, path) can repeat: once
+    /// per side and once per distinct set of carriers, since each row's carriers decide alone
+    /// whether a token may see it. The consumer dedupes by (folder, path) after the carrier
+    /// and token-path filter, before the stat and before counting the 100 lines of a folder.
     pub candidates: Vec<Candidate>,
     /// An access row changed what principals can read: their readable sets are stale.
     pub access_changed: bool,
@@ -140,10 +144,19 @@ impl TenantMatcher<'_> {
             self.end_at_or_below(&row.path, EndReason::AccessChanged);
             // The access change also changes answers above it: the anchor's own entry, the
             // write bit, and whether an implicit folder above is visible.
-            for folder in row.path.ancestors() {
-                self.relist(folder);
-            }
+            self.relist_ancestors(&row.path);
             self.matches.access_changed = true;
+        } else if row.op == ChangeOp::Policy {
+            // An anchor made or removed with no carrier change writes only this row, no
+            // `create` or `delete`, and policy rows give no content lines: the folders above
+            // learn of the entry by listing again.
+            self.relist_ancestors(&row.path);
+        }
+    }
+
+    fn relist_ancestors(&mut self, path: &FsPath) {
+        for folder in path.ancestors() {
+            self.relist(folder);
         }
     }
 
@@ -529,7 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_row_with_a_changed_carrier_does_the_same_and_one_without_does_nothing() {
+    fn a_policy_row_with_a_changed_carrier_does_the_same_and_one_without_relists_above_and_ends_nothing()
+     {
         let tenant = TenantId::new_v4();
         let hub = hub_with(tenant, &["/p", "/p/a/b"]);
         let anchor = NodeId::new_v4().as_carrier();
@@ -553,7 +567,37 @@ mod tests {
             .done();
         let set = row(tenant, ChangeOp::Policy, "/p/a").carrier(parent).done();
         let matched = match_rows(&hub, &[same, set]);
-        assert!(matched.per_tenant.is_empty(), "{matched:?}");
+        let matches = only(&matched, tenant);
+        assert!(matches.endings.is_empty());
+        assert_eq!(relisted(matches), ["/p"]);
+        assert!(matches.candidates.is_empty());
+        assert!(!matches.access_changed);
+    }
+
+    /// An anchor made or removed with no carrier change writes only a `policy` row, so the
+    /// folders above learn of the entry appearing or vanishing only by listing again.
+    #[test]
+    fn a_policy_row_without_a_carrier_change_relists_its_parent_and_above() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/", "/p"]);
+        let carrier = NodeId::new_v4().as_carrier();
+
+        let created = row(tenant, ChangeOp::Policy, "/p/new")
+            .carrier(carrier)
+            .done();
+        let removed = row(tenant, ChangeOp::Policy, "/p/new")
+            .carrier(carrier)
+            .old_carrier(carrier)
+            .gone()
+            .done();
+        for policy in [created, removed] {
+            let matched = match_rows(&hub, &[policy]);
+            let matches = only(&matched, tenant);
+            assert_eq!(relisted(matches), ["/", "/p"]);
+            assert!(matches.endings.is_empty());
+            assert!(matches.candidates.is_empty());
+            assert!(!matches.access_changed);
+        }
     }
 
     #[test]
