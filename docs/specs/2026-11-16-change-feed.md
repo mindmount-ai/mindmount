@@ -166,8 +166,11 @@ reversibility.
      differs from what the mount holds, at a path this mount changed itself within the own-change
      window (`ANSWER_WINDOW`, `own_change_log.rs:14`), does not replace the record: it drops it,
      so the path falls back to the 1 s rule and the next use asks the server. That covers a
-     delete then re-create, where versions do not compare. The mount's own saves are never
-     rolled back, so refused saves are no more than today.
+     delete then re-create, where versions do not compare. Both rules are needed, and
+     neither covers the other: the version rule catches a completed answer or an own save
+     newer than the line, which the in-flight guard cannot see; the own-change rule catches a
+     stale line about an older node, which versions cannot order. The mount's own saves are
+     never rolled back, so refused saves are no more than today.
 6. **Lines are filtered by the row's carriers first, then built by the stat code** (proxy
    pre-review of the design, change 2). A row gives a line about its new path only when the
    token can read the row's carrier and the node's current carrier (when the node still
@@ -576,7 +579,8 @@ Each test maps to a hard gate or to a decision.
   folder above; a cursor whose snapshot is older than 1 s by `age_ms`; trust not renewed by a
   new connection before the folder is confirmed again; a link's entry never trusted);
   each line kind against `MetaCache`, listings and the subtree snapshot; own changes ignored;
-  a stale `entry` (lower version) and a `gone` for another node ignored; a line at a path
+  a stale `entry` (lower version) and a `gone` for another node ignored; an own save v6
+  acknowledged, then a v5 line: the record stays v6 and the next save is accepted; a line at a path
   this mount just deleted and created again drops the record and does not roll it back;
   idle end and LRU drop; `start_over`; kernel calls recorded by `RecordingNotifier`.
 - **e2e** (`docker/mount-e2e/tests/test_two_mounts.py`): mount B changes, mount A sees within
@@ -603,4 +607,8 @@ Each test maps to a hard gate or to a decision.
   and the route, then the client, then the mount's trust check, then the benchmark run.
 - The websocket client's TLS set-up, and the CLI dependency check with it.
 - Where the in-flight-request marks live in the mount (decision 5's second guard).
+- The trust rule's conditions (age, confirmed on this connection, sent after the trust
+  cursor, no racing line, snapshot age, not a link) live in one function with one doc comment
+  giving each condition and its reason, and each condition gets its own core test case (proxy
+  pre-review).
 - How the subtree snapshot takes lines (update in place, or drop the folder from it).
