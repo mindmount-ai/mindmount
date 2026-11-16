@@ -30,6 +30,7 @@ impl Authenticate for OpenAuthenticator {
             return Ok(Identity {
                 tenant_external_id: tenant,
                 caller: Caller::root(),
+                expires_at: None,
             });
         };
         let groups = groups_header
@@ -50,6 +51,7 @@ impl Authenticate for OpenAuthenticator {
                 scopes,
                 paths: None,
             },
+            expires_at: None,
         })
     }
 

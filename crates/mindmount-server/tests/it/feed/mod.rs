@@ -2,6 +2,7 @@
 //! of all tenants, and the tests share one database, so each test looks only at its own
 //! tenants' rows.
 
+pub(crate) mod connection;
 mod delivery;
 mod lines;
 mod rows;

@@ -3,6 +3,7 @@
 //! `api::routes` has no probe.
 
 use crate::common;
+use crate::feed::connection::{FeedClient, Who, database_snapshot, is_confirmed, is_lines, xmax};
 
 use mindmount_proto::wire::TENANT_HEADER;
 use std::cell::RefCell;
@@ -18,8 +19,10 @@ use mindmount_proto::api::{
 };
 use mindmount_proto::delta::{DELTA_MAGIC, END};
 use mindmount_proto::error::ErrorCode;
+use mindmount_proto::feed::ServerMessage;
 use mindmount_proto::ids::CarrierId;
 use mindmount_proto::types::{EntryMeta, ListResponse};
+use mindmount_proto::wire::routes;
 use mindmount_server::ingest::content_hash_of;
 use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
@@ -726,6 +729,29 @@ async fn probe_names_b_now_owns(a: &Probe<'_>, b: &Probe<'_>, b_tenant: &str) {
     assert_presigned_serves(a, &a_key, A_BLOB_FILL).await;
 }
 
+/// B's feed, subscribed to the names A writes in, gets no line when A writes there: the
+/// cursor after A's write arrives with nothing before it.
+async fn probe_feed(a: &Probe<'_>, b: &Probe<'_>) {
+    b.covered
+        .borrow_mut()
+        .insert(format!("{} {}", Method::GET, routes::FEED));
+    let mut feed = FeedClient::open(b.app, Who::Bearer(&b.token)).await;
+    let cursor = feed.hello().await;
+    feed.subscribe(&["/", "/kept"], &cursor).await;
+    feed.until(is_confirmed).await;
+    assert_eq!(
+        status_of(a.file(Method::PUT, "/kept/feed-probe.md").body("a")).await,
+        201
+    );
+    let written = database_snapshot(a.app).await;
+    let got = feed
+        .until(|message| {
+            matches!(message, ServerMessage::Cursor { cursor, .. } if xmax(cursor) >= xmax(&written))
+        })
+        .await;
+    assert!(!got.iter().any(is_lines), "B's feed got A's lines: {got:?}");
+}
+
 #[tokio::test]
 async fn another_tenant_reaches_nothing_through_any_endpoint() {
     let (app, jwt) = TestApp::spawn_jwt().await;
@@ -763,6 +789,8 @@ async fn another_tenant_reaches_nothing_through_any_endpoint() {
     write_same_names_in_b(&b).await;
     probe_names_b_now_owns(&a, &b, &other_tenant).await;
     assert_tenant_a_intact(&a, &before).await;
+    // Last: A's write here would change what `assert_tenant_a_intact` counts.
+    probe_feed(&a, &b).await;
 
     let mut covered = b.covered.into_inner();
     covered.extend(b_reader.covered.into_inner());
@@ -785,7 +813,7 @@ async fn the_route_list_is_read_from_the_router() {
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 32, "{operations:?}");
+    assert_eq!(operations.len(), 33, "{operations:?}");
 }
 
 #[tokio::test]

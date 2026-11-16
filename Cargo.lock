@@ -2923,6 +2923,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tower-http 0.7.1",
  "tracing",

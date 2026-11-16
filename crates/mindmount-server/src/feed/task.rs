@@ -4,6 +4,7 @@
 //! to the database, and no outcome is shared that a slow connection could miss.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::extract::ws::Utf8Bytes;
@@ -33,7 +34,12 @@ pub const SEND_QUEUE_MESSAGES: usize = 1_000;
 /// of the next check.
 #[derive(Debug)]
 pub enum Command {
-    /// A new connection, before its first subscribe. `queue` comes from [`queue`].
+    /// A new connection, before its first subscribe. `queue` comes from [`queue`], and it is
+    /// the queue's only sender: the connection keeps no clone. The queue keeps its last place
+    /// for `Outbound::Slow`, which only the check task may take; and the connection learns that
+    /// the task dropped it when this sender is gone. What the connection sends itself
+    /// (`hello`, `going_away`, a `start_over` for an unparsable cursor, a close) it writes to
+    /// the socket directly.
     Register {
         conn: ConnectionId,
         tenant: TenantId,
@@ -66,7 +72,9 @@ pub enum Outbound {
 }
 
 /// A connection's queue. It holds one item more than `SEND_QUEUE_MESSAGES`, the room for
-/// `Outbound::Slow` when the messages fill it.
+/// `Outbound::Slow` when the messages fill it. The sender goes to the check task in
+/// `Command::Register` and is never cloned: another sender could take the place kept for
+/// `Slow`, and would keep the queue open after the task dropped the connection.
 pub fn queue() -> (mpsc::Sender<Outbound>, mpsc::Receiver<Outbound>) {
     mpsc::channel(SEND_QUEUE_MESSAGES + 1)
 }
@@ -76,6 +84,23 @@ pub struct Feed {
     inbox: mpsc::UnboundedSender<Command>,
     task: Mutex<Option<CheckTask>>,
     snapshot: Arc<watch::Sender<Option<FeedSnapshot>>>,
+    /// The connections this instance serves now, against `feed.max_connections`.
+    open: Arc<AtomicUsize>,
+    next_connection: AtomicU64,
+    /// Cancelled when the instance starts to drain: every connection says `going_away`.
+    draining: CancellationToken,
+}
+
+/// A place among the instance's `feed.max_connections`, given back when dropped.
+#[derive(Debug)]
+pub struct Admission {
+    open: Arc<AtomicUsize>,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Default for Feed {
@@ -99,7 +124,41 @@ impl Feed {
             inbox,
             task: Mutex::new(Some(task)),
             snapshot,
+            open: Arc::new(AtomicUsize::new(0)),
+            next_connection: AtomicU64::new(0),
+            draining: CancellationToken::new(),
         }
+    }
+
+    /// A place for one more connection, or `None` at `max` (0 refuses every connection).
+    pub fn admit(&self, max: usize) -> Option<Admission> {
+        let before = self.open.fetch_add(1, Ordering::Relaxed);
+        // Dropped at once when refused, which gives the place back.
+        let admission = Admission {
+            open: self.open.clone(),
+        };
+        (before < max).then_some(admission)
+    }
+
+    /// The connections that hold an admission now.
+    pub fn open_connections(&self) -> usize {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    /// A new id, unique on this instance.
+    pub fn connection_id(&self) -> ConnectionId {
+        ConnectionId(self.next_connection.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Starts the drain: every connection, open now or later, sends `going_away {drain}`
+    /// and closes with 1001.
+    pub fn start_drain(&self) {
+        self.draining.cancel();
+    }
+
+    /// Cancelled once the drain started.
+    pub fn draining(&self) -> &CancellationToken {
+        &self.draining
     }
 
     /// Queues a command for the next check. After the task stopped, it is dropped.
@@ -289,7 +348,6 @@ impl CheckTask {
         });
         let start_overs: HashSet<ConnectionId> = outcome.start_overs.iter().copied().collect();
         let mut lines_frames: HashMap<&Caller, Vec<(&[Line], Utf8Bytes)>> = HashMap::new();
-        let mut sent = 0;
         let mut dropped = Vec::new();
         for (conn, queue) in &self.queues {
             let mut frames = Vec::new();
@@ -311,16 +369,12 @@ impl CheckTask {
             }
             frames.push(cursor.clone());
             for item in frames {
-                match push(queue, item) {
-                    Pushed::Sent => sent += 1,
-                    Pushed::Dropped => {
-                        dropped.push(*conn);
-                        break;
-                    }
+                if let Pushed::Dropped = push(queue, item) {
+                    dropped.push(*conn);
+                    break;
                 }
             }
         }
-        telemetry::count_feed_frames(sent);
         for conn in dropped {
             self.drop_connection(conn);
         }
@@ -345,7 +399,8 @@ fn lines_frame<'o>(
     bytes
 }
 
-fn frame(message: &ServerMessage) -> Utf8Bytes {
+/// One serialized message, as the text frame a connection sends.
+pub(crate) fn frame(message: &ServerMessage) -> Utf8Bytes {
     // Feed messages hold only strings, numbers and paths: serializing them cannot fail.
     Utf8Bytes::from(serde_json::to_string(message).unwrap_or_default())
 }

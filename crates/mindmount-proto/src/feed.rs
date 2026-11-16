@@ -104,6 +104,9 @@ pub mod close_code {
     pub const PROTOCOL: u16 = 1002;
     /// The token expired.
     pub const POLICY: u16 = 1008;
+    /// The server could not serve the connection (a database error); reconnect as after a
+    /// lost connection.
+    pub const INTERNAL: u16 = 1011;
     /// The connection's send queue is full.
     pub const TRY_AGAIN_LATER: u16 = 1013;
 }

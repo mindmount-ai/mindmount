@@ -120,6 +120,8 @@ fn read_cases() -> Vec<ScopeCase> {
         ScopeCase::new(Method::POST, "/v1/lookup", WRITE_ONLY)
             .json(json!({"node_ids": [Uuid::nil()]})),
         ScopeCase::new(Method::GET, "/v1/acl/readable-ids", WRITE_ONLY),
+        // Refused before the upgrade, so a plain request shows it.
+        ScopeCase::new(Method::GET, "/v1/feed", WRITE_ONLY),
     ]
 }
 

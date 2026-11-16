@@ -2,6 +2,7 @@
 //! folder subscriptions held in the instance's memory, and a Postgres snapshot as the cursor.
 
 pub mod check;
+pub mod connection;
 pub mod hub;
 pub mod lines;
 pub mod matching;

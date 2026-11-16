@@ -1,6 +1,6 @@
 use utoipa::OpenApi;
 
-use crate::api::{admin, batch, browse, files, history, patch, search, tree_ops};
+use crate::api::{admin, batch, browse, feed, files, history, patch, search, tree_ops};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -41,6 +41,7 @@ use crate::api::{admin, batch, browse, files, history, patch, search, tree_ops};
         history::versions_handler,
         history::restore_handler,
         history::purge_handler,
+        feed::feed_handler,
     )
 )]
 pub struct ApiDoc;

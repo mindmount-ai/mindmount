@@ -155,7 +155,11 @@ async fn current_carrier_is_the_nodes_carrier_now_and_none_when_it_is_gone() {
 }
 
 /// Writes a change row of `tenant` at `path` in `tx` and returns its change id.
-async fn insert_change(tx: &mut sqlx::PgConnection, tenant: TenantId, path: &str) -> i64 {
+pub(super) async fn insert_change(
+    tx: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    path: &str,
+) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
          VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'create', $2, gen_random_uuid(), 't')

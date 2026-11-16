@@ -551,6 +551,11 @@ impl JwtIssuer {
         self.token_expiring_at(tenant, subject, scope, None, unix_now() - JWT_TTL_SECS)
     }
 
+    /// A token whose `exp` is `secs` from now, for what a server does when it runs out.
+    pub fn token_expiring_in(&self, tenant: &str, subject: &str, scope: &str, secs: i64) -> String {
+        self.token_expiring_at(tenant, subject, scope, None, unix_now() + secs)
+    }
+
     /// An unrestricted admin token, for setting data up in JWT mode.
     pub fn admin_token(&self, tenant: &str) -> String {
         self.token(tenant, JWT_ADMIN_SUBJECT, ADMIN_SCOPES, None)

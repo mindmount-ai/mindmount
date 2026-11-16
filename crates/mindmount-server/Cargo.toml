@@ -61,6 +61,7 @@ figment = { version = "0.10.19", features = ["toml", "env", "test"] }
 memory-stats = "1.2.0"
 reqwest = { workspace = true, features = ["json", "multipart", "query", "stream"] }
 tempfile.workspace = true
+tokio-tungstenite = "0.29.0"
 
 [lints]
 workspace = true

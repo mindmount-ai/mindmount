@@ -1,5 +1,5 @@
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::http::{HeaderMap, header};
@@ -32,6 +32,8 @@ const P256_CURVE_OID_DER: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 
 #[derive(Deserialize)]
 struct Claims {
     sub: String,
+    /// Seconds since the Unix epoch; the validation requires it.
+    exp: u64,
     tenant: String,
     #[serde(default)]
     groups: Vec<String>,
@@ -521,6 +523,7 @@ impl Authenticate for JwtAuthenticator {
                 scopes: Scopes::parse(&claims.scope),
                 paths,
             },
+            expires_at: Some(UNIX_EPOCH + Duration::from_secs(claims.exp)),
         })
     }
 
