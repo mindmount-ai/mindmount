@@ -162,7 +162,8 @@ pub enum CatchUp {
 ///   - the in-progress arm is one probe of `(tenant_id, xid)` per transaction in progress at
 ///     `from`; as `xid = ANY(…)` the planner estimates a typical transaction's rows per value
 ///     and reads the whole tenant instead;
-///   - each row's node is one primary-key probe, never a hash of the tenant's nodes.
+///   - each row's node is one primary-key probe, never a hash of the tenant's nodes; its
+///     tenant is `$1`, not the row's, so the plan keeps only the tenant's partition.
 /// - A row committed after `until` passes the range and fails the visibility filter: the
 ///   next check reads it.
 pub const CATCH_UP_SQL: &str = "\
@@ -171,7 +172,7 @@ SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_ac
 FROM changes c
 LEFT JOIN LATERAL (
     SELECT n.acl_node_id, n.kind FROM nodes n
-    WHERE n.tenant_id = c.tenant_id AND n.id = c.node_id
+    WHERE n.tenant_id = $1 AND n.id = c.node_id
     OFFSET 0) n ON true
 WHERE c.tenant_id = $1
   AND c.xid >= (SELECT pg_snapshot_xmax($2::pg_snapshot))
@@ -187,7 +188,7 @@ CROSS JOIN LATERAL (
     OFFSET 0) c
 LEFT JOIN LATERAL (
     SELECT n.acl_node_id, n.kind FROM nodes n
-    WHERE n.tenant_id = c.tenant_id AND n.id = c.node_id
+    WHERE n.tenant_id = $1 AND n.id = c.node_id
     OFFSET 0) n ON true
 LIMIT $4";
 

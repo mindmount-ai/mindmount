@@ -189,10 +189,13 @@ struct Seeded {
     tenant: TenantId,
     root: Uuid,
     doc: Uuid,
+    /// One of the small tenants `seed_spread_tenants` adds, whose catch-up is planned.
+    spread_tenant: Uuid,
 }
 
 async fn seeded() -> Seeded {
     let app = TestApp::spawn().await;
+    let spread_tenant = seed_spread_tenants(&app).await;
     app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
     for sql in seed_sql(NEIGHBOUR_TENANTS, FILES_PER_NEIGHBOUR) {
         app.owner_sql(&sql).await;
@@ -217,6 +220,7 @@ async fn seeded() -> Seeded {
         tenant,
         root,
         doc,
+        spread_tenant,
     }
 }
 
@@ -377,7 +381,12 @@ struct Planner {
 impl Planner {
     /// A tenant transaction as the app role, where row-level security applies.
     async fn open(seeded: &Seeded) -> Self {
-        let mut tx = seeded.app.state.db.tenant_tx(seeded.tenant).await.unwrap();
+        Self::open_for(&seeded.app, seeded.tenant).await
+    }
+
+    /// `open` for any tenant of `app`'s database.
+    async fn open_for(app: &TestApp, tenant: TenantId) -> Self {
+        let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
         let rls_active: bool = sqlx::query_scalar("SELECT row_security_active('nodes')")
             .fetch_one(&mut *tx)
             .await
@@ -528,6 +537,7 @@ static NEIGHBOUR_SEEDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new
 async fn hot_queries_use_indexes_as_the_rls_role() {
     let _seeding = NEIGHBOUR_SEEDING.lock().await;
     let seeded = seeded().await;
+    feed_reads_probe_the_xid_indexes_in_every_partition(&seeded).await;
     a_deep_writes_folder_statement_is_index_only(&seeded).await;
     reads_of_the_past_read_only_what_they_answer(&seeded).await;
     let (tenant, doc) = (seeded.tenant, seeded.doc);
@@ -1006,9 +1016,6 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     // Last: it ends and expires versions and adds folder rows, which the checks above must
     // not see.
     expiry_pass_uses_the_expiry_index(&seeded).await;
-    // After every other plan: its thousands of small tenants change the statistics the
-    // generic plans above are estimated from.
-    feed_reads_probe_the_xid_indexes_in_every_partition().await;
 }
 
 /// Queued deletes and pending uploads per tenant: one in a hundred due or stale.
@@ -1048,6 +1055,7 @@ async fn delete_worker_claim_uses_the_due_index() {
         tenant,
         root: Uuid::nil(),
         doc: Uuid::nil(),
+        spread_tenant: Uuid::nil(),
     };
     let mut planner = Planner::open(&seeded).await;
     let batch = i64::try_from(DELETE_BATCH).unwrap();
@@ -1619,14 +1627,13 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
 
 /// `changes` and `nodes` are hash-partitioned into this many partitions (`0001_init.sql`).
 const PARTITIONS: usize = 32;
-/// Small tenants spread over every partition, as in a deployment: each partition holds many
+/// Small tenants spread over every other partition, as in a deployment: each holds many
 /// tenants' changes, and the check reads every partition.
 const SPREAD_TENANTS: i64 = 4_000;
 /// Separate transactions writing the spread tenants' changes, so `xid` has many values.
 const SPREAD_ROUNDS: i64 = 20;
-/// Changes per round of the one busy tenant a catch-up is planned for: a long catch-up of a
-/// tenant among many in its partition.
-const BUSY_PER_ROUND: i64 = 1;
+/// Nodes of the small tenant whose catch-up is planned.
+const PLANNED_TENANT_NODES: i64 = 2_000;
 /// The folder each spread tenant's changes are under. Not `/`: `NEIGHBOUR_TENANTS` are the
 /// tenants with a root, and the other tests seed every one of them.
 const SPREAD_FOLDER: &str = "/feed";
@@ -1636,54 +1643,30 @@ const CATCH_UP_LIMIT: i64 = 10_001;
 /// `changes_p7_tenant_id_xid_idx`.
 const XID_INDEX: &str = "_xid_idx";
 const TENANT_XID_INDEX: &str = "_tenant_id_xid_idx";
+/// A feed cursor before every row: the first normal transaction id. A catch-up from it reads
+/// the tenant's whole history, the longest one.
+const EARLIEST_CURSOR: &str = "3:3:";
 const MIGRATION_0010: &str = include_str!("../../../migrations/0010_change_feed.sql");
 
 /// The change feed's reads (spec `docs/specs/2026-11-16-change-feed.md`, Design §1). The
 /// check reads every tenant's changes through `mindmount_feed_rows`: as the table owner, with
 /// the function's own settings, as the generic plan it caches, each arm must probe
 /// `changes_xid` in every one of the 32 partitions and scan nothing. A catch-up reads one
-/// busy tenant among many under row-level security through `changes_tenant_xid`, custom and
+/// small tenant among many under row-level security through `changes_tenant_xid`, custom and
 /// generic. Run last inside `hot_queries_use_indexes_as_the_rls_role`, which holds
 /// `NEIGHBOUR_SEEDING`.
-async fn feed_reads_probe_the_xid_indexes_in_every_partition() {
+async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
     assert!(
         MIGRATION_0010.contains(FEED_ROWS_QUERY),
         "FEED_ROWS_QUERY must be the text mindmount_feed_rows runs"
     );
-    let app = TestApp::spawn().await;
-    let from = check_snapshot(&app).await;
+    let app = &seeded.app;
     let owner = app.owner_pool().await;
-    let busy = Uuid::new_v4();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT u, u, '{SPREAD_FOLDER}', 'dir', u, 's', 's'
-         FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, {SPREAD_TENANTS})
-               UNION ALL SELECT '{busy}'::uuid) t"
-    )))
-    .execute(owner)
-    .await
-    .unwrap();
-    // Each round is one transaction: a node and its `create` change per tenant, and
-    // `BUSY_PER_ROUND` of them for the busy tenant.
-    for round in 0..SPREAD_ROUNDS {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "WITH made AS (
-                 INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-                 SELECT f.tenant_id, '{SPREAD_FOLDER}/r{round}-' || i, 'dir', f.id, 's', 's'
-                 FROM nodes f
-                 CROSS JOIN LATERAL generate_series(1, CASE WHEN f.tenant_id = '{busy}'
-                                                            THEN {BUSY_PER_ROUND} ELSE 1 END) i
-                 WHERE f.path = '{SPREAD_FOLDER}'
-                 RETURNING tenant_id, id, path, acl_node_id)
-             INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-             SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's' FROM made"
-        )))
-        .execute(owner)
+    let from = FeedSnapshot::parse(app.state.db.pool(), EARLIEST_CURSOR)
         .await
+        .unwrap()
         .unwrap();
-    }
-    app.owner_raw("ANALYZE nodes; ANALYZE changes;").await;
-    let until = check_snapshot(&app).await;
+    let until = check_snapshot(app).await;
 
     let check = feed_rows_plan(owner).await;
     assert!(
@@ -1702,23 +1685,20 @@ async fn feed_reads_probe_the_xid_indexes_in_every_partition() {
         );
     }
 
-    let tenant = TenantId::new(busy);
-    let seeded = Seeded {
-        app,
-        tenant,
-        root: Uuid::nil(),
-        doc: Uuid::nil(),
-    };
-    let mut planner = Planner::open(&seeded).await;
+    let tenant = TenantId::new(seeded.spread_tenant);
+    let mut planner = Planner::open_for(app, tenant).await;
     let plans = planner
-        .check("feed catch-up", CATCH_UP_SQL, |q| {
+        .check_batch("feed catch-up", CATCH_UP_SQL, |q| {
             q.bind(tenant)
                 .bind(from.as_str().to_owned())
                 .bind(until.as_str().to_owned())
                 .bind(CATCH_UP_LIMIT)
         })
         .await;
-    for plan in &plans {
+    // Custom, and generic as it runs (pruned to the tenant's partition at start). The plain
+    // generic plan lists every partition, each planned from its own rows; the guard checks
+    // the tenant's.
+    for plan in [&plans[0], &plans[2]] {
         assert!(
             !seq_scans(plan, ""),
             "the catch-up scans a table:\n{plan:#}"
@@ -1737,6 +1717,61 @@ async fn feed_reads_probe_the_xid_indexes_in_every_partition() {
         );
     }
     planner.assert_indexed();
+}
+
+/// Seeds about `SPREAD_TENANTS` small tenants so that every partition of `changes` and
+/// `nodes` holds rows for the feed's reads, and returns one of them, whose catch-up is
+/// planned; it gets `PLANNED_TENANT_NODES` nodes, so its node lookups meet a partition of
+/// realistic size. Each round is one transaction writing a change per tenant.
+///
+/// Isolation, not order: the data stays out of the partition of the app's own tenant, which
+/// the other guards plan against as `seeded` builds it, and each small tenant has one node.
+/// Thousands of tenants with many nodes each lower every generic plan's estimate of one
+/// tenant to a few rows, and then about ten existing statements (the resolve, stat, the
+/// change log, links in a subtree, the batch's version records) hash all of a large tenant's
+/// nodes. That holds without the feed's indexes too: it is not this guard's to settle.
+async fn seed_spread_tenants(app: &TestApp) -> Uuid {
+    let tenant = app.tenant_id().await;
+    let owner = app.owner_pool().await;
+    let anchors: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT u, u, $1, 'dir', u, 's', 's'
+         FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, $2)) t
+         WHERE NOT EXISTS (
+             SELECT 1 FROM generate_series(0, 31) r
+             WHERE satisfies_hash_partition('nodes'::regclass, 32, r, u)
+               AND satisfies_hash_partition('nodes'::regclass, 32, r, $3))
+         RETURNING tenant_id",
+    )
+    .bind(SPREAD_FOLDER)
+    .bind(SPREAD_TENANTS)
+    .bind(tenant)
+    .fetch_all(owner)
+    .await
+    .unwrap();
+    let planned = anchors[0];
+    sqlx::query(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT $1, $2 || '/n' || i, 'dir', $1, 's', 's' FROM generate_series(1, $3) i",
+    )
+    .bind(planned)
+    .bind(SPREAD_FOLDER)
+    .bind(PLANNED_TENANT_NODES)
+    .execute(owner)
+    .await
+    .unwrap();
+    for _ in 0..SPREAD_ROUNDS {
+        sqlx::query(
+            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+             SELECT f.tenant_id, gen_random_uuid(), f.id, 'write', f.path, f.id, 's'
+             FROM nodes f WHERE f.path = $1",
+        )
+        .bind(SPREAD_FOLDER)
+        .execute(owner)
+        .await
+        .unwrap();
+    }
+    planned
 }
 
 /// A check's snapshot, taken as the check takes it.
