@@ -142,9 +142,9 @@ reversibility.
    the mount never trusts a link's entry beyond 1 s.
 5. **The trust point is the cursor the subscription catches up from** (proxy, question 4;
    refines the note's decision 2, "fetched after the server confirmed the folder's
-   subscription"). The mount records, at a folder's first use, the cursor it held then (its
-   trust cursor). A `subscribe` message carries the oldest trust cursor of the folders in it;
-   one catch-up from there is still exact for all of them. The instance registers the folders
+   subscription"). The mount records, at a folder's first use since its subscription began,
+   the cursor it held then (its trust cursor). A `subscribe` message carries the oldest trust
+   cursor of the folders in it; one catch-up from there is still exact for all of them. The instance registers the folders
    and sends lines for every row committed after that cursor in those folders, then confirms.
    An answer in a confirmed folder is trusted beyond 1 s when its request was sent after the
    mount received the folder's trust cursor: its read started after the cursor's snapshot, and
@@ -158,19 +158,26 @@ reversibility.
      its folder (a listing of several pages counts from its first page's request), or any line
      for a folder above the path (`gone`, `relist`, `ended`). The answer may carry the state
      before the line's change, and the 1 s rule bounds that.
-   - **A line never replaces newer state** (spec review). A line is built at check time; an
-     HTTP answer, or the mount's own save, can land after that and before the line arrives.
-     `entry` and `gone` lines carry the node id and version of what they describe (`gone`: the
-     row's node). The mount ignores an `entry` for the node it holds at a version at or below
-     the one it holds, and a `gone` for a node other than the one it holds. A line that still
-     differs from what the mount holds, at a path this mount changed itself within the own-change
-     window (`ANSWER_WINDOW`, `own_change_log.rs:14`), does not replace the record: it drops it,
-     so the path falls back to the 1 s rule and the next use asks the server. That covers a
-     delete then re-create, where versions do not compare. Both rules are needed, and
-     neither covers the other: the version rule catches a completed answer or an own save
-     newer than the line, which the in-flight guard cannot see; the own-change rule catches a
-     stale line about an older node, which versions cannot order. The mount's own saves are
-     never rolled back, so refused saves are no more than today.
+   - **A line never replaces newer state** (spec review, two rounds). A line is built at check
+     time; an HTTP answer, or the mount's own save, can land after that and before the line
+     arrives, and the in-flight guard cannot see a request that already finished. Versions
+     order states of one node only: a delete and re-create, or a save by rename-over (editors
+     do it, and each save is a new node), gives a new node that no version comparison can
+     place before or after the one held. So:
+     - a line that matches what the mount holds is ignored (this covers the mount's own
+       changes, with no mount id);
+     - an `entry` for the node the mount holds at a lower or equal version is ignored (an own
+       save v6 acknowledged before a v5 line arrives stays v6);
+     - an `entry` for the node the mount holds at a higher version, or a line for a path the
+       mount holds no record of, is applied in place;
+     - every other line that differs from what the mount holds (another node, a `gone`, an
+       `entry` where the mount holds an absence or a listing without the name) drops the
+       record and the name's place in the folder's listing, so the path falls back to the
+       1 s rule and the next use asks the server.
+     A dropped record costs one request and is never wrong. A line applied where the mount held
+     nothing can be older than the server only by changes committed after its check, and those
+     reach the mount as lines in the next check. The mount's own saves are never rolled back,
+     so refused saves are no more than today.
 6. **Lines are filtered by the row's carriers first, then built by the stat code** (proxy
    pre-review of the design, change 2). A row gives a line about its new path only when the
    token can read the row's carrier and the node's current carrier (when the node still
@@ -212,10 +219,15 @@ reversibility.
    slower one puts answers on the 1 s rule for a moment. Freshness is unharmed either way.
    - **A confirmation belongs to one connection** (spec review). After a reconnect every folder
      is unconfirmed again: cursors on the new connection do not extend trust for a folder until
-     the new connection confirmed it, after its catch-up. Until then, answers confirmed on the
-     old connection stay trusted only until 1 s after the old connection's last cursor. A
-     folder keeps its trust cursor across the reconnect; the resubscribe catches up from the
-     mount's last cursor, and the rows between the two arrived on the old connection.
+     the new connection confirmed it, after its catch-up. Until then, answers in folders
+     confirmed on the old connection stay trusted until 1 s after the old connection's last
+     cursor's snapshot, so a reconnect that finishes within 1 s loses nothing.
+   - **Which cursor a resubscribe catches up from** (spec review). Folders confirmed on the old
+     connection resubscribe from the mount's last cursor and keep their trust cursors: the rows
+     between the two arrived on the old connection. Folders only requested, never confirmed,
+     resubscribe from their own oldest trust cursor, in a separate `subscribe`, because their
+     catch-up never ran. On `start_over` every folder's trust cursor becomes the `start_over`
+     cursor, so no answer sent before it is trusted again.
    - `going_away` carries a reason: `age`, `drain`, `token` or `slow`, so the mount knows
      which reconnect delay applies (decision 10).
 8. **The heartbeat is the cursor, sent after every check, about every 250 ms** (tech lead;
@@ -248,7 +260,9 @@ reversibility.
     holds the tenant's last finished snapshot on this instance; when the tenant has none yet
     (the check task runs only while some connection has a subscription, so a stored snapshot
     could be old), the instance takes `pg_current_snapshot()` for it, and that becomes the
-    tenant's starting snapshot. A stale cursor would hit the catch-up limit again.
+    tenant's starting snapshot. The instance forgets a tenant's stored snapshot when the
+    tenant's last subscription on it ends, so no old snapshot is handed out or scanned from. A
+    stale cursor would hit the catch-up limit again.
 13. **`relist` makes the mount list the folder once** (proxy pre-review; the note's "list it
     again"). At the folder's next use the mount lists it (paged, a few requests), and that
     listing replaces every record in it. A mount writing hundreds of files into one folder
@@ -350,9 +364,9 @@ Line kinds:
 
 | `kind` | Fields | The mount does |
 |---|---|---|
-| `entry` | `path`, `meta` | `meta` (with its node id and version) is the `EntryMeta` `GET /v1/stat` returns for this token. Replace the record; update the folder's listing. |
-| `gone` | `path`, `node_id` | Stat would answer not found; `node_id` is the row's node. Keep an absence; remove the name from the listing; drop everything cached below the path. |
-| `relist` | `folder` | More than 100 lines for this folder in one check. The folder's listing and records stay on the 1 s rule until the mount lists the folder again at its next use; that listing replaces them (decision 13). |
+| `entry` | `path`, `meta` | `meta` (with its node id and version) is the `EntryMeta` `GET /v1/stat` returns for this token. Replace the record, or drop it (decision 5); update the folder's listing. |
+| `gone` | `path` | Stat would answer not found. Keep an absence (or drop the record, decision 5); remove the name from the listing; drop everything cached below the path. |
+| `relist` | `folder` | More than 100 lines for this folder in one check (decision 13), an access change at or below it (decision 6), or a row at the folder's own path (decision 14). The folder's listing and records stay on the 1 s rule until the mount lists the folder again at its next use; that listing replaces them (decision 13). |
 | `ended` | `folder`, `reason` | The subscription ended (`link`, `access_changed`). Drop everything cached at and below the folder. After `link`, do not subscribe it again until its use starts afresh; after `access_changed`, subscribe again at the next use. |
 
 Close codes: 1000 when the mount unmounts; 1001 (going away) after `going_away` at a drain or
@@ -386,7 +400,8 @@ connection has a subscription. One pooled connection, in sequence:
    its old path (`ended {link}`, decision 4). An `acl` row, or a `policy` row whose
    `old_acl_node_id` differs from its `acl_node_id`, ends every subscription at or below its
    path for every connection of the tenant (`ended {access_changed}`), sends `relist` to the
-   subscriptions of its parent and of every folder above (decision 6), and marks the tenant's
+   subscriptions of its parent and of every folder above, on connections whose token stat
+   shows that folder (decision 6), and marks the tenant's
    readable sets to be computed again. Only these access rows change a principal's readable
    carriers; moves and restores do not.
 4. Match each remaining row (decision 2): the row's `path` and `old_path` each go to a
@@ -444,20 +459,21 @@ sends `unsubscribe` and its records there return to the 1 s rule.
 `prefetch.rs:120-122`). An answer is valid when:
 
 - its request was sent less than `metadata_freshness` (1 s) ago, as today; or
-- it is not a link's entry (decision 4), its folder is confirmed on the current connection
-  (decision 7), the request was sent after the mount received the folder's trust cursor
-  (decision 5), no line covering the path arrived while the request was in flight, and the
-  last `cursor` message's snapshot is less than 1 s old (arrival − `age_ms`, decision 8).
+- it is not a link's entry (decision 4), the request was sent after the mount received the
+  folder's trust cursor (decision 5), no line covering the path arrived while the request was
+  in flight, and the folder is confirmed on a connection whose last `cursor` message's
+  snapshot is less than 1 s old (arrival − `age_ms`, decision 8). That connection is the
+  current one, or, during a reconnect, the previous one (decision 7).
 
 While a folder is subscribed, its records are not pruned at 120 s. The own-change rules
 (`meta.rs:12-17`) are unchanged: an answer sent before this mount's own change is still
 dropped.
 
 **Applying a line.** A line that matches what the mount holds (same node, version, kind and
-size) is ignored; this covers the mount's own changes with no mount id. A line older than
-what the mount holds is ignored, and one that differs at a path this mount changed within the
-own-change window drops the record instead (decision 5, "A line never replaces newer
-state"). Otherwise the mount applies it as the line-kind table says, to `MetaCache`, the folder's listing and the subtree
+size) is ignored; this covers the mount's own changes with no mount id. An older `entry` for
+the same node is ignored, and a line about another node, or a `gone` where the mount holds
+an entry, drops the record (decision 5, "A line never replaces newer state"). Otherwise the
+mount applies it as the line-kind table says, to `MetaCache`, the folder's listing and the subtree
 snapshot. A file's content is not touched: the content cache is keyed by (node, version), so
 the next open fetches the new version. The group commit queue's view still wins over any
 record, as it does over server answers today.
@@ -579,9 +595,12 @@ Each test maps to a hard gate or to a decision.
   folder above; a cursor whose snapshot is older than 1 s by `age_ms`; trust not renewed by a
   new connection before the folder is confirmed again; a link's entry never trusted);
   each line kind against `MetaCache`, listings and the subtree snapshot; own changes ignored;
-  a stale `entry` (lower version) and a `gone` for another node ignored; an own save v6
-  acknowledged, then a v5 line: the record stays v6 and the next save is accepted; a line at a path
-  this mount just deleted and created again drops the record and does not roll it back;
+  a stale `entry` (lower version) ignored; an own save v6 acknowledged, then a v5 line: the
+  record stays v6 and the next save is accepted; a line for another node (a rename-over save
+  elsewhere, or this mount's delete and re-create) drops the record and never rolls it back;
+  a `gone` for an implicit child drops its record; reconnect: confirmed folders resubscribe
+  from the last cursor, requested ones from their own trust cursor; `start_over` resets every
+  trust cursor;
   idle end and LRU drop; `start_over`; kernel calls recorded by `RecordingNotifier`.
 - **e2e** (`docker/mount-e2e/tests/test_two_mounts.py`): mount B changes, mount A sees within
   1 s in a polling loop, after a folder quiet for 60 s, and in a read-then-write script, with
