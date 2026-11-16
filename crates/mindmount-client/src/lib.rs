@@ -6,6 +6,7 @@ mod body_end;
 mod config;
 mod endpoints;
 mod error;
+mod feed;
 mod transport;
 
 pub use auth::{Auth, OpenIdentity, OpenPrincipal};
@@ -15,6 +16,7 @@ pub use endpoints::{
     WriteCondition, WriteOptions,
 };
 pub use error::{ClientError, Result, UnrecognizedError};
+pub use feed::FeedConnection;
 /// Re-exported so callers can build streaming request bodies without their own reqwest dependency.
 pub use reqwest;
 pub use transport::Client;

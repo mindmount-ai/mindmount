@@ -10,11 +10,11 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::IntoResponse;
 use bytes::Bytes;
-use common::{ADMIN_SCOPES, TestApp, p};
+use common::{ADMIN_SCOPES, READ_WRITE_SCOPES, TestApp, p};
 
 use crate::history::invariant;
 use mindmount_client::{
-    Auth, BatchRequest, Client, ClientConfig, ClientError, Fetched, RetryPolicy,
+    Auth, BatchRequest, Client, ClientConfig, ClientError, FeedConnection, Fetched, RetryPolicy,
     SETTINGS_UPDATE_ATTEMPTS, Uuid, VersionsTarget, WriteCondition, WriteOptions,
 };
 use mindmount_proto::api::{
@@ -24,6 +24,7 @@ use mindmount_proto::api::{
 use mindmount_proto::content_hash::ContentHasher;
 use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_header};
 use mindmount_proto::error::ErrorCode;
+use mindmount_proto::feed::{MountMessage, ServerMessage, close_code};
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
 use mindmount_proto::wire::At;
@@ -1593,4 +1594,89 @@ async fn update_tenant_settings_gives_up_after_its_attempts() {
     let rounds = SETTINGS_UPDATE_ATTEMPTS as usize;
     assert_eq!(count(Method::GET), rounds, "{methods:?}");
     assert_eq!(count(Method::PUT), rounds, "{methods:?}");
+}
+
+async fn hello_of(feed: &mut FeedConnection) -> ServerMessage {
+    tokio::time::timeout(Duration::from_secs(30), feed.next())
+        .await
+        .expect("waited for hello")
+        .expect("the feed has a first message")
+        .expect("the first message parses")
+}
+
+fn assert_hello(message: &ServerMessage) {
+    assert!(
+        matches!(message, ServerMessage::Hello { cursor, .. } if !cursor.is_empty()),
+        "{message:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_client_opens_a_feed_and_gets_hello_with_each_auth_mode() {
+    // Open mode.
+    let app = TestApp::spawn().await;
+    let mut feed = client(&app).open_feed().await.unwrap();
+    assert_hello(&hello_of(&mut feed).await);
+    feed.send(MountMessage::Unsubscribe { folders: vec![] })
+        .await
+        .unwrap();
+    feed.close(close_code::NORMAL).await;
+
+    // A bearer token, and a token file.
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, None);
+    let fs = Client::new(app.base_url.clone(), Auth::Bearer(token.clone())).unwrap();
+    assert_hello(&hello_of(&mut fs.open_feed().await.unwrap()).await);
+
+    let token_file = TokenFile::new();
+    std::fs::write(&token_file.0, format!("{token}\n")).unwrap();
+    let fs = Client::new(app.base_url.clone(), Auth::TokenFile(token_file.0.clone())).unwrap();
+    assert_hello(&hello_of(&mut fs.open_feed().await.unwrap()).await);
+
+    // A bad token is a 401 before the upgrade.
+    let fs = Client::new(app.base_url.clone(), Auth::Bearer("nope".into())).unwrap();
+    assert_eq!(fs.open_feed().await.err().unwrap().status(), Some(401));
+}
+
+#[tokio::test]
+async fn a_refused_feed_is_a_503_unavailable() {
+    let closed = TestApp::spawn_with(|config| config.feed.max_connections = 0).await;
+    let error = client(&closed).open_feed().await.err().unwrap();
+    assert_eq!(error.status(), Some(503), "{error:?}");
+    assert_eq!(error.code(), Some(ErrorCode::Unavailable));
+}
+
+/// A server that says hello, then closes with 1013 and a frame that is not a message.
+#[tokio::test]
+async fn a_close_frame_ends_the_feed_with_its_code_and_a_bad_frame_is_an_error() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        socket
+            .send(Message::text("{\"type\":\"nonsense\"}"))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::TRY_AGAIN_LATER.into(),
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+        let _ = socket.flush().await;
+    });
+    let fs = Client::new(format!("http://{addr}"), Auth::open("t")).unwrap();
+    let mut feed = fs.open_feed().await.unwrap();
+
+    let bad = feed.next().await.unwrap().unwrap_err();
+    assert!(matches!(bad, ClientError::Decode { .. }), "{bad:?}");
+    let closed = feed.next().await.unwrap().unwrap_err();
+    assert_eq!(closed.feed_close_code(), Some(close_code::TRY_AGAIN_LATER));
+    assert!(feed.next().await.is_none());
 }

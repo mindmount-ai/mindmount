@@ -250,8 +250,8 @@ pub struct Client {
     http: reqwest::Client,
     base_url: String,
     auth: Auth,
-    token_file: Option<Arc<TokenFile>>,
-    config: ClientConfig,
+    pub(crate) token_file: Option<Arc<TokenFile>>,
+    pub(crate) config: ClientConfig,
 }
 
 impl Client {
