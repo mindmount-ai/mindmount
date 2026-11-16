@@ -507,7 +507,8 @@ benchmark reads them.
 The mount benchmark (`docker/mount-bench/`) reports, per step, the new status counters
 (answers trusted through the feed, repeat requests in subscribed folders, folders subscribed)
 and the server's feed metrics (frames per second, tenant probes and query time per check),
-next to the existing wall time and requests per route. `npm ci`, `npm install`, `git status`
+next to the existing wall time and requests per route. The requests per route also measure
+the cost of decision 5's dropped records (expected: none for ordinary saves). `npm ci`, `npm install`, `git status`
 and `git checkout`, local and cloud-like, against the latest run.
 
 ### 7. Docs
@@ -596,7 +597,9 @@ Each test maps to a hard gate or to a decision.
   new connection before the folder is confirmed again; a link's entry never trusted);
   each line kind against `MetaCache`, listings and the subtree snapshot; own changes ignored;
   a stale `entry` (lower version) ignored; an own save v6 acknowledged, then a v5 line: the
-  record stays v6 and the next save is accepted; a line for another node (a rename-over save
+  record stays v6 and the next save is accepted; the editor sequence (B saves N2, the check
+  stats N2, B saves N3, A's stat answers N3, the N2 line arrives: A holds no record, and the
+  next stat gives N3); a line for another node (a rename-over save
   elsewhere, or this mount's delete and re-create) drops the record and never rolls it back;
   a `gone` for an implicit child drops its record; reconnect: confirmed folders resubscribe
   from the last cursor, requested ones from their own trust cursor; `start_over` resets every
@@ -629,5 +632,7 @@ Each test maps to a hard gate or to a decision.
 - The trust rule's conditions (age, confirmed on this connection, sent after the trust
   cursor, no racing line, snapshot age, not a link) live in one function with one doc comment
   giving each condition and its reason, and each condition gets its own core test case (proxy
-  pre-review).
+  pre-review). The same for the line rule of decision 5: one function, an ordered list, and
+  the reason for "drop, don't replace" (versions order one node only; a rename-over save is a
+  new node).
 - How the subtree snapshot takes lines (update in place, or drop the folder from it).
