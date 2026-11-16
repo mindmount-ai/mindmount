@@ -161,12 +161,17 @@ reversibility.
    agent cost one stat.
    - **Access changes end subscriptions** (proxy pre-review). A grant writes one `acl` row and
      no rows for the files under it, so a mount that holds "not found" there would keep
-     trusting it. An `acl` row, and any row that moves a node to another carrier
-     (`old_acl_node_id` set), ends every subscription at or below that row's path, for every
-     connection of the tenant: `ended {folder, access_changed}`, one reason for a grant and a
+     trusting it. Carrier changes of a whole subtree are written as `acl` rows, and as
+     `policy` rows when an anchor is removed (`store/acl.rs:393-402`,
+     `store/anchors.rs:275-284`). So an `acl` row, or a `policy` row whose `old_acl_node_id`
+     differs from its `acl_node_id`, ends every subscription at or below that row's path, for
+     every connection of the tenant: `ended {folder, access_changed}`, one reason for a grant and a
      revoke. The mount drops what it cached there and subscribes again at the next use. No
      stream of `gone` lines, and no per-connection logic about whether access got better or
-     worse.
+     worse. Moves need no such trigger, although every `move` row has `old_acl_node_id` set
+     (`store/audit.rs:145-156`): a moved node's lines are already filtered by its old and new
+     carrier, so a move into a readable folder gives an `entry` and a move out gives a `gone`
+     only to tokens that could read it before.
    - **A subscribe never tells existence** (proxy pre-review). "Not found" and "forbidden" look
      the same to a token, so a subscribe of a folder the token cannot read is accepted like one
      of a folder that does not exist. It gets no lines, because rows are filtered by carriers.
@@ -323,13 +328,15 @@ catch-up per tenant.
 **Check task.** One task per instance, every `feed_check_interval_ms`, only while some
 connection has a subscription. One pooled connection, in sequence:
 
-1. `S2 = pg_current_snapshot()`.
+1. `S2 = pg_current_snapshot()`, once per check, shared by every tenant.
 2. For each tenant with a subscription: the query above from the tenant's last finished
-   snapshot `S1`, in a tenant read transaction.
+   snapshot `S1` to `S2`, in a tenant read transaction. A tenant advances to `S2` only when
+   its check succeeds (step 6).
 3. Endings first. A `link` row ends every subscription at or below its path (`ended {link}`,
-   decision 4). An `acl` row, and any row with `old_acl_node_id` set, ends every subscription
-   at or below its path for every connection of the tenant (`ended {access_changed}`, decision
-   6), and marks the tenant's readable sets to be computed again.
+   decision 4). An `acl` row, or a `policy` row whose `old_acl_node_id` differs from its
+   `acl_node_id`, ends every subscription at or below its path for every connection of the
+   tenant (`ended {access_changed}`, decision 6), and marks the tenant's readable sets to be
+   computed again.
 4. Match each remaining row (decision 2): the row's `path` and `old_path` each go to a
    subscription of their parent folder. A row that can make a child appear or vanish
    (`create`, `delete`, `move`, `restore`, `link`, `unlink`) also gives, to each subscribed
@@ -499,7 +506,8 @@ Each test maps to a hard gate or to a decision.
   - access: no line (not even `gone`) for a path the token cannot read, before and after a
     move into or out of a readable folder; token paths; a grant and a revoke each end the
     subscriptions at or below the carrier with `access_changed`, and after a grant the mount
-    sees the files within 1 s; a subscribe of an unreadable folder and of a missing one get the
+    sees the files within 1 s; the same when an anchor that carried an ACL is removed (a
+    `policy` row); a move within one carrier ends nothing; a subscribe of an unreadable folder and of a missing one get the
     same answer; `acl`, `policy` and `purge` rows give no content lines;
   - links: a folder under a link is refused with `link`; a link created at or above a
     subscribed path ends it;
