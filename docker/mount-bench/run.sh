@@ -66,6 +66,8 @@ WARM_PATHS=(/fixtures /npm-cache /tmp /usr/local/bin/node /usr/local/lib/node_mo
 SUITE=/bench/suite
 # Inside the stack: the server's metrics port (its own reads are not counted) and toxiproxy's admin API.
 METRICS_URL=http://mindmount:9464/metrics
+# The server's API straight from the runner, for set-up that must not go through the mount.
+API_URL=http://mindmount:7070
 TOXICS_URL=http://toxiproxy:8474
 # As docker-compose.yaml and reset_database run the server; recorded in the header.
 DATABASE_ROLE="mindmount_server (LOGIN, IN ROLE mindmount_app: row-level security applies)"
@@ -383,7 +385,7 @@ measure_profile() {
   toxics=$(runner node "$SUITE/toxics.mjs" "$TOXICS_URL" "$profile")
   toxics_json+="${toxics_json:+,}\"$profile\":$toxics"
   recreate_mount "from the start"
-  run_suite BENCH_PLACE=mount BENCH_PROFILE="$profile" BENCH_ROOT="/share/fs/$profile" BENCH_METRICS_URL="$METRICS_URL"
+  run_suite BENCH_PLACE=mount BENCH_PROFILE="$profile" BENCH_ROOT="/share/fs/$profile" BENCH_METRICS_URL="$METRICS_URL" BENCH_API_URL="$API_URL"
 }
 
 # Postgres's settings for each key of postgres-profile.conf, one "setting<TAB>value" line each.

@@ -51,8 +51,10 @@ scripts are in `suite/large/` (Node, SQLite through the built-in `node:sqlite`).
 every size divides by 64.
 
 - **Files** are made once per run on the runner's disk, from a fixed seed, and copied into the
-  step's folder before the step (untimed, then synced and settled). The rewrites then `cat` the
-  file once, as an editor does, so the content cache holds its chunks.
+  step's folder before the step (untimed, then synced and settled). The CSV of the rewrites is
+  instead uploaded through the server's API on the mount, as a file this mount did not save
+  (the mount does not cache its own large saves yet), and waited for until the mount shows it.
+  The rewrites then `cat` the file once, as an editor does, so the content cache holds its chunks.
 - **`BENCH_SQLITE_COMMITS`** (default 100) is the number of single-row commits of the SQLite
   step, each its own transaction with SQLite's default rollback journal. 100 full uploads of a
   512 MB database send about 50 GB, so a run before delta writes uses 3. The header records it.

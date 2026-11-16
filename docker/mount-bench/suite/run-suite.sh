@@ -7,6 +7,7 @@
 #   BENCH_PASS         local only: 1, 2 or 3
 #   BENCH_PROFILE      mount only: the benchmark profile, for the log
 #   BENCH_METRICS_URL  mount only: the server's /metrics
+#   BENCH_API_URL      mount only: the server's API, straight from the runner (open mode)
 #   BENCH_GROUPS       comma-separated groups to run (default: every group but the opt-in ones)
 #   BENCH_SQLITE_COMMITS, BENCH_SIZE_DIVISOR   the large group's commit count and size divisor
 # Reads the fixtures at /fixtures (fixtures/prepare.sh) and the npm cache at /npm-cache.
@@ -42,6 +43,9 @@ SQLITE_CHANGED_BYTES_FILE=$OUT/sqlite-changed-bytes.json
 # The routes whose requests save a file's content: a new version, an append, a delta, a batch.
 SAVE_ROUTES='["PUT /v1/files/{*path}","PATCH /v1/files/{*path}","POST /v1/files/{*path}","POST /v1/batch"]'
 MICROS_PER_SECOND=1000000
+# Where the mount's root is in the runner, and how long a file put through the API may take to show.
+MOUNT_ROOT=/share/fs
+VISIBLE_LIMIT_SECONDS=60
 
 fail() { echo "run-suite.sh: $*" >&2; exit 1; }
 # Node code that imports steps.mjs. Its path goes in the environment: as argv[1], steps.mjs would
@@ -63,6 +67,7 @@ case $place in
     ;;
   mount)
     [[ -n ${BENCH_METRICS_URL:-} ]] || fail "BENCH_METRICS_URL is required on the mount"
+    [[ -n ${BENCH_API_URL:-} ]] || fail "BENCH_API_URL is required on the mount"
     steps_mjs -e '
       const { PROFILES_IN_ORDER, REAL_S3 } = await import(process.env.STEPS_MJS);
       process.exit([...PROFILES_IN_ORDER, REAL_S3].includes(process.argv[1]) ? 0 : 1);
@@ -378,6 +383,20 @@ sqlite_changed_bytes() {
   export BENCH_SQLITE_CHANGED_BYTES
 }
 
+# large_put_csv FIXTURE DIR FILE: the file arrives through the server's API, not the mount, and is
+# waited for until the mount shows it whole. The rewrite steps measure editing a file this mount did
+# not just save: the mount does not cache the content of its own large saves (a known gap, the spec's
+# "Out of scope"), so a copy through the mount would leave the rewrite without a base to diff.
+large_put_csv() {
+  local fixture=$1 dir=$2 file=$3 size deadline=$((EPOCHSECONDS + VISIBLE_LIMIT_SECONDS))
+  node "$suite/large/put.mjs" "$BENCH_API_URL" "${dir#"$MOUNT_ROOT"}/$file" "$fixture" || fail "cannot upload $file through the API"
+  size=$(stat -c %s "$fixture")
+  until [[ $(stat -c %s "$dir/$file" 2> /dev/null) == "$size" ]]; do
+    ((EPOCHSECONDS < deadline)) || fail "the mount does not show $dir/$file within $VISIBLE_LIMIT_SECONDS s"
+    sleep 1
+  done
+}
+
 # large_run NAME DIR KIND SCRIPT ARGS...: untimed set-up (the file copied in and synced, the
 # rewrites read it once, as an editor does, so the content cache holds its chunks), then settle,
 # so that the copy's save at release lands first; then the byte counters, then the timed script.
@@ -390,7 +409,11 @@ large_run() {
   fi
   fixture=$(large_fixture "$kind") || fail "cannot make the $kind file for '$name'"
   file=$(basename "$fixture")
-  cp "$fixture" "$dir/$file" && sync "$root/$SYNC_MARKER_NAME" || fail "cannot copy $file into $dir"
+  if [[ $kind == csv && $place == mount ]]; then
+    large_put_csv "$fixture" "$dir" "$file"
+  else
+    cp "$fixture" "$dir/$file" && sync "$root/$SYNC_MARKER_NAME" || fail "cannot copy $file into $dir"
+  fi
   case $kind in
     csv) cat "$dir/$file" > /dev/null || fail "cannot read $dir/$file" ;;
     sqlite) sqlite_changed_bytes "$fixture" || fail "no changed bytes for '$name'" ;;
