@@ -1,0 +1,643 @@
+//! Rows to subscribed folders (spec Design §3, check task steps 3 and 4; decisions 2, 4, 6
+//! and 14). Pure: it reads the hub and the rows and says what each tenant's subscriptions
+//! get. Filtering by carriers and building lines come after, under the tenant's row-level
+//! security.
+
+use std::collections::{HashMap, HashSet};
+
+use mindmount_proto::feed::EndReason;
+use mindmount_proto::ids::CarrierId;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::ChangeOp;
+
+use crate::feed::hub::{ConnectionId, Hub};
+use crate::feed::rows::FeedRow;
+use crate::store::ids::TenantId;
+
+/// What one check's rows give each tenant that has subscriptions on this instance.
+#[derive(Debug, Default)]
+pub struct Matched {
+    pub per_tenant: HashMap<TenantId, TenantMatches>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TenantMatches {
+    /// Subscriptions that end, each once, in row order.
+    pub endings: Vec<(ConnectionId, FsPath, EndReason)>,
+    /// Subscribed folders to list again, each once: after an access row (its parent and every
+    /// subscribed folder above), or after a row at the folder's own path.
+    pub relists: Vec<FsPath>,
+    /// Paths to filter by carriers and stat, in row order.
+    pub candidates: Vec<Candidate>,
+    /// An access row changed what principals can read: their readable sets are stale.
+    pub access_changed: bool,
+}
+
+/// A path a subscribed folder may get a line about, if the token passes the row's carriers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Candidate {
+    pub path: FsPath,
+    pub folder: FsPath,
+    pub side: Side,
+    pub row: RowCarriers,
+}
+
+/// Which of the row's paths the candidate comes from; each side has its own carrier rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// The row's `path`: readable when its carrier and the node's current carrier are.
+    New,
+    /// The row's `old_path`: readable when its old carrier is.
+    Old,
+}
+
+/// The carriers the `GET /v1/changes` rule reads (`store/history.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowCarriers {
+    pub carrier: CarrierId,
+    pub old_carrier: Option<CarrierId>,
+    /// `None` when the node is gone.
+    pub current_carrier: Option<CarrierId>,
+}
+
+impl TenantMatches {
+    fn is_empty(&self) -> bool {
+        self.endings.is_empty()
+            && self.relists.is_empty()
+            && self.candidates.is_empty()
+            && !self.access_changed
+    }
+}
+
+impl RowCarriers {
+    fn of(row: &FeedRow) -> Self {
+        Self {
+            carrier: row.carrier,
+            old_carrier: row.old_carrier,
+            current_carrier: row.current_carrier,
+        }
+    }
+}
+
+/// Each tenant's endings, relists and candidates for one check's rows. Rows of a tenant with
+/// no subscription on this instance are dropped, and so is a tenant whose rows touch none.
+pub fn match_rows(hub: &Hub, rows: &[FeedRow]) -> Matched {
+    let mut rows_by_tenant: HashMap<TenantId, Vec<&FeedRow>> = HashMap::new();
+    for row in rows.iter().filter(|row| hub.has_tenant(row.tenant)) {
+        rows_by_tenant.entry(row.tenant).or_default().push(row);
+    }
+    let per_tenant = rows_by_tenant
+        .into_iter()
+        .map(|(tenant, rows)| (tenant, match_tenant(hub, tenant, &rows)))
+        .filter(|(_, matches)| !matches.is_empty())
+        .collect();
+    Matched { per_tenant }
+}
+
+/// Endings first (check task step 3), then candidates and relists (step 4). A folder that
+/// ends in this check gets nothing else from it: the mount drops what it held there.
+fn match_tenant(hub: &Hub, tenant: TenantId, rows: &[&FeedRow]) -> TenantMatches {
+    let mut matcher = TenantMatcher {
+        hub,
+        tenant,
+        matches: TenantMatches::default(),
+        ended: HashSet::new(),
+        relisted: HashSet::new(),
+        candidates: HashSet::new(),
+    };
+    for row in rows {
+        matcher.end_subscriptions(row);
+    }
+    for row in rows {
+        matcher.match_paths(row);
+    }
+    // An access row's relists came before a later row's endings.
+    let mut relists = std::mem::take(&mut matcher.matches.relists);
+    relists.retain(|folder| matcher.is_open(folder));
+    matcher.matches.relists = relists;
+    matcher.matches
+}
+
+struct TenantMatcher<'a> {
+    hub: &'a Hub,
+    tenant: TenantId,
+    matches: TenantMatches,
+    ended: HashSet<(ConnectionId, FsPath)>,
+    relisted: HashSet<FsPath>,
+    candidates: HashSet<Candidate>,
+}
+
+impl TenantMatcher<'_> {
+    fn end_subscriptions(&mut self, row: &FeedRow) {
+        if row.is_link_row() {
+            // A link reaching a subscribed path in any way makes its physical paths wrong.
+            self.end_at_or_below(&row.path, EndReason::Link);
+            if let Some(old_path) = &row.old_path {
+                self.end_at_or_below(old_path, EndReason::Link);
+            }
+        }
+        if is_access_row(row) {
+            self.end_at_or_below(&row.path, EndReason::AccessChanged);
+            // The access change also changes answers above it: the anchor's own entry, the
+            // write bit, and whether an implicit folder above is visible.
+            for folder in row.path.ancestors() {
+                self.relist(folder);
+            }
+            self.matches.access_changed = true;
+        }
+    }
+
+    fn end_at_or_below(&mut self, path: &FsPath, reason: EndReason) {
+        for (folder, conns) in self.hub.folders_at_or_below(self.tenant, path) {
+            for &conn in conns {
+                if self.ended.insert((conn, folder.clone())) {
+                    self.matches.endings.push((conn, folder.clone(), reason));
+                }
+            }
+        }
+    }
+
+    fn match_paths(&mut self, row: &FeedRow) {
+        if gives_no_candidates(row.op) {
+            // An anchor created or removed without a carrier change still changes the
+            // folder at its own path.
+            self.relist(row.path.clone());
+            return;
+        }
+        let carriers = RowCarriers::of(row);
+        let reaches_ancestors = can_add_or_remove_a_child(row.op);
+        self.match_path(&row.path, Side::New, carriers, reaches_ancestors);
+        if let Some(old_path) = &row.old_path {
+            self.match_path(old_path, Side::Old, carriers, reaches_ancestors);
+        }
+    }
+
+    /// `path`'s parent gets `path`; with `reaches_ancestors`, each subscribed folder above
+    /// the parent gets its child on the way down to `path`.
+    fn match_path(&mut self, path: &FsPath, side: Side, row: RowCarriers, reaches_ancestors: bool) {
+        self.relist(path.clone());
+        let chain = path.ancestors_and_self();
+        let parent_at = chain.len().saturating_sub(2);
+        for (at, pair) in chain.windows(2).enumerate() {
+            let [folder, child] = pair else { continue };
+            if at == parent_at || reaches_ancestors {
+                self.candidate(Candidate {
+                    path: child.clone(),
+                    folder: folder.clone(),
+                    side,
+                    row,
+                });
+            }
+        }
+    }
+
+    /// Kept once per (folder, child, side, carriers): the carrier filter runs per row, so a
+    /// child repeated under other carriers may pass for a token the first one failed.
+    fn candidate(&mut self, candidate: Candidate) {
+        if !self.is_open(&candidate.folder) || self.candidates.contains(&candidate) {
+            return;
+        }
+        self.candidates.insert(candidate.clone());
+        self.matches.candidates.push(candidate);
+    }
+
+    fn relist(&mut self, folder: FsPath) {
+        if !self.is_open(&folder) || self.relisted.contains(&folder) {
+            return;
+        }
+        self.relisted.insert(folder.clone());
+        self.matches.relists.push(folder);
+    }
+
+    /// Subscribed in this tenant and not ended in this check. Every ending covers every
+    /// subscription of its folders, so one ended connection means the folder ended.
+    fn is_open(&self, folder: &FsPath) -> bool {
+        let subscribers = self.hub.subscribers(self.tenant, folder);
+        !subscribers.is_empty()
+            && !subscribers
+                .iter()
+                .any(|&conn| self.ended.contains(&(conn, folder.clone())))
+    }
+}
+
+/// A row that changes which carriers govern a subtree: a grant or revoke, or an anchor
+/// removed with its carrier. A `policy` row with no old carrier set a policy and kept the
+/// inherited carrier.
+fn is_access_row(row: &FeedRow) -> bool {
+    match row.op {
+        ChangeOp::Acl => true,
+        ChangeOp::Policy => row.old_carrier.is_some_and(|old| old != row.carrier),
+        _ => false,
+    }
+}
+
+/// Admin rows: they change no entry a line could carry.
+fn gives_no_candidates(op: ChangeOp) -> bool {
+    matches!(op, ChangeOp::Acl | ChangeOp::Policy | ChangeOp::Purge)
+}
+
+/// Rows that can make a child appear or vanish in a folder above the row's parent. A content
+/// write deep below changes no implicit folder's entry, so it reaches only the parent.
+fn can_add_or_remove_a_child(op: ChangeOp) -> bool {
+    matches!(
+        op,
+        ChangeOp::Create
+            | ChangeOp::Delete
+            | ChangeOp::Move
+            | ChangeOp::Restore
+            | ChangeOp::Link
+            | ChangeOp::Unlink
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{Caller, Scopes};
+    use mindmount_proto::ids::NodeId;
+
+    fn path(raw: &str) -> FsPath {
+        FsPath::parse(raw).unwrap()
+    }
+
+    const A: ConnectionId = ConnectionId(1);
+    const B: ConnectionId = ConnectionId(2);
+
+    fn caller() -> Caller {
+        Caller {
+            principal: "agent".to_owned(),
+            groups: Vec::new(),
+            scopes: Scopes::parse("fs:read"),
+            paths: None,
+        }
+    }
+
+    /// A hub where connection `A` of `tenant` holds `folders`.
+    fn hub_with(tenant: TenantId, folders: &[&str]) -> Hub {
+        let mut hub = Hub::new();
+        hub.register(A, tenant, caller());
+        hub.subscribe(A, &folders.iter().map(|f| path(f)).collect::<Vec<_>>());
+        hub
+    }
+
+    struct RowBuilder(FeedRow);
+
+    fn row(tenant: TenantId, op: ChangeOp, at: &str) -> RowBuilder {
+        let node = NodeId::new_v4();
+        RowBuilder(FeedRow {
+            tenant,
+            op,
+            path: path(at),
+            old_path: None,
+            node_id: node,
+            carrier: node.as_carrier(),
+            old_carrier: None,
+            current_carrier: Some(node.as_carrier()),
+            is_link: Some(false),
+        })
+    }
+
+    impl RowBuilder {
+        fn from(mut self, old: &str) -> Self {
+            self.0.old_path = Some(path(old));
+            self
+        }
+        fn carrier(mut self, carrier: CarrierId) -> Self {
+            self.0.carrier = carrier;
+            self.0.current_carrier = Some(carrier);
+            self
+        }
+        fn old_carrier(mut self, carrier: CarrierId) -> Self {
+            self.0.old_carrier = Some(carrier);
+            self
+        }
+        fn gone(mut self) -> Self {
+            self.0.current_carrier = None;
+            self.0.is_link = None;
+            self
+        }
+        fn link(mut self) -> Self {
+            self.0.is_link = Some(true);
+            self
+        }
+        fn done(self) -> FeedRow {
+            self.0
+        }
+    }
+
+    fn only(matched: &Matched, tenant: TenantId) -> &TenantMatches {
+        assert_eq!(matched.per_tenant.len(), 1, "{matched:?}");
+        &matched.per_tenant[&tenant]
+    }
+
+    fn candidate_paths(matches: &TenantMatches) -> Vec<(&str, &str, Side)> {
+        matches
+            .candidates
+            .iter()
+            .map(|c| (c.folder.as_str(), c.path.as_str(), c.side))
+            .collect()
+    }
+
+    fn ended(matches: &TenantMatches) -> Vec<(ConnectionId, &str, EndReason)> {
+        matches
+            .endings
+            .iter()
+            .map(|(conn, folder, reason)| (*conn, folder.as_str(), *reason))
+            .collect()
+    }
+
+    fn relisted(matches: &TenantMatches) -> Vec<&str> {
+        matches.relists.iter().map(FsPath::as_str).collect()
+    }
+
+    #[test]
+    fn a_row_goes_to_its_parent_folder_and_old_parent() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/p", "/q", "/elsewhere"]);
+        let written = row(tenant, ChangeOp::Write, "/p/f").done();
+        let moved = row(tenant, ChangeOp::Move, "/q/g").from("/p/g").done();
+
+        let matched = match_rows(&hub, &[written.clone(), moved.clone()]);
+        let matches = only(&matched, tenant);
+
+        assert_eq!(
+            candidate_paths(matches),
+            [
+                ("/p", "/p/f", Side::New),
+                ("/q", "/q/g", Side::New),
+                ("/p", "/p/g", Side::Old),
+            ]
+        );
+        assert_eq!(
+            matches.candidates[0].row,
+            RowCarriers {
+                carrier: written.carrier,
+                old_carrier: None,
+                current_carrier: written.current_carrier,
+            }
+        );
+        assert!(matches.endings.is_empty());
+        assert!(matches.relists.is_empty());
+        assert!(!matches.access_changed);
+    }
+
+    #[test]
+    fn an_ancestor_gets_its_child_only_for_create_delete_move_restore_link_unlink() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/p"]);
+        for op in [
+            ChangeOp::Create,
+            ChangeOp::Delete,
+            ChangeOp::Restore,
+            ChangeOp::Link,
+            ChangeOp::Unlink,
+        ] {
+            let matched = match_rows(&hub, &[row(tenant, op, "/p/a/b/f").done()]);
+            assert_eq!(
+                candidate_paths(only(&matched, tenant)),
+                [("/p", "/p/a", Side::New)],
+                "{op:?}"
+            );
+        }
+
+        let moved = row(tenant, ChangeOp::Move, "/p/x/f")
+            .from("/p/a/b/f")
+            .done();
+        let matched = match_rows(&hub, &[moved]);
+        assert_eq!(
+            candidate_paths(only(&matched, tenant)),
+            [("/p", "/p/x", Side::New), ("/p", "/p/a", Side::Old)]
+        );
+
+        for op in [ChangeOp::Write, ChangeOp::Edit, ChangeOp::Metadata] {
+            let matched = match_rows(&hub, &[row(tenant, op, "/p/a/b/f").done()]);
+            assert!(matched.per_tenant.is_empty(), "{op:?}: {matched:?}");
+        }
+    }
+
+    #[test]
+    fn one_child_per_folder_per_check() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/", "/p"]);
+        let carrier = NodeId::new_v4().as_carrier();
+        let rows: Vec<FeedRow> = ["/p/a/b/f", "/p/a/c/g", "/p/a/h"]
+            .into_iter()
+            .map(|at| row(tenant, ChangeOp::Create, at).carrier(carrier).done())
+            .collect();
+
+        let matched = match_rows(&hub, &rows);
+        assert_eq!(
+            candidate_paths(only(&matched, tenant)),
+            [("/", "/p", Side::New), ("/p", "/p/a", Side::New)]
+        );
+    }
+
+    /// The carrier filter runs per row, so one child is kept once per distinct set of
+    /// carriers: a token that cannot read the first row may read the second.
+    #[test]
+    fn a_child_is_kept_again_for_a_row_with_other_carriers() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/p"]);
+        let secret = row(tenant, ChangeOp::Create, "/p/a/secret/f").done();
+        let open = row(tenant, ChangeOp::Create, "/p/a/open/f").done();
+
+        let matched = match_rows(&hub, &[secret.clone(), open.clone()]);
+        let matches = only(&matched, tenant);
+        assert_eq!(
+            candidate_paths(matches),
+            [("/p", "/p/a", Side::New), ("/p", "/p/a", Side::New)]
+        );
+        assert_eq!(matches.candidates[0].row.carrier, secret.carrier);
+        assert_eq!(matches.candidates[1].row.carrier, open.carrier);
+    }
+
+    #[test]
+    fn a_link_row_ends_subscriptions_at_or_below_its_path_and_old_path() {
+        let tenant = TenantId::new_v4();
+        let mut hub = hub_with(tenant, &["/p", "/p/l", "/p/l/deep", "/p/lx", "/q/m"]);
+        hub.register(B, tenant, caller());
+        hub.subscribe(B, &[path("/p/l")]);
+
+        let link = row(tenant, ChangeOp::Link, "/p/l").link().done();
+        let matched = match_rows(&hub, &[link]);
+        let matches = only(&matched, tenant);
+        assert_eq!(
+            ended(matches),
+            [
+                (A, "/p/l", EndReason::Link),
+                (B, "/p/l", EndReason::Link),
+                (A, "/p/l/deep", EndReason::Link),
+            ]
+        );
+        assert_eq!(candidate_paths(matches), [("/p", "/p/l", Side::New)]);
+
+        let unlink = row(tenant, ChangeOp::Unlink, "/p/l").gone().done();
+        let matched = match_rows(&hub, &[unlink]);
+        assert_eq!(ended(only(&matched, tenant)).len(), 3);
+
+        let moved_link = row(tenant, ChangeOp::Move, "/q/m/l")
+            .from("/p/l")
+            .link()
+            .done();
+        let matched = match_rows(&hub, &[moved_link]);
+        let matches = only(&matched, tenant);
+        assert_eq!(
+            ended(matches),
+            [
+                (A, "/p/l", EndReason::Link),
+                (B, "/p/l", EndReason::Link),
+                (A, "/p/l/deep", EndReason::Link),
+            ]
+        );
+        assert_eq!(
+            candidate_paths(matches),
+            [("/q/m", "/q/m/l", Side::New), ("/p", "/p/l", Side::Old)]
+        );
+
+        let moved_onto_subscription = row(tenant, ChangeOp::Move, "/q/m")
+            .from("/elsewhere/l")
+            .link()
+            .done();
+        let matched = match_rows(&hub, &[moved_onto_subscription]);
+        assert_eq!(
+            ended(only(&matched, tenant)),
+            [(A, "/q/m", EndReason::Link)]
+        );
+    }
+
+    #[test]
+    fn an_acl_row_ends_below_and_relists_parent_and_above() {
+        let tenant = TenantId::new_v4();
+        let mut hub = hub_with(tenant, &["/", "/p", "/p/a", "/p/a/b", "/q"]);
+        hub.register(B, tenant, caller());
+        hub.subscribe(B, &[path("/p/a/b")]);
+
+        let acl = row(tenant, ChangeOp::Acl, "/p/a").done();
+        let matched = match_rows(&hub, &[acl]);
+        let matches = only(&matched, tenant);
+        assert_eq!(
+            ended(matches),
+            [
+                (A, "/p/a", EndReason::AccessChanged),
+                (A, "/p/a/b", EndReason::AccessChanged),
+                (B, "/p/a/b", EndReason::AccessChanged),
+            ]
+        );
+        assert_eq!(relisted(matches), ["/", "/p"]);
+        assert!(matches.candidates.is_empty());
+        assert!(matches.access_changed);
+    }
+
+    #[test]
+    fn a_policy_row_with_a_changed_carrier_does_the_same_and_one_without_does_nothing() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/p", "/p/a/b"]);
+        let anchor = NodeId::new_v4().as_carrier();
+        let parent = NodeId::new_v4().as_carrier();
+
+        let removed = row(tenant, ChangeOp::Policy, "/p/a")
+            .carrier(parent)
+            .old_carrier(anchor)
+            .gone()
+            .done();
+        let matched = match_rows(&hub, &[removed]);
+        let matches = only(&matched, tenant);
+        assert_eq!(ended(matches), [(A, "/p/a/b", EndReason::AccessChanged)]);
+        assert_eq!(relisted(matches), ["/p"]);
+        assert!(matches.candidates.is_empty());
+        assert!(matches.access_changed);
+
+        let same = row(tenant, ChangeOp::Policy, "/p/a")
+            .carrier(parent)
+            .old_carrier(parent)
+            .done();
+        let set = row(tenant, ChangeOp::Policy, "/p/a").carrier(parent).done();
+        let matched = match_rows(&hub, &[same, set]);
+        assert!(matched.per_tenant.is_empty(), "{matched:?}");
+    }
+
+    #[test]
+    fn a_move_within_one_carrier_ends_nothing() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/p", "/p/a", "/p/a/b"]);
+        let carrier = NodeId::new_v4().as_carrier();
+        let moved = row(tenant, ChangeOp::Move, "/p/z")
+            .from("/p/a")
+            .carrier(carrier)
+            .old_carrier(carrier)
+            .done();
+
+        let matched = match_rows(&hub, &[moved]);
+        let matches = only(&matched, tenant);
+        assert!(matches.endings.is_empty());
+        assert!(!matches.access_changed);
+        assert_eq!(
+            candidate_paths(matches),
+            [("/p", "/p/z", Side::New), ("/p", "/p/a", Side::Old)]
+        );
+    }
+
+    #[test]
+    fn a_row_at_a_subscribed_folders_own_path_relists_it() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/p/a", "/q/b"]);
+        let moved = row(tenant, ChangeOp::Move, "/q/b").from("/p/a").done();
+        let created = row(tenant, ChangeOp::Create, "/p/a").done();
+
+        let matched = match_rows(&hub, &[moved, created]);
+        let matches = only(&matched, tenant);
+        assert_eq!(relisted(matches), ["/q/b", "/p/a"]);
+        assert!(matches.candidates.is_empty());
+        assert!(matches.endings.is_empty());
+    }
+
+    #[test]
+    fn acl_policy_and_purge_rows_give_no_candidates() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/", "/p"]);
+        let old = NodeId::new_v4().as_carrier();
+        let rows = [
+            row(tenant, ChangeOp::Acl, "/p/a/f").done(),
+            row(tenant, ChangeOp::Policy, "/p/b")
+                .old_carrier(old)
+                .done(),
+            row(tenant, ChangeOp::Purge, "/p/c/f").done(),
+        ];
+
+        let matched = match_rows(&hub, &rows);
+        let matches = only(&matched, tenant);
+        assert!(matches.candidates.is_empty(), "{matches:?}");
+        assert!(matches.access_changed);
+    }
+
+    #[test]
+    fn rows_of_tenants_without_subscriptions_are_dropped() {
+        let tenant = TenantId::new_v4();
+        let other = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/p"]);
+        let rows = [
+            row(other, ChangeOp::Create, "/p/f").done(),
+            row(other, ChangeOp::Acl, "/p").done(),
+            row(tenant, ChangeOp::Write, "/q/f").done(),
+        ];
+
+        let matched = match_rows(&hub, &rows);
+        assert!(matched.per_tenant.is_empty(), "{matched:?}");
+    }
+
+    #[test]
+    fn an_ended_folder_gets_no_candidates_or_relists_in_the_same_check() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/p", "/p/a", "/p/a/b"]);
+        let rows = [
+            row(tenant, ChangeOp::Write, "/p/a/f").done(),
+            row(tenant, ChangeOp::Create, "/p/a/b").done(),
+            row(tenant, ChangeOp::Acl, "/p/a").done(),
+        ];
+
+        let matched = match_rows(&hub, &rows);
+        let matches = only(&matched, tenant);
+        assert_eq!(relisted(matches), ["/p"]);
+        assert_eq!(candidate_paths(matches), [("/p", "/p/a", Side::New)]);
+    }
+}
