@@ -15,7 +15,7 @@ export const STEPS = {
   grep: ["cold grep -r", "warm grep -r", "find -type f", "ls -lR"],
   large: [
     "append 1 KB to a 1 GiB log",
-    "SQLite single-row commits on a 512 MB database",
+    "SQLite single-row commits on a 100 MB database",
     "256 random 4 KiB writes across 1 GiB",
     "rewrite a 200 MB CSV, one line changed",
     "rewrite a 200 MB CSV, one line inserted",

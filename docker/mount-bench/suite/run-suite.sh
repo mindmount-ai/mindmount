@@ -329,8 +329,10 @@ large_finish() {
     request counters
     after=$answer
     [[ $after != failed ]] || fail "the counters request failed after the step"
+    node "$suite/metrics.mjs" --object-bytes "$BENCH_METRICS_URL" > "$work/object-after.json" \
+      || fail "cannot read the object-storage bytes from $BENCH_METRICS_URL after the step"
   fi
-  SCENARIO_FILE="$work/scenario.json" SETTLED="{$1}" COUNTERS_BEFORE="$counters_before" COUNTERS_AFTER="$after" \
+  OBJECT_BEFORE="$work/object-before.json" OBJECT_AFTER="$work/object-after.json" SCENARIO_FILE="$work/scenario.json" SETTLED="{$1}" COUNTERS_BEFORE="$counters_before" COUNTERS_AFTER="$after" \
     SAVE_ROUTES=$SAVE_ROUTES node -e '
       const { readFileSync } = require("node:fs");
       const env = process.env;
@@ -342,6 +344,10 @@ large_finish() {
         fields.tx_bytes = tx1 - tx0;
         fields.rx_bytes = rx1 - rx0;
         const routes = JSON.parse(env.SETTLED).routes ?? {};
+        const object = (file) => JSON.parse(readFileSync(file, "utf8"));
+        const [objectBefore, objectAfter] = [object(env.OBJECT_BEFORE), object(env.OBJECT_AFTER)];
+        fields.object_uploaded_bytes = objectAfter.uploaded - objectBefore.uploaded;
+        fields.object_copied_bytes = objectAfter.copied - objectBefore.copied;
         fields.saves = JSON.parse(env.SAVE_ROUTES).reduce((sum, key) => sum + (routes[key]?.count ?? 0), 0);
       }
       console.log(JSON.stringify(fields).slice(1, -1));
@@ -425,6 +431,8 @@ large_run() {
     request counters
     counters_before=$answer
     [[ $counters_before != failed ]] || fail "the counters request failed"
+    node "$suite/metrics.mjs" --object-bytes "$BENCH_METRICS_URL" > "$work/object-before.json" \
+      || fail "cannot read the object-storage bytes from $BENCH_METRICS_URL"
   fi
   rm -f "$work/scenario.json"
   step_finish=large_finish
@@ -484,7 +492,7 @@ large_step() {
   local name=$1 dir=$2
   case $name in
     "append 1 KB to a 1 GiB log") large_run "$name" "$dir" log append.mjs "$dir" ;;
-    "SQLite single-row commits on a 512 MB database") large_run "$name" "$dir" sqlite sqlite.mjs "$dir" ;;
+    "SQLite single-row commits on a 100 MB database") large_run "$name" "$dir" sqlite sqlite.mjs "$dir" ;;
     "256 random 4 KiB writes across 1 GiB") large_run "$name" "$dir" random random-writes.mjs "$dir" ;;
     "rewrite a 200 MB CSV, one line changed") large_run "$name" "$dir" csv rewrite.mjs "$dir" --change ;;
     "rewrite a 200 MB CSV, one line inserted") large_run "$name" "$dir" csv rewrite.mjs "$dir" --insert ;;

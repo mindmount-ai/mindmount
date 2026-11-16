@@ -1,4 +1,4 @@
-// The server's request counts and time by "METHOD route": node metrics.mjs URL prints them as JSON.
+// The server's request counts and time by "METHOD route": node metrics.mjs URL prints them as JSON, and node metrics.mjs --object-bytes URL the object-storage bytes written.
 import { pathToFileURL } from "node:url";
 
 const REQUESTS_METRIC = "mindmount_http_requests_total{";
@@ -47,6 +47,26 @@ export function diffMetrics(before, after) {
   return diff;
 }
 
+// The bytes the server wrote to object storage so far, by how: uploaded by the server, or copied
+// inside object storage. A server without the counter has none: both are 0.
+const OBJECT_BYTES_METRIC = "mindmount_object_bytes_written_total{";
+
+export function parseObjectBytes(text) {
+  const bytes = { uploaded: 0, copied: 0 };
+  for (const line of text.split("\n")) {
+    if (!line.startsWith(OBJECT_BYTES_METRIC)) continue;
+    const how = /how="([^"]*)"/.exec(line)?.[1];
+    if (how in bytes) bytes[how] += Number(line.slice(line.lastIndexOf("}") + 1).trim().split(/\s+/)[0]);
+  }
+  return bytes;
+}
+
+export async function fetchObjectBytes(url) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return parseObjectBytes(await response.text());
+}
+
 // One snapshot of the server's /metrics, parsed.
 export async function fetchMetrics(url) {
   const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
@@ -55,9 +75,10 @@ export async function fetchMetrics(url) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const url = process.argv[2];
+  const objectBytes = process.argv[2] === "--object-bytes";
+  const url = process.argv[objectBytes ? 3 : 2];
   try {
-    console.log(JSON.stringify(await fetchMetrics(url)));
+    console.log(JSON.stringify(await (objectBytes ? fetchObjectBytes(url) : fetchMetrics(url))));
   } catch (error) {
     console.error(`cannot read metrics from ${url}: ${error.cause?.code ?? error.message}`);
     process.exit(1);

@@ -157,7 +157,7 @@ function localEntry(steps, group, step) {
 }
 
 // The large group's step-log fields; the other groups have none.
-const BYTE_FIELDS = ["tx_bytes", "rx_bytes", "open_rx_bytes", "changed_bytes", "saves", "file_bytes", "commits", "channel_seconds"];
+const BYTE_FIELDS = ["tx_bytes", "rx_bytes", "open_rx_bytes", "changed_bytes", "saves", "file_bytes", "commits", "channel_seconds", "object_uploaded_bytes", "object_copied_bytes"];
 
 function profileEntry(steps, profile, group, step) {
   const line = steps.find((s) => s.place === "mount" && s.profile === profile && s.group === group && s.step === step);
@@ -254,16 +254,18 @@ function bytesTable(entries) {
   const lines = [
     `Bytes the mount sent on its network interface, against its limit (${SENT_PER_CHANGED_BYTE} × changed + ${SENT_PER_SAVE_BYTES / KIB} KiB × saves), and what a full upload of the file sends per save:`,
     "",
-    "| Step | Sent | Changed | Saves | Limit | Gate | Open received | Full upload per save | Per save: time, bytes | Per commit: time, bytes |",
-    "|---|---|---|---|---|---|---|---|---|---|",
+    "| Step | Sent | Changed | Saves | Limit | Gate | Open received | Full upload per save | Per save: time, bytes | Per commit: time, bytes | Object storage written (uploaded + copied) |",
+    "|---|---|---|---|---|---|---|---|---|---|---|",
   ];
   for (const entry of largeEntries(entries)) {
     const { limit, pass } = bytesGate(entry);
     const open = entry.open_rx_bytes === null ? NO_VALUE : formatBytes(entry.open_rx_bytes);
     const perSave = entry.saves > 0 ? `${formatSeconds(entry.seconds / entry.saves)}, ${formatBytes(entry.tx_bytes / entry.saves)}` : NO_VALUE;
     const perCommit = entry.commits ? `${formatSeconds(entry.seconds / entry.commits)}, ${formatBytes(entry.tx_bytes / entry.commits)}` : NO_VALUE;
+    const hasObjectBytes = typeof entry.object_uploaded_bytes === "number" && typeof entry.object_copied_bytes === "number";
+    const objectWritten = hasObjectBytes ? `${formatBytes(entry.object_uploaded_bytes)} + ${formatBytes(entry.object_copied_bytes)}` : NO_VALUE;
     lines.push(
-      `| \`${entry.step}\` | ${formatBytes(entry.tx_bytes)} | ${formatBytes(entry.changed_bytes)} | ${formatCount(entry.saves)} | ${formatBytes(limit)} | ${pass ? "pass" : "miss"} | ${open} | ${formatBytes(entry.file_bytes)} | ${perSave} | ${perCommit} |`,
+      `| \`${entry.step}\` | ${formatBytes(entry.tx_bytes)} | ${formatBytes(entry.changed_bytes)} | ${formatCount(entry.saves)} | ${formatBytes(limit)} | ${pass ? "pass" : "miss"} | ${open} | ${formatBytes(entry.file_bytes)} | ${perSave} | ${perCommit} | ${objectWritten} |`,
     );
   }
   return lines;

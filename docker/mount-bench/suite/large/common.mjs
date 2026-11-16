@@ -11,7 +11,7 @@ if (!Number.isInteger(divisor) || divisor < 1) throw new Error(`BENCH_SIZE_DIVIS
 
 export const LOG_BYTES = GIB / divisor;
 export const RANDOM_BYTES = GIB / divisor;
-export const SQLITE_BYTES = (512 * MIB) / divisor;
+export const SQLITE_BYTES = (100 * MIB) / divisor;
 export const CSV_BYTES = 200_000_000 / divisor;
 
 // The step's file inside the scenario's folder, by fixture kind.

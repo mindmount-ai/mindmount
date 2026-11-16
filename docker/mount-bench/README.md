@@ -45,7 +45,7 @@ header's `groups` says what ran.
 ## The large group
 
 Five steps of an agent writing into big files, each named by what it does: "append 1 KB to a
-1 GiB log", "SQLite single-row commits on a 512 MB database", "256 random 4 KiB writes across
+1 GiB log", "SQLite single-row commits on a 100 MB database", "256 random 4 KiB writes across
 1 GiB", "rewrite a 200 MB CSV, one line changed", "rewrite a 200 MB CSV, one line inserted". The
 scripts are in `suite/large/` (Node, SQLite through the built-in `node:sqlite`). With `--smoke`
 every size divides by 64.
@@ -55,9 +55,11 @@ every size divides by 64.
   instead uploaded through the server's API on the mount, as a file this mount did not save
   (the mount does not cache its own large saves yet), and waited for until the mount shows it.
   The rewrites then `cat` the file once, as an editor does, so the content cache holds its chunks.
-- **`BENCH_SQLITE_COMMITS`** (default 100) is the number of single-row commits of the SQLite
-  step, each its own transaction with SQLite's default rollback journal. 100 full uploads of a
-  512 MB database send about 50 GB, so a run before delta writes uses 3. The header records it.
+- **`BENCH_SQLITE_COMMITS`** (default 3) is the number of single-row commits of the SQLite
+  step on a 100 MB database, each its own transaction with SQLite's default rollback journal.
+  The count is small because each commit writes a new object of the database's size inside
+  object storage, and the replaced object is kept for the delete grace: 100 commits would need
+  about 10 GB of copies. Set the variable for more. The header records it.
 - **Byte counters.** `run.sh` answers the suite's `counters` request with the mount container's
   `eth0` `tx_bytes` and `rx_bytes`; the suite reads them before the step and after the step's
   counts settled, so saves at release are counted. The step line records `tx_bytes`, `rx_bytes`,
@@ -67,6 +69,11 @@ every size divides by 64.
   around its `open`). `tx_bytes` includes the TCP acknowledgements of bytes the mount receives, so
   a step that reads a lot shows more sent bytes than its requests carry. Local disk has no
   counters.
+- **Object storage written.** The step line also records `object_uploaded_bytes` and
+  `object_copied_bytes`: the change of the server's `mindmount_object_bytes_written_total`, by
+  how (`uploaded` by the server, `copied` inside object storage), read from `/metrics` around the
+  step like the request counts. The report shows them as one column, "Object storage written
+  (uploaded + copied)", not gated. Mount only; a run from before the counter shows `-`.
 - **SQLite's changed bytes** come from an untimed counting pass on local disk (pass 1): the same
   commits, with every page hashed before and after each. SQLite writes the same pages for the
   same statements, so the mount's run changes as many.

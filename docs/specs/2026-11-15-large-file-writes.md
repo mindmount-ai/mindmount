@@ -27,7 +27,7 @@ spec does not, since one of the numbers reads as Amazon S3):
 | Scenario | Case | Today, network |
 |---|---|---|
 | Append 1 KB to a 1 GiB log (read-write handle), `fsync` | append | ~1 GiB |
-| SQLite: 100 single-row commits on a 512 MB database (owner, 2026-11-15) | offset writes near byte 0 | ~50 GB |
+| SQLite: 3 single-row commits on a 100 MB database (owner, 2026-11-16; was 100 commits on 512 MB) | offset writes near byte 0 | ~300 MB |
 | 256 random 4 KiB writes across a 1 GiB file, one `fsync` | offset writes, scattered | ~1 GiB |
 | Rewrite a 200 MB CSV, one line changed in place | rewrite, no shift | 200 MB |
 | Rewrite a 200 MB CSV, one line inserted near the top | rewrite, shifted tail | 200 MB |
@@ -544,14 +544,14 @@ on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
 ### 7. Benchmark harness
 
 - **Group `large`** in `suite/steps.mjs`, five steps named by what they do: "append 1 KB to a
-  1 GiB log", "SQLite single-row commits on a 512 MB database", "256 random 4 KiB writes across 1 GiB",
+  1 GiB log", "SQLite single-row commits on a 100 MB database", "256 random 4 KiB writes across 1 GiB",
   "rewrite a 200 MB CSV, one line changed", "rewrite a 200 MB CSV, one line inserted". The
   steps are small Node scripts in the runner (`node:24-bookworm-slim`, no Python); SQLite
   through Node's built-in `node:sqlite`. The plan checks that `node:sqlite` runs without a
   flag in the pinned image and that each commit calls `fsync` (SQLite's default journal and
   `synchronous` settings), or the scenario saves fewer times than it claims.
 - **Set-up, untimed, before the counters are read:** the step's file is created through the
-  mount (a 1 GiB log and file of random bytes, a 512 MB SQLite database, a 200 MB CSV). The
+  mount (a 1 GiB log and file of random bytes, a 100 MB SQLite database, a 200 MB CSV). The
   rewrites read the file first (`cat > /dev/null`), as an editing agent does, so the content
   cache holds its chunks. Each script reports the bytes it changed: known from its own writes,
   except SQLite's. For SQLite, the changed bytes come from an untimed counting pass on local
@@ -574,15 +574,13 @@ on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
   full-upload side's wall time comes from the baseline run, not from the report's computation.
 - **Baseline:** the first plan task adds only this group (and the counters). Its commit is run
   with `--profile local` and `--profile cloud-like`. No run that takes hours goes ahead without
-  the owner's word (owner, relayed by the team lead). The SQLite step's baseline would send about
-  50 GB (100 full uploads of 512 MB), so the baseline runs it with its first 3 commits only
-  (owner, 2026-11-15; the script takes a commit count, `BENCH_SQLITE_COMMITS`, 100 by default)
-  and the report gives the measured per-save bytes and time with the computed total for 100.
-  The other four baselines run in full (each about one full upload). The "after" run keeps all
-  100 commits: each copies the 512 MB object inside RustFS, about 50 GB of local copying in
-  all. Default if that makes the step long: the dev measures the first 3 commits' copy time
-  first; if 100 commits would pass 30 minutes, the step runs 10 commits, reports the computed
-  total for 100, and the owner is told before any longer run.
+  the owner's word (owner, relayed by the team lead). By the owner's change of 2026-11-16 the
+  SQLite scenario is a 100 MB database with 3 commits by default (it was 512 MB with 100
+  commits; the script takes a commit count, `BENCH_SQLITE_COMMITS`, 3 by default): each commit
+  writes a new object of the database's size inside object storage, and 100 commits would need
+  about 10 GB of copies plus the delete grace. The baseline and the "after" run use the same
+  3 commits, and the report gives the measured per-save and per-commit bytes and time. The
+  other four baselines run in full (each about one full upload).
 - **Runs:** at the end, `run.sh --profile local` and `--profile cloud-like` on the finished
   branch, compared with the baseline. The remote-mount profile is not run in this work (see
   "Done when").
@@ -604,8 +602,9 @@ on `put`; `append` goes. `EntryMeta.content_hash` replaces `content_sha256`.
 
 ## Accepted limitations
 
-- **A database-like file writes a full new object per save.** The SQLite scenario's 100
-  commits copy about 50 GB inside object storage, and each replaced object waits out the delete grace. Chunked
+- **A database-like file writes a full new object per save.** The SQLite scenario (owner, 2026-11-16:
+  3 commits on a 100 MB database) writes a new object of the database's size per commit, and each
+  replaced object waits out the delete grace; 100 commits would need about 10 GB of copies. Chunked
   storage (future initiative) is the fix.
 - **A hole read fails once another writer replaced the base** (decision 3), also for a
   read-write handle with no changes (for example SQLite reading a database another agent

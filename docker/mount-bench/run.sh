@@ -9,7 +9,7 @@
 # benchmark profile (one of `node suite/steps.mjs --profiles`, or real-s3, which needs BENCH_S3_BUCKET).
 # --group NAME: run only that group (one of `node suite/steps.mjs` groups: npm, git, grep, or the
 # opt-in large, which a run without --group never includes). With --smoke the large group's sizes
-# divide by 64. BENCH_SQLITE_COMMITS: commits of the large group's SQLite step (default 100).
+# divide by 64. BENCH_SQLITE_COMMITS: commits of the large group's SQLite step (default 3).
 # --versioned: turns history on (30 days) for the tenant, at its root, to time the suite with file history.
 # Exit 0 when every expected step ran and succeeded; 1 when a step
 # failed, was skipped or is missing (the report is still written), or the set-up failed; 2: usage.
@@ -51,7 +51,7 @@ READY_BACKOFF_CAP_MS=2000
 REQUEST_POLL_SECONDS=1
 # The large group: --smoke divides its sizes by this; SQLite's commit count default.
 SMOKE_SIZE_DIVISOR=64
-DEFAULT_SQLITE_COMMITS=100
+DEFAULT_SQLITE_COMMITS=3
 # The mount container's network counters, as the suite's `counters` request reads them.
 MOUNT_NET_STATS=/sys/class/net/eth0/statistics
 # --versioned: the anchor route, open mode (no headers: root), from the runner. History goes on at the
