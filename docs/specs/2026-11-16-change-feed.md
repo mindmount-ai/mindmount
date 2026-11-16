@@ -48,7 +48,7 @@ rule.
   changes, at most 2 ms while one transaction stays open across many checks.
 - **Reported:** wall time, total requests, share of answers trusted through the feed, folders
   subscribed per step, feed frames per second, checks per second, feed statements per second,
-  milliseconds per check (median and p99), and tenant probes per check; for `npm ci`, `npm install`, `git status` and `git checkout`, cloud-like, against
+  milliseconds per check (median and p99), and rows read per check; for `npm ci`, `npm install`, `git status` and `git checkout`, cloud-like, against
   the latest run. The numbers set the 2,000-folder default. The remote-mount profile runs once,
   at the very end, after the cloud-like numbers satisfy the owner, and not as part of this work
   (owner's standing rule).
@@ -333,13 +333,16 @@ RETURNS TABLE (tenant_id uuid, xid xid8, op text, path text, old_path text, node
                acl_node_id uuid, old_acl_node_id uuid, is_link boolean)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT c.tenant_id, c.xid, c.op, c.path, c.old_path, c.node_id, c.acl_node_id,
-         c.old_acl_node_id, (n.kind = 'link')
+         c.old_acl_node_id, (n.kind = 'link')   -- NULL when the node is gone
   FROM public.changes c
   LEFT JOIN public.nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
   -- Not visible in `since`: started at or after its xmax, or in progress then.
   WHERE c.xid >= pg_snapshot_xmax(since)
      OR c.xid IN (SELECT pg_snapshot_xip(since))
 $$;
+-- The meaning is fixed; the exact form is the plan's: the statement that runs must use
+-- changes_xid in every partition (for example, PL/pgSQL with the snapshot's xmax and xip as
+-- literals in RETURN QUERY EXECUTE, or the two arms as UNION ALL).
 REVOKE ALL ON FUNCTION mindmount_feed_rows(pg_snapshot) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION mindmount_feed_rows(pg_snapshot) TO mindmount_app;
 ```
@@ -366,6 +369,9 @@ every table name is schema-qualified. `EXECUTE` is revoked from `PUBLIC` and gra
 `mindmount_app` only. Who can call it and see what: only the app role, and only routing columns.
 The app role can already set any tenant (`db.rs` `tenant_scope_sql`), so the function gives it
 no power it lacks; what it removes is the per-tenant loop.
+
+A row is a link row when its `op` is `link` or `unlink`, or its node is still a link
+(`is_link`); a deleted node gives `NULL`, and an `unlink` row is caught by its `op`.
 
 No backfill (no live installs). `pg_current_xact_id()` returns the top-level transaction id, so
 every row of one transaction has the same `xid`, savepoints included. Besides
@@ -601,7 +607,7 @@ it with 1013 and drops its subscriptions.
 **Metrics** (the existing telemetry): `mindmount_feed_connections`, `mindmount_feed_folders`,
 `mindmount_feed_lines_total{kind}` (the report's `relist` count, decision 13), `mindmount_feed_frames_total`,
 `mindmount_feed_start_overs_total`, `mindmount_feed_check_seconds` (histogram, per check),
-`mindmount_feed_tenant_probes_total`.
+`mindmount_feed_rows_read_total`.
 
 ### 4. The client
 
@@ -675,7 +681,7 @@ benchmark reads them.
 
 The mount benchmark (`docker/mount-bench/`) reports, per step, the new status counters
 (answers trusted through the feed, repeat requests in subscribed folders, folders subscribed)
-and the server's feed metrics (frames per second, tenant probes and query time per check),
+and the server's feed metrics (frames per second, rows read and query time per check),
 next to the existing wall time and requests per route. The requests per route also measure
 the cost of decision 5's dropped records (expected: none for ordinary saves). `npm ci`, `npm install`, `git status`
 and `git checkout`, local and cloud-like, against the latest run.
@@ -758,8 +764,7 @@ Each test maps to a hard gate or to a decision.
     that passed the filter; `acl`, `policy` and `purge` rows give no content lines;
   - links: a folder under a link is refused with `link`; a link created at, moved to or
     restored at or above a subscribed path ends it;
-  - a failed tenant check sends no `cursor` to that tenant and is retried from its old
-    snapshot, while another tenant's mounts keep getting cursors;
+  - a failed check sends no `cursor` to any mount and is retried whole from the old snapshot;
   - limits: `max_folders`, `max_connections` (`503`), a full send queue (1013), the token's
     `exp` (1008), the age limit and a drain (`going_away` with its reason, 1001).
 - **Mount core tests** (`crates/mindmount-mount/tests/it/`, module `feed`) with a fake feed: the
@@ -786,10 +791,9 @@ Each test maps to a hard gate or to a decision.
   the catch-up uses `changes_tenant_xid` as the app role under row-level security; both as a
   custom and as a generic plan (the file's existing rule), with no `Seq Scan`.
 - **Tenant isolation through the function** (server `it`, proxy's condition): rows in tenants
-  A and B; a call with [A] returns only A's rows; a call with [A, B] returns each row with its
-  own tenant; a plain query on the same connection afterwards sees no tenant
-  (`set_config(..., true)` only); the app role still cannot read `changes` across tenants
-  without the function; `PUBLIC` cannot execute it.
+  A and B come back each with its own tenant; after a check that set tenants, a plain query on
+  the same connection sees no tenant (`set_config(..., true)` only); the app role still cannot
+  read `changes` across tenants without the function; `PUBLIC` cannot execute it.
 - **Server benchmark** (`tests/bench.rs`, a new ignored case): the cost gate of "Cost of a
   check": no changes at 1, 1,000 and 10,000 tenants with a subscription; 1,000 changes a second
   over 100 tenants; no changes while a transaction stays open across many checks and other
