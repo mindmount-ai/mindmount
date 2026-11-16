@@ -11,6 +11,7 @@ use bytes::Bytes;
 use mindmount_client::{BatchRequest, ClientError};
 use mindmount_proto::DEFAULT_INLINE_MAX_BYTES;
 use mindmount_proto::api::{BatchDelete, BatchItem, BatchPut};
+use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
@@ -20,7 +21,7 @@ use tokio::time::Instant;
 use super::queue::{DeleteEnd, Pushed, fitting_byte_cap};
 use super::{Condition, Entry, EntryKind, Queue};
 use crate::attr::Ino;
-use crate::buffer::{GroupSend, PendingUpload, WriteState};
+use crate::buffer::{GroupSend, PendingUpload, SaveKind, WriteState};
 use crate::core::listings::ListingChange;
 use crate::core::write::{Attempt, UploadOutcome, outcome_unknown};
 use crate::core::{Binding, Inner, MountCore, log_failure_records};
@@ -817,7 +818,7 @@ struct CopiedPut {
     path: FsPath,
     state: Arc<AsyncMutex<WriteState>>,
     body: Bytes,
-    sha: String,
+    hash: ContentHash,
     send: GroupSend,
 }
 
@@ -896,9 +897,12 @@ impl MountCore {
         });
     }
 
-    /// Copies a queued file's buffer under its mount file lock. A dirty file the batch may
-    /// not carry (grown past the inline limit, an append buffer, an upload of unknown outcome
-    /// to replay) is saved directly instead, still under that lock: never dropped.
+    /// Copies a queued file's buffer under its mount file lock, its holes fetched first (a
+    /// batch item is the whole file; a flush fetched them already, so this sends a request
+    /// only for a file queued another way, such as a save at release). A dirty file the batch may not carry (grown past the
+    /// inline limit, an upload of unknown outcome to replay) is saved directly instead, still
+    /// under that lock: never dropped. A hole read that fails fails the file's save: kept for
+    /// its handles, as a failed item's error is.
     async fn copy_put(&self, seq: u64, entry: Entry, ino: Ino) -> Copied {
         let inode = self.lock_inode(ino).await;
         let Some(write) = self.inner.files.live_write(ino) else {
@@ -922,15 +926,20 @@ impl MountCore {
             return Copied::Nothing;
         }
         if !self.may_queue(&state) {
-            let size = state.size();
-            replay_lost_key(&mut state, &entry, size);
+            replay_lost_key(&mut state, &entry);
             drop(state);
             return Copied::Direct(LeftOver {
                 inode,
                 state: shared,
             });
         }
-        let (body, sha) = match state.buffer().bytes_and_sha256().await {
+        let len = state.size();
+        if let Err(errno) = self.fill_holes(Some(&inode), &mut state, 0..len).await {
+            self.keep_save_error(ino, errno);
+            self.discard_if_unheld(&mut state, &shared, &path, errno);
+            return Copied::Nothing;
+        }
+        let (body, hash) = match state.buffer().bytes_and_hash().await {
             Ok(copied) => copied,
             Err(error) => {
                 self.buffer_failure(&path, &error);
@@ -947,7 +956,7 @@ impl MountCore {
             path,
             state: shared,
             body,
-            sha,
+            hash,
             send,
         }))
     }
@@ -1175,6 +1184,7 @@ impl MountCore {
                 state.start_upload(PendingUpload {
                     key: put.send.key,
                     sent_len: put.send.sent_len,
+                    kind: SaveKind::Put,
                 });
                 let errno = self.log_failure(Op::Save, &put.path, Errno::EIO, MISSING_RECORD);
                 self.keep_save_error(put.ino, errno);
@@ -1182,37 +1192,39 @@ impl MountCore {
                 return;
             }
             Err(error) if is_too_large(&error) => {
-                replay_lost_key(&mut state, &put.entry, put.send.sent_len);
+                replay_lost_key(&mut state, &put.entry);
                 drop(state);
                 self.spawn_direct_save(inode, put.state);
                 return;
             }
             Err(error) => Err(error),
         };
-        let sent_len = put.send.sent_len;
         let attempt = Attempt {
             result,
-            sent_len,
-            sent_sha: Some(put.sha.clone()),
+            sent_hash: Some(put.hash),
+            kind: SaveKind::Put,
         };
         // Any item may be a put back after a lost answer, sent again with its key: an answer
         // for other bytes than these is that earlier attempt's (rule 4).
         let outcome = match attempt.outcome(true) {
-            UploadOutcome::Saved(meta) if changed => UploadOutcome::ReplayedOlder(meta),
+            UploadOutcome::Saved(meta) if changed => {
+                UploadOutcome::ReplayedOlder(meta, SaveKind::Put)
+            }
             outcome => outcome,
         };
         if let UploadOutcome::OutcomeUnknown(_) = outcome {
             state.start_upload(PendingUpload {
                 key: put.send.key,
-                sent_len,
+                sent_len: put.send.sent_len,
+                kind: SaveKind::Put,
             });
         }
         let new_etag = match &outcome {
-            UploadOutcome::Saved(meta) | UploadOutcome::ReplayedOlder(meta) => meta.etag.clone(),
+            UploadOutcome::Saved(meta) | UploadOutcome::ReplayedOlder(meta, _) => meta.etag.clone(),
             _ => None,
         };
         let result = self
-            .apply_upload_outcome(&mut state, &put.path, outcome, sent_len)
+            .apply_upload_outcome(&mut state, &put.path, outcome)
             .await;
         if let Some(etag) = new_etag {
             self.inner.group_commit.rebase_put(&put.entry.path, etag);
@@ -1286,11 +1298,12 @@ impl MountCore {
 /// key already, so the direct save it gets instead replays that key (the server replays a
 /// batch's key for a single `PUT` of the same path). A new key on the old base would meet the
 /// version that attempt made: a false `ESTALE`, and the buffer lost.
-fn replay_lost_key(state: &mut WriteState, entry: &Entry, sent_len: u64) {
-    if entry.sent && state.pending().is_none() && !state.is_appending() {
+fn replay_lost_key(state: &mut WriteState, entry: &Entry) {
+    if entry.sent && state.pending().is_none() {
         state.start_upload(PendingUpload {
             key: entry.key,
-            sent_len,
+            sent_len: entry.body_len,
+            kind: SaveKind::Put,
         });
     }
 }

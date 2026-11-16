@@ -47,8 +47,9 @@ struct RecalledRow {
 #[derive(Debug, Clone, Copy)]
 pub enum KeyedOperation<'a> {
     Put(&'a FsPath),
-    /// Answers as a `PUT` does, but a `PUT` reusing its key is another operation.
-    Append(&'a FsPath),
+    /// A delta write: answers as a `PUT` does, but a `PUT` reusing its key is another
+    /// operation.
+    Patch(&'a FsPath),
     Delete(&'a FsPath),
     Move {
         from: &'a FsPath,
@@ -60,7 +61,7 @@ impl KeyedOperation<'_> {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Put(_) => "put",
-            Self::Append(_) => "append",
+            Self::Patch(_) => "patch",
             Self::Delete(_) => "delete",
             Self::Move { .. } => "move",
         }
@@ -68,7 +69,7 @@ impl KeyedOperation<'_> {
 
     pub fn paths(&self) -> Vec<&FsPath> {
         match *self {
-            Self::Put(path) | Self::Append(path) | Self::Delete(path) => vec![path],
+            Self::Put(path) | Self::Patch(path) | Self::Delete(path) => vec![path],
             Self::Move { from, to } => vec![from, to],
         }
     }
@@ -76,15 +77,16 @@ impl KeyedOperation<'_> {
     /// The one path of an operation that names one, as a batch item does.
     fn single_path(&self) -> AppResult<&FsPath> {
         match *self {
-            Self::Put(path) | Self::Append(path) | Self::Delete(path) => Ok(path),
+            Self::Put(path) | Self::Patch(path) | Self::Delete(path) => Ok(path),
             Self::Move { .. } => Err(AppError::internal("a move names two paths")),
         }
     }
 
-    /// A `PUT` or append writes through a final link; a delete or move acts on the link itself.
+    /// A `PUT` or a delta write writes through a final link; a delete or move acts on the
+    /// link itself.
     fn follow_final(&self) -> FollowFinal {
         match self {
-            Self::Put(_) | Self::Append(_) => FollowFinal::Yes,
+            Self::Put(_) | Self::Patch(_) => FollowFinal::Yes,
             Self::Delete(_) | Self::Move { .. } => FollowFinal::No,
         }
     }

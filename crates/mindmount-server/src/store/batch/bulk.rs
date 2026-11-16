@@ -19,7 +19,7 @@ use super::run::{ItemDone, WriteMode, if_match_precondition, put_precondition, r
 use crate::app::AppState;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::Stored;
+use crate::ingest::{Stored, content_hash_of};
 use crate::store::access::{Access, Need, Readable, check_requested_path};
 use crate::store::audit::{ChangeRecord, record_changes_and_keys};
 use crate::store::edit::validate_metadata;
@@ -30,7 +30,7 @@ use crate::store::history_policy::HistoryPolicy;
 use crate::store::idempotency::{
     KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, to_json,
 };
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
 use crate::store::media::guess_media_type;
 use crate::store::node::{FILE_RETURNING, LockedFile, NodeRow};
 use crate::store::object_queue::release_keys;
@@ -41,6 +41,7 @@ use crate::store::write::{
     NEW_FILE_COLUMNS, NodeBelow, REPLACED_FILE_COLUMNS, WriteKind, WriteSettings,
     reject_nodes_below,
 };
+use mindmount_proto::content_hash::ContentHash;
 
 /// The node holding each of the external keys in `$2`.
 pub const KEY_HOLDERS_SQL: &str =
@@ -55,11 +56,11 @@ fn update_files_sql() -> String {
     format!(
         "UPDATE nodes n
          SET ({REPLACED_FILE_COLUMNS})
-             = (u.text, u.bytes, NULL, u.sha, u.size, coalesce(u.media, n.media_type),
+             = (u.text, u.bytes, NULL, NULL, u.hash, u.size, coalesce(u.media, n.media_type),
                 coalesce(u.meta, n.metadata), coalesce(u.ekey, n.external_key),
                 n.version + 1, $10, now())
          FROM unnest($2::uuid[], $3::text[], $4::bytea[], $5::bytea[], $6::bigint[], $7::text[],
-                     $8::jsonb[], $9::text[]) AS u(id, text, bytes, sha, size, media, meta, ekey)
+                     $8::jsonb[], $9::text[]) AS u(id, text, bytes, hash, size, media, meta, ekey)
          WHERE n.tenant_id = $1 AND n.id = u.id"
     )
 }
@@ -73,11 +74,11 @@ pub fn update_files_returning_sql() -> String {
 pub fn insert_files_returning_sql() -> String {
     format!(
         "INSERT INTO nodes AS n ({NEW_FILE_COLUMNS})
-         SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::bytea, u.sha, u.size,
-                u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
+         SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::text, NULL::bytea,
+                u.hash, u.size, u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bytea[],
                      $7::bigint[], $8::text[], $9::jsonb[], $10::text[])
-              AS u(path, acl, text, bytes, sha, size, media, meta, ekey)
+              AS u(path, acl, text, bytes, hash, size, media, meta, ekey)
          RETURNING {FILE_RETURNING}"
     )
 }
@@ -224,7 +225,7 @@ struct CheckedPut<'a> {
     resolved: &'a Resolved,
     /// Text or bytes, by the upload rule (`Stored::inline`).
     stored: Stored,
-    sha: Sha256,
+    hash: ContentHash,
     size: i64,
     /// The file it replaces; `None` for a new file.
     existing: Option<NodeId>,
@@ -242,7 +243,7 @@ impl CheckedPut<'_> {
             .resolved
             .node
             .as_ref()
-            .is_some_and(|old| old.content_sha256 == Some(self.sha));
+            .is_some_and(|old| old.content_hash == Some(self.hash));
         self.resolved
             .history
             .as_ref()
@@ -551,7 +552,7 @@ impl ItemCheck<'_, '_, '_> {
             put,
             resolved,
             stored: Stored::inline_shared(body),
-            sha: Sha256::of(body),
+            hash: content_hash_of(body),
             size,
             existing: existing.map(|(id, _)| id),
             replaced_key: existing.and_then(|(_, locked)| locked.object_key.clone()),
@@ -731,7 +732,7 @@ async fn write_checked(
                     node.id,
                     &put.resolved.physical,
                     node.carrier_id,
-                    put.sha,
+                    put.hash,
                     put.size,
                 ));
                 let entry = node.to_entry_after_change(&put.put.path);
@@ -747,7 +748,7 @@ async fn write_checked(
                     node.id,
                     &delete.resolved.physical,
                     node.carrier_id,
-                    node.content_sha256,
+                    node.content_hash,
                     node.size_bytes,
                 ));
                 records.extend(
@@ -867,7 +868,7 @@ async fn record_batch_history(
                     Some(_) => VersionKind::Save,
                     None => VersionKind::Create,
                 },
-                sha: Some(put.sha),
+                hash: Some(put.hash),
                 size: Some(put.size),
                 policy,
                 ends_at_start: false,
@@ -948,7 +949,7 @@ async fn update_files(
     let ids: Vec<NodeId> = updates.iter().filter_map(|put| put.existing).collect();
     let texts: Vec<Option<&str>> = updates.iter().map(|put| put.text()).collect();
     let bytes: Vec<Option<&[u8]>> = updates.iter().map(|put| put.bytes()).collect();
-    let shas: Vec<Sha256> = updates.iter().map(|put| put.sha).collect();
+    let hashes: Vec<ContentHash> = updates.iter().map(|put| put.hash).collect();
     let sizes: Vec<i64> = updates.iter().map(|put| put.size).collect();
     let media: Vec<Option<String>> = updates.iter().map(|put| put.media_type()).collect();
     let metadata: Vec<Option<&serde_json::Value>> = updates
@@ -964,7 +965,7 @@ async fn update_files(
         .bind(&ids)
         .bind(&texts)
         .bind(&bytes)
-        .bind(&shas)
+        .bind(&hashes)
         .bind(&sizes)
         .bind(&media)
         .bind(&metadata)
@@ -992,7 +993,7 @@ async fn insert_files(
     let carriers: Vec<CarrierId> = inserts.iter().map(|put| put.resolved.carrier_id).collect();
     let texts: Vec<Option<&str>> = inserts.iter().map(|put| put.text()).collect();
     let bytes: Vec<Option<&[u8]>> = inserts.iter().map(|put| put.bytes()).collect();
-    let shas: Vec<Sha256> = inserts.iter().map(|put| put.sha).collect();
+    let hashes: Vec<ContentHash> = inserts.iter().map(|put| put.hash).collect();
     let sizes: Vec<i64> = inserts.iter().map(|put| put.size).collect();
     let media: Vec<Option<String>> = inserts.iter().map(|put| put.media_type()).collect();
     let metadata: Vec<Option<&serde_json::Value>> = inserts
@@ -1009,7 +1010,7 @@ async fn insert_files(
         .bind(&carriers)
         .bind(&texts)
         .bind(&bytes)
-        .bind(&shas)
+        .bind(&hashes)
         .bind(&sizes)
         .bind(&media)
         .bind(&metadata)

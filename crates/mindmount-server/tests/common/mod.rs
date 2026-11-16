@@ -307,7 +307,7 @@ impl TestApp {
     pub async fn db_insert_file(&self, path: &str) {
         let tenant = self.tenant_id().await;
         sqlx::query(
-            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_sha256, size_bytes, created_by, modified_by)
+            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash, size_bytes, created_by, modified_by)
              SELECT $1, $2, 'file', acl_node_id, 'x', sha256('x'::bytea), 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
         )
         .bind(tenant)

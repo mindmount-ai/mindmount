@@ -1,24 +1,29 @@
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use mindmount_client::{WriteCondition, reqwest};
+use mindmount_proto::content_hash::{ContentHash, ContentHasher};
 use mindmount_proto::ids::ETag;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::attr::Ino;
-use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
 use crate::errno::Errno;
+use crate::ranges::RangeSet;
 
-/// Copies between files move at most this much at a time (Concurrency model rule 6).
+/// Reads of the buffer for a body or a hash move at most this much at a time (Concurrency
+/// model rule 6).
 const COPY_CHUNK_BYTES_U32: u32 = 1 << 20;
+#[cfg(test)]
 const COPY_CHUNK_BYTES: usize = COPY_CHUNK_BYTES_U32 as usize;
+/// Upload bodies up to this size are sent from memory, so the client can retry them.
+const RETRYABLE_BODY_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A file being written, held in an unnamed temp file in the mount's storage. A queued file
 /// with no handle left holds its content in memory instead (`hold_in_memory`): up to two full
@@ -29,6 +34,8 @@ pub struct WriteBuffer {
     len: u64,
     /// Where a buffer held in memory gets a temp file again at its next change.
     dir: PathBuf,
+    /// The maps of the temp file alive now (`map`), shared by the buffer's clones.
+    maps: Arc<AtomicUsize>,
 }
 
 enum Content {
@@ -43,6 +50,7 @@ impl WriteBuffer {
             content: Content::File(temp_file_in(dir)?),
             len: 0,
             dir: dir.to_owned(),
+            maps: Arc::default(),
         })
     }
 
@@ -71,12 +79,26 @@ impl WriteBuffer {
         Ok(())
     }
 
-    /// The temp file to change, made again from the content held in memory if need be.
+    /// The temp file to change, made again from the content held in memory if need be. A
+    /// file mapped now is never changed in place: its content moves to a new temp file first
+    /// (see `map`).
     fn writable(&mut self) -> io::Result<&File> {
         if let Content::Memory(bytes) = &self.content {
             let file = temp_file_in(&self.dir)?;
             file.write_all_at(bytes, 0)?;
             self.content = Content::File(file);
+            self.maps = Arc::default();
+        }
+        if self.maps.load(Ordering::Acquire) > 0 {
+            let file = temp_file_in(&self.dir)?;
+            for (offset, chunk) in (0..)
+                .step_by(COPY_CHUNK_BYTES_U32 as usize)
+                .zip(self.chunks_from(0))
+            {
+                file.write_all_at(&chunk?, offset)?;
+            }
+            self.content = Content::File(file);
+            self.maps = Arc::default();
         }
         match &self.content {
             Content::File(file) => Ok(file),
@@ -115,30 +137,9 @@ impl WriteBuffer {
     }
 
     pub fn read_all(&self) -> io::Result<Bytes> {
-        self.read_prefix(self.len)
-    }
-
-    /// The first `len` bytes (an append buffer's already-sent part, Concurrency model rule 4).
-    pub fn read_prefix(&self, len: u64) -> io::Result<Bytes> {
-        let len = u32::try_from(len.min(self.len))
+        let len = u32::try_from(self.len)
             .map_err(|_| io::Error::other("buffer too large to read whole"))?;
         self.read_at(0, len)
-    }
-
-    /// Appends the first `len` bytes of `source`, 1 MiB at a time. It reads by position and
-    /// never moves the source's offset, which every clone of that file shares.
-    fn copy_prefix_of(&mut self, source: &File, len: u64) -> io::Result<()> {
-        let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
-        let mut copied = 0;
-        while copied < len {
-            let want = usize::try_from(len - copied)
-                .map_or(COPY_CHUNK_BYTES, |left| left.min(COPY_CHUNK_BYTES));
-            source.read_exact_at(&mut chunk[..want], copied)?;
-            let at = self.len;
-            self.write_at(at, &chunk[..want])?;
-            copied += want as u64;
-        }
-        Ok(())
     }
 
     /// The content from `start` to the end, 1 MiB at a time; it ends after the first error.
@@ -157,26 +158,6 @@ impl WriteBuffer {
         })
     }
 
-    /// Appends another buffer's content, 1 MiB at a time (turning an append-only buffer into
-    /// a whole-file buffer without holding either in memory).
-    pub async fn append_from(&mut self, other: &WriteBuffer) -> io::Result<()> {
-        self.writable()?;
-        let mut target = self.try_clone()?;
-        let source = other.try_clone()?;
-        off_runtime(move || target.append_chunks(&source)).await?;
-        self.len += other.len;
-        Ok(())
-    }
-
-    /// Appends the first `len` bytes of `source` (a cached version), 1 MiB at a time.
-    pub async fn append_file(&mut self, source: File, len: u64) -> io::Result<()> {
-        self.writable()?;
-        let mut target = self.try_clone()?;
-        off_runtime(move || target.copy_prefix_of(&source, len)).await?;
-        self.len += len;
-        Ok(())
-    }
-
     /// The same temp file (or bytes in memory) and length: a copy that blocking work can own.
     pub fn try_clone(&self) -> io::Result<Self> {
         let content = match &self.content {
@@ -187,58 +168,70 @@ impl WriteBuffer {
             content,
             len: self.len,
             dir: self.dir.clone(),
+            maps: self.maps.clone(),
         })
     }
 
-    fn append_chunks(&mut self, other: &WriteBuffer) -> io::Result<()> {
-        for chunk in other.chunks_from(0) {
-            let at = self.len;
-            self.write_at(at, &chunk?)?;
-        }
-        Ok(())
+    /// The temp file mapped read-only (the page cache holds it, not the heap), for blocking
+    /// work that reads the whole buffer: a rewrite's diff. `None` for a buffer held in memory
+    /// or empty. The map can outlive the state's lock: blocking work runs on when the save
+    /// awaiting it is dropped (a shutdown's deadline), and the lock is released meanwhile. So
+    /// while a map lives, a change moves the content to a new temp file (`writable`) instead
+    /// of writing or truncating the mapped one, which would race the reads or end them with
+    /// `SIGBUS`.
+    pub fn map(&self) -> io::Result<Option<MappedBuffer>> {
+        let Some(file) = self.file().filter(|_| !self.is_empty()) else {
+            return Ok(None);
+        };
+        let len = usize::try_from(self.len).map_err(io::Error::other)?;
+        let lease = MapLease::take(&self.maps);
+        // SAFETY: a mapping is undefined behaviour if the file changes under it. The lease
+        // counted above makes every change of this buffer, and of its clones, go to a new
+        // temp file while the map lives (`writable`), and the caller holds the state's lock,
+        // so no change is running now. The file is unnamed, in this mount's own folder: no
+        // other process can open it.
+        let map = unsafe { memmap2::MmapOptions::new().len(len).map(file)? };
+        Ok(Some(MappedBuffer { map, _lease: lease }))
     }
 
-    /// Removes the first `count` bytes (an append buffer after its first `count` bytes were
-    /// saved), shifting the rest down 1 MiB at a time.
-    pub fn drop_front(&mut self, count: u64) -> io::Result<()> {
-        let count = count.min(self.len);
-        if let Content::Memory(bytes) = &self.content {
-            let kept = bytes.slice(usize::try_from(count).map_err(io::Error::other)?..);
-            self.content = Content::Memory(kept);
-            self.len -= count;
-            return Ok(());
+    /// The upload body and the content hash of exactly what it sends, computed in the one
+    /// pass that reads it. In memory (so the client can retry it) up to 64 MiB, else streamed
+    /// from the temp file (sent once; a failed upload keeps its buffer for the next
+    /// `flush`/`fsync`). `known_hash`, the hash of this content computed already (a rewrite's
+    /// diff hashes the buffer), is not computed again.
+    pub async fn upload_body(
+        &self,
+        known_hash: Option<ContentHash>,
+    ) -> io::Result<(reqwest::Body, ContentHash)> {
+        if self.len <= RETRYABLE_BODY_MAX_BYTES {
+            let (bytes, hash) = match known_hash {
+                Some(hash) => {
+                    let content = self.try_clone()?;
+                    (off_runtime(move || content.read_all()).await?, hash)
+                }
+                None => self.bytes_and_hash().await?,
+            };
+            return Ok((reqwest::Body::from(bytes), hash));
         }
-        let file = self.writable()?.try_clone()?;
-        let mut moved = 0;
-        for chunk in self.chunks_from(count) {
-            let chunk = chunk?;
-            file.write_all_at(&chunk, moved)?;
-            moved += chunk.len() as u64;
-        }
-        self.set_len(self.len - count)
+        let hash = match known_hash {
+            Some(hash) => hash,
+            None => {
+                let content = self.try_clone()?;
+                off_runtime(move || content.content_hash()).await?
+            }
+        };
+        Ok((reqwest::Body::wrap_stream(self.streamed_chunks()?), hash))
     }
 
-    /// The upload body and the SHA-256 (lowercase hex) of exactly what it sends. In memory
-    /// (so the client can retry it) up to 64 MiB, else streamed from the temp file (sent
-    /// once; a failed upload keeps its buffer for the next `flush`/`fsync`).
-    pub async fn upload_body(&self) -> io::Result<(reqwest::Body, String)> {
-        if self.len <= IN_MEMORY_UPLOAD_MAX_BYTES {
-            let (bytes, sha) = self.bytes_and_sha256().await?;
-            return Ok((reqwest::Body::from(bytes), sha));
-        }
-        let content = self.try_clone()?;
-        let sha = off_runtime(move || content.sha256()).await?;
-        Ok((reqwest::Body::wrap_stream(self.streamed_chunks()?), sha))
-    }
-
-    /// The whole content in memory and its SHA-256 (lowercase hex), read on the blocking
-    /// pool. Only for a buffer known to be small (an upload body, a batch item).
-    pub async fn bytes_and_sha256(&self) -> io::Result<(Bytes, String)> {
+    /// The whole content in memory and its content hash, read on the blocking pool. Only for
+    /// a buffer known to be small (an upload body, a batch item).
+    pub async fn bytes_and_hash(&self) -> io::Result<(Bytes, ContentHash)> {
         let content = self.try_clone()?;
         off_runtime(move || {
             let bytes = content.read_all()?;
-            let sha = hex::encode(Sha256::digest(&bytes));
-            Ok((bytes, sha))
+            let mut hasher = ContentHasher::new();
+            hasher.update(&bytes);
+            Ok((bytes, hasher.finish().0))
         })
         .await
     }
@@ -267,12 +260,44 @@ impl WriteBuffer {
         ))
     }
 
-    fn sha256(&self) -> io::Result<String> {
-        let mut hasher = Sha256::new();
+    fn content_hash(&self) -> io::Result<ContentHash> {
+        let mut hasher = ContentHasher::new();
         for chunk in self.chunks_from(0) {
             hasher.update(&chunk?);
         }
-        Ok(hex::encode(hasher.finalize()))
+        Ok(hasher.finish().0)
+    }
+}
+
+/// A read-only map of a buffer's temp file (`WriteBuffer::map`); the file is not changed
+/// in place while it lives.
+pub struct MappedBuffer {
+    map: memmap2::Mmap,
+    _lease: MapLease,
+}
+
+impl std::ops::Deref for MappedBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.map
+    }
+}
+
+/// Counts one live map of a temp file, until dropped (after the map, as the field order of
+/// `MappedBuffer` drops it).
+struct MapLease(Arc<AtomicUsize>);
+
+impl MapLease {
+    fn take(maps: &Arc<AtomicUsize>) -> Self {
+        maps.fetch_add(1, Ordering::AcqRel);
+        Self(maps.clone())
+    }
+}
+
+impl Drop for MapLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -296,25 +321,67 @@ pub(crate) async fn off_runtime<T: Send + 'static>(
 }
 
 /// An upload whose outcome is unknown: the next commit reuses its key (Concurrency model
-/// rule 4). `sent_len` is the length that upload sent (an append's bytes, or the whole file).
+/// rule 4), with the same kind of request, since the server replays a key only to the
+/// operation that recorded it (large-file writes spec, decision 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingUpload {
     pub key: Uuid,
+    /// The length of the file the pending request would build (a `PUT`'s body, a `PATCH`'s
+    /// result).
     pub sent_len: u64,
+    pub kind: SaveKind,
 }
 
-/// What the buffer holds, and the version its next save replaces (spec "The base ETag").
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BufferMode {
-    /// The buffer holds the whole file.
-    Whole { base: SaveBase },
-    /// `O_APPEND` without reading: the buffer holds only bytes after the first `base_size`
-    /// bytes of version `base_etag`. An append is conditional on that version, so it always
-    /// has one.
-    Append { base_size: u64, base_etag: ETag },
+/// The request a save is sent with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveKind {
+    /// The whole file.
+    Put,
+    /// A delta onto the base version.
+    Patch,
 }
 
-/// What a whole-file save is conditional on.
+/// A rewrite's signature of its base (large-file writes spec, "A rewrite's signature"),
+/// computed in the background from the content cache at `O_TRUNC` or a cut to 0. Only it is
+/// kept of the base; it stays valid until the base moves.
+pub enum SignatureSlot {
+    /// No rewrite, or the base was not wholly cached: a rewrite is a full upload.
+    None,
+    /// Being computed; `None` when a chunk was evicted before it was read.
+    Computing(SignatureTask),
+    Ready(fast_rsync::Signature),
+}
+
+/// A signature being computed on the blocking pool. Dropped (the base moved, the slot was
+/// cleared, the state went away), it tells the task to stop at its next piece: blocking work
+/// cannot be aborted, and its result would only be thrown away.
+pub struct SignatureTask {
+    handle: tokio::task::JoinHandle<Option<fast_rsync::Signature>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SignatureTask {
+    /// `cancel` is the flag the task checks between pieces.
+    pub fn new(
+        handle: tokio::task::JoinHandle<Option<fast_rsync::Signature>>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self { handle, cancel }
+    }
+
+    /// Waits for the task's signature.
+    pub async fn finish(mut self) -> Result<Option<fast_rsync::Signature>, tokio::task::JoinError> {
+        (&mut self.handle).await
+    }
+}
+
+impl Drop for SignatureTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+/// What a save is conditional on: the version it replaces (spec "The base ETag").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveBase {
     /// A plain create not uploaded yet.
@@ -405,12 +472,33 @@ impl WriteFacts {
     }
 }
 
-/// One file's pending changes, shared by every write handle on it in this mount. The buffer
-/// and its mode change only through its methods, which keep `facts` current.
+/// One file's pending changes, shared by every write handle on it in this mount: a partial
+/// buffer (large-file writes spec, "The mount: one partial buffer"). The temp file is as long
+/// as the file and holds only the `present` ranges; a hole, a range below `kept_base_len` not
+/// present, still equals the base and is fetched from it when read or saved. The buffer
+/// changes only through these methods, which keep `facts` current.
 pub struct WriteState {
     ino: Ino,
     buffer: WriteBuffer,
-    mode: BufferMode,
+    /// The version the next save replaces.
+    base: SaveBase,
+    /// The base version's size, from the same record as its ETag; none for a file not on
+    /// the server, or a base not known.
+    base_size: Option<u64>,
+    /// Bytes below this length that were not written still equal the base: the smallest
+    /// length the file was cut to since the base. Never above the file's length.
+    kept_base_len: u64,
+    /// The ranges the temp file holds: written, or fetched from the base.
+    present: RangeSet,
+    /// The ranges written since the base. Every byte at or past `kept_base_len` differs from
+    /// the base too (a cut and a regrowth leaves zeros, not base bytes).
+    changed: RangeSet,
+    /// The base's signature for a rewrite delta; cleared when the base moves.
+    signature: SignatureSlot,
+    /// A retried delta was answered with a result that may be an earlier attempt's: the
+    /// next save sends the changes again as a delta onto it, whatever their size (spec
+    /// decision 2). Cleared by a save.
+    resend_delta: bool,
     /// Open write handles sharing this state.
     handles: u32,
     status: SaveStatus,
@@ -448,6 +536,7 @@ pub struct GroupSend {
     /// The item's key: an answer that never arrives leaves it pending for the next commit
     /// (Concurrency model rule 4).
     pub key: Uuid,
+    /// The copy's length.
     pub sent_len: u64,
     /// `WriteFacts::changes` when the copy was taken: if it moved, the answer saved an older
     /// buffer than this one.
@@ -455,16 +544,22 @@ pub struct GroupSend {
 }
 
 impl WriteState {
-    /// A clean whole-file state of a file on the server, with one handle.
-    pub fn on_server(ino: Ino, buffer: WriteBuffer, base_etag: Option<ETag>) -> Self {
+    /// A clean state of a file on the server, with one handle: nothing is fetched, the whole
+    /// base is one hole (spec "Opening").
+    pub fn on_server(
+        ino: Ino,
+        mut buffer: WriteBuffer,
+        base_etag: Option<ETag>,
+        base_size: u64,
+    ) -> io::Result<Self> {
+        buffer.set_len(base_size)?;
         let base = SaveBase::OnServer { etag: base_etag };
-        Self::start(ino, buffer, BufferMode::Whole { base })
+        Ok(Self::start(ino, buffer, base, Some(base_size)))
     }
 
     /// A plain create: an empty file only this mount knows, dirty until its first upload.
     pub fn plain_create(ino: Ino, buffer: WriteBuffer) -> Self {
-        let base = SaveBase::NotOnServer;
-        let mut state = Self::start(ino, buffer, BufferMode::Whole { base });
+        let mut state = Self::start(ino, buffer, SaveBase::NotOnServer, None);
         state.mark_dirty();
         state
     }
@@ -481,29 +576,33 @@ impl WriteState {
         self.exclusive_create
     }
 
-    /// `O_TRUNC`: an empty whole file, dirty, replacing `base_etag` on save.
-    pub fn truncated(ino: Ino, buffer: WriteBuffer, base_etag: Option<ETag>) -> Self {
-        let mut state = Self::on_server(ino, buffer, base_etag);
+    /// `O_TRUNC`: an empty file, dirty, replacing `base_etag` (`base_size` long) on save.
+    /// Nothing of the base is kept.
+    pub fn truncated(
+        ino: Ino,
+        buffer: WriteBuffer,
+        base_etag: Option<ETag>,
+        base_size: Option<u64>,
+    ) -> Self {
+        debug_assert!(buffer.is_empty());
+        let base = SaveBase::OnServer { etag: base_etag };
+        let mut state = Self::start(ino, buffer, base, base_size);
         state.mark_dirty();
         state
     }
 
-    /// `O_APPEND` without reading: the (empty) buffer collects bytes after the first
-    /// `base_size` bytes of version `base_etag`.
-    pub fn appending(ino: Ino, buffer: WriteBuffer, base_size: u64, base_etag: ETag) -> Self {
-        debug_assert!(buffer.is_empty());
-        let mode = BufferMode::Append {
-            base_size,
-            base_etag,
-        };
-        Self::start(ino, buffer, mode)
-    }
-
-    fn start(ino: Ino, buffer: WriteBuffer, mode: BufferMode) -> Self {
+    /// A state whose buffer is as long as the bytes it keeps of `base`.
+    fn start(ino: Ino, buffer: WriteBuffer, base: SaveBase, base_size: Option<u64>) -> Self {
         let state = Self {
             ino,
+            kept_base_len: buffer.len(),
             buffer,
-            mode,
+            base,
+            base_size,
+            present: RangeSet::default(),
+            changed: RangeSet::default(),
+            signature: SignatureSlot::None,
+            resend_delta: false,
             handles: 1,
             status: SaveStatus::Clean,
             written_since_upload: false,
@@ -523,19 +622,19 @@ impl WriteState {
 
     /// The version the next save replaces, if one is known.
     pub fn base_etag(&self) -> Option<&ETag> {
-        match &self.mode {
-            BufferMode::Whole {
-                base: SaveBase::OnServer { etag },
-            } => etag.as_ref(),
-            BufferMode::Whole {
-                base: SaveBase::NotOnServer,
-            } => None,
-            BufferMode::Append { base_etag, .. } => Some(base_etag),
+        match &self.base {
+            SaveBase::OnServer { etag } => etag.as_ref(),
+            SaveBase::NotOnServer => None,
         }
     }
 
-    pub fn is_appending(&self) -> bool {
-        matches!(self.mode, BufferMode::Append { .. })
+    pub fn base(&self) -> &SaveBase {
+        &self.base
+    }
+
+    /// The base version's size, when the base is on the server and known.
+    pub fn base_size(&self) -> Option<u64> {
+        self.base_size
     }
 
     /// Some handle still has this state open.
@@ -601,10 +700,7 @@ impl WriteState {
     }
 
     pub fn size(&self) -> u64 {
-        match self.mode {
-            BufferMode::Whole { .. } => self.buffer.len(),
-            BufferMode::Append { base_size, .. } => base_size + self.buffer.len(),
-        }
+        self.buffer.len()
     }
 
     pub fn buffer(&self) -> &WriteBuffer {
@@ -616,10 +712,6 @@ impl WriteState {
         self.buffer.hold_in_memory()
     }
 
-    pub fn mode(&self) -> &BufferMode {
-        &self.mode
-    }
-
     pub fn facts(&self) -> Arc<WriteFacts> {
         self.facts.clone()
     }
@@ -628,61 +720,95 @@ impl WriteState {
         self.facts.size.store(self.size(), Ordering::Release);
     }
 
-    /// An append buffer became `whole`: the old content followed by the appended bytes.
-    pub fn replace_with_whole(&mut self, whole: WriteBuffer) {
-        self.facts.note_content_change();
-        self.buffer = whole;
-        self.become_whole();
-        self.publish_size();
-    }
-
-    /// The buffer now holds the whole file: an append's base becomes the whole file's.
-    fn become_whole(&mut self) {
-        // `ETag` has no `Default` to `take`: move the mode out and rebuild it.
-        let placeholder = BufferMode::Whole {
-            base: SaveBase::NotOnServer,
-        };
-        self.mode = match std::mem::replace(&mut self.mode, placeholder) {
-            BufferMode::Append { base_etag, .. } => BufferMode::Whole {
-                base: SaveBase::OnServer {
-                    etag: Some(base_etag),
-                },
-            },
-            whole => whole,
-        };
-    }
-
-    /// The first `sent_len` appended bytes were saved as version `base_etag`, `base_size`
-    /// long: they leave the buffer, and any bytes appended since stay dirty.
-    pub fn rebase_append(
-        &mut self,
-        base_size: u64,
-        base_etag: ETag,
-        sent_len: u64,
-    ) -> io::Result<()> {
-        debug_assert!(self.is_appending());
-        self.facts.note_content_change();
-        self.mode = BufferMode::Append {
-            base_size,
-            base_etag,
-        };
-        let dropped = self.buffer.drop_front(sent_len);
-        if !self.buffer.is_empty() {
-            // Only a `write` puts bytes in an append buffer.
-            self.mark_dirty();
-            self.written_since_upload = true;
+    /// The ranges of `range` that are holes: below the bytes kept from the base (and the
+    /// file's end), and not held here.
+    pub fn holes_in(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        let kept = self.kept_base_len.min(self.size());
+        let end = range.end.min(kept);
+        if range.start >= end {
+            return Vec::new();
         }
-        self.publish_size();
-        dropped
+        self.present.missing_in(range.start..end)
     }
 
-    /// An upload saved the buffer as the server's version `etag`. A whole-file buffer's next
-    /// save replaces that version; an append buffer's base moves with `rebase_append`.
-    pub fn mark_saved(&mut self, etag: Option<ETag>) {
+    /// Writes base bytes fetched for `at..` into the holes they cover, and only there: a
+    /// byte written here is never overwritten by the base (spec "Reading and writing"). Not
+    /// a change of the content: the file already showed these bytes.
+    pub fn fill(&mut self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        let end = at + bytes.len() as u64;
+        for hole in self.holes_in(at..end) {
+            let from = usize::try_from(hole.start - at).map_err(io::Error::other)?;
+            let to = usize::try_from(hole.end - at).map_err(io::Error::other)?;
+            self.buffer.write_at(hole.start, &bytes[from..to])?;
+            self.present.insert(hole);
+        }
+        Ok(())
+    }
+
+    /// A save made the server's version `etag`, `size` long, from this buffer: it is the
+    /// base from now on, and every byte here equals it (spec "Saving"). Bytes at or past the
+    /// old kept length are held here (written, or the zeros of a regrowth); a hole below it
+    /// is still one, now of the new version.
+    pub fn rebase(&mut self, etag: ETag, size: u64) {
+        let len = self.size();
+        self.present.insert(self.kept_base_len.min(len)..len);
+        self.base = SaveBase::OnServer { etag: Some(etag) };
+        self.base_size = Some(size);
+        self.kept_base_len = len;
+        self.changed.clear();
+        self.signature = SignatureSlot::None;
+        self.resend_delta = false;
+    }
+
+    /// A retried key was answered with a version, `size` long, that may be an earlier
+    /// attempt's result, sent as `kind` (spec "Lost answer"). That attempt sent this buffer
+    /// as it was then, and a byte not changed since the base was the base's byte then too,
+    /// at an offset below the kept length then: so the answered version equals the base
+    /// wherever the buffer did not change, and it becomes the base with `changed` and the
+    /// kept length as they are. The buffer is unsaved: one more save sends the changes onto
+    /// it (a delta after a delta), and a byte the earlier attempt already wrote is written
+    /// again with the same offset and value.
+    pub fn rebase_after_replay(&mut self, etag: ETag, size: u64, kind: SaveKind) {
+        self.base = SaveBase::OnServer { etag: Some(etag) };
+        self.base_size = Some(size);
+        self.kept_base_len = self.kept_base_len.min(size);
+        // A rewrite delta's follow-up is a full upload: its signature is of the old base, and
+        // a range delta of a rewrite would send every byte without the expected hash.
+        let rewrite = std::mem::replace(&mut self.signature, SignatureSlot::None);
+        self.resend_delta = kind == SaveKind::Patch && matches!(rewrite, SignatureSlot::None);
+        self.mark_dirty();
+        self.written_since_upload = true;
+    }
+
+    /// A signature of the base is kept or being computed: the next save is a rewrite delta.
+    pub fn has_signature(&self) -> bool {
+        !matches!(self.signature, SignatureSlot::None)
+    }
+
+    /// The signature slot, for the rewrite code that fills, awaits and drops it.
+    pub fn signature_slot(&mut self) -> &mut SignatureSlot {
+        &mut self.signature
+    }
+
+    /// The save after a retried delta's answer sends the changes again as a delta.
+    pub fn resends_delta(&self) -> bool {
+        self.resend_delta
+    }
+
+    /// The ranges a save sends: those written since the base, and every byte at or past the
+    /// kept length (written, or the zeros of a regrowth). Every other byte equals the base's
+    /// byte at the same offset.
+    pub fn changed_ranges(&self) -> RangeSet {
+        let len = self.size();
+        let mut changed = self.changed.clone();
+        changed.insert(self.kept_base_len.min(len)..len);
+        changed
+    }
+
+    /// An upload saved the buffer: nothing is left to save until the next change. The base
+    /// moves with `rebase`.
+    pub fn mark_saved(&mut self) {
         self.mark_clean();
-        if let BufferMode::Whole { base } = &mut self.mode {
-            *base = SaveBase::OnServer { etag };
-        }
         self.written_since_upload = false;
         self.save_at_release = false;
         self.exclusive_create = false;
@@ -692,13 +818,6 @@ impl WriteState {
     /// leave its save to the last release (spec "When uploads happen").
     pub fn can_save_at_release(&self) -> bool {
         self.status == SaveStatus::Dirty && !self.written_since_upload
-    }
-
-    /// The server answered with an older attempt's result, so the buffer is still unsaved.
-    /// It counts as written: the next flush saves it, whatever changed it.
-    pub fn mark_unsaved_after_replay(&mut self) {
-        self.mark_dirty();
-        self.written_since_upload = true;
     }
 
     /// A flush left this file's save to the last release.
@@ -794,15 +913,13 @@ impl WriteState {
         self.facts.lost.store(true, Ordering::Release);
     }
 
-    /// Writes at a file offset. An append buffer takes only bytes at its end; the caller
-    /// switches it to whole-file first for any other offset.
+    /// Writes at a file offset; a write past the end leaves zeros between.
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let at = match self.mode {
-            BufferMode::Whole { .. } => offset,
-            BufferMode::Append { base_size, .. } => offset - base_size,
-        };
         self.facts.note_content_change();
-        self.buffer.write_at(at, data)?;
+        self.buffer.write_at(offset, data)?;
+        let written = offset..offset + data.len() as u64;
+        self.present.insert(written.clone());
+        self.changed.insert(written);
         self.mark_dirty();
         self.written_since_upload = true;
         self.save_at_release = false;
@@ -810,16 +927,14 @@ impl WriteState {
         Ok(())
     }
 
-    /// Cuts or extends a whole-file buffer to `len`. An append buffer can only be emptied:
-    /// nothing of the old content survives, so it becomes an empty whole-file buffer without
-    /// loading it.
+    /// Cuts or extends the file to `len`. A cut lowers the length kept from the base: bytes
+    /// past it read as zeros from now on, even once the file grows again.
     pub fn truncate(&mut self, len: u64) -> io::Result<()> {
-        if self.is_appending() {
-            debug_assert_eq!(len, 0, "an append buffer loads the old content first");
-            self.become_whole();
-        }
         self.facts.note_content_change();
         self.buffer.set_len(len)?;
+        self.kept_base_len = self.kept_base_len.min(len);
+        self.present.cut(len);
+        self.changed.cut(len);
         self.mark_dirty();
         self.publish_size();
         Ok(())
@@ -832,6 +947,42 @@ mod tests {
 
     use super::*;
 
+    /// A rewrite's diff may read its map after the save awaiting it was dropped and the
+    /// state's lock released: a cut or a write meanwhile must not reach the mapped file.
+    #[test]
+    fn a_change_while_the_buffer_is_mapped_leaves_the_map_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        let before = vec![7u8; 3 * (1 << 20) + 5];
+        buffer.write_at(0, &before).unwrap();
+        let map = buffer.map().unwrap().expect("a buffer in a temp file maps");
+
+        buffer.set_len(0).unwrap();
+        buffer.write_at(0, b"new").unwrap();
+
+        assert_eq!(&map[..], &before[..]);
+        assert_eq!(buffer.read_all().unwrap(), Bytes::from_static(b"new"));
+        drop(map);
+        buffer.write_at(3, b"er").unwrap();
+        assert_eq!(buffer.read_all().unwrap(), Bytes::from_static(b"newer"));
+    }
+
+    #[test]
+    fn a_change_while_a_clone_is_mapped_keeps_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, b"hello world").unwrap();
+        let map = buffer.try_clone().unwrap().map().unwrap().unwrap();
+
+        buffer.write_at(0, b"HELLO").unwrap();
+
+        assert_eq!(&map[..], b"hello world");
+        assert_eq!(
+            buffer.read_all().unwrap(),
+            Bytes::from_static(b"HELLO world")
+        );
+    }
+
     #[test]
     fn writes_past_the_end_grow_the_buffer_and_truncate_shrinks_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -843,40 +994,12 @@ mod tests {
         assert_eq!(&buffer.read_all().unwrap()[..], b"aX");
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn append_from_turns_a_suffix_into_the_whole_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut suffix = WriteBuffer::new(dir.path()).unwrap();
-        suffix.write_at(0, b"row\n").unwrap();
-        let mut whole = WriteBuffer::new(dir.path()).unwrap();
-        whole.write_at(0, b"old\n").unwrap();
-        whole.append_from(&suffix).await.unwrap();
-        assert_eq!(&whole.read_all().unwrap()[..], b"old\nrow\n");
-    }
-
-    #[test]
-    fn drop_front_keeps_the_unsent_tail_across_chunk_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
-        let data: Vec<u8> = (0..(3 * COPY_CHUNK_BYTES + 17))
-            .map(|i| u8::try_from(i % 251).unwrap())
-            .collect();
-        buffer.write_at(0, &data).unwrap();
-        buffer.drop_front(COPY_CHUNK_BYTES as u64 + 5).unwrap();
-        assert_eq!(
-            &buffer.read_all().unwrap()[..],
-            &data[COPY_CHUNK_BYTES + 5..]
-        );
-    }
-
-    /// One step of `the_buffer_matches_a_byte_vector_model`. `WriteAt` and `AppendFrom` carry
-    /// a length; their bytes come from `pattern`.
+    /// One step of `the_buffer_matches_a_byte_vector_model`. `WriteAt` carries a length; its
+    /// bytes come from `pattern`.
     #[derive(Debug, Clone, Copy)]
     enum Step {
         WriteAt(u64, usize),
         SetLen(u64),
-        DropFront(u64),
-        AppendFrom(usize),
         ReadAt(u64, u32),
     }
 
@@ -886,10 +1009,10 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_buffer_matches_a_byte_vector_model() {
+    #[test]
+    fn the_buffer_matches_a_byte_vector_model() {
         const MIB: usize = COPY_CHUNK_BYTES;
-        let cases: [(&str, &[Step]); 12] = [
+        let cases: [(&str, &[Step]); 6] = [
             ("a write into an empty buffer", &[Step::WriteAt(0, 10)]),
             (
                 "a write past the end leaves a zero gap",
@@ -902,37 +1025,6 @@ mod tests {
             (
                 "set_len shrinks, then grows with zeros",
                 &[Step::WriteAt(0, 10), Step::SetLen(4), Step::SetLen(12)],
-            ),
-            (
-                "drop_front inside the first chunk",
-                &[Step::WriteAt(0, 100), Step::DropFront(30)],
-            ),
-            (
-                "drop_front across chunk boundaries",
-                &[
-                    Step::WriteAt(0, 3 * MIB + 17),
-                    Step::DropFront(MIB as u64 + 5),
-                ],
-            ),
-            (
-                "drop_front of more than the length empties it",
-                &[Step::WriteAt(0, 10), Step::DropFront(20)],
-            ),
-            (
-                "a write after drop_front lands at the shifted offset",
-                &[
-                    Step::WriteAt(0, 10),
-                    Step::DropFront(4),
-                    Step::WriteAt(6, 3),
-                ],
-            ),
-            (
-                "append_from a buffer longer than two chunks",
-                &[Step::WriteAt(0, 5), Step::AppendFrom(2 * MIB + 3)],
-            ),
-            (
-                "append_from an empty buffer changes nothing",
-                &[Step::WriteAt(0, 5), Step::AppendFrom(0)],
             ),
             (
                 "read_at is clamped at the end and empty past it",
@@ -968,18 +1060,6 @@ mod tests {
                     Step::SetLen(len) => {
                         buffer.set_len(len).unwrap();
                         model.resize(usize::try_from(len).unwrap(), 0);
-                    }
-                    Step::DropFront(count) => {
-                        buffer.drop_front(count).unwrap();
-                        let cut = usize::try_from(count).unwrap().min(model.len());
-                        model = model.split_off(cut);
-                    }
-                    Step::AppendFrom(len) => {
-                        let data = pattern(len, index);
-                        let mut other = WriteBuffer::new(dir.path()).unwrap();
-                        other.write_at(0, &data).unwrap();
-                        buffer.append_from(&other).await.unwrap();
-                        model.extend_from_slice(&data);
                     }
                     Step::ReadAt(offset, size) => {
                         let offset_index = usize::try_from(offset).unwrap();
@@ -1034,10 +1114,8 @@ mod tests {
             "a copy keeps its bytes"
         );
         buffer.hold_in_memory().unwrap();
-        buffer.drop_front(6).unwrap();
-        assert_eq!(&buffer.read_all().unwrap()[..], b"world");
         buffer.set_len(2).unwrap();
-        assert_eq!(&buffer.read_all().unwrap()[..], b"wo");
+        assert_eq!(&buffer.read_all().unwrap()[..], b"HE");
     }
 
     #[test]
@@ -1092,19 +1170,6 @@ mod tests {
         let _ = off_runtime(|| -> io::Result<()> { panic!("a bug in blocking work") }).await;
     }
 
-    /// A cached file may share its offset with another clone: the load reads it by
-    /// position from its start, wherever that offset stands.
-    #[tokio::test(flavor = "current_thread")]
-    async fn append_file_reads_its_source_from_the_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut source = tempfile::tempfile_in(dir.path()).unwrap();
-        source.write_all_at(b"cached", 0).unwrap();
-        source.seek(SeekFrom::Start(4)).unwrap();
-        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
-        buffer.append_file(source, 6).await.unwrap();
-        assert_eq!(&buffer.read_all().unwrap()[..], b"cached");
-    }
-
     /// A streamed body reads the buffer by position: a seek on a clone of the buffer's file
     /// (which shares its offset) while the body is sent changes nothing it sends.
     #[tokio::test(flavor = "current_thread")]
@@ -1126,16 +1191,27 @@ mod tests {
         assert!(sent == data, "sent {} bytes", sent.len());
     }
 
+    /// The content hash of `hello`: SHA-256 of its one block's SHA-256.
+    const HELLO_HASH: &str = "9595c9df90075148eb06860365df33584b75bff782a510c6cd4883a419833d50";
+    /// rclone's vector for 4,194,305 bytes of `A`: one byte past the first block.
+    const TWO_BLOCK_HASH: &str = "8f553da8d00d0bf509d8470e242888be33019c20c0544811f5b2b89e98360b92";
+
     #[tokio::test(flavor = "current_thread")]
     async fn the_upload_hash_matches_the_content() {
         let dir = tempfile::tempdir().unwrap();
         let mut buffer = WriteBuffer::new(dir.path()).unwrap();
         buffer.write_at(0, b"hello").unwrap();
-        let (_, sha) = buffer.upload_body().await.unwrap();
-        assert_eq!(
-            sha,
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
+        let (_, hash) = buffer.upload_body(None).await.unwrap();
+        assert_eq!(hash.to_hex(), HELLO_HASH);
+    }
+
+    /// A body streamed from the temp file is hashed chunk by chunk, across block boundaries.
+    #[test]
+    fn the_streamed_hash_matches_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, &vec![b'A'; 4_194_305]).unwrap();
+        assert_eq!(buffer.content_hash().unwrap().to_hex(), TWO_BLOCK_HASH);
     }
 
     /// Building an upload body awaits its file work, so other tasks on the runtime run
@@ -1163,7 +1239,7 @@ mod tests {
                     let _ = release.send(());
                 }
             });
-            buffer.upload_body().await.unwrap();
+            buffer.upload_body(None).await.unwrap();
             assert!(
                 ran.load(Ordering::SeqCst),
                 "the other task ran while the body was built"
@@ -1173,20 +1249,22 @@ mod tests {
     }
 
     fn state(dir: &tempfile::TempDir) -> WriteState {
-        WriteState::on_server(Ino(16), WriteBuffer::new(dir.path()).unwrap(), None)
+        WriteState::on_server(Ino(16), WriteBuffer::new(dir.path()).unwrap(), None, 0).unwrap()
     }
 
     const BASE_ETAG: &str = "\"n:1\"";
 
-    fn appending(dir: &tempfile::TempDir, base_size: u64) -> WriteState {
+    /// A clean state of a `base_size`-byte file on the server, nothing fetched.
+    fn lazy(dir: &tempfile::TempDir, base_size: u64) -> WriteState {
         let buffer = WriteBuffer::new(dir.path()).unwrap();
-        WriteState::appending(Ino(16), buffer, base_size, ETag::from(BASE_ETAG))
+        WriteState::on_server(Ino(16), buffer, Some(ETag::from(BASE_ETAG)), base_size).unwrap()
     }
 
     fn pending() -> PendingUpload {
         PendingUpload {
             key: Uuid::new_v4(),
-            sent_len: 3,
+            sent_len: 0,
+            kind: SaveKind::Put,
         }
     }
 
@@ -1226,11 +1304,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state(&dir);
         state.write_at(0, b"abc").unwrap();
-        state.mark_saved(Some("\"n:2\"".into()));
+        state.mark_saved();
         state.truncate(1).unwrap();
         assert!(state.can_save_at_release());
         state.defer_save_to_release();
-        state.mark_saved(Some("\"n:3\"".into()));
+        state.mark_saved();
         assert!(!state.saves_at_release());
     }
 
@@ -1248,8 +1326,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state(&dir);
         state.truncate(0).unwrap();
-        state.mark_saved(Some("\"n:2\"".into()));
-        state.mark_unsaved_after_replay();
+        state.mark_saved();
+        state.rebase_after_replay(ETag::from("\"16:2\""), 0, SaveKind::Put);
         assert!(state.is_dirty());
         assert!(!state.can_save_at_release());
     }
@@ -1279,65 +1357,93 @@ mod tests {
     }
 
     #[test]
-    fn rebasing_an_append_keeps_the_bytes_written_since_dirty() {
+    #[expect(
+        clippy::single_range_in_vec_init,
+        reason = "a list of one range is the expected holes, not a range of numbers"
+    )]
+    fn an_opened_file_is_one_hole_as_long_as_its_base() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = appending(&dir, 10);
-        state.write_at(10, b"sentmore").unwrap();
-        assert_eq!(state.facts().size(), 18);
-        state.mark_saved(Some("\"n:2\"".into()));
-        state.rebase_append(14, "\"n:2\"".into(), 4).unwrap();
+        let state = lazy(&dir, 10);
+        assert_eq!(state.facts().size(), 10);
+        assert_eq!(state.holes_in(0..100), [0..10], "clipped at the end");
+        assert_eq!(state.holes_in(4..6), [4..6]);
+    }
+
+    #[test]
+    fn a_fill_writes_only_into_holes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = lazy(&dir, 10);
+        state.write_at(3, b"ab").unwrap();
+        let changes = state.facts().changes();
+        state.fill(0, b"0123456789").unwrap();
+        assert_eq!(&state.buffer().read_all().unwrap()[..], b"012ab56789");
+        assert!(state.holes_in(0..10).is_empty());
         assert_eq!(
-            state.mode(),
-            &BufferMode::Append {
-                base_size: 14,
-                base_etag: "\"n:2\"".into()
-            }
+            state.facts().changes(),
+            changes,
+            "a fill changes no content"
         );
-        assert_eq!(&state.buffer().read_all().unwrap()[..], b"more");
-        assert_eq!(state.status(), SaveStatus::Dirty);
-        assert_eq!(state.facts().size(), 18);
     }
 
     #[test]
-    fn emptying_an_append_buffer_makes_it_an_empty_whole_file() {
+    #[expect(
+        clippy::single_range_in_vec_init,
+        reason = "a list of one range is the expected holes, not a range of numbers"
+    )]
+    fn a_cut_keeps_no_base_bytes_past_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = appending(&dir, 10);
-        state.write_at(10, b"tail").unwrap();
-        state.truncate(0).unwrap();
-        let base = SaveBase::OnServer {
-            etag: Some(ETag::from(BASE_ETAG)),
-        };
-        assert_eq!(state.mode(), &BufferMode::Whole { base });
-        assert_eq!(state.facts().size(), 0);
+        let mut state = lazy(&dir, 10);
+        state.truncate(4).unwrap();
+        state.write_at(8, b"z").unwrap();
+        assert_eq!(state.holes_in(0..9), [0..4], "past the cut: zeros, no hole");
+        state.fill(0, b"0123456789").unwrap();
+        assert_eq!(&state.buffer().read_all().unwrap()[..], b"0123\0\0\0\0z");
     }
 
     #[test]
-    fn replacing_with_a_whole_buffer_publishes_its_size() {
+    fn a_rebase_keeps_holes_below_the_kept_length_and_holds_the_rest() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = appending(&dir, 3);
-        let mut whole = WriteBuffer::new(dir.path()).unwrap();
-        whole.write_at(0, b"oldnew").unwrap();
-        state.replace_with_whole(whole);
-        let base = SaveBase::OnServer {
-            etag: Some(ETag::from(BASE_ETAG)),
-        };
-        assert_eq!(state.mode(), &BufferMode::Whole { base });
-        assert_eq!(state.facts().size(), 6);
+        let mut state = lazy(&dir, 10);
+        state.truncate(6).unwrap();
+        state.write_at(8, b"zz").unwrap();
+        state.write_at(1, b"a").unwrap();
+        state.rebase("\"n:2\"".into(), 10);
+        assert_eq!(state.base_etag(), Some(&ETag::from("\"n:2\"")));
+        assert_eq!(state.base_size(), Some(10));
+        assert_eq!(state.holes_in(0..10), [0..1, 2..6]);
+        state.truncate(9).unwrap();
+        assert_eq!(
+            state.holes_in(0..10),
+            [0..1, 2..6],
+            "kept up to the new cut"
+        );
+    }
+
+    #[test]
+    fn a_truncated_open_keeps_nothing_of_its_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = WriteBuffer::new(dir.path()).unwrap();
+        let mut state =
+            WriteState::truncated(Ino(16), buffer, Some(ETag::from(BASE_ETAG)), Some(10));
+        state.truncate(5).unwrap();
+        assert!(state.holes_in(0..5).is_empty());
+        assert_eq!(
+            state.base().condition(),
+            WriteCondition::IfMatch(BASE_ETAG.into())
+        );
     }
 
     #[test]
     fn a_plain_create_saves_if_absent_until_its_first_upload() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = WriteState::plain_create(Ino(16), WriteBuffer::new(dir.path()).unwrap());
-        let BufferMode::Whole { base } = state.mode() else {
-            panic!("a create holds the whole file");
-        };
-        assert_eq!(base.condition(), WriteCondition::IfAbsent);
-        state.mark_saved(Some("\"n:2\"".into()));
-        let BufferMode::Whole { base } = state.mode() else {
-            panic!("a create holds the whole file");
-        };
-        assert_eq!(base.condition(), WriteCondition::IfMatch("\"n:2\"".into()));
+        assert_eq!(state.base().condition(), WriteCondition::IfAbsent);
+        state.mark_saved();
+        state.rebase("\"n:2\"".into(), 0);
+        assert_eq!(
+            state.base().condition(),
+            WriteCondition::IfMatch("\"n:2\"".into())
+        );
         assert_eq!(
             SaveBase::OnServer { etag: None }.condition(),
             WriteCondition::None

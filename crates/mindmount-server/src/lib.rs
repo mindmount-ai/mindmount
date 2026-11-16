@@ -4,6 +4,7 @@ pub mod auth;
 pub mod blobs;
 pub mod config;
 pub mod db;
+pub mod delta;
 pub mod error;
 pub mod expiry;
 pub mod header_text;

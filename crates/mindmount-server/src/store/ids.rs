@@ -1,4 +1,4 @@
-//! Server-side typed values: the resolved tenant and a content digest.
+//! Server-side typed values: the resolved tenant and a `Content-Digest` digest.
 
 use std::fmt;
 
@@ -30,10 +30,9 @@ impl fmt::Display for TenantId {
     }
 }
 
-/// A SHA-256 digest. The database stores it as `bytea`; decoding checks the length once,
-/// so every later use holds exactly 32 bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
-#[sqlx(transparent)]
+/// A plain SHA-256 digest, as `Content-Digest` carries it (RFC 9530). A file's identity is
+/// its content hash (`mindmount_proto::content_hash::ContentHash`), not this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sha256([u8; 32]);
 
 impl Sha256 {
@@ -46,7 +45,7 @@ impl Sha256 {
         Self(bytes)
     }
 
-    /// Lowercase hex, as `content_sha256` carries it on the wire.
+    /// Lowercase hex.
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }

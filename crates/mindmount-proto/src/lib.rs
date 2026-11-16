@@ -1,4 +1,6 @@
 pub mod api;
+pub mod content_hash;
+pub mod delta;
 pub mod error;
 pub mod ids;
 pub mod limits;

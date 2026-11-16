@@ -11,7 +11,8 @@ use uuid::Uuid;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::idempotency::{KeyColumns, KeyRecord, check_keys_recorded};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
+use mindmount_proto::content_hash::ContentHash;
 
 /// A node's carrier before and after a change. Named fields, because `moved` and `acl` took
 /// the two carriers in opposite orders.
@@ -91,8 +92,8 @@ pub struct ChangeRecord<'a> {
     /// moved the node to another carrier.
     pub old_carrier_id: Option<CarrierId>,
     /// For new content or a deleted file, the content's SHA-256.
-    pub content_sha256: Option<Sha256>,
-    /// With `content_sha256`, the content's size in bytes.
+    pub content_hash: Option<ContentHash>,
+    /// With `content_hash`, the content's size in bytes.
     pub size_bytes: Option<i64>,
 }
 
@@ -106,7 +107,7 @@ impl<'a> ChangeRecord<'a> {
             old_path: None,
             carrier_id,
             old_carrier_id: None,
-            content_sha256: None,
+            content_hash: None,
             size_bytes: None,
         }
     }
@@ -117,11 +118,11 @@ impl<'a> ChangeRecord<'a> {
         node_id: NodeId,
         path: &'a FsPath,
         carrier_id: CarrierId,
-        content_sha256: Sha256,
+        content_hash: ContentHash,
         size_bytes: i64,
     ) -> Self {
         Self {
-            content_sha256: Some(content_sha256),
+            content_hash: Some(content_hash),
             size_bytes: Some(size_bytes),
             ..Self::plain(op, node_id, path, carrier_id)
         }
@@ -132,11 +133,11 @@ impl<'a> ChangeRecord<'a> {
         node_id: NodeId,
         path: &'a FsPath,
         carrier_id: CarrierId,
-        content_sha256: Option<Sha256>,
+        content_hash: Option<ContentHash>,
         size_bytes: Option<i64>,
     ) -> Self {
         Self {
-            content_sha256,
+            content_hash,
             size_bytes,
             ..Self::plain(ChangeOp::Delete, node_id, path, carrier_id)
         }
@@ -205,7 +206,7 @@ pub async fn record_change(
 ) -> AppResult<ChangeId> {
     sqlx::query_scalar(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path, acl_node_id,
-                              old_acl_node_id, content_sha256, size_bytes, actor, context)
+                              old_acl_node_id, content_hash, size_bytes, actor, context)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          RETURNING id",
     )
@@ -217,7 +218,7 @@ pub async fn record_change(
     .bind(record.old_path.map(FsPath::as_str))
     .bind(record.carrier_id)
     .bind(record.old_carrier_id)
-    .bind(record.content_sha256)
+    .bind(record.content_hash)
     .bind(record.size_bytes)
     .bind(&request.actor)
     .bind(&request.context)
@@ -234,7 +235,7 @@ struct ChangeColumns<'a> {
     old_paths: Vec<Option<&'a str>>,
     carrier_ids: Vec<CarrierId>,
     old_carrier_ids: Vec<Option<CarrierId>>,
-    content_sha256s: Vec<Option<Sha256>>,
+    content_hashes: Vec<Option<ContentHash>>,
     sizes: Vec<Option<i64>>,
 }
 
@@ -250,7 +251,7 @@ impl<'a> ChangeColumns<'a> {
                 .collect(),
             carrier_ids: records.iter().map(|r| r.carrier_id).collect(),
             old_carrier_ids: records.iter().map(|r| r.old_carrier_id).collect(),
-            content_sha256s: records.iter().map(|r| r.content_sha256).collect(),
+            content_hashes: records.iter().map(|r| r.content_hash).collect(),
             sizes: records.iter().map(|r| r.size_bytes).collect(),
         }
     }
@@ -260,14 +261,14 @@ impl<'a> ChangeColumns<'a> {
 /// context, `$5` to `$12` the columns. Rows go in item order (`ORDER BY position`), because
 /// `changes.id` is an identity that readers take as the change order.
 const INSERT_CHANGES_SQL: &str = "INSERT INTO changes (tenant_id, operation_id, node_id, op, path,
-                              old_path, acl_node_id, old_acl_node_id, content_sha256, size_bytes,
+                              old_path, acl_node_id, old_acl_node_id, content_hash, size_bytes,
                               actor, context)
      SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
-            r.content_sha256, r.size_bytes, $3, $4
+            r.content_hash, r.size_bytes, $3, $4
      FROM unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[], $10::uuid[],
                  $11::bytea[], $12::bigint[])
           WITH ORDINALITY AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
-                               content_sha256, size_bytes, position)
+                               content_hash, size_bytes, position)
      ORDER BY r.position";
 
 /// `REMEMBER_SQL` for many keyed operations of one path each, in one statement, numbered after
@@ -308,7 +309,7 @@ pub async fn record_changes(
     .bind(&columns.old_paths)
     .bind(&columns.carrier_ids)
     .bind(&columns.old_carrier_ids)
-    .bind(&columns.content_sha256s)
+    .bind(&columns.content_hashes)
     .bind(&columns.sizes)
     .fetch_all(&mut *conn)
     .await
@@ -356,7 +357,7 @@ pub async fn record_changes_and_keys(
             .bind(&columns.old_paths)
             .bind(&columns.carrier_ids)
             .bind(&columns.old_carrier_ids)
-            .bind(&columns.content_sha256s)
+            .bind(&columns.content_hashes)
             .bind(&columns.sizes)
             .bind(&key_columns.keys)
             .bind(&key_columns.operations)

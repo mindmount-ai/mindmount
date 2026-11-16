@@ -21,6 +21,8 @@ use mindmount_proto::api::{
     BatchDelete, BatchItem, BatchPut, EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest,
     HistorySetting, MoveRequest, PurgeRequest, ReadBatchRequest, RestoreRequest,
 };
+use mindmount_proto::content_hash::ContentHasher;
+use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_header};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
@@ -1124,8 +1126,13 @@ async fn conditional_writes_report_conflicts() {
     assert_eq!(exists.code(), Some(ErrorCode::VersionConflict));
 
     let current = second.etag.unwrap();
-    let appended = fs
-        .append(&p("/w.md"), "+".into(), 2, &current, Uuid::new_v4())
+    let mut delta = DELTA_MAGIC.to_vec();
+    put_copy_command(&mut delta, 0, 2);
+    put_literal_header(&mut delta, 1);
+    delta.extend_from_slice(b"+");
+    delta.push(END);
+    let patched = fs
+        .patch(&p("/w.md"), delta.into(), 3, &current, None, Uuid::new_v4())
         .await
         .unwrap();
     assert_eq!(fs.read(&p("/w.md")).await.unwrap().as_ref(), b"v2+");
@@ -1140,7 +1147,7 @@ async fn conditional_writes_report_conflicts() {
         from: p("/tmp.md"),
         to: p("/w.md"),
         overwrite: true,
-        target_if_match: appended.etag.clone(),
+        target_if_match: patched.etag.clone(),
     };
     fs.move_with(&replace, None).await.unwrap();
     assert_eq!(fs.read(&p("/w.md")).await.unwrap().as_ref(), b"new");
@@ -1236,25 +1243,33 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
     assert_eq!(written.version, Some(Version::new(2)));
     assert_eq!(lost.load(Ordering::SeqCst), 2);
 
-    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::POST, Loss::Status).await;
+    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::PATCH, Loss::Status).await;
     let fs = through(&proxy, &app);
-    let appended = fs
-        .append(
+    let mut delta = DELTA_MAGIC.to_vec();
+    put_copy_command(&mut delta, 0, 2);
+    put_literal_header(&mut delta, 1);
+    delta.extend_from_slice(b"!");
+    delta.push(END);
+    let mut hasher = ContentHasher::new();
+    hasher.update(b"v2!");
+    let patched = fs
+        .patch(
             &p("/l.md"),
-            "+".into(),
-            2,
+            delta.into(),
+            3,
             written.etag.as_ref().unwrap(),
+            Some(hasher.finish().0),
             Uuid::new_v4(),
         )
         .await
         .unwrap();
-    assert_eq!(appended.version, Some(Version::new(3)));
-    assert_eq!(direct.read(&p("/l.md")).await.unwrap().as_ref(), b"v2+");
+    assert_eq!(patched.version, Some(Version::new(3)));
+    assert_eq!(direct.read(&p("/l.md")).await.unwrap().as_ref(), b"v2!");
 
     let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::DELETE, Loss::Status).await;
     let fs = through(&proxy, &app);
     let delete = WriteOptions {
-        condition: WriteCondition::IfMatch(appended.etag.unwrap()),
+        condition: WriteCondition::IfMatch(patched.etag.unwrap()),
         idempotency_key: Some(Uuid::new_v4()),
         ..WriteOptions::default()
     };

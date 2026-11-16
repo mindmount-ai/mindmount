@@ -15,6 +15,7 @@ use futures::future::join_all;
 use mindmount_proto::api::{
     AclEntry, BatchResponse, EditRequest, MoveRequest, PrincipalType, SetAclRequest,
 };
+use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_header};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::path::FsPath;
@@ -565,20 +566,23 @@ async fn a_conditional_replace_and_a_write_to_its_target_have_one_winner_in_eith
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_appends_with_one_version_have_exactly_one_winner() {
+async fn concurrent_deltas_on_one_version_have_exactly_one_winner() {
     let app = TestApp::spawn().await;
     let etag = etag_of(&app.root().put_text("/log.md", "base").await);
-    let appends = (0..WRITERS).map(|i| {
+    let deltas = (0..WRITERS).map(|i| {
         let etag = etag.clone();
         let actor = app.root();
+        let mut delta = DELTA_MAGIC.to_vec();
+        put_copy_command(&mut delta, 0, 4);
+        let tail = format!("+{i}");
+        put_literal_header(&mut delta, tail.len() as u64);
+        delta.extend_from_slice(tail.as_bytes());
+        delta.push(END);
         async move {
             actor
-                .request(
-                    Method::POST,
-                    &format!("{}?append", Actor::file_url("/log.md")),
-                )
+                .request(Method::PATCH, &Actor::file_url("/log.md"))
                 .header("if-match", etag.as_str())
-                .body(format!("+{i}"))
+                .body(delta)
                 .send()
                 .await
                 .unwrap()
@@ -586,7 +590,7 @@ async fn concurrent_appends_with_one_version_have_exactly_one_winner() {
                 .as_u16()
         }
     });
-    let statuses = join_all(appends).await;
+    let statuses = join_all(deltas).await;
     assert_eq!(
         statuses.iter().filter(|s| **s == 200).count(),
         1,

@@ -4,13 +4,15 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, PAST_FRESHNESS, append_mode, exclusive_mode, p, truncate_mode, write_mode};
+use common::{Harness, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mode};
 use mindmount_mount::attr::{ERRORS_FILE_INO, Fh, Kind, ROOT_INO, STATUS_FILE_INO, mtime_of};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{Lookup, OpenMode, SetAttr};
 use mindmount_proto::api::PrincipalType;
+use mindmount_proto::content_hash::ContentHasher;
 use mindmount_proto::ids::Version;
+use mindmount_proto::wire::CONTENT_HASH_HEADER;
 
 #[tokio::test]
 async fn a_python_style_write_creates_the_file_with_one_upload() {
@@ -429,11 +431,13 @@ async fn a_reader_sees_unsaved_changes_to_an_existing_file() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_opens_for_write_share_one_buffer() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/shared.txt", "....").await;
     let ino = h.ino("/shared.txt").await;
-    // Hold the first open inside its content load, so the second open arrives meanwhile.
-    let hold = h.core.hold_requests(RequestKind::Range);
+    // Hold the first open inside its metadata lookup (the record is stale by then), so the
+    // second open arrives meanwhile.
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    let hold = h.core.hold_requests(RequestKind::Stat);
     let first = tokio::spawn({
         let core = h.core.clone();
         async move { core.open(ino, write_mode()).await }
@@ -569,8 +573,8 @@ async fn lose_a_save_response(h: &Harness, proxy: &common::proxy::Proxy, path: &
     opened.fh
 }
 
-/// Only a lost append is replayed at an `O_RDWR` open: a lost whole-file save stays pending
-/// and the open joins the state without a request.
+/// A lost save stays pending at an `O_RDWR` open: the open joins the state without a
+/// request.
 #[tokio::test]
 async fn an_rdwr_open_after_a_lost_whole_file_save_makes_no_request() {
     let (h, proxy) = Harness::behind_proxy().await;
@@ -587,8 +591,7 @@ async fn an_rdwr_open_after_a_lost_whole_file_save_makes_no_request() {
         .open(ino, rdwr)
         .await
         .expect("the open joins the state");
-    let used = h.counts().since(&before);
-    assert_eq!((used[RequestKind::Put], used[RequestKind::Append]), (0, 0));
+    assert_eq!(h.counts().since(&before).total(), 0);
     h.core.release(opened.fh).await;
     h.core.release(fh).await;
 }
@@ -630,67 +633,32 @@ async fn an_unlink_after_a_lost_save_response_settles_it_first() {
     );
 }
 
+/// The pending key survives an `O_TRUNC` open (Concurrency model rule 4): the server
+/// answers its retry with the lost save, and the truncated content is saved on top of it.
 #[tokio::test]
-async fn truncating_settles_a_lost_append_first() {
+async fn truncating_after_a_lost_save_response_keeps_its_key() {
     let (h, proxy) = Harness::behind_proxy().await;
-    h.put("/log.txt", "a\n").await;
+    let fh = lose_a_save_response(&h, &proxy, "/log.txt").await;
     let ino = h.ino("/log.txt").await;
-    let appender = h.core.open(ino, append_mode()).await.unwrap();
-    h.core
-        .write(appender.fh, 2, Bytes::from_static(b"b\n"))
-        .await
-        .unwrap();
-    proxy.set(Mode::DropResponse);
-    assert_eq!(h.core.flush(appender.fh).await, Err(Errno::EIO));
-    proxy.set(Mode::Pass);
-    let before = h.counts();
-    // The open holds the InodeLock, so it settles the lost append before truncating.
     let truncated = h.core.open(ino, truncate_mode()).await.unwrap();
-    assert_eq!(
-        h.counts().since(&before)[RequestKind::Append],
-        1,
-        "the replayed append"
-    );
     h.core
         .write(truncated.fh, 0, Bytes::from_static(b"new"))
         .await
         .unwrap();
-    h.core.flush(truncated.fh).await.unwrap();
+    h.core.fsync(truncated.fh).await.unwrap();
     h.core.release(truncated.fh).await;
-    h.core.release(appender.fh).await;
-    h.settle().await;
+    h.core.release(fh).await;
     assert_eq!(h.server_bytes("/log.txt").await, b"new");
+    let record = h.api().stat(&p("/log.txt")).await.unwrap();
+    assert_eq!(
+        record.version,
+        Some(Version::new(3)),
+        "the replayed save, then the truncated content"
+    );
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
         "no false conflict"
     );
-}
-
-#[tokio::test]
-async fn seeking_while_an_appends_outcome_is_unknown_is_eio_until_fsync() {
-    let (h, proxy) = Harness::behind_proxy().await;
-    h.put("/log.txt", "a\n").await;
-    let ino = h.ino("/log.txt").await;
-    let appender = h.core.open(ino, append_mode()).await.unwrap();
-    h.core
-        .write(appender.fh, 2, Bytes::from_static(b"b\n"))
-        .await
-        .unwrap();
-    proxy.set(Mode::DropResponse);
-    assert_eq!(h.core.flush(appender.fh).await, Err(Errno::EIO));
-    proxy.set(Mode::Pass);
-    let seek_write = || h.core.write(appender.fh, 0, Bytes::from_static(b"X"));
-    assert_eq!(
-        seek_write().await,
-        Err(Errno::EIO),
-        "base version uncertain"
-    );
-    h.core.fsync(appender.fh).await.unwrap();
-    seek_write().await.unwrap();
-    h.core.flush(appender.fh).await.unwrap();
-    h.core.release(appender.fh).await;
-    h.settle().await;
-    assert_eq!(h.server_bytes("/log.txt").await, b"X\nb\n");
 }
 
 // Local limits and handle kinds.
@@ -911,31 +879,38 @@ async fn a_write_only_partial_overwrite_after_an_unseen_change_is_rejected() {
     assert_eq!(h.server_bytes("/a.txt").await, b"v8");
 }
 
-// Concurrency model rule 6: loading content for a partial write is chunked.
+// Concurrency model rule 6: the holes a full upload fetches are read in chunks.
 
 #[tokio::test]
-async fn a_partial_write_to_a_large_file_loads_it_in_one_mib_ranges() {
+async fn a_large_rewrite_of_a_large_file_reads_its_holes_in_one_mib_ranges_at_the_save() {
     let h = Harness::new().await;
     let size = 12 * 1024 * 1024 + 5;
     h.put("/big.bin", vec![7u8; size]).await;
     let ino = h.ino("/big.bin").await;
-    let before = h.counts();
     let opened = h.core.open(ino, write_mode()).await.unwrap();
-    let used = h.counts().since(&before);
-    assert_eq!(
-        (used[RequestKind::Range], used[RequestKind::Get]),
-        (13, 0),
-        "13 version-pinned 1 MiB ranges, no whole GET"
-    );
+    // Over half the file changes: a full upload, not a delta.
+    let changed = 6 * 1024 * 1024 + 3;
     h.core
-        .write(opened.fh, 3, Bytes::from_static(b"XY"))
+        .write(opened.fh, 0, Bytes::from(vec![b'X'; changed]))
         .await
         .unwrap();
+    let before = h.counts();
     h.core.flush(opened.fh).await.unwrap();
+    let used = h.counts().since(&before);
+    assert_eq!(
+        (
+            used[RequestKind::Range],
+            used[RequestKind::Get],
+            used[RequestKind::Put]
+        ),
+        (7, 0, 1),
+        "the 7 version-pinned 1 MiB ranges past the change, no whole GET, one upload"
+    );
     h.core.release(opened.fh).await;
     let saved = h.server_bytes("/big.bin").await;
     assert_eq!(saved.len(), size);
-    assert_eq!(&saved[..6], &[7, 7, 7, b'X', b'Y', 7]);
+    assert!(saved[..changed].iter().all(|&byte| byte == b'X'));
+    assert!(saved[changed..].iter().all(|&byte| byte == 7));
 }
 
 #[tokio::test]
@@ -1147,4 +1122,31 @@ async fn a_create_in_a_prefetched_folder_follows_its_record() {
     assert_eq!(h.counts()[RequestKind::ReadBatch], 1);
     let folder = h.ino("/p/q/r").await;
     assert!(h.core.create(folder, "x", write_mode()).await.is_ok());
+}
+
+/// A full upload sends the content hash of what it uploads, which the server checks
+/// (large-file writes spec, section 5.3). Over the inline limit, the save is a direct `PUT`.
+#[tokio::test]
+async fn a_full_upload_sends_the_content_hash() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let body: Vec<u8> = (0..mindmount_proto::DEFAULT_INLINE_MAX_BYTES * 4)
+        .map(|at| u8::try_from(at % 251).unwrap())
+        .collect();
+    h.write_file("/big.bin", &body).await.unwrap();
+    h.settle().await;
+    let mut hasher = ContentHasher::new();
+    hasher.update(&body);
+    let (hash, _) = hasher.finish();
+    let puts: Vec<String> = proxy
+        .request_heads()
+        .into_iter()
+        .filter(|head| head.starts_with("put "))
+        .collect();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert!(
+        puts[0].contains(&format!("\r\n{CONTENT_HASH_HEADER}: {}\r\n", hash.to_hex())),
+        "{}",
+        puts[0]
+    );
+    assert_eq!(h.server_bytes("/big.bin").await, body);
 }

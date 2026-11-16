@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The timed steps of one place: the npm, git and grep groups, each in its own folder under
+# The timed steps of one place: the groups in BENCH_GROUPS (default: npm, git and grep), each in its own folder under
 # BENCH_ROOT, one line per step in /out/steps.jsonl. run.sh runs it in the runner, as uid 1000.
 # Usage: run-suite.sh, with
 #   BENCH_PLACE        local or mount
@@ -7,6 +7,9 @@
 #   BENCH_PASS         local only: 1, 2 or 3
 #   BENCH_PROFILE      mount only: the benchmark profile, for the log
 #   BENCH_METRICS_URL  mount only: the server's /metrics
+#   BENCH_API_URL      mount only: the server's API, straight from the runner (open mode)
+#   BENCH_GROUPS       comma-separated groups to run (default: every group but the opt-in ones)
+#   BENCH_SQLITE_COMMITS, BENCH_SIZE_DIVISOR   the large group's commit count and size divisor
 # Reads the fixtures at /fixtures (fixtures/prepare.sh) and the npm cache at /npm-cache.
 # Exits 0 once every step is logged, failed and skipped ones included; 1 for a set-up error.
 set -euo pipefail
@@ -33,7 +36,16 @@ SETTLE_MAX_MS=10000
 # The request channel: run.sh answers within this time, or the set-up failed.
 REQUEST_LIMIT_SECONDS=300
 REQUEST_POLL_SECONDS=1
+# The large group's files, made once per run on the runner's disk and copied into each step's folder.
+LARGE_FIXTURES=$FIXTURES/large
+# The changed bytes of the SQLite step, found by the local counting pass and read by every later run.
+SQLITE_CHANGED_BYTES_FILE=$OUT/sqlite-changed-bytes.json
+# The routes whose requests save a file's content: a new version, an append, a delta, a batch.
+SAVE_ROUTES='["PUT /v1/files/{*path}","PATCH /v1/files/{*path}","POST /v1/files/{*path}","POST /v1/batch"]'
 MICROS_PER_SECOND=1000000
+# Where the mount's root is in the runner, and how long a file put through the API may take to show.
+MOUNT_ROOT=/share/fs
+VISIBLE_LIMIT_SECONDS=60
 
 fail() { echo "run-suite.sh: $*" >&2; exit 1; }
 # Node code that imports steps.mjs. Its path goes in the environment: as argv[1], steps.mjs would
@@ -55,6 +67,7 @@ case $place in
     ;;
   mount)
     [[ -n ${BENCH_METRICS_URL:-} ]] || fail "BENCH_METRICS_URL is required on the mount"
+    [[ -n ${BENCH_API_URL:-} ]] || fail "BENCH_API_URL is required on the mount"
     steps_mjs -e '
       const { PROFILES_IN_ORDER, REAL_S3 } = await import(process.env.STEPS_MJS);
       process.exit([...PROFILES_IN_ORDER, REAL_S3].includes(process.argv[1]) ? 0 : 1);
@@ -62,6 +75,8 @@ case $place in
     log_pass=null
     log_profile="\"$BENCH_PROFILE\""
     place_label=$BENCH_PROFILE
+    # The large scenarios read the mount container's byte counters through the request channel.
+    export BENCH_COUNTERS=1
     ;;
   *) fail "BENCH_PLACE must be local or mount, not '$place'" ;;
 esac
@@ -220,9 +235,12 @@ step_then_sync() {
 
 # step NAME DIR CMD...: times CMD in DIR and logs it, with the mount's requests on the mount.
 # After a failed step the group's later steps here are logged skipped: they would measure a
-# broken tree. step_extra (set by the caller) adds fields to the line.
+# broken tree. step_extra (set by the caller) adds fields to the line; step_finish (a function name,
+# set by the caller) runs after the counts settled, gets the settle fields and the exit code, and
+# prints more fields (none is fine); step_excluded (a function name) prints microseconds to leave
+# out of the step's time.
 step() {
-  local name=$1 dir=$2 exit_code=0 start end seconds fields
+  local name=$1 dir=$2 exit_code=0 start end seconds fields settled finished excluded=0
   shift 2
   if $group_failed; then
     log_line "$name" '"skipped":true'
@@ -237,16 +255,26 @@ step() {
   start=$(micros_now)
   run_limited "$dir" step_then_sync "$@" || exit_code=$?
   end=$(micros_now)
+  # Time spent waiting on the harness (the large scenarios' counter requests) is not the step's.
+  [[ -z $step_excluded ]] || excluded=$("$step_excluded")
+  start=$((start + excluded))
   seconds=$(format_seconds $((end - start)))
   fields="\"seconds\":$seconds,\"exit_code\":$exit_code$step_extra"
   if [[ $place == mount ]]; then
-    fields+=",$(settle "$work/before.json" "$start")" \
+    settled=$(settle "$work/before.json" "$start") \
       || fail "$group / $name: cannot read $BENCH_METRICS_URL after the step"
+    fields+=",$settled"
+  fi
+  if [[ -n $step_finish ]]; then
+    finished=$("$step_finish" "${settled:-}" "$exit_code") || fail "$group / $name: $step_finish failed"
+    [[ -z $finished ]] || fields+=",$finished"
   fi
   log_line "$name" "$fields"
   echo "$place / $group / $name: $seconds s, exit $exit_code"
   ((exit_code == 0)) || group_failed=true
   step_extra=""
+  step_finish=""
+  step_excluded=""
 }
 
 # --- step commands ----------------------------------------------------------------------------
@@ -283,6 +311,135 @@ before_cold_grep() {
     [[ $answer != ok ]] || dropped=true
     step_extra=",\"caches_dropped\":$dropped"
   fi
+}
+
+# --- the large group --------------------------------------------------------------------------
+
+# large_fixture KIND: the scenario file of that kind, made once per run; prints its path.
+large_fixture() { node "$suite/large/setup.mjs" "$1" "$LARGE_FIXTURES"; }
+
+# A step's own counts and bytes: the scenario's printed line, the save requests from the settle
+# fields (given as $1), and the mount's byte counters around the step (run.sh answers `counters`
+# with "<tx> <rx>"; local disk has none).
+large_finish() {
+  local after="" exit_code=$2
+  # A failed scenario has no result line: the step is logged failed, with no byte fields.
+  ((exit_code == 0)) || return 0
+  if [[ $place == mount ]]; then
+    request counters
+    after=$answer
+    [[ $after != failed ]] || fail "the counters request failed after the step"
+    node "$suite/metrics.mjs" --object-bytes "$BENCH_METRICS_URL" > "$work/object-after.json" \
+      || fail "cannot read the object-storage bytes from $BENCH_METRICS_URL after the step"
+  fi
+  OBJECT_BEFORE="$work/object-before.json" OBJECT_AFTER="$work/object-after.json" SCENARIO_FILE="$work/scenario.json" SETTLED="{$1}" COUNTERS_BEFORE="$counters_before" COUNTERS_AFTER="$after" \
+    SAVE_ROUTES=$SAVE_ROUTES node -e '
+      const { readFileSync } = require("node:fs");
+      const env = process.env;
+      const scenario = JSON.parse(readFileSync(env.SCENARIO_FILE, "utf8"));
+      const fields = { ...scenario };
+      if (env.COUNTERS_AFTER) {
+        const [tx0, rx0] = env.COUNTERS_BEFORE.split(" ").map(Number);
+        const [tx1, rx1] = env.COUNTERS_AFTER.split(" ").map(Number);
+        fields.tx_bytes = tx1 - tx0;
+        fields.rx_bytes = rx1 - rx0;
+        const routes = JSON.parse(env.SETTLED).routes ?? {};
+        const object = (file) => JSON.parse(readFileSync(file, "utf8"));
+        const [objectBefore, objectAfter] = [object(env.OBJECT_BEFORE), object(env.OBJECT_AFTER)];
+        fields.object_uploaded_bytes = objectAfter.uploaded - objectBefore.uploaded;
+        fields.object_copied_bytes = objectAfter.copied - objectBefore.copied;
+        fields.saves = JSON.parse(env.SAVE_ROUTES).reduce((sum, key) => sum + (routes[key]?.count ?? 0), 0);
+      }
+      console.log(JSON.stringify(fields).slice(1, -1));
+    ' || return
+}
+
+# large_cmd SCRIPT ARGS...: a scenario script; its one line of output is kept for large_finish.
+large_cmd() {
+  local script=$1
+  shift
+  node "$suite/large/$script" "$@" > "$work/scenario.json" || { rm -f "$work/scenario.json"; return 1; }
+}
+
+# The microseconds the scenario waited on counter requests (0 when it printed nothing).
+large_waited() {
+  [[ -s $work/scenario.json ]] || { echo 0; return; }
+  node -e 'console.log(Math.round(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).channel_seconds * 1e6))' "$work/scenario.json"
+}
+
+# The SQLite step's changed bytes come from a counting pass on local disk, run once (pass 1)
+# before the timed passes, untimed, on a copy of the same file; later runs read what it found.
+sqlite_changed_bytes() {
+  local fixture=$1 scratch="$root/count-pages"
+  if [[ $place == local && $BENCH_PASS == 1 ]]; then
+    mkdir "$scratch" && cp "$fixture" "$scratch/" || return
+    node "$suite/large/sqlite.mjs" "$scratch" --count-pages > "$work/count.json" || return
+    rm -rf "$scratch"
+    COUNT_FILE="$work/count.json" node -e '
+      const { readFileSync, writeFileSync } = require("node:fs");
+      const { commits, changed_bytes } = JSON.parse(readFileSync(process.env.COUNT_FILE, "utf8"));
+      writeFileSync(process.argv[1], JSON.stringify({ commits, changed_bytes }));
+    ' "$SQLITE_CHANGED_BYTES_FILE" || return
+  fi
+  BENCH_SQLITE_CHANGED_BYTES=$(COMMITS=$BENCH_SQLITE_COMMITS node -e '
+    const { commits, changed_bytes } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    if (commits !== Number(process.env.COMMITS)) throw new Error(`the counting pass ran ${commits} commits, not ${process.env.COMMITS}`);
+    console.log(changed_bytes);
+  ' "$SQLITE_CHANGED_BYTES_FILE") || return
+  export BENCH_SQLITE_CHANGED_BYTES
+}
+
+# large_put_csv FIXTURE DIR FILE: the file arrives through the server's API, not the mount, and is
+# waited for until the mount shows it whole. The rewrite steps measure editing a file this mount did
+# not just save: the mount does not cache the content of its own large saves (a known gap, the spec's
+# "Out of scope"), so a copy through the mount would leave the rewrite without a base to diff.
+large_put_csv() {
+  local fixture=$1 dir=$2 file=$3 size deadline=$((EPOCHSECONDS + VISIBLE_LIMIT_SECONDS))
+  node "$suite/large/put.mjs" "$BENCH_API_URL" "${dir#"$MOUNT_ROOT"}/$file" "$fixture" || fail "cannot upload $file through the API"
+  size=$(stat -c %s "$fixture")
+  until [[ $(stat -c %s "$dir/$file" 2> /dev/null) == "$size" ]]; do
+    ((EPOCHSECONDS < deadline)) || fail "the mount does not show $dir/$file within $VISIBLE_LIMIT_SECONDS s"
+    sleep 1
+  done
+}
+
+# large_run NAME DIR KIND SCRIPT ARGS...: untimed set-up (the file copied in and synced, the
+# rewrites read it once, as an editor does, so the content cache holds its chunks), then settle,
+# so that the copy's save at release lands first; then the byte counters, then the timed script.
+large_run() {
+  local name=$1 dir=$2 kind=$3 fixture file
+  shift 3
+  if $group_failed; then
+    step "$name" "$dir" true
+    return
+  fi
+  fixture=$(large_fixture "$kind") || fail "cannot make the $kind file for '$name'"
+  file=$(basename "$fixture")
+  if [[ $kind == csv && $place == mount ]]; then
+    large_put_csv "$fixture" "$dir" "$file"
+  else
+    cp "$fixture" "$dir/$file" && sync "$root/$SYNC_MARKER_NAME" || fail "cannot copy $file into $dir"
+  fi
+  case $kind in
+    csv) cat "$dir/$file" > /dev/null || fail "cannot read $dir/$file" ;;
+    sqlite) sqlite_changed_bytes "$fixture" || fail "no changed bytes for '$name'" ;;
+  esac
+  counters_before=""
+  if [[ $place == mount ]]; then
+    echo '{}' > "$work/empty.json"
+    settle "$work/empty.json" "$(micros_now)" > /dev/null || fail "cannot read $BENCH_METRICS_URL"
+    request counters
+    counters_before=$answer
+    [[ $counters_before != failed ]] || fail "the counters request failed"
+    node "$suite/metrics.mjs" --object-bytes "$BENCH_METRICS_URL" > "$work/object-before.json" \
+      || fail "cannot read the object-storage bytes from $BENCH_METRICS_URL"
+  fi
+  rm -f "$work/scenario.json"
+  step_finish=large_finish
+  step_excluded=large_waited
+  step "$name" "$dir" large_cmd "$@"
+  # Untimed: the mount then deletes the object, and the next set-up's settle waits for that.
+  rm -f "$dir/$file" "$dir/$file-journal"
 }
 
 # --- groups: each step name comes from steps.mjs, the report's list ----------------------------
@@ -331,6 +488,18 @@ grep_step() {
   esac
 }
 
+large_step() {
+  local name=$1 dir=$2
+  case $name in
+    "append 1 KB to a 1 GiB log") large_run "$name" "$dir" log append.mjs "$dir" ;;
+    "SQLite single-row commits on a 100 MB database") large_run "$name" "$dir" sqlite sqlite.mjs "$dir" ;;
+    "256 random 4 KiB writes across 1 GiB") large_run "$name" "$dir" random random-writes.mjs "$dir" ;;
+    "rewrite a 200 MB CSV, one line changed") large_run "$name" "$dir" csv rewrite.mjs "$dir" --change ;;
+    "rewrite a 200 MB CSV, one line inserted") large_run "$name" "$dir" csv rewrite.mjs "$dir" --insert ;;
+    *) fail "no command for large step '$name'" ;;
+  esac
+}
+
 # Untimed set-up of a group's folder.
 prepare_group() {
   local dir=$1
@@ -338,13 +507,21 @@ prepare_group() {
     npm) mkdir "$dir" && copy_lockfiles v1 "$dir" ;;
     git) mkdir "$dir" ;;
     grep) cp -r "$FIXTURES/source/notes" "$dir" ;;
+    large) mkdir "$dir" ;;
   esac
 }
 
 mkdir "$root"
 # Untimed, and outside every folder a step removes.
 : > "$root/$SYNC_MARKER_NAME"
-mapfile -t groups < <(steps_mjs -e 'console.log((await import(process.env.STEPS_MJS)).GROUPS.join("\n"))')
+# BENCH_GROUPS, or every group that is not opt-in.
+mapfile -t groups < <(steps_mjs -e '
+  const { GROUPS, OPT_IN_GROUPS } = await import(process.env.STEPS_MJS);
+  const wanted = process.argv[1] ? process.argv[1].split(",") : GROUPS;
+  const unknown = wanted.filter((group) => ![...GROUPS, ...OPT_IN_GROUPS].includes(group));
+  if (unknown.length) { console.error(`unknown group: ${unknown.join(", ")}`); process.exit(1); }
+  console.log(wanted.join("\n"))
+' "${BENCH_GROUPS:-}")
 ((${#groups[@]} > 0)) || fail "steps.mjs lists no groups"
 for group in "${groups[@]}"; do
   mapfile -t names < <(node "$suite/steps.mjs" "$group")
@@ -353,5 +530,7 @@ for group in "${groups[@]}"; do
   prepare_group "$dir" || fail "cannot set up the $group group in $dir"
   group_failed=false
   step_extra=""
+  step_finish=""
+  step_excluded=""
   for name in "${names[@]}"; do "${group}_step" "$name" "$dir"; done
 done

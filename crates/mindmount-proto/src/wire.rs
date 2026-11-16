@@ -24,6 +24,9 @@ pub const CONTEXT_HEADER: &str = "x-mindmount-context";
 pub const METADATA_HEADER: &str = "x-mindmount-metadata";
 pub const EXTERNAL_KEY_HEADER: &str = "x-mindmount-external-key";
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+/// The content hash (`content_hash`, lowercase hex) the written file must have: the server
+/// stores nothing and answers `422 content_mismatch` when it does not.
+pub const CONTENT_HASH_HEADER: &str = "x-mindmount-content-hash";
 /// `true` on a `503` the server sent before the handler started: the request did nothing, so
 /// a client may send it again even when it is not idempotent.
 pub const NOT_STARTED_HEADER: &str = "x-mindmount-not-started";

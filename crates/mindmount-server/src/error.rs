@@ -174,6 +174,13 @@ impl AppError {
     pub fn too_large(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TooLarge, message)
     }
+    /// The written content does not have the content hash the request expected.
+    pub fn content_mismatch() -> Self {
+        Self::new(
+            ErrorCode::ContentMismatch,
+            "the content does not have the expected content hash",
+        )
+    }
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self {
             retry_after_secs: Some(UNAVAILABLE_RETRY_AFTER_SECS),
@@ -254,6 +261,7 @@ impl AppError {
             | ErrorCode::ExternalKeyConflict => StatusCode::CONFLICT,
             ErrorCode::VersionConflict => StatusCode::PRECONDITION_FAILED,
             ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::ContentMismatch => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }

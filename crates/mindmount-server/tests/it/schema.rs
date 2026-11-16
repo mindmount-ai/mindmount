@@ -98,7 +98,7 @@ async fn read_transactions_see_one_snapshot_and_cannot_write() {
 
     let mut write = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_sha256, size_bytes, created_by, modified_by)
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash, size_bytes, created_by, modified_by)
          VALUES ($1, '/late.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
     )
     .bind(tenant)
@@ -137,7 +137,7 @@ async fn generated_name_is_the_last_segment() {
     let root = insert_root(&db, tenant).await;
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_sha256, size_bytes, created_by, modified_by)
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash, size_bytes, created_by, modified_by)
          VALUES ($1, '/a/b.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
     )
     .bind(tenant)
@@ -172,7 +172,7 @@ fn violated_constraint(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error
 }
 
 /// Inserts a node at `path` with the given storage columns as the table owner; `key` is an
-/// S3 object key. Links point at `target`.
+/// S3 object key, stored with the block hashes of a 1-byte file. Links point at `target`.
 async fn insert_with_storage(
     owner: &sqlx::PgPool,
     tenant: TenantId,
@@ -185,11 +185,11 @@ async fn insert_with_storage(
     let is_link = kind == "link";
     sqlx::query(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, target_id, traverse,
-                            content_text, content_bytes, object_key, content_sha256,
-                            size_bytes, created_by, modified_by)
+                            content_text, content_bytes, object_key, content_blocks,
+                            content_hash, size_bytes, created_by, modified_by)
          VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN $4 END, CASE WHEN $5 THEN true END,
-                 $6, $7, $8, CASE WHEN $9 THEN sha256('a'::bytea) END,
-                 CASE WHEN $9 THEN 1 END, 't', 't')",
+                 $6, $7, $8, CASE WHEN $8 IS NOT NULL THEN sha256('a'::bytea) END,
+                 CASE WHEN $9 THEN sha256('a'::bytea) END, CASE WHEN $9 THEN 1 END, 't', 't')",
     )
     .bind(tenant)
     .bind(path)
@@ -292,6 +292,116 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
     }
 }
 
+/// One byte over one 4 MiB block: its block hashes are two 32-byte digests.
+const TWO_BLOCK_FILE_BYTES: i64 = 4_194_305;
+
+/// Inserts a file node as the table owner: in object storage under `key`, else one inline
+/// byte; with `blocks` as its packed block hashes and `size` as its size.
+async fn insert_file_blocks(
+    owner: &sqlx::PgPool,
+    tenant: TenantId,
+    root: Uuid,
+    path: &str,
+    (key, blocks, size): (Option<&str>, Option<Vec<u8>>, i64),
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_bytes, object_key,
+                            content_blocks, content_hash, size_bytes, created_by, modified_by)
+         VALUES ($1, $2, 'file', $3, CASE WHEN $4::text IS NULL THEN '\\x61'::bytea END, $4,
+                 $5, sha256('a'::bytea), $6, 't', 't')",
+    )
+    .bind(tenant)
+    .bind(path)
+    .bind(root)
+    .bind(key)
+    .bind(blocks)
+    .bind(size)
+    .execute(owner)
+    .await
+}
+
+/// `insert_file_blocks` for a non-delete version.
+async fn insert_version_blocks(
+    owner: &sqlx::PgPool,
+    tenant: TenantId,
+    root: Uuid,
+    change_id: i64,
+    (key, blocks, size): (Option<&str>, Option<Vec<u8>>, i64),
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
+                               object_key, content_blocks, content_hash, size_bytes,
+                               window_days, policy_node_id, updated_at)
+         VALUES ($1, $2, $3, '/a.md', '/', 'save',
+                 CASE WHEN $4::text IS NULL THEN '\\x61'::bytea END, $4, $5,
+                 sha256('a'::bytea), $6, 30, $3, now())",
+    )
+    .bind(tenant)
+    .bind(change_id)
+    .bind(root)
+    .bind(key)
+    .bind(blocks)
+    .bind(size)
+    .execute(owner)
+    .await
+}
+
+/// Block hashes go with an object and only with one, 32 bytes per started 4 MiB block of
+/// the file, on nodes and versions alike (large-file writes spec, "The content hash").
+#[tokio::test]
+async fn content_blocks_follow_object_key() {
+    let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
+    let tenant = TenantId::new_v4();
+    let root = insert_root(&db, tenant).await;
+    let owner = owner_pool().await;
+    let two_blocks = || Some(vec![7u8; 64]);
+    let one_block = || Some(vec![7u8; 32]);
+
+    let refused = [
+        (
+            "key-without-blocks",
+            (Some("k1"), None, TWO_BLOCK_FILE_BYTES),
+            "follow_object_key",
+        ),
+        (
+            "blocks-without-key",
+            (None, one_block(), 1),
+            "follow_object_key",
+        ),
+        (
+            "too-few-blocks",
+            (Some("k2"), one_block(), TWO_BLOCK_FILE_BYTES),
+            "match_size",
+        ),
+    ];
+    for (change_id, (name, row, check)) in (1..).zip(refused) {
+        let node = insert_file_blocks(&owner, tenant, root, &format!("/{name}"), row.clone()).await;
+        assert_eq!(
+            violated_constraint(node),
+            format!("nodes_content_blocks_{check}"),
+            "{name}"
+        );
+        let version = insert_version_blocks(&owner, tenant, root, change_id, row).await;
+        assert_eq!(
+            violated_constraint(version),
+            format!("versions_content_blocks_{check}"),
+            "{name}"
+        );
+    }
+    let stored = [
+        ("object", (Some("k3"), two_blocks(), TWO_BLOCK_FILE_BYTES)),
+        ("inline", (None, None, 1)),
+    ];
+    for (change_id, (name, row)) in (10..).zip(stored) {
+        insert_file_blocks(&owner, tenant, root, &format!("/{name}"), row.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        insert_version_blocks(&owner, tenant, root, change_id, row)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
 /// The tables file history and the delete queue use, each partitioned and isolated by tenant.
 const HISTORY_TABLES: [&str; 4] = [
     "versions",
@@ -301,7 +411,8 @@ const HISTORY_TABLES: [&str; 4] = [
 ];
 const PARTITIONS: i64 = 32;
 
-/// Inserts a version as the table owner; `content` and `key` are its two content columns.
+/// Inserts a version as the table owner; `content` and `key` are its two content columns (a
+/// key comes with one block hash).
 async fn insert_version(
     owner: &sqlx::PgPool,
     tenant: TenantId,
@@ -312,8 +423,10 @@ async fn insert_version(
 ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
     sqlx::query(
         "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, window_days, policy_node_id, updated_at)
-         VALUES ($1, $2, $3, '/a.md', '/', $4, $5, $6, 30, $3, now())",
+                               object_key, content_blocks, window_days, policy_node_id,
+                               updated_at)
+         VALUES ($1, $2, $3, '/a.md', '/', $4, $5, $6,
+                 CASE WHEN $6 IS NOT NULL THEN sha256('a'::bytea) END, 30, $3, now())",
     )
     .bind(tenant)
     .bind(change_id)

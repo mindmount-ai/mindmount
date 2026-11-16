@@ -38,7 +38,7 @@ const EXPECTED_PATHS: [&str; 22] = [
     "/v1/lookup",
 ];
 
-/// The method routes in `api::routes`: files GET/HEAD/PUT/DELETE/POST (5), settings GET/PUT (2),
+/// The method routes in `api::routes`: files GET/HEAD/PUT/DELETE/PATCH (5), settings GET/PUT (2),
 /// acl GET/PUT/DELETE (3), anchors GET/PUT/DELETE (3), links POST/DELETE (2), and one each
 /// for the other 17 paths.
 const EXPECTED_OPERATIONS: usize = 32;

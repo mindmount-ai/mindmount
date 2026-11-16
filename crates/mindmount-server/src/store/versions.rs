@@ -16,7 +16,8 @@ use super::node::LockedFile;
 use super::object_queue::release_keys;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
+use mindmount_proto::content_hash::ContentHash;
 
 /// A version a change makes, as `record_versions` writes it.
 #[derive(Debug, Clone)]
@@ -28,7 +29,7 @@ pub struct NewVersion<'a> {
     pub path: &'a FsPath,
     pub kind: VersionKind,
     /// The content's hash and size; `None` for a delete version.
-    pub sha: Option<Sha256>,
+    pub hash: Option<ContentHash>,
     pub size: Option<i64>,
     /// The policy at its own path (a move out: the source's).
     pub policy: &'a HistoryPolicy,
@@ -61,7 +62,7 @@ pub async fn record_version(
         .bind(new.path.as_str())
         .bind(parent_path(new.path))
         .bind(new.kind)
-        .bind(new.sha)
+        .bind(new.hash)
         .bind(new.size)
         .bind(i32::from(new.policy.window_days))
         .bind(new.policy.anchor_id)
@@ -90,12 +91,12 @@ const RECORD_VERSION_SQL: &str = "WITH previous AS (
          WHERE tenant_id = $1 AND change_id = $12 AND superseded_by IS NULL
      ), inserted AS (
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_sha256, size_bytes, window_days,
-                               policy_node_id, updated_at, superseded_by, expires_at)
+                               object_key, content_blocks, content_hash, size_bytes,
+                               window_days, policy_node_id, updated_at, superseded_by, expires_at)
          SELECT $1, $2, $3, $4, $5, $6,
                 CASE WHEN n.object_key IS NULL
                      THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-                n.object_key, $7, $8, $9, $10, now(),
+                n.object_key, n.content_blocks, $7, $8, $9, $10, now(),
                 CASE WHEN $11 THEN $2::bigint END,
                 CASE WHEN $11 THEN now() + make_interval(days => $9) END
          FROM nodes n
@@ -117,9 +118,9 @@ const RECORD_DELETE_VERSION_SQL: &str = "WITH previous AS (
          WHERE tenant_id = $1 AND change_id = $12 AND superseded_by IS NULL
      ), inserted AS (
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_sha256, size_bytes, window_days,
-                               policy_node_id, updated_at, superseded_by, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8, $9, $10, now(),
+                               object_key, content_blocks, content_hash, size_bytes,
+                               window_days, policy_node_id, updated_at, superseded_by, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, NULL, $7, $8, $9, $10, now(),
                  CASE WHEN $11 THEN $2::bigint END,
                  CASE WHEN $11 THEN now() + make_interval(days => $9) END)
          RETURNING change_id
@@ -154,7 +155,7 @@ pub async fn record_versions(
     let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
     let parents: Vec<&str> = rows.iter().map(|row| parent_path(row.path)).collect();
     let kinds: Vec<&str> = rows.iter().map(|row| row.kind.as_str()).collect();
-    let shas: Vec<Option<Sha256>> = rows.iter().map(|row| row.sha).collect();
+    let hashes: Vec<Option<ContentHash>> = rows.iter().map(|row| row.hash).collect();
     let sizes: Vec<Option<i64>> = rows.iter().map(|row| row.size).collect();
     let windows: Vec<i32> = rows
         .iter()
@@ -170,7 +171,7 @@ pub async fn record_versions(
         .bind(&paths)
         .bind(&parents)
         .bind(&kinds)
-        .bind(&shas)
+        .bind(&hashes)
         .bind(&sizes)
         .bind(&windows)
         .bind(&policies)
@@ -194,7 +195,7 @@ pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
          SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[], $5::text[], $6::text[],
                               $7::bytea[], $8::bigint[], $9::int[], $10::uuid[], $11::bool[],
                               $12::bigint[])
-             AS r(change_id, node_id, path, parent_path, kind, sha, size, window_days,
+             AS r(change_id, node_id, path, parent_path, kind, hash, size, window_days,
                   policy_node_id, ends, previous)
      ), previous AS (
          UPDATE versions v SET superseded_by = r.change_id,
@@ -203,12 +204,13 @@ pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
          WHERE v.tenant_id = $1 AND v.change_id = r.previous AND v.superseded_by IS NULL
      ), inserted AS (
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_sha256, size_bytes, window_days,
-                               policy_node_id, updated_at, superseded_by, expires_at)
+                               object_key, content_blocks, content_hash, size_bytes,
+                               window_days, policy_node_id, updated_at, superseded_by, expires_at)
          SELECT $1, r.change_id, r.node_id, r.path, r.parent_path, r.kind,
                 CASE WHEN n.object_key IS NULL
                      THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-                n.object_key, r.sha, r.size, r.window_days, r.policy_node_id, now(),
+                n.object_key, n.content_blocks, r.hash, r.size, r.window_days,
+                r.policy_node_id, now(),
                 CASE WHEN r.ends THEN r.change_id END,
                 CASE WHEN r.ends THEN now() + make_interval(days => r.window_days) END
          FROM r
@@ -279,7 +281,8 @@ pub const MERGE_SQL: &str = "WITH target AS (
      UPDATE versions v
      SET content = CASE WHEN n.object_key IS NULL
                         THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-         object_key = n.object_key, content_sha256 = n.content_sha256,
+         object_key = n.object_key, content_blocks = n.content_blocks,
+         content_hash = n.content_hash,
          size_bytes = n.size_bytes, updated_at = now()
      FROM target t, nodes n
      WHERE v.tenant_id = $1 AND v.change_id = t.change_id AND n.tenant_id = $1 AND n.id = $4
@@ -340,7 +343,8 @@ pub const MERGE_MANY_SQL: &str = "WITH m AS (
      UPDATE versions v
      SET content = CASE WHEN n.object_key IS NULL
                         THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-         object_key = n.object_key, content_sha256 = n.content_sha256,
+         object_key = n.object_key, content_blocks = n.content_blocks,
+         content_hash = n.content_hash,
          size_bytes = n.size_bytes, updated_at = now()
      FROM target t, nodes n
      WHERE v.tenant_id = $1 AND v.change_id = t.change_id AND n.tenant_id = $1
@@ -385,7 +389,7 @@ impl<'a> HistoryWrites<'a> {
                 node_id,
                 path,
                 kind: VersionKind::Delete,
-                sha: None,
+                hash: None,
                 size: None,
                 policy,
                 ends_at_start: true,
@@ -583,19 +587,23 @@ pub const RELEASE_VERSIONS_SQL: &str = "WITH removed AS (
      )
      SELECT object_key, bytes FROM removed";
 
-/// The content a restore writes back: a version's key, or its own inline bytes.
+/// The content a restore writes back: a version's key with its block hashes, or its own
+/// inline bytes.
 #[derive(Debug, sqlx::FromRow)]
 pub struct SourceVersion {
     pub object_key: Option<BlobKey>,
+    pub content_blocks: Option<Vec<u8>>,
     pub content: Option<Vec<u8>>,
-    pub content_sha256: Option<Sha256>,
+    pub content_hash: Option<ContentHash>,
     pub size_bytes: Option<i64>,
 }
 
 /// Locks a restore's source version `FOR SHARE` and reads its content. Held to the end of
 /// the write, so expiry (`SKIP LOCKED`) skips the row and purge waits for it while the
 /// restore adds its reference to the key.
-pub const LOCK_SOURCE_VERSION_SQL: &str = "SELECT object_key, content, content_sha256, size_bytes
+pub const LOCK_SOURCE_VERSION_SQL: &str =
+    "SELECT object_key, content_blocks, content, content_hash,
+            size_bytes
      FROM versions WHERE tenant_id = $1 AND change_id = $2 AND kind <> 'delete'
      FOR SHARE";
 

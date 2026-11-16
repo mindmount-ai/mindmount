@@ -8,23 +8,29 @@ use mindmount_proto::types::EntryMeta;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
 use crate::attr::{Entry, Fh, Ino, Kind, SetAttr, file_size};
-use crate::buffer::{BufferMode, WriteBuffer, WriteState};
+use crate::buffer::{WriteBuffer, WriteState};
 use crate::config::MAX_FILE_BYTES;
 use crate::errno::{Errno, LoggedOp, Op};
 use crate::locks::InodeGuard;
 use crate::names::{NameCheck, check_new_name};
 
+use super::file_table::ServedVersion;
 use super::{Handle, MountCore, VirtualNode};
 
+mod delta;
+mod holes;
 mod open;
 mod release;
+mod rewrite;
 mod upload;
+
+#[cfg(any(test, feature = "test-seams"))]
+pub use rewrite::SignatureHold;
 
 pub(super) use release::ReleasedWrites;
 pub(super) use upload::{Attempt, UploadOutcome, outcome_unknown};
 
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
-const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
 const RECORD_WITHOUT_ETAG: &str = "record has no ETag";
 
 /// The state's lock, once the state is known not to be lost: a rejected save's handles fail
@@ -33,6 +39,14 @@ async fn lock_live(state: &AsyncMutex<WriteState>) -> Result<MutexGuard<'_, Writ
     let state = state.lock().await;
     state.ensure_live()?;
     Ok(state)
+}
+
+/// The version `meta` describes, if it names one.
+fn current_version(meta: &EntryMeta) -> Option<ServedVersion> {
+    meta.etag.clone().map(|etag| ServedVersion {
+        etag,
+        size: file_size(meta),
+    })
 }
 
 fn check_file_size(size: u64) -> Result<(), Errno> {
@@ -63,8 +77,17 @@ impl MountCore {
 
     /// Spec "The base ETag": the content this mount last served, else the current ETag.
     pub(crate) fn base_etag_for(&self, ino: Ino, current: Option<&ETag>) -> Option<ETag> {
-        let served = self.inner.files.base_etag(ino);
+        let served = self.inner.files.served(ino).map(|served| served.etag);
         served.or_else(|| current.cloned())
+    }
+
+    /// The base of a save over `meta`'s file (`base_etag_for`), with its size from the same
+    /// record as its ETag: the served version's, or `meta`'s.
+    fn base_version(&self, ino: Ino, meta: &EntryMeta) -> Option<ServedVersion> {
+        self.inner
+            .files
+            .served(ino)
+            .or_else(|| current_version(meta))
     }
 
     /// The version a file's record names. A file record without one breaks the protocol: no
@@ -94,8 +117,7 @@ impl MountCore {
     }
 
     /// Writes into the file's shared buffer. Past `MAX_FILE_BYTES` it is `EFBIG` before
-    /// anything else; a write that does not continue an append-only buffer switches it to a
-    /// whole-file buffer first. A single write longer than `u32::MAX` bytes is `EINVAL` before
+    /// anything else. A single write longer than `u32::MAX` bytes is `EINVAL` before
     /// anything is written, because the reply cannot count it (the kernel's `max_write` keeps real
     /// writes far below that). A handle released lately (a memory mapping's write-back) is
     /// `EBADF`, logged once.
@@ -112,10 +134,6 @@ impl MountCore {
             }
         })?;
         let mut state = lock_live(&shared).await?;
-        let appending = offset == state.size();
-        if state.is_appending() && !appending {
-            self.switch_to_whole(&mut state).await?;
-        }
         state
             .write_at(offset, &data)
             .map_err(|error| self.buffer_failure_of(ino, &error))?;
@@ -123,8 +141,8 @@ impl MountCore {
     }
 
     /// Only a size change is acted on; mode, owner and times are accepted and not stored. It
-    /// cuts the open buffer, or loads, cuts and saves a file nobody here has open. Virtual
-    /// files are read-only (`EROFS`).
+    /// cuts the open buffer, or cuts and saves a file nobody here has open. Virtual files are
+    /// read-only (`EROFS`).
     pub async fn setattr(
         &self,
         ino: Ino,
@@ -147,7 +165,7 @@ impl MountCore {
             match self.write_state(ino) {
                 Some(state) => {
                     let mut state = state.lock().await;
-                    self.truncate_buffer(&inode, &mut state, size).await?;
+                    self.truncate_buffer(&inode, &mut state, size)?;
                     // Queued again since the wait: no handle is left to flush the cut, and an
                     // upload now would race the batch carrying it.
                     let leftover = !state.has_handles()
@@ -175,9 +193,10 @@ impl MountCore {
         }
     }
 
-    /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount. The InodeLock is
-    /// held, so an append whose outcome is unknown is settled by committing it.
-    async fn truncate_buffer(
+    /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount, under its
+    /// InodeLock. Nothing is fetched: a cut only lowers the bytes kept from the base. A cut
+    /// to 0 is a rewrite: the base's signature starts if the base is cached.
+    fn truncate_buffer(
         &self,
         inode: &InodeGuard,
         state: &mut WriteState,
@@ -185,24 +204,18 @@ impl MountCore {
     ) -> Result<(), Errno> {
         debug_assert_eq!(inode.ino(), state.ino());
         state.ensure_live()?;
-        if state.is_appending() {
-            if state.pending().is_some() {
-                self.commit(inode, state).await?;
-            }
-            // Emptied, nothing of the old content survives: no need to load it, only to know
-            // which version the next save replaces (`truncate` handles that case).
-            if size > 0 {
-                self.switch_to_whole(state).await?;
-            }
-        }
         let ino = state.ino();
         state
             .truncate(size)
-            .map_err(|error| self.buffer_failure_of(ino, &error))
+            .map_err(|error| self.buffer_failure_of(ino, &error))?;
+        if size == 0 {
+            self.start_signature(state);
+        }
+        Ok(())
     }
 
-    /// `truncate(2)` on a file nobody here has open: load (only the bytes that survive),
-    /// cut, conditional save; errors reach the caller.
+    /// `truncate(2)` on a file nobody here has open: a fresh partial buffer on the base (no
+    /// load), cut, and a conditional save; errors reach the caller.
     async fn truncate_closed_file(&self, inode: &InodeGuard, size: u64) -> Result<(), Errno> {
         let ino = inode.ino();
         let path = self.path_of(ino)?;
@@ -212,65 +225,30 @@ impl MountCore {
             Kind::Symlink => return Err(Errno::EINVAL),
             Kind::File => {}
         }
-        let base_etag = self.base_etag_for(ino, meta.etag.as_ref());
-        let mut buffer = self.new_buffer(&path)?;
-        let etag = self.etag_of(&path, &meta)?;
-        self.load_into(&path, &etag, size.min(file_size(&meta)), &mut buffer)
-            .await?;
-        let mut state = WriteState::on_server(ino, buffer, base_etag);
+        // The bytes kept are read at the save, pinned to a version the record must name.
+        let current = ServedVersion {
+            etag: self.etag_of(&path, &meta)?,
+            size: file_size(&meta),
+        };
+        let base = self.inner.files.served(ino).unwrap_or(current);
+        let buffer = self.new_buffer(&path)?;
+        let mut state = WriteState::on_server(ino, buffer, Some(base.etag), base.size)
+            .map_err(|error| self.buffer_failure(&path, &error))?;
         state
             .truncate(size)
             .map_err(|error| self.buffer_failure(&path, &error))?;
         self.commit(inode, &mut state).await
     }
 
-    /// An append whose response was lost may or may not be on the server, so the version
-    /// the buffer is based on is uncertain. Only a commit (under the InodeLock) settles it;
-    /// paths without that lock refuse.
-    fn check_append_settled(&self, state: &WriteState) -> Result<(), Errno> {
-        if state.pending().is_none() {
-            return Ok(());
-        }
-        let path = self.path_of(state.ino())?;
-        Err(self.log_failure(Op::Append, &path, Errno::EIO, APPEND_OUTCOME_UNKNOWN))
-    }
-
-    /// An append-only buffer becomes a whole-file buffer: old content (pinned to the base
-    /// ETag, loaded in 1 MiB ranges) followed by the appended bytes. A changed file means the
-    /// appended bytes were based on content that no longer exists: `ESTALE`.
-    pub(crate) async fn switch_to_whole(&self, state: &mut WriteState) -> Result<(), Errno> {
-        let BufferMode::Append {
-            base_size,
-            base_etag,
-        } = state.mode().clone()
-        else {
-            return Ok(());
-        };
-        self.check_append_settled(state)?;
-        let path = self.path_of(state.ino())?;
-        let mut whole = self.new_buffer(&path)?;
-        if let Err(errno) = self
-            .load_into(&path, &base_etag, base_size, &mut whole)
-            .await
-        {
-            if errno == Errno::ESTALE {
-                state.mark_lost();
-            }
-            return Err(errno);
-        }
-        whole
-            .append_from(state.buffer())
-            .await
-            .map_err(|error| self.buffer_failure(&path, &error))?;
-        state.replace_with_whole(whole);
-        Ok(())
-    }
-
-    /// Reads a file this mount is writing from its buffer (Concurrency model rule 3). A
-    /// rejected save discarded the buffer: its handles read `ESTALE`.
+    /// Reads a file this mount is writing from its buffer (Concurrency model rule 3), after
+    /// fetching the holes the read covers. A pending save is settled first, under the locks
+    /// a save takes, in their order (spec "Lock order"): the state's lock is let go, the
+    /// path pass and the InodeLock taken, then the state's lock again; another handle may
+    /// have settled it meanwhile (`fill_holes` checks). A rejected save discarded the
+    /// buffer: its handles read `ESTALE`.
     pub(crate) async fn read_from_buffer(
         &self,
-        state: Arc<AsyncMutex<WriteState>>,
+        shared: Arc<AsyncMutex<WriteState>>,
         readable: bool,
         offset: u64,
         size: u32,
@@ -278,8 +256,22 @@ impl MountCore {
         if !readable {
             return Err(Errno::EBADF);
         }
-        let mut state = lock_live(&state).await?;
-        self.switch_to_whole(&mut state).await?;
+        let range = offset..offset.saturating_add(u64::from(size));
+        let mut state = lock_live(&shared).await?;
+        if state.pending().is_none() || state.holes_in(range.clone()).is_empty() {
+            self.fill_holes(None, &mut state, range).await?;
+            return self.read_buffer(&state, offset, size);
+        }
+        let ino = state.ino();
+        drop(state);
+        let _pass = self.pass_for(ino).await?;
+        let inode = self.lock_inode(ino).await;
+        let mut state = lock_live(&shared).await?;
+        self.fill_holes(Some(&inode), &mut state, range).await?;
+        self.read_buffer(&state, offset, size)
+    }
+
+    fn read_buffer(&self, state: &WriteState, offset: u64, size: u32) -> Result<Bytes, Errno> {
         state
             .buffer()
             .read_at(offset, size)

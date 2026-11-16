@@ -16,7 +16,7 @@ use super::write::{
 };
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::{IngestLimits, Ingested, ingest};
+use crate::ingest::{ExpectedContent, IngestLimits, Ingested, ingest};
 use crate::store::operation::Operation;
 
 const SET_METADATA_SQL: &str =
@@ -170,7 +170,7 @@ async fn ingest_edited(
         state.blobs.as_ref(),
         op.tenant,
         &ingest_limits,
-        None,
+        ExpectedContent::default(),
         &state.upload_slots,
     )
     .await

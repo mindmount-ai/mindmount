@@ -1,13 +1,19 @@
 use mindmount_client::{ClientError, WriteCondition};
+use mindmount_proto::content_hash::ContentHash;
+use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use uuid::Uuid;
 
 use crate::attr::file_size;
-use crate::buffer::{BufferMode, PendingUpload, WriteState};
-use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
+use crate::buffer::{PendingUpload, SaveKind, SignatureSlot, WriteState};
 use crate::content::ContentKey;
+use crate::core::file_table::ServedVersion;
+use crate::core::write::delta::{
+    RangeDelta, SaveChoice, choose_save, range_delta, range_delta_body,
+};
+use crate::core::write::rewrite::{Rewrite, RewriteDelta, delta_body};
 use crate::core::{Binding, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op, errno_for, is_no_answer};
 use crate::locks::InodeGuard;
@@ -17,6 +23,7 @@ use crate::remote::Fresh;
 /// content (Concurrency model rule 4).
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
 
+const REWRITE_DELTA_MISMATCH: &str = "mount bug: a rewrite delta built other content than its expected content hash; saved by a full upload instead";
 const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
 const EXCLUSIVE_CREATE_LOST: &str = "exclusive create lost: before its first save, the name was taken (or the file it replaces changed) elsewhere";
 
@@ -30,19 +37,19 @@ pub(in crate::core) fn outcome_unknown(error: &ClientError) -> bool {
 /// answered.
 pub(in crate::core) struct Attempt {
     pub result: Result<Fresh<EntryMeta>, ClientError>,
-    /// An append's byte count, or the whole size that was uploaded.
-    pub sent_len: u64,
-    /// The SHA-256 of a whole-file upload's body.
-    pub sent_sha: Option<String>,
+    /// The content hash of the file it sent: a full upload's. A range delta sends none.
+    pub sent_hash: Option<ContentHash>,
+    pub kind: SaveKind,
 }
 
 /// What an upload did to the file on the server.
 pub(in crate::core) enum UploadOutcome {
     /// The server holds the buffer as `meta`'s version.
     Saved(Fresh<EntryMeta>),
-    /// A retried whole-file upload was answered with the *earlier* attempt's recorded
-    /// result: the buffer still needs saving, on top of it.
-    ReplayedOlder(Fresh<EntryMeta>),
+    /// A retried upload of `SaveKind` was answered with what may be the *earlier* attempt's
+    /// recorded result (another content hash than sent, or none sent): the buffer still
+    /// needs saving, on top of it.
+    ReplayedOlder(Fresh<EntryMeta>, SaveKind),
     /// The base version is gone (`ESTALE`): the save is lost.
     Conflict,
     /// The response never arrived: the key is kept for the next commit (rule 4).
@@ -56,11 +63,12 @@ impl Attempt {
     pub fn outcome(self, retried: bool) -> UploadOutcome {
         match self.result {
             Ok(meta) => {
-                let replayed_older = retried
-                    && self.sent_sha.is_some()
-                    && meta.content_sha256.as_deref() != self.sent_sha.as_deref();
-                if replayed_older {
-                    UploadOutcome::ReplayedOlder(meta)
+                let answered = meta.content_hash.as_deref();
+                let these_bytes = self
+                    .sent_hash
+                    .is_some_and(|sent| answered == Some(sent.to_hex().as_str()));
+                if retried && !these_bytes {
+                    UploadOutcome::ReplayedOlder(meta, self.kind)
                 } else {
                     UploadOutcome::Saved(meta)
                 }
@@ -72,11 +80,20 @@ impl Attempt {
     }
 }
 
+/// The server refused the content: it does not have the expected content hash.
+fn is_content_mismatch(result: &Result<Fresh<EntryMeta>, ClientError>) -> bool {
+    matches!(
+        result,
+        Err(ClientError::Api { error: Some(error), .. }) if error.code == ErrorCode::ContentMismatch
+    )
+}
+
 impl MountCore {
-    /// Uploads a dirty buffer, conditional on the base ETag (spec "When uploads happen"),
-    /// under the file's InodeLock (Concurrency model rule 1). An upload whose response was
-    /// lost keeps its key (`SaveStatus::OutcomeUnknown`), and the next commit reuses it
-    /// (rule 4). A buffer a refused batch carried, unchanged since, is `EIO`.
+    /// Saves a dirty buffer, conditional on the base ETag (spec "When uploads happen"), under
+    /// the file's InodeLock (Concurrency model rule 1): a full upload or a range delta
+    /// (`choose_save`). An upload whose response was lost keeps its key (`SaveStatus::OutcomeUnknown`),
+    /// and the next commit reuses it (rule 4). A buffer a refused batch carried, unchanged
+    /// since, is `EIO`.
     pub(crate) async fn commit(
         &self,
         inode: &InodeGuard,
@@ -106,32 +123,45 @@ impl MountCore {
         Ok(())
     }
 
-    /// One upload of the buffer (or, for a lost append, of exactly the bytes that append sent).
+    /// One save: the whole buffer, its holes fetched first, or a range delta, which copies
+    /// the holes from the base on the server and so fetches nothing (spec "Saving").
     async fn upload_once(&self, state: &mut WriteState, path: &FsPath) -> Result<(), Errno> {
         let retrying = state.pending();
-        let too_big_for_an_append = state.buffer().len() > IN_MEMORY_UPLOAD_MAX_BYTES;
-        if retrying.is_none() && too_big_for_an_append {
-            // An append body is sent from memory; more bytes than that go as a streamed
-            // whole-file upload instead.
-            self.switch_to_whole(state).await?;
-        }
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
-        let attempt = match state.mode().clone() {
-            BufferMode::Append {
-                base_size,
-                base_etag,
-            } => {
-                self.send_append(state, path, base_size, &base_etag, retrying, key)
-                    .await?
-            }
-            BufferMode::Whole { base } => {
-                self.send_whole(state, path, base.condition(), key).await?
-            }
+        let inline_max = Some(self.inner.group_commit.inline_limit());
+        let attempt = match choose_save(state, inline_max) {
+            SaveChoice::Full => self.send_full(state, path, key, None).await?,
+            SaveChoice::RangeDelta(delta) => self.send_range_delta(state, path, delta, key).await?,
+            SaveChoice::Rewrite => match self.rewrite_delta(state, path).await? {
+                Rewrite::Delta(delta) => {
+                    let attempt = self.send_rewrite_delta(state, path, delta, key).await?;
+                    self.full_upload_if_mismatched(state, path, key, attempt)
+                        .await?
+                }
+                // A pending `PATCH` is resent as one: its signature was cancelled meanwhile.
+                Rewrite::NoSignature if retrying.is_some() => {
+                    let delta = range_delta(state);
+                    self.send_range_delta(state, path, delta, key).await?
+                }
+                Rewrite::NoSignature => self.send_full(state, path, key, None).await?,
+                Rewrite::HalfTheFile { hash } => {
+                    self.send_full(state, path, key, Some(hash)).await?
+                }
+            },
         };
-        let sent_len = attempt.sent_len;
-        let outcome = attempt.outcome(retrying.is_some());
-        self.apply_upload_outcome(state, path, outcome, sent_len)
-            .await
+        // A full upload after a refused delta used a new key: not a retry.
+        let retried = retrying.is_some_and(|pending| pending.kind == attempt.kind);
+        let outcome = attempt.outcome(retried);
+        if let (Some(pending), UploadOutcome::ReplayedOlder(meta, _)) = (retrying, &outcome) {
+            tracing::debug!(
+                key = %pending.key,
+                kind = ?pending.kind,
+                sent_len = pending.sent_len,
+                answered_len = file_size(meta),
+                "a retried save's answer may be the earlier attempt's: one more save follows"
+            );
+        }
+        self.apply_upload_outcome(state, path, outcome).await
     }
 
     /// Applies what an upload did, under the file's InodeLock: a direct upload's and a batch
@@ -141,17 +171,11 @@ impl MountCore {
         state: &mut WriteState,
         path: &FsPath,
         outcome: UploadOutcome,
-        sent_len: u64,
     ) -> Result<(), Errno> {
         match outcome {
-            UploadOutcome::Saved(meta) => {
-                self.after_upload(state, path, meta, sent_len, true);
-                Ok(())
-            }
-            UploadOutcome::ReplayedOlder(meta) => {
-                self.after_upload(state, path, meta, sent_len, false);
-                state.mark_unsaved_after_replay();
-                Ok(())
+            UploadOutcome::Saved(meta) => self.after_upload(state, path, meta, None),
+            UploadOutcome::ReplayedOlder(meta, kind) => {
+                self.after_upload(state, path, meta, Some(kind))
             }
             UploadOutcome::Conflict => {
                 state.mark_lost();
@@ -177,130 +201,211 @@ impl MountCore {
         }
     }
 
-    /// Appended bytes never change: a retry re-sends exactly the bytes the lost append sent.
-    async fn send_append(
+    /// A full upload: the holes fetched first, then the whole buffer on the base.
+    /// `known_hash`: the buffer's content hash, when a rewrite's diff computed it already.
+    async fn send_full(
         &self,
         state: &mut WriteState,
         path: &FsPath,
-        base_size: u64,
-        base_etag: &ETag,
-        retrying: Option<PendingUpload>,
+        key: Uuid,
+        known_hash: Option<ContentHash>,
+    ) -> Result<Attempt, Errno> {
+        let len = state.size();
+        self.fill_from_base(state, 0..len).await?;
+        let condition = state.base().condition();
+        self.send_whole(state, path, condition, key, known_hash)
+            .await
+    }
+
+    /// Sends a rewrite delta onto the base (`If-Match`) with the expected content hash, from
+    /// its temp file. The key is recorded as pending, with its kind, before the request.
+    async fn send_rewrite_delta(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        delta: RewriteDelta,
         key: Uuid,
     ) -> Result<Attempt, Errno> {
-        let sent_len = retrying.map_or(state.buffer().len(), |pending| pending.sent_len);
-        let bytes = state
-            .buffer()
-            .read_prefix(sent_len)
-            .map_err(|error| self.buffer_failure(path, &error))?;
-        state.start_upload(PendingUpload { key, sent_len });
+        let if_match = state
+            .base_etag()
+            .cloned()
+            .expect("a rewrite delta is chosen only onto a known base version");
+        let body = delta_body(&delta).map_err(|error| self.buffer_failure(path, &error))?;
+        let result_len = state.size();
+        state.start_upload(PendingUpload {
+            key,
+            sent_len: result_len,
+            kind: SaveKind::Patch,
+        });
         let result = self
             .inner
             .remote
-            .append(path, bytes, base_size, base_etag, key)
+            .patch(path, body, result_len, &if_match, Some(delta.hash), key)
             .await;
         Ok(Attempt {
             result,
-            sent_len,
-            sent_sha: None,
+            sent_hash: Some(delta.hash),
+            kind: SaveKind::Patch,
         })
+    }
+
+    /// A rewrite delta refused with `422 content_mismatch` built other bytes than the buffer:
+    /// a bug in the mount's diff, logged with the base and the expected hash. Nothing was
+    /// stored, so the file is saved by one full upload on the same base, under a new key, and
+    /// the signature is dropped. Any other answer is returned as it is.
+    async fn full_upload_if_mismatched(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        key: Uuid,
+        attempt: Attempt,
+    ) -> Result<Attempt, Errno> {
+        if !is_content_mismatch(&attempt.result) {
+            return Ok(attempt);
+        }
+        state.upload_not_applied();
+        *state.signature_slot() = SignatureSlot::None;
+        let detail = format!(
+            "{REWRITE_DELTA_MISMATCH}: base={} expected_hash={} key={key}",
+            state.base_etag().map_or("none", ETag::as_str),
+            attempt
+                .sent_hash
+                .map(|hash| hash.to_hex())
+                .unwrap_or_default(),
+        );
+        self.inner
+            .errors
+            .record(Op::Save.into(), path, Errno::EIO, &detail);
+        self.send_full(state, path, Uuid::new_v4(), attempt.sent_hash)
+            .await
     }
 
     /// Uploads the whole buffer on `condition` (see `SaveBase::condition`). The key is
     /// recorded as pending before the request, so a lost answer is retried with it (rule 4).
+    /// `known_hash`: as for `send_full`.
     async fn send_whole(
         &self,
         state: &mut WriteState,
         path: &FsPath,
         condition: WriteCondition,
         key: Uuid,
+        known_hash: Option<ContentHash>,
     ) -> Result<Attempt, Errno> {
-        let (body, sha) = state
+        let (body, hash) = state
             .buffer()
-            .upload_body()
+            .upload_body(known_hash)
             .await
             .map_err(|error| self.buffer_failure(path, &error))?;
-        let sent_len = state.size();
-        state.start_upload(PendingUpload { key, sent_len });
+        state.start_upload(PendingUpload {
+            key,
+            sent_len: state.size(),
+            kind: SaveKind::Put,
+        });
         let result = self
             .inner
             .remote
-            .put(path, body, Some(sent_len), condition, key)
+            .put(path, body, Some(state.size()), condition, key, Some(hash))
             .await;
         Ok(Attempt {
             result,
-            sent_len,
-            sent_sha: Some(sha),
+            sent_hash: Some(hash),
+            kind: SaveKind::Put,
         })
     }
 
-    /// `sent_len`: an append's byte count (those bytes leave the buffer; any written since
-    /// stay dirty), or the whole size that was uploaded. `buffer_is_this_version`: false when
-    /// the server replayed an older attempt, so neither the content cache nor the kernel's
-    /// pages hold `meta`'s version.
+    /// Sends the buffer's range delta onto its base (`If-Match`), streamed from the buffer,
+    /// with no expected content hash: it copies exactly what was written (spec decision 1).
+    /// The key is recorded as pending, with its kind, before the request.
+    async fn send_range_delta(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        delta: RangeDelta,
+        key: Uuid,
+    ) -> Result<Attempt, Errno> {
+        let if_match = state
+            .base_etag()
+            .cloned()
+            .expect("a range delta is chosen only onto a known base version");
+        let body = range_delta_body(state).map_err(|error| self.buffer_failure(path, &error))?;
+        state.start_upload(PendingUpload {
+            key,
+            sent_len: delta.result_len,
+            kind: SaveKind::Patch,
+        });
+        let result = self
+            .inner
+            .remote
+            .patch(path, body, delta.result_len, &if_match, None, key)
+            .await;
+        Ok(Attempt {
+            result,
+            sent_hash: None,
+            kind: SaveKind::Patch,
+        })
+    }
+
+    /// The save's answer `meta` becomes the buffer's base (`WriteState::rebase`, spec
+    /// "Saving"). `replayed`: the kind of a retried request whose answer may be an older
+    /// attempt's (`WriteState::rebase_after_replay`), so neither the content cache nor the
+    /// kernel's pages hold `meta`'s version. An answer
+    /// that names no version leaves nothing a later save or hole read could be pinned to: the
+    /// save is shown (it happened), and the state is lost, so this call fails with `EIO`
+    /// (logged) and every later one on these handles with `ESTALE`.
     fn after_upload(
         &self,
         state: &mut WriteState,
         path: &FsPath,
         meta: Fresh<EntryMeta>,
-        sent_len: u64,
-        buffer_is_this_version: bool,
-    ) {
+        replayed: Option<SaveKind>,
+    ) -> Result<(), Errno> {
         let changed_at = state.facts().unsaved_change_at();
-        state.mark_saved(meta.etag.clone());
-        let version = ContentKey::whole_of(&meta);
-        if state.is_appending() {
-            self.rebase_after_append(state, path, &meta, sent_len);
-        } else if buffer_is_this_version {
-            self.cache_saved(state, &meta);
-        }
-        if buffer_is_this_version {
-            self.inner
-                .files
-                .note_saved_from_kernel(state.ino(), meta.etag.clone(), version);
-            if let (Some(etag), Some(changed_at)) = (meta.etag.clone(), changed_at) {
-                self.inner
-                    .files
-                    .remember_saved_change(state.ino(), etag, changed_at);
-            }
-        } else {
-            self.inner
-                .files
-                .set_served_etag(state.ino(), meta.etag.clone());
-        }
-        self.apply_own_change(path, OwnChange::Wrote { meta });
-    }
-
-    /// The saved bytes leave an append buffer, whose base becomes the version just saved.
-    /// When that cannot happen (the answer names no version, or the local disk failed), a
-    /// later append could not be conditional or would send the bytes twice: these handles
-    /// refuse further changes instead.
-    fn rebase_after_append(
-        &self,
-        state: &mut WriteState,
-        path: &FsPath,
-        meta: &EntryMeta,
-        sent_len: u64,
-    ) {
+        state.mark_saved();
         let Some(etag) = meta.etag.clone() else {
             state.mark_lost();
-            self.log_failure(Op::Append, path, Errno::EIO, SAVED_WITHOUT_ETAG);
-            return;
+            self.apply_own_change(path, OwnChange::Wrote { meta });
+            return Err(self.log_failure(Op::Save, path, Errno::EIO, SAVED_WITHOUT_ETAG));
         };
-        if let Err(error) = state.rebase_append(file_size(meta), etag, sent_len) {
-            state.mark_lost();
-            self.buffer_failure(path, &error);
+        let size = file_size(&meta);
+        let version = ContentKey::whole_of(&meta);
+        let served = ServedVersion {
+            etag: etag.clone(),
+            size,
+        };
+        if let Some(kind) = replayed {
+            state.rebase_after_replay(etag, size, kind);
+            self.inner.files.set_served(state.ino(), Some(served));
+        } else {
+            state.rebase(etag, size);
+            self.cache_saved(state, &meta);
+            if let Some(changed_at) = changed_at {
+                self.inner.files.remember_saved_change(
+                    state.ino(),
+                    served.etag.clone(),
+                    changed_at,
+                );
+            }
+            self.inner
+                .files
+                .note_saved_from_kernel(state.ino(), Some(served), version);
         }
+        self.apply_own_change(path, OwnChange::Wrote { meta });
+        Ok(())
     }
 
     /// Keeps a just-saved small file in the content cache, so the next open needs no `GET`.
     /// A file above `whole_file_max_bytes` is read by ranges, never as a cached whole copy.
     /// The copy runs detached on the blocking pool: the save publishes its new record with
     /// no await in between (an await there lets a `getattr` answer the old times). A change
-    /// to the buffer during the copy leaves the version uncached.
+    /// to the buffer during the copy leaves the version uncached. A buffer with holes (a
+    /// range delta copied them on the server) does not hold the version: not cached.
     fn cache_saved(&self, state: &WriteState, meta: &EntryMeta) {
         let len = state.buffer().len();
         let fits =
             len <= self.inner.config.whole_file_max_bytes && len <= self.inner.content.capacity();
+        if !state.holes_in(0..len).is_empty() {
+            return;
+        }
         let (Some(key), Some(etag)) = (ContentKey::whole_of(meta), &meta.etag) else {
             return;
         };

@@ -45,7 +45,7 @@ const NEIGHBOUR_TENANTS: &str =
 fn seed_files_sql(tenants: &str, files: i64) -> String {
     format!(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text,
-                            content_sha256, size_bytes, created_by, modified_by)
+                            content_hash, size_bytes, created_by, modified_by)
          SELECT st.t, '/kb/companies/c' || (i / 5) || '/doc' || i || '.md', 'file',
                 (SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/'),
                 f.body, sha256(int8send(i)), octet_length(f.body), 's', 's'

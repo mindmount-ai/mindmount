@@ -21,6 +21,8 @@ docker/mount-bench/run.sh            # every group, every benchmark profile
 docker/mount-bench/run.sh --smoke    # the small fixtures; ends with a compare of the run against itself
 docker/mount-bench/run.sh --profile cloud-like   # the local-disk passes, then only that profile
 docker/mount-bench/run.sh --versioned            # history on (30 days) for the tenant
+docker/mount-bench/run.sh --group large          # only the large-file group (never part of a default run)
+BENCH_SQLITE_COMMITS=3 docker/mount-bench/run.sh --group large --profile local
 docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR
 ```
 
@@ -35,6 +37,62 @@ both runs' history lines.
 `remote-mount`, or `real-s3` (which needs `BENCH_S3_BUCKET`); another name exits 2 and prints the
 list. The header's `profiles_measured` says what the run measured, and the report and `compare`
 cover only those.
+
+`--group NAME` runs one group: `npm`, `git`, `grep`, or the opt-in `large`; another name exits 2
+and prints the list. A run without `--group` runs `npm`, `git` and `grep` and never `large`. The
+header's `groups` says what ran.
+
+## The large group
+
+Five steps of an agent writing into big files, each named by what it does: "append 1 KB to a
+1 GiB log", "SQLite single-row commits on a 100 MB database", "256 random 4 KiB writes across
+1 GiB", "rewrite a 200 MB CSV, one line changed", "rewrite a 200 MB CSV, one line inserted". The
+scripts are in `suite/large/` (Node, SQLite through the built-in `node:sqlite`). With `--smoke`
+every size divides by 64.
+
+- **Files** are made once per run on the runner's disk, from a fixed seed, and copied into the
+  step's folder before the step (untimed, then synced and settled). The CSV of the rewrites is
+  instead uploaded through the server's API on the mount, as a file this mount did not save
+  (the mount does not cache its own large saves yet), and waited for until the mount shows it.
+  The rewrites then `cat` the file once, as an editor does, so the content cache holds its chunks.
+- **`BENCH_SQLITE_COMMITS`** (default 3) is the number of single-row commits of the SQLite
+  step on a 100 MB database, each its own transaction with SQLite's default rollback journal.
+  The count is small because each commit writes a new object of the database's size inside
+  object storage, and the replaced object is kept for the delete grace: 100 commits would need
+  about 10 GB of copies. Set the variable for more. The header records it.
+- **Byte counters.** `run.sh` answers the suite's `counters` request with the mount container's
+  `eth0` `tx_bytes` and `rx_bytes`; the suite reads them before the step and after the step's
+  counts settled, so saves at release are counted. The step line records `tx_bytes`, `rx_bytes`,
+  `changed_bytes`, `saves` (the step's `PUT`, `PATCH` and `POST` file requests and `POST
+  /v1/batch`, from `/metrics`), `file_bytes`, and for the append and the random writes
+  `open_rx_bytes`, the bytes received while the file was opened (the script reads the counters
+  around its `open`). `tx_bytes` includes the TCP acknowledgements of bytes the mount receives, so
+  a step that reads a lot shows more sent bytes than its requests carry. Local disk has no
+  counters.
+- **Object storage written.** The step line also records `object_uploaded_bytes` and
+  `object_copied_bytes`: the change of the server's `mindmount_object_bytes_written_total`, by
+  how (`uploaded` by the server, `copied` inside object storage), read from `/metrics` around the
+  step like the request counts. The report shows them as one column, "Object storage written
+  (uploaded + copied)", not gated. Mount only; a run from before the counter shows `-`.
+- **SQLite's changed bytes** come from an untimed counting pass on local disk (pass 1): the same
+  commits, with every page hashed before and after each. SQLite writes the same pages for the
+  same statements, so the mount's run changes as many.
+- **The report** adds a bytes table per profile: `Sent`, `Changed`, `Saves`, the `Limit` (2 ×
+  changed + 64 KiB × saves), `Gate` (`pass` or `miss`; the one verdict in the report, and it does
+  not change the exit code; an open that receives more than 64 KiB is also a `miss`), `Open
+  received`, the file size (what a full upload sends per save) and the time and bytes per save.
+  Per-save figures divide by the step's saves; the SQLite row also has per-commit figures (time
+  and bytes divided by its commits), so a 3-commit run and a 100-commit run compare. A step's
+  time leaves out the waits for the counters (the step line keeps them as `channel_seconds`).
+  `compare` adds `Sent before → after` for the group.
+- **A failed scenario** is logged as a failed step with no byte fields; the suite goes on.
+- **Object storage on disk.** With `--group large`, RustFS keeps its objects on a disk volume
+  instead of memory (`large-data.yaml`, removed with the run's `down -v`): a full-size run writes
+  several GiB of objects that stay until the server's delete grace ends. Other groups keep memory,
+  so their numbers stay comparable. The report header says where the objects were.
+- **A full upload's wall time** comes from the baseline run (the run at the commit before delta
+  writes), not from a computation: the report's per-save size says what a full upload sends, not
+  how long it takes.
 
 Each step ends with `sync` on a marker file (`.bench-sync` at the root of the place), inside the
 timing. On the mount that returns once the server holds the step's work, so a step is not cut
@@ -61,7 +119,8 @@ docker/mount-bench/run.sh compare target/bench/<before> target/bench/<after>
 ```
 
 Prints, for each benchmark profile both runs have (and the real-S3 run when both have it), a
-table of `Step | Before | After | After ÷ before | Requests before → after` for the mount.
+table of `Step | Before | After | After ÷ before | Requests before → after` for the mount, and
+for the large group a table of the bytes sent before → after.
 When the two headers differ in anything but the commit, the dirty flag, the start time and the
 real-S3 prefix, a `Header differences:` section comes first: a comparison across different
 machines or settings is not a comparison of the code. It runs in a throwaway runner container,

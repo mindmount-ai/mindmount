@@ -92,6 +92,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayref"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
+
+[[package]]
 name = "astral-tokio-tar"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1601,6 +1607,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast_rsync"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d97c4d6e20491c84c60612a24660fc1fbfc56bfe24f5b49e6a9fd3259010794"
+dependencies = [
+ "arrayref",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2689,6 +2704,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "memoffset"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2809,18 +2833,18 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "fast_rsync",
  "fuser",
  "futures",
  "globset",
- "hex",
  "libc",
+ "memmap2",
  "mindmount-client",
  "mindmount-mount",
  "mindmount-proto",
  "mindmount-testkit",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "tempfile",
  "tokio",
  "toml 1.1.8+spec-1.1.0",
@@ -2832,11 +2856,16 @@ dependencies = [
 name = "mindmount-proto"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "chrono",
+ "fast_rsync",
+ "hex",
  "percent-encoding",
+ "rand 0.10.3",
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sha2 0.11.1",
  "sqlx",
  "thiserror",
  "utoipa",

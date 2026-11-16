@@ -603,7 +603,7 @@ pub struct ChangeEntry {
     pub path: Option<FsPath>,
     pub old_path: Option<FsPath>,
     pub redacted: bool,
-    pub content_sha256: Option<String>,
+    pub content_hash: Option<String>,
     pub size_bytes: Option<i64>,
     pub actor: String,
     pub context: Option<serde_json::Value>,
@@ -636,7 +636,7 @@ pub struct VersionEntry {
     pub updated_at: DateTime<Utc>,
     pub actor: String,
     pub size_bytes: Option<i64>,
-    pub content_sha256: Option<String>,
+    pub content_hash: Option<String>,
     pub has_content: bool,
 }
 
@@ -731,8 +731,8 @@ pub struct PastEntry {
     pub actor: Option<String>,
     pub op: Option<ChangeOp>,
     pub size_bytes: Option<i64>,
-    /// Lowercase hex.
-    pub content_sha256: Option<String>,
+    /// The Dropbox content hash (`content_hash::ContentHash`), lowercase hex.
+    pub content_hash: Option<String>,
 }
 
 impl PastEntry {
@@ -747,7 +747,7 @@ impl PastEntry {
             actor: None,
             op: None,
             size_bytes: None,
-            content_sha256: None,
+            content_hash: None,
         }
     }
 }

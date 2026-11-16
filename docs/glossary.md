@@ -29,26 +29,39 @@ English. A new internal term is added here first.
 - **Blob**: file content stored in S3 storage instead of in Postgres. Every upload is its own
   object, named by a random key; content is never shared by hash, so two files with the same
   bytes are two objects. The file that stored it references it by key (`object_key`), and
-  later its versions do too. Once no file and no version references a key, the object is
-  queued for deletion (the `object_deletes` table) and deleted after a grace period.
+  later its versions do too. Every row that names a key also stores the object's block
+  hashes (`content_blocks`, see "Content hash"). Once no file and no version references a
+  key, the object is queued for deletion (the `object_deletes` table) and deleted after a
+  grace period.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
 - **Content cache**: the mount's copy of file content on local disk, kept under
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.
+- **Content hash**: a file's identity (`content_hash`): the Dropbox content hash, SHA-256 of
+  each 4 MiB block, then SHA-256 of those block digests in order. It is not the `sha256sum` of
+  the file. The server computes it for every write; a write that sends the expected hash
+  (`x-mindmount-content-hash`) is refused with `422 content_mismatch` when it differs.
+  `mindmount hash <file>` prints it for a local file. The block hashes of a blob are stored
+  with its key, so a change to some blocks rehashes only those.
 - **Delete queue**: S3 keys that no file and no version references any more (the
   `object_deletes` table), deleted by a background job after a grace period.
+- **Delta write**: a `PATCH` of a file whose body is a librsync delta against the version
+  `If-Match` names: literals carry new bytes, copies take ranges of that version. The server
+  builds the result and stores it as a `PUT` of the whole would be (inline or a new blob,
+  same history and idempotency rules), so a change to a large file sends only what
+  changed.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
   yet. Example: after `write()` and before `close()`. After `close()` a new file's save, a save left to the last
   release, or a save whose close wait failed may still wait in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
+- **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
+  within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
 - **Folder version**: the record of when a folder existed while its parent was versioned,
   from its first entry (a file, a link or an anchor) to its last (`folder_versions`). A
   point-in-time view of a folder reads its subfolders from these rows.
-- **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
-  within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
 - **Group commit**: the mount's way of saving: saves and deletes wait in a queue for up to
   `group_commit_window_ms` (10 ms by default) and go to the server together, as one batch.
 - **History policy**: whether the changes of the files below a folder keep versions: `on`
@@ -92,6 +105,11 @@ English. A new internal term is added here first.
 - **Open mode**: the server setting `auth.mode = "none"`, for local development only. The
   caller comes from `x-mindmount-*` headers instead of a JWT; with no headers the request
   runs as root (an admin that ACLs do not limit).
+- **Partial buffer**: the mount's copy of a file open for writing: a temp file as long as
+  the file that holds only the bytes written and the bytes read from the version the next
+  save replaces (its base). Opening fetches nothing; a read fetches the ranges it needs
+  from that version first, and never over written bytes. Every write handle on the file in
+  one mount shares it.
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
 - **Pending upload**: an S3 upload in progress, registered (the `object_uploads` table)
@@ -101,6 +119,10 @@ English. A new internal term is added here first.
   the files and folders directly in it then. It is refused where history did not cover that
   moment (before a history start under it, after history was turned off there, or where
   history was never on).
+- **Range delta**: the delta write the mount sends for appends, writes at offsets and cuts
+  of a large file: a copy of the base for every range not changed since it, a literal for
+  each changed range. Built from the partial buffer's ranges alone (no diff, no download),
+  and sent without an expected content hash.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
@@ -110,11 +132,17 @@ English. A new internal term is added here first.
   deleted file comes back with its own node id (an undelete), and its history continues.
 - **Resumed version**: an ended version made current again when history turns back on for
   its file and nothing changed the file since; no baseline is needed then.
+- **Rewrite delta**: the delta write the mount sends for a large file opened with `O_TRUNC`
+  (or cut to 0) and written again: `fast_rsync`'s diff of the new content against a
+  signature of the base, computed from the content cache only. Sent with the expected content
+  hash; a base not wholly cached, or a diff of half the file or more, is a full upload.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
   released. `close` of an edited file waits for its save; a new file's save may wait in the group commit
   queue for a few milliseconds after `close` returns.
-  A save succeeds only if the file is still the version the mount last saw.
+  A save succeeds only if the file is still the version the mount last saw. A save of a
+  file over the inline limit is a delta write (a range delta or a rewrite delta) when the
+  delta is less than half the file; otherwise it is a full upload.
 - **Searchable text**: the text server grep searches for a file, kept in the file's
   `content_text` column. Today it is the content of a small text file; later it will also
   be text extracted from a binary document (a docx turned into markdown). By the read rule

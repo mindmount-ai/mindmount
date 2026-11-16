@@ -16,13 +16,13 @@ use crate::app::AppState;
 use crate::config::TenantDefaults;
 use crate::db::Opening;
 use crate::error::{AppError, AppResult};
-use crate::ingest::{Ingested, Stored};
+use crate::ingest::{Ingested, Stored, content_hash_of};
 use crate::store::access::{Access, check_requested_path};
 use crate::store::advisory_locks::{lock_paths, lock_paths_reading_settings};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::delete_and_remember;
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
 use crate::store::locking::{LockTarget, Locked, TxEnd, with_locked_attempt};
 use crate::store::media::guess_media_type;
 use crate::store::operation::Operation;
@@ -517,7 +517,7 @@ pub(super) fn if_match_precondition(
 fn inline_content(body: &Bytes) -> Ingested {
     Ingested {
         stored: Stored::inline_shared(body),
-        sha256: Sha256::of(body),
+        hash: content_hash_of(body),
         size: body.len() as u64,
         upload: None,
     }

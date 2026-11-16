@@ -13,9 +13,20 @@ export const STEPS = {
   ],
   git: ["git clone", "git status", "git checkout", "rm -rf the clone"],
   grep: ["cold grep -r", "warm grep -r", "find -type f", "ls -lR"],
+  large: [
+    "append 1 KB to a 1 GiB log",
+    "SQLite single-row commits on a 100 MB database",
+    "256 random 4 KiB writes across 1 GiB",
+    "rewrite a 200 MB CSV, one line changed",
+    "rewrite a 200 MB CSV, one line inserted",
+  ],
 };
 
 export const GROUPS = ["npm", "git", "grep"];
+
+// Run only when asked for (run.sh --group NAME): a default run never starts them, since they move
+// gigabytes.
+export const OPT_IN_GROUPS = ["large"];
 
 export const PROFILES_IN_ORDER = ["local", "cloud-like", "remote-mount"];
 
@@ -30,7 +41,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else if (Object.hasOwn(STEPS, arg ?? "")) {
     console.log(STEPS[arg].join("\n"));
   } else {
-    console.error(`usage: node steps.mjs <${GROUPS.join("|")}|--profiles>`);
+    console.error(`usage: node steps.mjs <${[...GROUPS, ...OPT_IN_GROUPS].join("|")}|--profiles>`);
     process.exit(2);
   }
 }

@@ -40,7 +40,7 @@ async fn deletes_everything_under_the_folder() {
         count(
             &app,
             "SELECT count(*) FROM changes WHERE op = 'delete' AND path IN ('/d/a.md', '/d/b/c.md')
-               AND content_sha256 IS NOT NULL AND size_bytes = 1"
+               AND content_hash IS NOT NULL AND size_bytes = 1"
         )
         .await,
         2

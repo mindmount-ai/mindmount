@@ -16,6 +16,8 @@ pub enum ErrorCode {
     ExternalKeyConflict,
     VersionConflict,
     TooLarge,
+    /// The content does not have the expected content hash the request carried.
+    ContentMismatch,
     Unavailable,
     Internal,
 }
@@ -26,7 +28,8 @@ crate::names::wire_names!(ErrorCode, "error code", {
     AlreadyExists => "already_exists", NotADirectory => "not_a_directory",
     IsADirectory => "is_a_directory", LinkLoop => "link_loop",
     ExternalKeyConflict => "external_key_conflict", VersionConflict => "version_conflict",
-    TooLarge => "too_large", Unavailable => "unavailable", Internal => "internal",
+    TooLarge => "too_large", ContentMismatch => "content_mismatch",
+    Unavailable => "unavailable", Internal => "internal",
 });
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -60,7 +63,7 @@ mod tests {
     }
 
     /// Every variant. A new variant needs a line here and a bump of the length.
-    const ALL_CODES: [ErrorCode; 14] = [
+    const ALL_CODES: [ErrorCode; 15] = [
         ErrorCode::InvalidPath,
         ErrorCode::InvalidRequest,
         ErrorCode::Unauthenticated,
@@ -73,6 +76,7 @@ mod tests {
         ErrorCode::ExternalKeyConflict,
         ErrorCode::VersionConflict,
         ErrorCode::TooLarge,
+        ErrorCode::ContentMismatch,
         ErrorCode::Unavailable,
         ErrorCode::Internal,
     ];

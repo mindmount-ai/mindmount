@@ -97,6 +97,9 @@ pub(crate) struct Inner {
     pub renames: RenameGate,
     /// Spec "Mount: group commit": saves after `close` wait here and go in batches.
     pub group_commit: GroupCommit,
+    /// Test seam: where the next signature task pauses (`write::SignatureHold`).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub signature_hold: std::sync::Mutex<Option<Arc<write::SignatureHold>>>,
     /// Spec "The queue in the mount's view": what `rmdir` answers locally from.
     pub listings: LastListings,
     /// Spec "Folder prefetch": recent folder listings and lookup-miss counts.
@@ -108,8 +111,6 @@ pub(crate) struct Inner {
 pub(crate) enum RecordOnFailure {
     /// The failure says nothing about the record.
     Keep,
-    /// An `ESTALE`: the record named a version that is gone, so the kernel's retry re-stats.
-    DropIfStale,
     /// A real `404`: the path is gone.
     DropIfNotFound,
 }
@@ -184,6 +185,8 @@ impl MountCore {
             released_writes: ReleasedWrites::default(),
             renames: RenameGate::default(),
             group_commit: GroupCommit::default(),
+            #[cfg(any(test, feature = "test-seams"))]
+            signature_hold: std::sync::Mutex::default(),
             listings: LastListings::default(),
             recent_listings: RecentListings::new(config.metadata_freshness),
             config,
@@ -273,6 +276,40 @@ impl MountCore {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn answer_status(&self, kind: RequestKind, status: u16) -> Arc<Hold> {
         self.inner.remote.answer_status(kind, status)
+    }
+
+    /// Test seam: the next rewrite's signature task pauses before it opens chunk `chunk` of
+    /// its base, until the hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn hold_signature_at(&self, chunk: u64) -> Arc<write::SignatureHold> {
+        let hold = write::SignatureHold::new(chunk);
+        *self.inner.signature_hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    /// Test seam: evicts chunk `index` of a version from the content cache; whether it was
+    /// cached.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn remove_cached_chunk(
+        &self,
+        node_id: mindmount_proto::ids::NodeId,
+        version: mindmount_proto::ids::Version,
+        index: u64,
+    ) -> bool {
+        let key = crate::content::ContentKey::chunk(node_id, version, index);
+        self.inner.content.remove(&key)
+    }
+
+    /// Test seam (see `Remote::refuse_next`): the next request of `kind` is answered with
+    /// `status` and `error` without being sent.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn refuse_next(
+        &self,
+        kind: RequestKind,
+        status: u16,
+        error: mindmount_proto::error::ApiError,
+    ) {
+        self.inner.remote.refuse_next(kind, status, error);
     }
 
     /// Spec "Waiting": waits for the batch in flight, sends what is queued at once, and waits
@@ -685,7 +722,6 @@ impl MountCore {
         let errno = errno_for(error, op);
         let proved_wrong = match record {
             RecordOnFailure::Keep => false,
-            RecordOnFailure::DropIfStale => errno == Errno::ESTALE,
             RecordOnFailure::DropIfNotFound => is_not_found(error),
         };
         if proved_wrong {
@@ -754,12 +790,6 @@ mod tests {
     async fn keep_never_drops_the_record() {
         assert!(record_survives(stale(), RecordOnFailure::Keep));
         assert!(record_survives(not_found(), RecordOnFailure::Keep));
-    }
-
-    #[tokio::test]
-    async fn drop_if_stale_drops_only_on_a_conflict() {
-        assert!(!record_survives(stale(), RecordOnFailure::DropIfStale));
-        assert!(record_survives(not_found(), RecordOnFailure::DropIfStale));
     }
 
     #[tokio::test]

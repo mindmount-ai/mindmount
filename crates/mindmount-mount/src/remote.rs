@@ -14,6 +14,9 @@ use mindmount_client::{
     reqwest,
 };
 use mindmount_proto::api::{BatchItemResult, MoveRequest, ReadBatchRequest};
+use mindmount_proto::content_hash::ContentHash;
+#[cfg(any(test, feature = "test-seams"))]
+use mindmount_proto::error::ApiError;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, ListResponse};
@@ -106,7 +109,7 @@ request_kinds! {
     Get => "get",
     Range => "range",
     Put => "put",
-    Append => "append",
+    Patch => "patch",
     Delete => "delete",
     Move => "move",
     ReadBatch => "read_batch",
@@ -310,6 +313,16 @@ pub struct Remote {
     health: Mutex<Health>,
     #[cfg(any(test, feature = "test-seams"))]
     hold: Mutex<Option<Arc<Hold>>>,
+    #[cfg(any(test, feature = "test-seams"))]
+    refusal: Mutex<Option<Refusal>>,
+}
+
+/// Test seam: the next request of `kind` is answered with this error without being sent.
+#[cfg(any(test, feature = "test-seams"))]
+struct Refusal {
+    kind: RequestKind,
+    status: u16,
+    error: ApiError,
 }
 
 impl Remote {
@@ -321,6 +334,8 @@ impl Remote {
             health: Mutex::new(Health::default()),
             #[cfg(any(test, feature = "test-seams"))]
             hold: Mutex::new(None),
+            #[cfg(any(test, feature = "test-seams"))]
+            refusal: Mutex::new(None),
         }
     }
 
@@ -350,6 +365,32 @@ impl Remote {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn answer_status(&self, kind: RequestKind, status: u16) -> Arc<Hold> {
         self.install_hold(kind, HoldPoint::AnswerStatus(status))
+    }
+
+    /// Test seam: the next request of `kind` is not sent, and is answered with the HTTP error
+    /// `status` carrying `error` (a server refusal the test server would not give).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn refuse_next(&self, kind: RequestKind, status: u16, error: ApiError) {
+        *self.refusal.lock().unwrap() = Some(Refusal {
+            kind,
+            status,
+            error,
+        });
+    }
+
+    /// The refusal waiting for a request of `kind`, taken.
+    #[cfg(any(test, feature = "test-seams"))]
+    fn take_refusal(&self, kind: RequestKind) -> Option<ClientError> {
+        let mut refusal = self.refusal.lock().unwrap();
+        if refusal.as_ref()?.kind != kind {
+            return None;
+        }
+        let refusal = refusal.take()?;
+        Some(ClientError::Api {
+            status: refusal.status,
+            error: Some(refusal.error),
+            unrecognized: None,
+        })
     }
 
     #[cfg(any(test, feature = "test-seams"))]
@@ -386,6 +427,12 @@ impl Remote {
             .await
             .expect("the semaphore is never closed");
         self.counters.record(kind);
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some(refused) = self.take_refusal(kind) {
+            let result = Err(refused);
+            self.record(&result);
+            return result;
+        }
         #[cfg(any(test, feature = "test-seams"))]
         let hold = self.active_hold(kind);
         #[cfg(any(test, feature = "test-seams"))]
@@ -480,6 +527,7 @@ impl Remote {
     }
 
     /// `content_length` must be set for a streamed body (its upload deadline comes from it).
+    /// `content_hash`, the hash of the body, is checked by the server (`422` on a mismatch).
     pub async fn put(
         &self,
         path: &FsPath,
@@ -487,29 +535,36 @@ impl Remote {
         content_length: Option<u64>,
         condition: WriteCondition,
         key: Uuid,
+        content_hash: Option<ContentHash>,
     ) -> RemoteResult<Fresh<EntryMeta>> {
         let options = WriteOptions {
             condition,
             idempotency_key: Some(key),
             media_type: None,
             content_length,
+            content_hash,
         };
         self.call(RequestKind::Put, self.client.put_with(path, body, &options))
             .await
             .map(Fresh)
     }
 
-    pub async fn append(
+    /// A delta write (`PATCH`) onto `if_match`, building a `result_len`-byte file. The body
+    /// is a stream, sent once: a lost answer is retried by the next commit with the same
+    /// key.
+    pub async fn patch(
         &self,
         path: &FsPath,
-        bytes: Bytes,
-        base_size: u64,
+        body: reqwest::Body,
+        result_len: u64,
         if_match: &ETag,
+        expected_hash: Option<ContentHash>,
         key: Uuid,
     ) -> RemoteResult<Fresh<EntryMeta>> {
         self.call(
-            RequestKind::Append,
-            self.client.append(path, bytes, base_size, if_match, key),
+            RequestKind::Patch,
+            self.client
+                .patch(path, body, result_len, if_match, expected_hash, key),
         )
         .await
         .map(Fresh)
@@ -527,6 +582,7 @@ impl Remote {
             idempotency_key: Some(key),
             media_type: None,
             content_length: None,
+            content_hash: None,
         };
         self.call(RequestKind::Delete, self.client.delete_with(path, &options))
             .await
@@ -599,7 +655,7 @@ mod tests {
         counters.record(RequestKind::ReadBatch);
         assert_eq!(
             counters.snapshot().to_string(),
-            "stat=0 list=0 get=0 range=0 put=0 append=0 delete=0 move=2 read_batch=1 batch=0 total=3"
+            "stat=0 list=0 get=0 range=0 put=0 patch=0 delete=0 move=2 read_batch=1 batch=0 total=3"
         );
     }
 

@@ -48,6 +48,8 @@ impl Model {
 
 /// Every rule of the content invariant:
 /// - every version still in its window, except a delete version, has its own content;
+/// - every node and version that names one key holds the same block hashes and content hash
+///   for it: a key is never copied without its blocks;
 /// - each object under the tenant prefix is referenced by a node or a version, or is exactly
 ///   one pending upload or one queued delete, never two of those; every key a node or a
 ///   version references is in the bucket, and neither pending nor queued;
@@ -59,6 +61,7 @@ impl Model {
 /// - every read `?at=` and every view `list?at=` the model knows answers as the model says.
 pub(crate) async fn check(app: &TestApp, model: Option<&Model>) {
     every_version_in_its_window_has_content(app).await;
+    every_key_has_one_set_of_blocks(app).await;
     common::bucket::assert_every_object_has_one_owner(app).await;
     let state = State::read(app).await;
     every_versioned_file_points_at_its_current_version(&state);
@@ -124,6 +127,29 @@ async fn every_known_read_answers_as_the_model_says(app: &TestApp, model: &Model
             None => assert_eq!(status, 404, "{path} at {change}: {body:?}"),
         }
     }
+}
+
+async fn every_key_has_one_set_of_blocks(app: &TestApp) {
+    let tenant = app.tenant_id().await;
+    let split: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM (
+             SELECT object_key, content_blocks, content_hash FROM nodes
+             WHERE tenant_id = $1 AND object_key IS NOT NULL
+             UNION ALL
+             SELECT object_key, content_blocks, content_hash FROM versions
+             WHERE tenant_id = $1 AND object_key IS NOT NULL
+         ) AS named
+         GROUP BY object_key
+         HAVING count(DISTINCT content_blocks) > 1 OR count(DISTINCT content_hash) > 1",
+    )
+    .bind(tenant)
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert!(
+        split.is_empty(),
+        "keys named with different block hashes: {split:?}"
+    );
 }
 
 async fn every_version_in_its_window_has_content(app: &TestApp) {

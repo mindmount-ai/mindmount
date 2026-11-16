@@ -1,6 +1,6 @@
 use utoipa::OpenApi;
 
-use crate::api::{admin, batch, browse, files, history, search, tree_ops};
+use crate::api::{admin, batch, browse, files, history, patch, search, tree_ops};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -13,7 +13,7 @@ use crate::api::{admin, batch, browse, files, history, search, tree_ops};
         files::head_file,
         files::put_file,
         files::delete_file_handler,
-        files::append_file,
+        patch::patch_file,
         browse::stat,
         browse::list,
         admin::get_settings,
@@ -74,6 +74,11 @@ pub mod error_responses {
     #[derive(IntoResponses)]
     #[response(status = 413)]
     pub struct PayloadTooLarge(pub ApiError);
+
+    /// `content_mismatch`: the content does not have the expected content hash.
+    #[derive(IntoResponses)]
+    #[response(status = 422)]
+    pub struct UnprocessableContent(pub ApiError);
 
     /// Busy or a dependency is down; includes `Retry-After`.
     #[derive(IntoResponses)]

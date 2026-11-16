@@ -195,3 +195,133 @@ async fn put_of_a_proc_file_stores_its_content() {
         .stdout;
     assert!(stored.contains("Name:"), "{stored:?}");
 }
+
+/// The Dropbox content hash of an empty file: SHA-256 of nothing.
+const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// rclone's vector for 4,194,305 bytes of `A`: one byte past the first block.
+const TWO_BLOCK_HASH: &str = "8f553da8d00d0bf509d8470e242888be33019c20c0544811f5b2b89e98360b92";
+const TWO_BLOCK_BYTES: usize = 4_194_305;
+
+/// Runs the binary with no server: `hash` reads only local files.
+async fn run_local(args: &[&std::ffi::OsStr], stdin: &[u8]) -> std::process::Output {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mindmount"))
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(stdin).await.unwrap();
+    drop(input);
+    child.wait_with_output().await.unwrap()
+}
+
+/// `mindmount hash` prints `<hash>  <name>` per file, as `sha256sum` lays it out; `-` is
+/// standard input.
+#[tokio::test]
+async fn hash_prints_sha256sum_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    let two_blocks = dir.path().join("two-blocks");
+    std::fs::write(&empty, b"").unwrap();
+    std::fs::write(&two_blocks, vec![b'A'; TWO_BLOCK_BYTES]).unwrap();
+    let output = run_local(
+        &[
+            "hash".as_ref(),
+            empty.as_os_str(),
+            two_blocks.as_os_str(),
+            "-".as_ref(),
+        ],
+        b"",
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "{EMPTY_HASH}  {}\n{TWO_BLOCK_HASH}  {}\n{EMPTY_HASH}  -\n",
+            empty.display(),
+            two_blocks.display()
+        )
+    );
+
+    let missing = dir.path().join("missing");
+    let output = run_local(&["hash".as_ref(), missing.as_os_str()], b"").await;
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a file that cannot be read fails"
+    );
+}
+
+/// `put` of a local file hashes it first and sends the hash, so the server refuses a body
+/// that changed on the way (`422`).
+#[tokio::test]
+async fn put_sends_the_content_hash_header() {
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), vec![b'A'; TWO_BLOCK_BYTES]).unwrap();
+    let (url, served) = records_one_request_head().await;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_mindmount"))
+        .env_remove("MINDMOUNT_TOKEN")
+        .env_remove("MINDMOUNT_SERVER")
+        .env_remove("MINDMOUNT_TENANT")
+        .env_remove("MINDMOUNT_TOKEN_FILE")
+        .args(["--server", &url, "put"])
+        .arg(local.path())
+        .arg("/r.txt")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let head = served.await.unwrap();
+    assert!(
+        head.contains(&format!(
+            "\r\nx-mindmount-content-hash: {TWO_BLOCK_HASH}\r\n"
+        )),
+        "{head}"
+    );
+
+    let (url, served) = records_one_request_head().await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mindmount"))
+        .env_remove("MINDMOUNT_TOKEN")
+        .env_remove("MINDMOUNT_SERVER")
+        .env_remove("MINDMOUNT_TENANT")
+        .env_remove("MINDMOUNT_TOKEN_FILE")
+        .args(["--server", &url, "put", "-", "/r.txt"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().await.unwrap().success());
+    let head = served.await.unwrap();
+    assert!(
+        !head.contains("x-mindmount-content-hash"),
+        "stdin is not hashed first: {head}"
+    );
+
+    let fs = Fs::open().await;
+    let put = fs
+        .run(&[
+            "--json",
+            "put",
+            &local.path().to_string_lossy(),
+            "/file.txt",
+        ])
+        .await
+        .assert_success();
+    assert_eq!(
+        put.json()["content_hash"],
+        TWO_BLOCK_HASH,
+        "the server agrees"
+    );
+}

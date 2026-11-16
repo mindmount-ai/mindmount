@@ -306,7 +306,7 @@ pub(crate) mod tests {
             "media_type": "text/markdown",
             "version": 3,
             "etag": format!("\"{ID_1}:3\""),
-            "content_sha256": "ab12",
+            "content_hash": "ab12",
             "created_at": "2026-01-02T03:04:05Z",
             "created_by": "ann",
             "modified_at": "2026-01-02T04:05:06Z",

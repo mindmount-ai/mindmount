@@ -5,6 +5,7 @@
 mod common;
 
 mod append;
+mod delta;
 mod dirs;
 mod emptied_folders;
 mod failures;
@@ -12,9 +13,11 @@ mod folder_prefetch;
 mod group_commit;
 mod lookup;
 mod namespace;
+mod partial;
 mod prefetch;
 mod read_large;
 mod read_small;
 mod remote;
+mod rewrite;
 mod workdir;
 mod write;

@@ -6,8 +6,9 @@ use sqlx::PgConnection;
 use super::node::HistoryFlag;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
 use crate::store::sql_count;
+use mindmount_proto::content_hash::ContentHash;
 
 /// SQL: `column` is the subtree root `$2` or lies strictly between its descendant bounds `$3`
 /// and `$4` (`FsPath::descendant_bounds`). The bounds are bound parameters, never expressions
@@ -36,7 +37,7 @@ pub struct SubtreeRow {
     pub kind: NodeKind,
     #[sqlx(rename = "acl_node_id")]
     pub carrier_id: CarrierId,
-    pub content_sha256: Option<Sha256>,
+    pub content_hash: Option<ContentHash>,
     pub size_bytes: Option<i64>,
     /// An anchor's own history policy: a move or delete evaluates the policy of every path
     /// in the subtree with the anchors inside it.
@@ -64,7 +65,7 @@ pub async fn subtree(
 ) -> AppResult<Vec<SubtreeRow>> {
     let (lower, upper) = root.descendant_bounds();
     let rows: Vec<SubtreeRow> = sqlx::query_as(concat!(
-        "SELECT id, path, kind, acl_node_id, content_sha256, size_bytes, history,
+        "SELECT id, path, kind, acl_node_id, content_hash, size_bytes, history,
                 history_window_days, history_since, history_until FROM nodes
          WHERE tenant_id = $1 AND ",
         in_subtree!("path"),

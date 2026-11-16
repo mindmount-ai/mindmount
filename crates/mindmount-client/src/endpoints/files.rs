@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use mindmount_proto::api::EditRequest;
+use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
-use mindmount_proto::wire::routes;
+use mindmount_proto::wire::{CONTENT_HASH_HEADER, routes};
 use reqwest::header::HeaderMap;
 use reqwest::{Method, Response, StatusCode};
 use uuid::Uuid;
@@ -48,6 +49,9 @@ pub struct WriteOptions {
     /// The body's length, when the body is a stream: sent as `Content-Length`, and it sets the
     /// upload deadline.
     pub content_length: Option<u64>,
+    /// The content hash the written file must have: sent as `x-mindmount-content-hash`, so
+    /// the server stores nothing (`422 content_mismatch`) when the body arrived changed.
+    pub content_hash: Option<ContentHash>,
 }
 
 impl WriteOptions {
@@ -67,6 +71,9 @@ impl WriteOptions {
         }
         if let Some(length) = self.content_length {
             builder = builder.header(reqwest::header::CONTENT_LENGTH, length);
+        }
+        if let Some(hash) = &self.content_hash {
+            builder = builder.header(CONTENT_HASH_HEADER, hash.to_hex());
         }
         builder
     }
@@ -152,26 +159,30 @@ impl Client {
         self.json(builder, Call::upload(opts.retry(), length)).await
     }
 
-    /// Adds `bytes` to the end of the version `if_match` names, a file of `base_size` bytes.
-    /// The server rewrites the whole file, so the deadline covers `base_size + bytes.len()`,
-    /// not just the new bytes.
-    /// Retried on transient failures (it always carries `idempotency_key`); `VersionConflict`
-    /// once the file is no longer at `if_match`.
-    pub async fn append(
+    /// Applies the librsync delta `body` to the version `if_match` names (a delta write). The
+    /// server writes the whole result, so the deadline covers its `result_len` bytes, not
+    /// just the delta's. `expected_hash`, when given, is the content hash the result must have
+    /// (`ContentMismatch` otherwise). Always keyed: a `Bytes` body is retried on transient
+    /// failures and a retry of a committed write gets its answer; a streamed body is sent
+    /// once. `VersionConflict` once the file is no longer at `if_match`.
+    pub async fn patch(
         &self,
         path: &FsPath,
-        bytes: Bytes,
-        base_size: u64,
+        body: reqwest::Body,
+        result_len: u64,
         if_match: &ETag,
-        idempotency_key: Uuid,
+        expected_hash: Option<ContentHash>,
+        key: Uuid,
     ) -> Result<EntryMeta> {
-        let resulting_size = base_size.saturating_add(bytes.len() as u64);
-        let builder = self
-            .request(Method::POST, &format!("{}?append", file_url(path)))
+        let mut builder = self
+            .request(Method::PATCH, &file_url(path))
             .header(reqwest::header::IF_MATCH, if_match.as_str())
-            .idempotent(Some(idempotency_key))
-            .body(bytes);
-        let call = Call::upload(Retry::Yes, Some(resulting_size));
+            .idempotent(Some(key))
+            .body(body);
+        if let Some(hash) = expected_hash {
+            builder = builder.header(CONTENT_HASH_HEADER, hash.to_hex());
+        }
+        let call = Call::upload(Retry::Yes, Some(result_len));
         self.json(builder, call).await
     }
 

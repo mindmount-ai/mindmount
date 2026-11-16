@@ -14,6 +14,7 @@ use crate::buffer::{WriteState, off_runtime};
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 
+use super::file_table::ServedVersion;
 use super::{
     CachedWhole, ChunkFailure, ChunkFetch, Handle, KernelCopy, MountCore, RecordOnFailure,
     VirtualNode,
@@ -179,7 +180,7 @@ impl MountCore {
         if let (Some(key), Some(etag)) = (recorded, meta.etag.clone())
             && let Some(file) = self.inner.content.get(&key)
         {
-            return Ok(WholeOpen::Opened(self.install_whole(ino, key, etag, file)));
+            return Ok(WholeOpen::Opened(self.install_whole(ino, key, etag, file)?));
         }
         self.fetch_whole(
             ino,
@@ -234,7 +235,7 @@ impl MountCore {
                 }
             }
         };
-        Ok(WholeOpen::Opened(self.install_whole(ino, key, etag, file)))
+        Ok(WholeOpen::Opened(self.install_whole(ino, key, etag, file)?))
     }
 
     /// `None` when the file is no longer the version `if_match` names (`412`). Not logged:
@@ -296,22 +297,42 @@ impl MountCore {
             .filter(|cached| self.inner.content.contains(&cached.key))
     }
 
-    fn install_whole(&self, ino: Ino, key: ContentKey, etag: ETag, file: std::fs::File) -> Opened {
-        let keep_cache = self.keep_kernel_cache_for(ino, key, &etag);
+    /// The cached copy is the whole version: its length is the version's size.
+    fn install_whole(
+        &self,
+        ino: Ino,
+        key: ContentKey,
+        etag: ETag,
+        file: std::fs::File,
+    ) -> Result<Opened, Errno> {
+        let size = file
+            .metadata()
+            .map_err(|error| self.cache_read_failure(ino, &error))?
+            .len();
+        let served = ServedVersion {
+            etag: etag.clone(),
+            size,
+        };
+        let keep_cache = self.keep_kernel_cache_for(ino, key, served);
         self.inner.files.set_cached(ino, key, etag);
         let fh = self.insert_handle(Handle::Read {
             ino,
             source: ReadSource::Whole(Arc::new(file)),
             opened_at: self.inner.files.next_epoch(),
         });
-        Opened::new(fh, keep_cache)
+        Ok(Opened::new(fh, keep_cache))
     }
 
     /// Records the version served to the program (the base of a later save) and decides
     /// whether the kernel's copy is still that version. A different version drops the
     /// kernel's attributes (so the size is re-read) and, by not keeping the cache, its pages.
-    pub(crate) fn keep_kernel_cache_for(&self, ino: Ino, key: ContentKey, etag: &ETag) -> bool {
-        match self.inner.files.note_served(ino, key, etag) {
+    pub(crate) fn keep_kernel_cache_for(
+        &self,
+        ino: Ino,
+        key: ContentKey,
+        served: ServedVersion,
+    ) -> bool {
+        match self.inner.files.note_served(ino, key, served) {
             KernelCopy::Current => true,
             KernelCopy::Outdated => {
                 self.inner.notifier.inval_inode(ino);
@@ -329,8 +350,12 @@ impl MountCore {
         else {
             return Err(self.log_failure(Op::Read, &meta.path, Errno::EIO, RECORD_WITHOUT_VERSION));
         };
+        let served = ServedVersion {
+            etag: etag.clone(),
+            size,
+        };
         let keep_cache =
-            self.keep_kernel_cache_for(ino, ContentKey::whole(node_id, version), &etag);
+            self.keep_kernel_cache_for(ino, ContentKey::whole(node_id, version), served);
         let file = RangedFile {
             node_id,
             version,

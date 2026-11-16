@@ -7,7 +7,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::attr::{Fh, Ino};
-use crate::buffer::{BufferMode, SaveBase, WriteState};
+use crate::buffer::{SaveBase, WriteState};
 use crate::core::group_commit::{Condition, Entry, EntryKind};
 use crate::core::{Binding, Handle, HandleEpoch, MountCore, log_failure_records};
 use crate::errno::{Errno, LoggedOp};
@@ -60,7 +60,7 @@ enum AfterQueue {
     /// InodeLock.
     Queued { must_match: bool },
     /// A save the queue does not take: uploaded directly (`save_now`), after the queue is
-    /// sent when `wait_first` (an append, or a file over a name a queued delete hides).
+    /// sent when `wait_first` (a file over a name a queued delete hides).
     Direct { wait_first: bool },
     /// The queue is full: wait for room for a body this large at this path, holding
     /// nothing, and start again (spec "Back-pressure").
@@ -229,18 +229,22 @@ impl MountCore {
         {
             return Ok(AfterQueue::WaitForRoom(path, state.size()));
         }
+        if self.may_queue(&state) {
+            // A batch item is the whole file: its holes are fetched here, by this close (which
+            // gets any error), not one file at a time by the sender before a batch goes.
+            let len = state.size();
+            self.fill_holes(Some(&inode), &mut state, 0..len).await?;
+        }
         if self.queue_save(&inode, &mut state) {
             return Ok(self.queued(&state));
         }
-        // An append goes after the saves queued before it; a file over a name this mount's
-        // queued delete hides goes after that delete, or its save meets the old file.
+        // A file over a name this mount's queued delete hides goes after that delete, or its
+        // save meets the old file.
         let hidden = matches!(
             self.binding(ino),
             Binding::Live { path, .. } if self.inner.group_commit.hides(&path)
         );
-        Ok(AfterQueue::Direct {
-            wait_first: state.is_appending() || hidden,
-        })
+        Ok(AfterQueue::Direct { wait_first: hidden })
     }
 
     /// `AfterQueue::Queued` for a file whose save is queued. Under the file's InodeLock, so the
@@ -295,16 +299,15 @@ impl MountCore {
             .then_some(path)
     }
 
-    /// The queue may take this buffer: whole-file, within the known inline limit, with no
-    /// upload of unknown outcome pending (that one is replayed directly, rule 4).
+    /// The queue may take this buffer: within the known inline limit, with no upload of
+    /// unknown outcome pending (that one is replayed directly, rule 4).
     pub(crate) fn may_queue(&self, state: &WriteState) -> bool {
         !self.inner.group_commit.is_closed()
-            && !state.is_appending()
             && state.pending().is_none()
             && state.size() <= self.inner.group_commit.inline_limit()
     }
 
-    /// Spec "What enters the queue": a whole-file buffer within the known inline limit,
+    /// Spec "What enters the queue": a buffer within the known inline limit,
     /// with no upload of unknown outcome pending, of a file still at its path. Returns
     /// whether it was queued. A put while the file's previous save is in flight takes that
     /// save's version as its base once the answer is applied (`Queue::rebase_put`).
@@ -339,16 +342,8 @@ impl MountCore {
         let Binding::Live { path, .. } = self.binding(state.ino()) else {
             return None;
         };
-        let condition = match state.mode() {
-            BufferMode::Whole { base } => base_condition(base),
-            BufferMode::Append { .. } => Condition::None,
-        };
-        let first_save = matches!(
-            state.mode(),
-            BufferMode::Whole {
-                base: SaveBase::NotOnServer
-            }
-        );
+        let condition = base_condition(state.base());
+        let first_save = matches!(state.base(), SaveBase::NotOnServer);
         Some(Entry {
             path,
             kind: EntryKind::Put { ino: state.ino() },
@@ -418,13 +413,10 @@ impl MountCore {
 
     /// Spec "Holding the file": a queued file with no handle left keeps its content in
     /// memory, not an open temp file, so the files the queue holds cost no open files. Only a
-    /// whole file the batch may carry, of no more bytes than the queue counts for it: the
-    /// byte cap bounds that memory.
+    /// file the batch may carry, of no more bytes than the queue counts for it: the byte cap
+    /// bounds that memory. Its holes are held as zeros until the sender fills them.
     fn hold_queued_in_memory(&self, state: &mut WriteState) {
-        if state.is_appending()
-            || state.size() > self.inner.group_commit.inline_limit()
-            || self.grew_in_queue(state)
-        {
+        if state.size() > self.inner.group_commit.inline_limit() || self.grew_in_queue(state) {
             return;
         }
         if let Err(error) = state.hold_in_memory() {

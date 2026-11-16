@@ -17,9 +17,11 @@ pub mod notify;
 pub(crate) mod own_change_log;
 pub(crate) mod prefetch;
 pub(crate) mod prune_schedule;
+pub(crate) mod ranges;
 pub mod remote;
 #[cfg(target_os = "linux")]
 pub mod runner;
+pub(crate) mod signature;
 pub(crate) mod status;
 #[cfg(test)]
 mod test_support;

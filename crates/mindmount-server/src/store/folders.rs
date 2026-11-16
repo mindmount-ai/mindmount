@@ -122,7 +122,7 @@ async fn record_folder_delete(
             row.id,
             &row.path,
             row.carrier_id,
-            row.content_sha256,
+            row.content_hash,
             row.size_bytes,
         ),
     });

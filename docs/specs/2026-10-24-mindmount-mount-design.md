@@ -82,7 +82,7 @@ until close, every error as `EIO`, no client timeout. This design avoids each.
 
 ```
 apps/mindmount/crates/
-├── mindmount-client/   # + conditional writes, ranges, append, timeouts, retries, token file
+├── mindmount-client/   # + conditional writes, ranges, delta writes, timeouts, retries, token file
 ├── mindmount-mount/    # NEW
 │   ├── core/          # all behaviour; async (tokio); no fuser types; builds on macOS
 │   ├── adapter/       # fuser::Filesystem → core; Linux only
@@ -290,6 +290,13 @@ removes its own folder.
     returns `ESTALE` (seen as `EIO` through the page cache, see "Known limitations") and
     a line goes to `/.mindmount/errors`. Re-opening reads the new
     version. Old versions are not kept readable for open handles.
+  - **A file open for writing on this mount** is read through its partial buffer by every
+    handle opened while it is being written (see "Writing", "Hole reads"): written bytes come
+    from the buffer, holes are fetched as the same version-pinned chunks, pinned to the
+    buffer's base. Since those handles share that base, a save by one never makes another's
+    reads `ESTALE`; a save by another writer does (a replaced version is not kept readable). A
+    read-only handle opened before the write state existed keeps reading ranges pinned to its
+    own version (see "Known limitations").
 - Content in Postgres (≤ 256 KB by default, text or binary) is always under the
   threshold, so it is fetched whole in one request. Blob-stored files serve ranges
   straight from S3.
@@ -347,15 +354,24 @@ is used: the folders they touch are listed again, the rest of the read stays usa
 
 ### Writing
 
-- Each file being written has one **buffer**, a temp file in the sidecar's storage,
-  shared by every handle on that file in this mount.
-- Open for write without `O_TRUNC` loads the current content into the buffer (from the
-  content cache when current), so partial overwrites are correct. With `O_TRUNC` the
-  buffer starts empty.
-- **Loading streams to disk.** Content loaded into a buffer (a partial write, an append
-  handle switching to whole-file, a truncate) arrives as version-pinned 1 MiB ranges
-  written straight into the temp file, so a small edit to a multi-gigabyte file uses
-  bounded memory.
+- Each file being written has one **buffer**, a **partial buffer**: a sparse temp file in the
+  sidecar's storage, shared by every handle on that file in this mount, with the version the
+  next save replaces (its base), the file's length, the byte ranges held locally (written, or
+  read from the base) and the ranges written since the base. Design:
+  `docs/specs/2026-11-15-large-file-writes.md`.
+- **Opening for writing downloads nothing**: one metadata lookup, with or without `O_TRUNC`.
+  With `O_TRUNC` the buffer starts empty and keeps its base, for `If-Match` and as the source
+  of a delta. A cut followed by growth reads zeros, not base bytes.
+- **Hole reads.** A hole is a range of the base that is neither held nor written. A read of a
+  hole (through any handle that reads the buffer, a read-only one included) fetches it first:
+  from the content cache when it holds the base version, else as version-pinned 1 MiB ranges
+  (which also fill the content cache), written straight into the temp file, and only where
+  nothing is held, so a write is never overwritten by base bytes and a small edit of a
+  multi-gigabyte file uses bounded memory. A `412` (another writer replaced the base) is
+  `ESTALE` and loses the buffer, as a lost save does. Handles on the same mount opened while
+  the file is being written share the buffer, so a save by one of them moves the base for all, and their later hole reads are
+  pinned to the saved version, never `ESTALE`. A hole read on a file whose last save's answer
+  was lost settles that save first (see "A pending upload keeps its key across flushes").
 - **One file, one sequence of changes.** Each file has a per-mount lock held while its
   buffer is set up or dropped, while a direct save of it uploads, while the group commit
   sender copies its buffer and while it applies the result (not during the send), and during
@@ -376,31 +392,56 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   starts a rename while holding a pass: a nested pass would wait for a root that waits for
   the outer one. The sender holds a file's InodeLock only to copy and to apply, never across
   the send, and takes no pass and never waits for a root. A file the batch cannot carry
-  (over the known inline limit, append mode, a pending replay) is saved directly in its own
-  task, which holds that file's InodeLock for its upload, as a direct save always has.
-  `open_for_write` takes no pass: its commits only settle a pending append, which comes only
-  from a gated save or a state already in the rename's lock set.
-- **Append-only handles** (`O_APPEND`, as `>>` uses) do not load the content. They
-  buffer only the new bytes and send them with the server's append operation. A handle
-  that seeks or reads switches to the whole-file path (loading the content first).
+  (over the known inline limit, a pending replay) is saved directly in its own task, which
+  holds that file's InodeLock for its upload, as a direct save always has.
+  `open_for_write` takes no pass and sends nothing but its metadata lookup. A hole read that
+  must settle a lost save first lets go of the buffer, takes the path pass and then the
+  InodeLock, as a save does.
 - **When uploads happen:**
   - A file is **dirty** after a write, a plain create, an open with `O_TRUNC`, or a
     `truncate`.
   - `fsync` uploads a dirty file. `flush` (each `close`) uploads a file that had a
     `write`, so errors reach `close()` and `fsync()`.
+  - **Delta or full.** Each save sends one of:
+    - a **delta write** (`PATCH`, a librsync delta against the base) for a file whose base and
+      result are both over the inline limit, when the delta is less than half the file:
+      - a **range delta** for appends and writes at offsets: a copy of each unchanged range
+        of the base and the bytes written, built from the buffer's ranges with nothing read.
+        Holes are copied on the server, never fetched: `>>` onto a 1 GiB log sends about the
+        new bytes. It carries no expected hash (`If-Match` and the codec's tests guard it);
+      - a **rewrite delta** for a file cut to 0 and written again (`O_TRUNC`, as an editing
+        agent saves): when the base is over the inline limit and every chunk of it is in the
+        content cache at the cut (the file was read through this mount), a signature of the
+        base is computed in the background, and the save diffs the new content against it
+        (one pass, one hash), sending `x-mindmount-content-hash`. Without a signature (the
+        file was not read here, or a chunk was evicted) the rewrite is a full upload: the
+        mount never downloads a base to diff it. A rewrite whose delta reaches half the file
+        (unrelated content) is a full upload too, after one full scan;
+    - a **full upload** otherwise (a new file, an unknown base, a base or result within the
+      inline limit, a delta of half the file or more): holes are fetched first, then the
+      whole buffer goes with `If-Match` and `x-mindmount-content-hash`, through group commit
+      within the inline limit, else as a direct `PUT`.
+
+    A save moves the base to the answered version; what is held stays held. A `422
+    content_mismatch` on a delta is a mount bug: a line in `/.mindmount/errors` names the
+    base, the expected hash and the refused key, and one full upload follows (same
+    `If-Match`, new key), so the save itself succeeds.
   - A file dirty only from an open with `O_TRUNC`, a plain create or a `truncate` is
     saved at its last `release`, because the shell's `>` closes a duplicate descriptor
     before the command writes. So `echo two > f` and `cat a > b` record one change on
     the server, not two.
-  - **Group commit.** A save at `flush` or `release` does not send at once. A whole-file
-    buffer within the known inline limit (the tenant's, learned from each batch answer,
+  - **Group commit.** A save at `flush` or `release` does not send at once. A file within the
+    known inline limit (the tenant's, learned from each batch answer,
     starting at 256 KiB) with no upload of unknown outcome pending joins a **queue**, and
     `close()` of such a save returns before it, except an edit of a server version (below). The queue holds at most one entry per path. One sender
     task per mount starts a window (`group_commit_window_ms`) at the first entry; when it ends,
     or the queue holds a full batch (1,000 entries or 64 MiB of bodies), the sender sends the
     queue as one `POST /v1/batch`, one batch in flight at a time. A file the batch cannot
-    carry (over the known inline limit, append mode, a pending replay) is saved directly, as
-    before, in its own task.
+    carry (over the known inline limit, a pending replay) is saved directly, as before, in its
+    own task. A queued file's holes are read at `flush`, before it is queued, so each `close`
+    pays its own reads and the sender reads none before a batch (its own fill stays as a
+    backstop that sends nothing when there are no holes). So `>>` onto a small file reads it
+    (from the cache, or one ranged read) and saves it whole in a batch.
   - An `unlink` of a server file queues a `delete` (with today's `If-Match` base) instead of
     sending one, hides the name (see "The queue in the mount's view") and orphans the inode.
     It uses the metadata record the mount holds for the name, **whatever its age**, when the
@@ -440,7 +481,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     buffer on a conflict). A write made during the send leaves the file dirty, and its next
     `flush` queues it again.
   - **Send the queue and wait.** `fsync` (any handle, so `sync FILE` works on a read-only
-    handle), a rename or move, an append, a truncate of a closed file and `rmdir` that cannot
+    handle), a rename or move, a truncate of a closed file and `rmdir` that cannot
     answer locally first wait for the batch in flight, send what is queued at once and wait
     for the answer, holding no lock. After the wait, `fsync` saves directly what the queue
     does not take and returns its file's kept error, if any.
@@ -462,7 +503,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     in `/.mindmount/errors`. Unchanged: `close` of a
     new file (`If-None-Match: *`) or of a save with no condition returns before its save; a
     save left to the last `release` stays silent; `unlink`'s delete stays silent; a file
-    saved directly (over the inline limit, `O_APPEND`, a replay) waits and returns its own
+    saved directly (over the inline limit, a replay) waits and returns its own
     error.
   - Cost: for `touch` or `: > f`, and for every other queued save without `If-Match`,
     `close()` returns before the save; a file saved directly still waits for its upload, and
@@ -478,8 +519,8 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   offset, which all its descriptors share, since two saves' copies may overlap; a copy
   shorter than the saved size caches nothing, as a cached version is trusted unchecked.
 - **Large file work stays off the request threads.** Reading and hashing a buffer for its
-  upload, copying an append buffer into a whole-file one, and copies into or out of the
-  content cache run on Tokio's blocking pool: every kernel request is answered from the
+  upload, encoding a range delta's literals, a rewrite's signature and diff, and copies into
+  or out of the content cache run on Tokio's blocking pool: every kernel request is answered from the
   runtime's workers, so a multi-gigabyte save must not stall `stat` or reads of other files.
 - **Buffers belong to the inode, not the path.**
   - `rename` of a file with open handles updates the inode's path; the next upload goes
@@ -489,13 +530,18 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   - `unlink` of a file with open handles, or a `rename` that replaces it, **orphans** the
     inode: open handles keep reading and writing the buffer (as on Linux), and its
     flushes succeed without uploading, so a deleted file is never recreated. `fstat` and
-    `ftruncate` on such a handle answer from the inode and its buffer.
+    `ftruncate` on such a handle answer from the inode and its buffer. Hole reads go by path,
+    so before orphaning the inode this mount fetches its holes when an open handle can read
+    the buffer (a readable write handle, or a read-only handle reading through it); write-only
+    handles (as `>>` opens) never read, so `rm` of a log a daemon appends to fetches nothing. A
+    failed fetch is logged and does not fail the `unlink` or `rename`.
   - A file or folder moved into a folder made by `mkdir` makes that folder a server
     folder: it is listed from the server, and `rmdir` of it is `ENOTEMPTY`.
   - A write through a handle after its `release` (a memory mapping written back after
     the last close) is discarded and logged once.
-- `truncate` (`setattr` size) goes into an open buffer, or else becomes load, cut and
-  conditional save.
+- `truncate` (`setattr` size) goes into an open buffer, or else becomes a cut of a fresh
+  partial buffer (nothing loaded) and a conditional save: a delta when the file keeps more
+  than the inline limit.
 - Writes beyond the server's max file size (5 GiB) return `EFBIG`. A `rename` of a folder with more than the server's `limits.max_subtree_nodes` nodes (100,000) also returns `EFBIG`.
 
 Request counts:
@@ -505,7 +551,10 @@ Request counts:
 | `cat a > b` (b exists) | one save in a batch (`If-Match`; the truncation and the content are one change) |
 | `cat a > new` | one save in a batch (`If-None-Match: *`) |
 | `python: open(p, "w").write(s)` | one save in a batch |
-| `printf 'row\n' >> f` | 1 append carrying only the new bytes |
+| `printf 'row\n' >> f`, `f` over the inline limit | 1 `PATCH` carrying about the new bytes; nothing downloaded |
+| `printf 'row\n' >> f`, `f` within the inline limit | one save in a batch (the file read from the cache or in one ranged read, saved whole) |
+| `dd conv=notrunc` at an offset of a large file | 1 `PATCH` carrying about the written bytes; nothing downloaded |
+| Rewrite (`O_TRUNC`) of a large file read through this mount, a small change | 1 `PATCH` (a rewrite delta) |
 | Editor-style save (temp file, fsync, rename) | 1 batch (the `fsync` sends it) + 1 move; no extra `PUT` for an exclusive temp file unless its name is on the immediate-claim list |
 | `touch new` | one save in a batch (empty) |
 | `rm -r` of a server tree | no request per file: the deletes go in batches; `rmdir` answers locally |
@@ -566,7 +615,7 @@ version-pinned range that changed), write, `fsync`, `close`, `rename`, `unlink` 
 `truncate`) once on `ESTALE`; the retry fails the same condition, so it costs one extra
 request and changes nothing.
 
-Retries of conditional writes are safe. Every upload, append, delete and move carries
+Retries of conditional writes are safe. Every upload, delta write, delete and move carries
 an `Idempotency-Key` (a random id per operation, reused by its retries). If the first
 attempt succeeded but its response was lost, the retry fails (its precondition no longer
 holds, or the file it deletes or creates is already gone or there) and the server answers
@@ -580,8 +629,8 @@ keeps its key and stays queued, and waiters get the error (`EIO` or `ETIMEDOUT`)
 fails as a whole fails every `fsync` waiting on it, including that of a file still queued behind
 it. The sender
 sends again in the background with backoff (100 ms, doubling, capped at 5 s). A put is sent as
-its buffer is now, and an answer whose SHA-256 differs from what was sent is an older attempt's
-result, taken as the base for one more save, as below. A key recorded by a batch item replays
+its buffer is now, and an answer whose content hash differs from what was sent is an older
+attempt's result, taken as the base for one more save, as below. A key recorded by a batch item replays
 for a single `PUT` or `DELETE` with the same key and path, and the other way round. While such
 an entry at or below a path is being retried, `rename`, `unlink` and `rmdir` of that path fail
 with the wait's error (`EIO` or `ETIMEDOUT`) and change nothing. A lasting failure (the server
@@ -600,15 +649,29 @@ way, so they are sent again only once written again.
 
 **A pending upload keeps its key across flushes.** When an upload's outcome stays
 unknown after the client's retries (timeout, dropped connection, `5xx`), the mount keeps
-its key, and the next `flush` or `fsync` sends under that same key:
-- a whole-file buffer is sent as it is *now*; if the response's SHA-256 differs from what
-  was sent, the server replayed the earlier attempt, so the mount takes that result as
-  the new base and uploads the current buffer once more, with a new key;
-- an append buffer re-sends exactly the bytes the lost append sent (appended bytes never
-  change), then any bytes written since, with a new key.
+its key and the kind of request it was sent with, and the next `flush` or `fsync` sends the
+same kind under that same key, with the same `If-Match`, the buffer as it is *now*: a pending
+`PUT` stays a `PUT`, and **a pending `PATCH` stays a `PATCH`** (a rewrite diffs again, or is sent
+as a range delta when its signature was cancelled meanwhile; the half-file rule does not
+apply to a retry, and a retried `PATCH` fetches no holes), because the server replays a key
+only to the same kind of request. When the answer carries another content hash than the one
+sent, or none was sent (a range delta), it may be the earlier attempt's result: the mount
+takes it as the new base, keeps the ranges written since the old base (every other byte
+equals that result), and saves once more with a new key:
+- after a range delta, one more range delta of those ranges, whatever its size (they write
+  absolute offsets, so applying them again gives the same bytes);
+- after a rewrite delta, one full upload with the expected hash (the signature described the
+  old base);
+- after a `PUT`, the next save chooses freely.
+
+A lost answer therefore costs about three times the change on the wire (the first send, the
+retry, the follow-up). Retried `PATCH` bodies the server answers early (a replay, a `412`) are
+read to their end first, up to 8 MiB or 5 s, so the answer is not lost to a connection reset; a
+larger retried body answered early can still lose its answer, and the next retry repeats it.
 A `rename` or `unlink` of the file first settles such an upload (a commit under the
-locks it already holds), because the server replays a key only for the same paths.
-An `O_RDWR` open of a file with such an unsettled append replays the append first, for the same reason.
+locks it already holds), because the server replays a key only for the same paths. A hole
+read settles it too, then reads pinned to the answered version, so the mount's own committed
+save never turns into `ESTALE`.
 A false `ESTALE` from a lost response is therefore impossible, and later writes are never
 silently dropped by a replay. The retry needs the file to stay open: after the last
 close unsaved written data is discarded and listed in `/.mindmount/errors` (see "When
@@ -752,7 +815,8 @@ has no fixed capacity, and tools that check free space before writing then go ah
   refused (see "When uploads happen", "A close that waits").
 - **Timeouts:** metadata calls 10 s; downloads fail after 10 s without progress; an
   upload's deadline is computed from its size and a minimum rate (the HTTP client
-  cannot detect a stalled upload).
+  cannot detect a stalled upload); a `PATCH`'s from the result's size, not the delta's, since
+  the server's work (a copy, a rehash of shifted blocks) grows with the file.
 - **Interrupts:** `fuser` does not handle `FUSE_INTERRUPT` (it answers `ENOSYS`, and the
   kernel stops sending interrupts). Ctrl-C on a hung request ends at its timeout (up to
   about 30 s with retries); `SIGKILL` ends the process at once.
@@ -786,6 +850,28 @@ has no fixed capacity, and tools that check free space before writing then go ah
   `ESTALE`, but ordinary (page-cached) reads surface it as `EIO`, because the kernel
   reports any failed page read as `EIO`. `O_DIRECT` reads surface `ESTALE`. Either way no
   mixed bytes are returned and `/.mindmount/errors` records the conflict.
+- **A hole read fails once another writer replaced the base**, also for a read-write handle
+  with no changes (SQLite reading a database another agent writes): `ESTALE`, and the handle
+  must be reopened. Several writers of one database across mounts are not supported; there is
+  no cross-mount locking anyway. Processes on the same mount share one write state and are not
+  affected.
+- **A reader opened before the writer** (a read-only handle opened through ranges before this
+  mount opened the file for writing) stays pinned to its version and reads `ESTALE` (`EIO`
+  through the page cache) after this mount's own save, as for a save by another writer; only
+  handles opened while the file is being written read through its buffer. Reopen to read the
+  new version.
+- **A write-only open after another writer's change** serves the old version through the
+  buffer: its base is the version this mount served, so reads through the buffer and `fstat`
+  show the old content and size until the save fails with `ESTALE`.
+- **A rewrite is a full upload** when the file was not read through this mount, when one of
+  its chunks was evicted before the `O_TRUNC`, or when it is rewritten in place without a
+  truncation (every byte written counts as changed). A second rewrite of a large file right
+  after the first downloads it again before it can diff: the mount caches its own saves only
+  up to `whole_file_max_bytes`.
+- **A database-like file writes a full new object per save** on the server (copied inside
+  object storage, so it costs no network from the mount); chunked storage would fix it.
+- **`>>` onto a file within the inline limit** reads it (from the cache, or one ranged read) and
+  saves it whole through group commit: deltas are for files over the inline limit.
 
 ## Server and client changes
 
@@ -797,15 +883,12 @@ has no fixed capacity, and tools that check free space before writing then go ah
    `overwrite: false` an existing target fails as today. A failed condition returns
    `412 version_conflict`. Checked inside the move's transaction, under its locks.
    `target_if_match` without `overwrite: true` is `400`: it would never be checked.
-3. **Append.** `POST /v1/files/{*path}?append` with `If-Match` (required) and the new
-   bytes as the body. Content in Postgres is extended in the database while within the
-   inline limit; otherwise the server writes a new S3 object (old content streamed from S3,
-   then the new bytes), as for any write. Same audit row, version number bump, file history
-   version (where the folder keeps history) and size rules as `PUT`: the result is stored exactly
-   as a `PUT` of the full content would be (in Postgres as text or binary, or in S3, decided
-   from the content). Append costs a full
-   rewrite of the file on the server, so the client sizes its deadline on the resulting
-   size.
+3. **Delta write.** `PATCH /v1/files/{*path}` with `If-Match` (required) and a librsync
+   delta against that version as the body; the server builds the new content from the old
+   object and the delta (S3 part copies for a base of 16 MiB or more) and stores it exactly
+   as a `PUT` of the full content would be. An optional `x-mindmount-content-hash` (also on
+   `PUT`) is checked against the result: `422 content_mismatch` stores nothing. It replaced
+   an earlier append route. Design: `docs/specs/2026-11-15-large-file-writes.md`.
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after
    the last path, in path order on the existing index) and `inline_max_bytes` (larger
    files return metadata only; `0` gives a pure recursive metadata listing; it also
@@ -820,11 +903,11 @@ has no fixed capacity, and tools that check free space before writing then go ah
    `include_links_and_anchors` are `400` in paths mode.
 5. **`If-Match` on `GET`.** A read (including ranged) with `If-Match` returns `412` when
    the file's ETag differs. Today only `PUT` and `DELETE` honour it.
-6. **`Idempotency-Key`** on `PUT`, append, `DELETE` and move. The server records the key
+6. **`Idempotency-Key`** on `PUT`, `PATCH`, `DELETE` and move. The server records the key
    with the operation's result (status and response body) in its own table
    (`idempotency_keys`), in the same transaction as the change; `changes` rows cannot
-   rebuild an ETag. Each record also names the operation's kind (`PUT`, append, delete,
-   move; an append is its own kind) and the paths it names. When a keyed request fails
+   rebuild an ETag. Each record also names the operation's kind (`PUT`, `PATCH`, delete,
+   move; a `PATCH` is its own kind) and the paths it names. When a keyed request fails
    the way a retry of a completed operation fails — `412 version_conflict`, `404
    not_found` (a retried `DELETE` or move) or `409 already_exists` (a retried
    `If-None-Match: *` create) — and a result recorded within a retention window
@@ -840,7 +923,8 @@ suites, and OpenAPI entries.
 ### Client (`mindmount-client`)
 
 - `put` with `If-Match` / `If-None-Match: *`; conditional `GET` returning not-modified;
-  `Range` reads pinned with `If-Match`; `append`; move with `target_if_match`;
+  `Range` reads pinned with `If-Match`; `patch` (a delta write, its deadline from the
+  result's size); the expected content hash on `put` and `patch`; move with `target_if_match`;
   `read-batch` prefix stream with cursor; an `Idempotency-Key` on every write, reused
   by its retries.
 - Per-call timeout and transfer stall timeout; retries with backoff for reads, and for
@@ -873,9 +957,10 @@ database, never on a developer's machine.
 
 1. **Core tests, no kernel.** `MountCore` in-process against a real server
    (testcontainers: Postgres + s3mock): inode bookkeeping, cache freshness and
-   invalidation, base-ETag rules, lazy and exclusive create, append handles, the error
+   invalidation, base-ETag rules, lazy and exclusive create, the partial buffer (opening
+   fetches nothing, hole reads, range and rewrite deltas, the save choice), the error
    mapping, rejected names, local empty folders, retries after a lost response for each
-   write kind (upload, append, delete, move), commit-on-flush for create and truncate,
+   write kind (upload, delta write, delete, move), commit-on-flush for create and truncate,
    write-then-rename-then-close, write-then-unlink-then-close, replacing an open file,
    a reader seeing unsaved writes (new and existing file), concurrent opens sharing one
    buffer, a rename or unlink racing a paused upload, a lost response followed by more
@@ -888,7 +973,11 @@ database, never on a developer's machine.
    `SYS_ADMIN`):
    - Behaviour: append, partial overwrite, `touch`, `: >`, `cat > new`, `mkstemp` +
      `fchmod` + `os.replace`, editor-style save, `sed -i`, a vim save, an openpyxl-style
-     truncating write, `head`/`tail` on a 50 MB file (bytes fetched ≈ 1 MiB), 20,000
+     truncating write, `head`/`tail` on a 50 MB file (bytes fetched ≈ 1 MiB), `>>` onto and
+     `dd conv=notrunc` into a 20 MiB file (one `PATCH`, nothing downloaded), a rewrite after a
+     read (one `PATCH`), SQLite commits on a database over the inline limit (deltas; the
+     server's copy passes `PRAGMA integrity_check`), each checked against the server's bytes
+     and content hash, 20,000
      entries listed, folder move, `rm -r`, `mkdir -p` then write, `npm install`
      rejected, read-only modes, links as symlinks.
    - Two mounts: changes visible within 1 s with no torn reads; a lost save returns
@@ -912,7 +1001,7 @@ database, never on a developer's machine.
    | Editor-style save | ≤ 5 requests |
    | 50 MB read | ≥ 150 MB/s cold; repeat from cache: no content `GET` or range, at most 1 `stat` |
    | `stat` of a cached entry | 0 requests |
-   | `>>` append to a 15 MB file | 1 request, body = new bytes only |
+   | `>>` append to a 15 MB file | 1 request (`PATCH`), body ≈ new bytes |
 
 **CI:** core, server and client tests run in the existing workflow. The e2e suite and
 benchmark run as a separate Linux job on mount, client or server changes (GitHub's

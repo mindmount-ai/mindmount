@@ -10,12 +10,13 @@ use sqlx::{FromRow, PgConnection, Row};
 use crate::blobs::BlobKey;
 use crate::error::{AppResult, DbContext};
 use crate::store::access::Perm;
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
+use mindmount_proto::content_hash::ContentHash;
 
 /// Every node column except `content`, plus the link target's path, carrier and kind.
 /// Content is fetched only when a file body is actually read.
 pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
-     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.object_key, n.content_sha256, n.size_bytes, n.media_type, \
+     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.object_key, n.content_hash, n.size_bytes, n.media_type, \
      n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
      n.history, n.history_window_days, n.history_since, n.history_until";
 
@@ -24,7 +25,7 @@ pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS tar
 /// and `NodeRow`'s `FromRow` reads the row unchanged. It saves the read-back of the rows.
 pub const FILE_RETURNING: &str = "n.id, n.path, n.kind, n.target_id, NULL::text AS target_path, \
      NULL::uuid AS target_carrier, NULL::text AS target_kind, n.traverse, n.acl_node_id, \
-     n.external_key, n.object_key, n.content_sha256, n.size_bytes, n.media_type, \
+     n.external_key, n.object_key, n.content_hash, n.size_bytes, n.media_type, \
      n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
      n.history, n.history_window_days, n.history_since, n.history_until";
 
@@ -127,7 +128,7 @@ pub struct NodeRow {
     /// For content in S3, the key of its object; `None` for inline content.
     pub object_key: Option<BlobKey>,
     /// For a file, the SHA-256 of its content.
-    pub content_sha256: Option<Sha256>,
+    pub content_hash: Option<ContentHash>,
     /// For a file, the content's length in bytes.
     pub size_bytes: Option<i64>,
     pub media_type: Option<String>,
@@ -156,7 +157,7 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             carrier_id: row.try_get("acl_node_id")?,
             external_key: row.try_get("external_key")?,
             object_key: row.try_get("object_key")?,
-            content_sha256: row.try_get("content_sha256")?,
+            content_hash: row.try_get("content_hash")?,
             size_bytes: row.try_get("size_bytes")?,
             media_type: row.try_get("media_type")?,
             version: row.try_get("version")?,
@@ -220,7 +221,7 @@ impl NodeRow {
             media_type: self.media_type.clone(),
             version: Some(self.version),
             etag: Some(ETag::current(self.id, self.version)),
-            content_sha256: self.content_sha256.map(|sha| sha.to_hex()),
+            content_hash: self.content_hash.map(|sha| sha.to_hex()),
             created_at: Some(self.created_at),
             created_by: Some(self.created_by.clone()),
             modified_at: Some(self.modified_at),
@@ -247,7 +248,7 @@ pub(crate) fn test_node(path: &str, kind: NodeKind, carrier_id: CarrierId) -> No
         carrier_id,
         external_key: None,
         object_key: None,
-        content_sha256: None,
+        content_hash: None,
         size_bytes: None,
         media_type: None,
         version: Version::new(1),

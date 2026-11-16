@@ -1,18 +1,35 @@
+//! `>>` and other appends, through the partial buffer: the open fetches nothing; a small file
+//! is saved whole through group commit, a large one as a range delta of the new bytes.
+
 use crate::common;
 
 use std::time::Duration;
 
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, PAST_FRESHNESS, append_mode, p, write_mode};
+use common::{Harness, PAST_FRESHNESS, append_mode, write_mode};
 use mindmount_mount::OpenMode;
+use mindmount_mount::attr::Fh;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
+use mindmount_proto::DEFAULT_INLINE_MAX_BYTES;
 
 fn csv(rows: usize) -> Vec<u8> {
     (0..rows)
         .flat_map(|i| format!("{i},value-{i}\n").into_bytes())
         .collect()
+}
+
+/// A file over the inline limit: its saves are direct `PUT`s, not batch items.
+fn over_the_inline_limit() -> Vec<u8> {
+    vec![b'.'; DEFAULT_INLINE_MAX_BYTES + 1]
+}
+
+fn append_and_read() -> OpenMode {
+    OpenMode {
+        read: true,
+        ..append_mode()
+    }
 }
 
 /// `printf 'row\n' >> big.csv`: the kernel passes offset = current size.
@@ -31,8 +48,10 @@ async fn append_line(h: &Harness, path: &str, line: &[u8]) -> Result<(), Errno> 
     result
 }
 
+/// Spec "Saving": an append to a large file is a range delta: one `COPY` of the base and the
+/// new line, nothing read.
 #[tokio::test]
-async fn appending_to_a_large_file_sends_only_the_new_bytes_in_one_request() {
+async fn an_append_to_a_large_file_is_a_delta_that_reads_nothing() {
     let h = Harness::new().await;
     let data = csv(200_000); // ~3 MB, blob-stored
     h.put("/big.csv", data.clone()).await;
@@ -41,12 +60,13 @@ async fn appending_to_a_large_file_sends_only_the_new_bytes_in_one_request() {
     let used = h.counts().since(&before);
     assert_eq!(
         (
-            used[RequestKind::Append],
-            used[RequestKind::Get],
             used[RequestKind::Range],
-            used[RequestKind::Put]
+            used[RequestKind::Get],
+            used[RequestKind::Put],
+            used[RequestKind::Patch]
         ),
-        (1, 0, 0, 0)
+        (0, 0, 0, 1),
+        "one delta, no hole read"
     );
     let mut expected = data;
     expected.extend_from_slice(b"new,row\n");
@@ -54,7 +74,7 @@ async fn appending_to_a_large_file_sends_only_the_new_bytes_in_one_request() {
 }
 
 #[tokio::test]
-async fn two_appends_in_one_open_are_one_request() {
+async fn two_appends_in_one_open_are_one_save() {
     let h = Harness::new().await;
     h.put("/log.txt", "a\n").await;
     let ino = h.ino("/log.txt").await;
@@ -70,7 +90,8 @@ async fn two_appends_in_one_open_are_one_request() {
     let before = h.counts();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
-    assert_eq!(h.counts().since(&before)[RequestKind::Append], 1);
+    h.settle().await;
+    assert_eq!(h.counts().since(&before)[RequestKind::Batch], 1);
     assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\nc\n");
 }
 
@@ -91,6 +112,7 @@ async fn appends_after_an_fsync_continue_from_the_new_version() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\nc\n");
 }
 
@@ -124,17 +146,11 @@ async fn appending_to_a_new_file_creates_it() {
 }
 
 #[tokio::test]
-async fn reading_through_an_append_handle_switches_to_the_whole_file() {
+async fn reading_through_an_append_handle_fills_its_holes() {
     let h = Harness::new().await;
     h.put("/log.txt", "a\n").await;
     let ino = h.ino("/log.txt").await;
-    let mode = OpenMode {
-        read: true,
-        write: true,
-        append: true,
-        ..OpenMode::default()
-    };
-    let opened = h.core.open(ino, mode).await.unwrap();
+    let opened = h.core.open(ino, append_and_read()).await.unwrap();
     h.core
         .write(opened.fh, 2, Bytes::from_static(b"b\n"))
         .await
@@ -147,77 +163,144 @@ async fn reading_through_an_append_handle_switches_to_the_whole_file() {
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
     h.settle().await;
+    let used = h.counts().since(&before);
     assert_eq!(
-        h.counts().since(&before)[RequestKind::Batch],
-        1,
-        "a whole-file save after switching"
+        (used[RequestKind::Batch], used[RequestKind::Range]),
+        (1, 0),
+        "a whole-file save, its hole already filled"
     );
     assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
 }
 
-/// Concurrency model rule 4: the lost append is re-sent with its key and exactly its bytes
-/// (the server replays it), then the bytes written since go up with a new key.
-#[tokio::test]
-async fn a_lost_append_response_is_replayed_once_and_later_bytes_follow() {
-    let (h, proxy) = Harness::behind_proxy().await;
-    h.put("/log.txt", "a\n").await;
+/// Appends to a file over the inline limit, then loses the save's answer: the flush reports
+/// it, since the save is a range delta sent directly, not a batch item. The handle reads the
+/// file first and checks it.
+async fn lose_an_append_save(h: &Harness, proxy: &common::proxy::Proxy) -> (Vec<u8>, Fh) {
+    let base = over_the_inline_limit();
+    h.put("/log.txt", base.clone()).await;
     let ino = h.ino("/log.txt").await;
-    let opened = h.core.open(ino, append_mode()).await.unwrap();
+    let opened = h.core.open(ino, append_and_read()).await.unwrap();
+    let len = u32::try_from(base.len()).unwrap();
+    assert!(h.core.read(opened.fh, 0, len).await.unwrap() == base);
     h.core
-        .write(opened.fh, 2, Bytes::from_static(b"b\n"))
+        .write(opened.fh, base.len() as u64, Bytes::from_static(b"b\n"))
         .await
         .unwrap();
     proxy.set(Mode::DropResponse);
     assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
     proxy.set(Mode::Pass);
+    (base, opened.fh)
+}
+
+/// Concurrency model rule 4: the lost delta is sent again as a delta with its key (the server
+/// replays it), then the changes go up once more as a delta with a new key (spec "Lost
+/// answer").
+#[tokio::test]
+async fn a_lost_append_save_is_replayed_once_and_later_bytes_follow() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let (base, fh) = lose_an_append_save(&h, &proxy).await;
     h.core
-        .write(opened.fh, 4, Bytes::from_static(b"c\n"))
+        .write(fh, base.len() as u64 + 2, Bytes::from_static(b"c\n"))
         .await
         .unwrap();
     let before = h.counts();
-    h.core.fsync(opened.fh).await.unwrap();
+    h.core.fsync(fh).await.unwrap();
+    let used = h.counts().since(&before);
     assert_eq!(
-        h.counts().since(&before)[RequestKind::Append],
-        2,
-        "the replay, then the new bytes"
+        (used[RequestKind::Patch], used[RequestKind::Put]),
+        (2, 0),
+        "the replay, then the newer content"
     );
-    h.core.release(opened.fh).await;
-    assert_eq!(
-        h.server_bytes("/log.txt").await,
-        b"a\nb\nc\n",
+    h.core.release(fh).await;
+    let mut expected = base;
+    expected.extend_from_slice(b"b\nc\n");
+    assert!(
+        h.server_bytes("/log.txt").await == expected,
         "b\\n is on the server exactly once"
     );
     assert!(!h.core.error_log_text().contains("ESTALE"));
 }
 
-/// An open that waits behind a handle's failing switch to whole-file must not join the
-/// state that failure marked lost: it starts from the server's current content.
+/// No bytes are written after the lost flush: the fsync's retry is answered with the lost
+/// save's result, and the delta that follows (a range delta carries no content hash, so the
+/// mount cannot tell that answer from a fresh one) writes the same bytes again.
+#[tokio::test]
+async fn a_lost_append_save_is_replayed_not_applied_twice() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let (base, fh) = lose_an_append_save(&h, &proxy).await;
+    let before = h.counts();
+    h.core.fsync(fh).await.unwrap();
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Patch], used[RequestKind::Put]), (2, 0));
+    h.core.release(fh).await;
+    let mut expected = base;
+    expected.extend_from_slice(b"b\n");
+    assert!(h.server_bytes("/log.txt").await == expected);
+    assert!(!h.core.error_log_text().contains("ESTALE"));
+}
+
+/// An `O_RDWR` open joins the state of a save whose answer was lost without a request, and
+/// reads the buffer as it is; the next save settles it.
+#[tokio::test]
+async fn an_rdwr_open_after_a_lost_append_save_joins_without_a_request() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let (base, append) = lose_an_append_save(&h, &proxy).await;
+    let ino = h.ino("/log.txt").await;
+    let before = h.counts();
+    let rdwr = OpenMode {
+        read: true,
+        write: true,
+        ..OpenMode::default()
+    };
+    let opened = h.core.open(ino, rdwr).await.unwrap();
+    let tail_at = base.len() as u64 - 1;
+    assert_eq!(
+        h.core.read(opened.fh, tail_at, 64).await.unwrap(),
+        &b".b\n"[..]
+    );
+    assert_eq!(h.counts().since(&before).total(), 0);
+    h.core.fsync(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.core.release(append).await;
+    let mut expected = base;
+    expected.extend_from_slice(b"b\n");
+    assert!(h.server_bytes("/log.txt").await == expected);
+    assert!(!h.core.error_log_text().contains("ESTALE"));
+}
+
+/// An open that waits behind a handle's failing hole read must not join the state that
+/// failure marked lost: it starts from the server's current content.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
     let h = Harness::new().await;
     h.put("/f.txt", "a\n").await;
     let ino = h.ino("/f.txt").await;
-    let appender = h.core.open(ino, append_mode()).await.unwrap();
+    let appender = h.core.open(ino, append_and_read()).await.unwrap();
     h.core
         .write(appender.fh, 2, Bytes::from_static(b"b\n"))
         .await
         .unwrap();
     h.put("/f.txt", "rewritten\n").await;
-    // The seek makes the appender load the old version, held mid-load.
+    // The read fetches the appender's hole from the old version, held mid-fetch.
     let hold = h.core.hold_requests(RequestKind::Range);
-    let seeker = tokio::spawn({
+    let reader = tokio::spawn({
         let core = h.core.clone();
-        async move { core.write(appender.fh, 0, Bytes::from_static(b"X")).await }
+        async move { core.read(appender.fh, 0, 64).await }
     });
     hold.entered().await;
+    // Readable: it saves over the version it shows, the current one.
+    let read_write = OpenMode {
+        read: true,
+        ..write_mode()
+    };
     let opener = tokio::spawn({
         let core = h.core.clone();
-        async move { core.open(ino, write_mode()).await }
+        async move { core.open(ino, read_write).await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!opener.is_finished(), "the open waits for the state's lock");
     hold.release();
-    assert_eq!(seeker.await.unwrap(), Err(Errno::ESTALE));
+    assert_eq!(reader.await.unwrap(), Err(Errno::ESTALE));
     let fresh = opener.await.unwrap().unwrap();
     h.core
         .write(fresh.fh, 0, Bytes::from_static(b"R"))
@@ -228,64 +311,6 @@ async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
     h.core.release(appender.fh).await;
     h.settle().await;
     assert_eq!(h.server_bytes("/f.txt").await, b"Rewritten\n");
-}
-
-/// No bytes are written after the lost flush, so the fsync must replay the pending append
-/// itself, and only that replay can send the one append.
-/// `a_lost_append_response_is_replayed_once_and_later_bytes_follow` writes more first,
-/// which makes the handle dirty anyway, so it cannot tell a skipped replay apart.
-#[tokio::test]
-async fn a_lost_append_response_is_replayed_not_applied_twice() {
-    let (h, proxy) = Harness::behind_proxy().await;
-    h.put("/log.txt", "a\n").await;
-    let ino = h.ino("/log.txt").await;
-    let opened = h.core.open(ino, append_mode()).await.unwrap();
-    h.core
-        .write(opened.fh, 2, Bytes::from_static(b"b\n"))
-        .await
-        .unwrap();
-    proxy.set(Mode::DropResponse);
-    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
-    proxy.set(Mode::Pass);
-    let before = h.counts();
-    h.core.fsync(opened.fh).await.unwrap();
-    assert_eq!(h.counts().since(&before)[RequestKind::Append], 1);
-    h.core.release(opened.fh).await;
-    assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
-    assert!(!h.core.error_log_text().contains("ESTALE"));
-}
-
-/// The InodeLock is held by `open`, so the unknown append is settled (replayed) first,
-/// as `truncate` settles it, instead of failing the open with `EIO`.
-#[tokio::test]
-async fn an_rdwr_open_after_a_lost_append_replays_it() {
-    let (h, proxy) = Harness::behind_proxy().await;
-    h.put("/log", "a\n").await;
-    let ino = h.ino("/log").await;
-    let append = h.core.open(ino, append_mode()).await.unwrap();
-    h.core
-        .write(append.fh, 2, Bytes::from_static(b"b\n"))
-        .await
-        .unwrap();
-    proxy.set(Mode::DropResponse);
-    assert_eq!(h.core.flush(append.fh).await, Err(Errno::EIO));
-    proxy.set(Mode::Pass);
-    let before = h.counts();
-    let rdwr = OpenMode {
-        read: true,
-        write: true,
-        ..OpenMode::default()
-    };
-    let opened = h
-        .core
-        .open(ino, rdwr)
-        .await
-        .expect("the pending append is settled first");
-    assert_eq!(h.counts().since(&before)[RequestKind::Append], 1);
-    assert_eq!(h.core.read(opened.fh, 0, 64).await.unwrap(), &b"a\nb\n"[..]);
-    h.core.release(opened.fh).await;
-    h.core.release(append.fh).await;
-    assert_eq!(h.server_bytes("/log").await, b"a\nb\n");
 }
 
 #[tokio::test]
@@ -307,15 +332,12 @@ async fn an_append_handle_that_seeks_saves_the_whole_file() {
     h.core.release(opened.fh).await;
     h.settle().await;
     let used = h.counts().since(&before);
-    assert_eq!(
-        (used[RequestKind::Batch], used[RequestKind::Append]),
-        (1, 0)
-    );
+    assert_eq!((used[RequestKind::Batch], used[RequestKind::Put]), (1, 0));
     assert_eq!(h.server_bytes("/f.txt").await, b"Jello\nworld\n");
 }
 
 #[tokio::test]
-async fn reading_a_file_being_appended_to_loads_it_first() {
+async fn reading_a_file_being_appended_to_fills_its_holes() {
     let h = Harness::new().await;
     h.put("/f.txt", "hello\n").await;
     let ino = h.ino("/f.txt").await;
@@ -334,35 +356,4 @@ async fn reading_a_file_being_appended_to_loads_it_first() {
     h.core.release(appender.fh).await;
     h.settle().await;
     assert_eq!(h.server_bytes("/f.txt").await, b"hello\nworld\n");
-}
-
-#[tokio::test]
-async fn an_append_larger_than_an_in_memory_body_is_saved_as_a_whole_file() {
-    const MIB: usize = 1024 * 1024;
-    const APPENDED_MIB: usize = 65; // above IN_MEMORY_UPLOAD_MAX_BYTES (64 MiB)
-    let h = Harness::new().await;
-    h.put("/big.log", "head\n").await;
-    let ino = h.ino("/big.log").await;
-    let opened = h.core.open(ino, append_mode()).await.unwrap();
-    let chunk = Bytes::from(vec![b'x'; MIB]);
-    for i in 0..APPENDED_MIB {
-        h.core
-            .write(opened.fh, (5 + i * MIB) as u64, chunk.clone())
-            .await
-            .unwrap();
-    }
-    let before = h.counts();
-    h.core.flush(opened.fh).await.unwrap();
-    h.core.release(opened.fh).await;
-    let used = h.counts().since(&before);
-    assert_eq!(
-        (used[RequestKind::Append], used[RequestKind::Put]),
-        (0, 1),
-        "one streamed whole-file upload"
-    );
-    let meta = h.api().stat(&p("/big.log")).await.unwrap();
-    assert_eq!(
-        meta.size_bytes,
-        Some(i64::try_from(5 + APPENDED_MIB * MIB).unwrap())
-    );
 }

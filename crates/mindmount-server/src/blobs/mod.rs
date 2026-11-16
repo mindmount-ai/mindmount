@@ -1,4 +1,5 @@
 mod s3;
+mod s3_compose;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,17 @@ use uuid::Uuid;
 use crate::config::{BlobBackend, BlobConfig, UploadLimits};
 use crate::error::AppError;
 use crate::store::ids::TenantId;
-pub use s3::S3BlobStore;
+pub use s3::{S3BlobStore, sdk_client};
+
+/// S3 refuses a multipart part below this size, except the last one.
+pub const S3_MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
+/// S3 refuses a multipart upload of more parts than this.
+pub const S3_MAX_PARTS: u64 = 10_000;
+/// S3 refuses a copy part (`UploadPartCopy`) larger than this.
+pub const S3_MAX_COPY_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// The largest file whose parts all fit S3's part count at S3's minimum part size: the
+/// ceiling of `max_file_bytes`, so a part-copy plan of any file has at most `S3_MAX_PARTS`.
+pub const MAX_FILE_BYTES_CEILING: u64 = S3_MAX_PARTS * S3_MIN_PART_BYTES;
 
 /// An S3 object's key, as `nodes.object_key` and `versions.object_key` store it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, sqlx::Type, serde::Deserialize)]
@@ -80,9 +91,35 @@ pub trait BlobUpload: Send {
     async fn abort(self: Box<Self>) -> Result<(), BlobError>;
 }
 
+/// A multipart upload whose parts are given one by one, each either bytes or a range of an
+/// existing object copied inside the store. Parts are numbered from 1 in result order; every
+/// part but the last must be at least `S3_MIN_PART_BYTES`. `upload_part` and `copy_part`
+/// queue the part and return once a slot is free (at most `upload_parts_in_flight` parts in
+/// flight), or with the error of a part already failed. Nothing is visible under the key
+/// before `complete`.
+#[async_trait]
+pub trait ComposedUpload: Send {
+    async fn upload_part(&mut self, number: u16, bytes: Bytes) -> Result<(), BlobError>;
+    /// `NotFound` when `source` is gone.
+    async fn copy_part(
+        &mut self,
+        number: u16,
+        source: &BlobKey,
+        range: ByteRange,
+    ) -> Result<(), BlobError>;
+    /// Waits for every part; if one failed, aborts the upload and answers that failure.
+    /// Otherwise the object exists.
+    async fn complete(self: Box<Self>) -> Result<(), BlobError>;
+    async fn abort(self: Box<Self>) -> Result<(), BlobError>;
+}
+
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError>;
+    /// A new object built from uploaded and copied parts: the part-copy path of a delta write.
+    /// S3 is the only backend; a later backend implements this with its own part copy (Azure:
+    /// Put Block From URL), or brings back a choice of path for a backend without one.
+    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>, BlobError>;
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError>;
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError>;
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;

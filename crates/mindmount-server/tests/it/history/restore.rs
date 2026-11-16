@@ -38,7 +38,7 @@ const FINISH_LIMIT: Duration = Duration::from_secs(20);
 const RESTORER: &str = "fs:read fs:write fs:versions";
 
 /// The tenant's newest change: the moment right after the last step.
-async fn latest(app: &TestApp) -> i64 {
+pub(crate) async fn latest(app: &TestApp) -> i64 {
     let tenant = app.tenant_id().await;
     sqlx::query_scalar("SELECT max(id) FROM changes WHERE tenant_id = $1")
         .bind(tenant)
@@ -48,12 +48,12 @@ async fn latest(app: &TestApp) -> i64 {
 }
 
 /// Two saves a test means as two versions: the next save starts a new minute.
-async fn next_minute(app: &TestApp) {
+pub(crate) async fn next_minute(app: &TestApp) {
     clock::age(app, 2).await;
     invariant::check(app, None).await;
 }
 
-fn request(path: &str, at: i64) -> RestoreRequest {
+pub(crate) fn request(path: &str, at: i64) -> RestoreRequest {
     RestoreRequest {
         path: p(path),
         at: At::Change(ChangeId::new(at)),
@@ -74,7 +74,7 @@ async fn post(actor: &Actor<'_>, body: &RestoreRequest) -> reqwest::Response {
 }
 
 /// Restores as root; it must succeed. Then checks the invariant.
-async fn restore(app: &TestApp, body: &RestoreRequest) -> RestoreResponse {
+pub(crate) async fn restore(app: &TestApp, body: &RestoreRequest) -> RestoreResponse {
     let response = post(&app.root(), body).await;
     let status = response.status();
     let text = response.text().await.unwrap();

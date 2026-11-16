@@ -16,9 +16,11 @@ use mindmount_proto::api::{
     PutAnchorRequest, ReadBatchLine, ReadBatchRequest, ReadableIdsResponse, SetAclRequest,
     SetMetadataRequest, TenantSettings, TreeResponse, VersionsResponse,
 };
+use mindmount_proto::delta::{DELTA_MAGIC, END};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::CarrierId;
 use mindmount_proto::types::{EntryMeta, ListResponse};
+use mindmount_server::ingest::content_hash_of;
 use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
 
@@ -243,16 +245,13 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         ErrorCode::NotFound,
     )
     .await;
-    let append = b
-        .request(
-            Method::POST,
-            "/v1/files/{*path}",
-            &format!("{}?append", Actor::file_url(SECRET_PATH)),
-        )
+    let delta = [&DELTA_MAGIC[..], &[END]].concat();
+    let patch = b
+        .file(Method::PATCH, SECRET_PATH)
         .header("if-match", a.secret.etag.as_ref().unwrap().as_str())
-        .body("x");
-    // append to A's file
-    common::assert_refused(sent(append).await, 404, ErrorCode::NotFound).await;
+        .body(delta);
+    // a delta against A's file
+    common::assert_refused(sent(patch).await, 404, ErrorCode::NotFound).await;
 
     let stat = b
         .request(Method::GET, "/v1/stat", "/v1/stat")
@@ -671,9 +670,9 @@ async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
         .unwrap();
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let key = sqlx::query_scalar(
-        "SELECT object_key FROM nodes WHERE content_sha256 = sha256($1) AND object_key IS NOT NULL",
+        "SELECT object_key FROM nodes WHERE content_hash = $1 AND object_key IS NOT NULL",
     )
-    .bind(vec![fill; BLOB_SIZE])
+    .bind(content_hash_of(&vec![fill; BLOB_SIZE]))
     .fetch_one(&mut *tx)
     .await
     .unwrap();
@@ -780,7 +779,7 @@ async fn the_route_list_is_read_from_the_router() {
     for expected in [
         "GET /v1/files/{*path}",
         "HEAD /v1/files/{*path}",
-        "POST /v1/files/{*path}",
+        "PATCH /v1/files/{*path}",
         "PATCH /v1/metadata",
         "DELETE /v1/acl",
     ] {

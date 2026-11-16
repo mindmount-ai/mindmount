@@ -210,7 +210,7 @@ impl<'a> Plan<'a> {
             if let Some(node) = by_path.get(file.path.as_str()) {
                 match node.kind {
                     NodeKind::File if !sees(node) => taken.add(&shown, false),
-                    NodeKind::File if node.content_sha256 == file.content_sha256 => {}
+                    NodeKind::File if node.content_hash == file.content_hash => {}
                     NodeKind::File if versioned(&file.path) => writes.push((file, *node)),
                     _ => taken.add(&shown, sees(node)),
                 }
