@@ -112,14 +112,17 @@ reversibility.
    leave `node_modules` uncovered. The note meant that the mount owns the list; the key is the
    path, the same key as the mount's cache. A renamed anchor does not carry its subscription
    along; the note already drops a moved folder's cache.
-2. **Full lines only to a row's parent folder; one "child may have changed" line to a
-   subscribed ancestor** (proxy, question 1). A row at `/p/a/b/f` sends full lines to a
-   subscription of `/p/a/b`. A subscription of `/p` gets one `child_changed {folder: /p, name:
-   a}` line per (folder, child) per check, however many rows, because a create deep below can
-   make an implicit child appear and a delete can make one vanish. Without this rule, a
-   subscribed project root gets every write of `npm ci` and keeps reaching the collapse.
-3. **The pod's check reads one tenant at a time, under row-level security** (proxy, question 2).
-   One query per tenant that has a connected mount with at least one subscription on this pod,
+2. **Lines for a row's path go to its parent folder; a subscribed ancestor gets at most one
+   line for its child on that path** (proxy, question 1; narrowed in its pre-review). A row at
+   `/p/a/b/f` gives a line for `/p/a/b/f` to a subscription of `/p/a/b`. For a subscription of
+   `/p`, only rows that can make a child appear or vanish count (`create`, `delete`, `move`,
+   `restore`, `link`, `unlink`): the instance stats the child `/p/a` once per check, in the same
+   batched stat, and sends a normal `entry` or `gone` line. A content write deep below counts
+   for nothing. The mount ignores a line that matches what it holds, and an implicit folder's
+   `EntryMeta` does not change while it exists, so `npm ci` under a subscribed project root
+   costs the root nothing.
+3. **The instance's check reads one tenant at a time, under row-level security** (proxy, question 2).
+   One query per tenant that has a connected mount with at least one subscription on this instance,
    each in a normal tenant transaction, as `jobs.rs` does, in sequence on one pooled
    connection. One `pg_current_snapshot()` per check is shared by every tenant's query. No new
    role, no `SECURITY DEFINER` function, `RoleIsolation` unchanged. The report gives probes and
@@ -133,14 +136,16 @@ reversibility.
    `link`), whatever other rows the same change wrote.
 5. **The trust point is the cursor the subscription catches up from** (proxy, question 4;
    refines the note's decision 2, "fetched after the server confirmed the folder's
-   subscription"). The `subscribe` message carries the cursor the mount last received. The pod
-   registers the folders and sends lines for every row committed after that cursor in those
-   folders, then confirms. An answer in a confirmed folder is trusted beyond 1 s when its
-   request was sent after the mount received that cursor: its read started after the cursor's
-   snapshot, and every row committed after that snapshot reaches the mount as a line. A
-   folder's first answer is trusted at once, which matters for npm's folders touched once.
-   Two guards:
-   - The catch-up runs inside the pod's check task and ends at the snapshot of the last
+   subscription"). The mount records, at a folder's first use, the cursor it held then (its
+   trust cursor). A `subscribe` message carries the oldest trust cursor of the folders in it;
+   one catch-up from there is still exact for all of them. The instance registers the folders
+   and sends lines for every row committed after that cursor in those folders, then confirms.
+   An answer in a confirmed folder is trusted beyond 1 s when its request was sent after the
+   mount received the folder's trust cursor: its read started after the cursor's snapshot, and
+   every row committed after that snapshot reaches the mount as a line. A folder's first answer
+   is trusted at once, which matters for npm's folders touched once, even though subscribes are
+   batched for up to one check interval. Two guards:
+   - The catch-up runs inside the instance's check task and ends at the snapshot of the last
      finished check; the next check carries on from there. No seam can lose a row.
    - A line that arrives while a request covering the same path (or its folder's listing) is in
      flight leaves that request's answer on the 1 s rule. The answer may carry the state before
@@ -150,44 +155,68 @@ reversibility.
    token can read the row's carrier and the node's current carrier (when the node still
    exists), and a line about its old path only when the token can read the row's old carrier:
    the rule `GET /v1/changes` uses (`history.rs:23-27`). Token paths apply too. `acl`, `policy`
-   and `purge` rows give no lines. Each line's content is then the answer of the existing stat
-   code under the token's access, never a second filter written for the feed. Lost access gives
-   `ended {folder, no_access}`, not a stream of `gone` lines. The stat is batched per principal
-   and token paths, not per connection, so ten mounts of one agent cost one stat.
+   and `purge` rows give no content lines. Each line's content is then the answer of the
+   existing stat code under the token's access, never a second filter written for the feed.
+   The stat is batched per principal and token paths, not per connection, so ten mounts of one
+   agent cost one stat.
+   - **Access changes end subscriptions** (proxy pre-review). A grant writes one `acl` row and
+     no rows for the files under it, so a mount that holds "not found" there would keep
+     trusting it. An `acl` row, and any row that moves a node to another carrier
+     (`old_acl_node_id` set), ends every subscription at or below that row's path, for every
+     connection of the tenant: `ended {folder, access_changed}`, one reason for a grant and a
+     revoke. The mount drops what it cached there and subscribes again at the next use. No
+     stream of `gone` lines, and no per-connection logic about whether access got better or
+     worse.
+   - **A subscribe never tells existence** (proxy pre-review). "Not found" and "forbidden" look
+     the same to a token, so a subscribe of a folder the token cannot read is accepted like one
+     of a folder that does not exist. It gets no lines, because rows are filtered by carriers.
+     The only refusals are `link` (decision 4), `outside_paths` (the token's own claim) and
+     `limit` (`max_folders`).
 7. **One reconnect path; no overlapping connections** (proxy pre-review, change 1). At the
    connection's age limit, at a drain, at the token's expiry and when a slow mount's queue is
-   full, the pod sends `going_away` (where it can) and closes. The mount reconnects with its
-   set and cursor, and the new pod's catch-up covers everything after the cursor. Trust lasts
+   full, the instance sends `going_away` (where it can) and closes. The mount reconnects with its
+   set and cursor, and the new instance's catch-up covers everything after the cursor. Trust lasts
    until 1 s after the last cursor, so a reconnect that finishes within 1 s loses nothing; a
    slower one puts answers on the 1 s rule for a moment. Freshness is unharmed either way.
 8. **The heartbeat is the cursor, sent after every check, about every 250 ms** (tech lead;
    proxy accepted, flagged for the owner). The note says "a heartbeat about every second" and
    "trusts answers only until 1 s after the last heartbeat"; with a 1 s heartbeat, trust would
-   lapse at every jitter. Cost: about 4 small frames a second per mount, 40,000 a second at a
-   pod's 10,000-connection cap. The report measures it.
+   lapse at every jitter. Cost: about 4 small frames a second per mount, 40,000 a second at
+   an instance's 10,000-connection cap. The report measures it.
 9. **JSON text frames with a `type` field** (tech lead; proxy accepted), in the style of
    Kubernetes watch events, and the same serde types the rest of the API uses. One message per
    frame.
-10. **Defaults** (tech lead; proxy accepted; the owner said he does not care about frame size,
-    queue length or backoff numbers): `feed_max_connections` 10,000 per instance (0 refuses every
-    feed, on the same code path), `feed_max_folders` 2,000, `feed_check_interval_ms` 250,
-    `feed_idle_secs` 20 (sent to the mount in `hello`), connection age 10–15 minutes at random,
-    catch-up limit 10,000 rows (more answers `start_over`), send queue 1,000 messages per
-    connection, line collapse above 100 lines for one folder in one check. Mount reconnect:
-    random delay 0–1 s after a drain or a lost connection, none after `going_away` at the age
-    limit; then exponential backoff from 1 s to 30 s.
+10. **Defaults** (tech lead; proxy accepted, and judged frame size, queue length and backoff
+    numbers small defaults the owner leaves to the team): `feed_max_connections` 10,000 per
+    instance (0 refuses every feed, on the same code path), `feed_max_folders` 2,000,
+    `feed_check_interval_ms` 250, `feed_idle_secs` 20 (sent to the mount in `hello`),
+    connection age 10–15 minutes at random, catch-up limit 10,000 rows **read** (matched or
+    not; more answers `start_over`, so a mount away for long cannot stall the shared check
+    task), send queue 1,000 messages per connection, line collapse above 100 lines for one
+    folder in one check (the note's number). Mount reconnect: random delay 0–1 s after a drain
+    or a lost connection, none after `going_away` at the age limit; then exponential backoff
+    from 1 s to 30 s.
 11. **Words** (initiative): change feed, folder subscription and feed cursor are added to the
-    glossary with this spec.
+    glossary with this spec. "Server instance" (or "instance") names a running server, as in the
+    several-server-copies spec; the note's "pod" means the same.
+12. **`start_over` carries a fresh cursor** (proxy pre-review). It holds the last finished
+    check's snapshot, and the mount subscribes again from that. `hello`'s cursor can be minutes
+    old and would hit the catch-up limit again.
+13. **`relist` makes the mount list the folder once** (proxy pre-review; the note's "list it
+    again"). At the folder's next use the mount lists it (paged, a few requests), and that
+    listing replaces every record in it. A mount writing hundreds of files into one folder
+    (npm extracting a package) then pays one listing, not one `stat` per file. The report
+    counts `relist` lines per step, so a change of the 100 threshold rests on data.
 
 ## Approaches
 
 The note settled the approach after a grilling session: one websocket per mount with
-subscriptions held in the pod's memory, and a Postgres snapshot as the cursor, as in PgQ. The
+subscriptions held in the instance's memory, and a Postgres snapshot as the cursor, as in PgQ. The
 alternatives dropped there:
 
 - **Transport:** long-poll with the whole set on each request (the set resent every second),
   server-sent events plus `POST`s (needs sticky routing so the `POST` reaches the stream's
-  pod), and gRPC (a second server stack).
+  instance), and gRPC (a second server stack).
 - **Cursor:** `changes.id` and `created_at` both skip a long transaction that commits late;
   `LISTEN/NOTIFY` does not work through PgBouncer in transaction mode.
 - **Trust without a feed:** trust by this mount's use, and trust growing with a folder's age
@@ -234,9 +263,13 @@ every tenant: Postgres transaction ids are cluster-wide.
 
 **Catch-up** is the same query from a mount's cursor to the last finished check's snapshot,
 limited to the mount's subscribed folders. It answers `start_over` when the cursor cannot be
-parsed, or when more than 10,000 rows match (a mount away for long; reading them is slower than
-listing again). Rows in `changes` are never deleted, so no cursor is too old for the rows
+parsed, or when the query would read more than 10,000 rows of the tenant, matched or not (a
+mount away for long; the limit bounds the work inside the shared check task, and listing again
+is cheaper). Rows in `changes` are never deleted, so no cursor is too old for the rows
 themselves.
+
+**Per tenant.** The instance keeps the last finished snapshot per tenant. A tenant whose check
+failed keeps its older one, and its next check reads from there (see "Check task").
 
 ### 2. The wire
 
@@ -250,13 +283,13 @@ Messages are JSON text frames with a `type` field. The types live in `mindmount-
 
 | From | `type` | Fields | Meaning |
 |---|---|---|---|
-| server | `hello` | `cursor`, `max_folders`, `idle_secs` | Sent first. The cursor is the last finished check's snapshot. |
+| server | `hello` | `cursor`, `max_folders`, `idle_secs` | Sent first. The cursor is the tenant's last finished snapshot on this instance, or the instance's last check snapshot when the tenant has none yet. |
 | mount | `subscribe` | `folders: [path]`, `cursor` | Subscribe these folders, catching up from `cursor`. |
 | mount | `unsubscribe` | `folders: [path]` | The mount dropped them (idle, or least recently used). |
-| server | `confirmed` | `folders: [path]`, `refused: [{path, reason}]` | Sent after the catch-up lines. `reason`: `link`, `no_access`, `outside_paths`, `limit`. |
+| server | `confirmed` | `folders: [path]`, `refused: [{path, reason}]` | Sent after the catch-up lines. `reason`: `link`, `outside_paths`, `limit` (decision 6: never one that tells existence). |
 | server | `lines` | `lines: [line]` | One check's lines for this mount, in row order. |
 | server | `cursor` | `cursor` | Sent after every check, after its lines. The heartbeat. |
-| server | `start_over` | | The mount drops all trust and every subscription, and subscribes again from `hello`'s cursor. |
+| server | `start_over` | `cursor` | The last finished check's snapshot. The mount drops all trust and every subscription, and subscribes again from this cursor (decision 12). |
 | server | `going_away` | | The connection ends now; reconnect. |
 
 Line kinds:
@@ -265,9 +298,8 @@ Line kinds:
 |---|---|---|
 | `entry` | `path`, `meta` | `meta` is the `EntryMeta` `GET /v1/stat` returns for this token. Replace the record; update the folder's listing. |
 | `gone` | `path` | Stat would answer not found. Keep an absence; remove the name from the listing; drop everything cached below the path. |
-| `child_changed` | `folder`, `name` | An implicit child may have appeared or vanished (decision 2). Drop the child's record and the folder's listing. |
-| `relist` | `folder` | More than 100 lines for this folder in one check. Drop the folder's listing and every record in it. |
-| `ended` | `folder`, `reason` | The subscription ended (`link`, `no_access`). Drop everything cached at and below the folder; do not subscribe it again until its use starts afresh. |
+| `relist` | `folder` | More than 100 lines for this folder in one check. The folder's listing and records stay on the 1 s rule until the mount lists the folder again at its next use; that listing replaces them (decision 13). |
+| `ended` | `folder`, `reason` | The subscription ended (`link`, `access_changed`). Drop everything cached at and below the folder. After `link`, do not subscribe it again until its use starts afresh; after `access_changed`, subscribe again at the next use. |
 
 Close codes: 1000 when the mount unmounts; 1001 (going away) after `going_away` at a drain or
 at the age limit; 1008 (policy) at the token's `exp`; 1013 (try again later) when the
@@ -279,9 +311,10 @@ connection's send queue is full. A protocol error from the mount closes with 100
 its folders, principal, readable carriers and token paths. About 50 bytes a folder, about
 100 KB for a mount at the 2,000-folder limit. Nothing is stored in Postgres; no sticky routing.
 
-**Subscribe.** For each folder the pod resolves the path in a tenant read transaction (the
-stat route's resolution and access check). It refuses a folder that crosses a link, that the
-token cannot read, that is outside the token's paths, or past `max_folders`. The accepted
+**Subscribe.** For each folder the instance resolves the path in a tenant read transaction (the
+stat route's resolution). It refuses a folder that crosses a link, that is outside the
+token's paths, or past `max_folders`; a folder the token cannot read, or that does not exist,
+is accepted and gets no lines (decision 6). The accepted
 folders join the hub, and the catch-up runs inside the check task (decision 5): register,
 read from the mount's cursor to the last finished check's snapshot, send those lines, then
 `confirmed`. Subscribes that arrive during one check interval are handled together, one
@@ -291,25 +324,28 @@ catch-up per tenant.
 connection has a subscription. One pooled connection, in sequence:
 
 1. `S2 = pg_current_snapshot()`.
-2. For each tenant with a subscription: the query above, in a tenant read transaction.
-3. Match each row (decision 2): the parent folder of `path` and of `old_path` gets the full
-   row; each subscribed ancestor above the parent gets `child_changed` for the child on that
-   path. A `link` row ends every subscription at or below its path (decision 4). An `acl` row,
-   and a `move` or `restore` that changed a carrier, sets the tenant's readable sets to be
-   recomputed before step 4.
-4. Filter by carriers and token paths (decision 6), then build the lines with one batched stat
-   per (principal, token paths) for the paths that passed. A folder that the token can no longer
-   read gets `ended {no_access}`.
-5. Collapse more than 100 lines for one folder into `relist`. Queue `lines`, then `cursor`
-   (`S2`), on each connection. `S2` becomes the last finished check's snapshot.
+2. For each tenant with a subscription: the query above from the tenant's last finished
+   snapshot `S1`, in a tenant read transaction.
+3. Endings first. A `link` row ends every subscription at or below its path (`ended {link}`,
+   decision 4). An `acl` row, and any row with `old_acl_node_id` set, ends every subscription
+   at or below its path for every connection of the tenant (`ended {access_changed}`, decision
+   6), and marks the tenant's readable sets to be computed again.
+4. Match each remaining row (decision 2): the row's `path` and `old_path` each go to a
+   subscription of their parent folder. A row that can make a child appear or vanish
+   (`create`, `delete`, `move`, `restore`, `link`, `unlink`) also gives, to each subscribed
+   ancestor above the parent, the path of its child on the way down, once per (folder, child).
+5. Filter by carriers and token paths (decision 6), then build `entry` or `gone` lines with one
+   batched stat per (principal, token paths) for the paths that passed.
+6. Collapse more than 100 lines for one folder into `relist`. Queue `lines`, then `cursor`
+   (`S2`), on each connection of the tenant. `S2` becomes the tenant's last finished snapshot.
 
 The check of one tenant that fails (a lost connection, a timeout) is retried in the next check
-from the same `S1`; the cursor sent to that tenant's mounts does not move until it succeeds.
-So the mounts' trust ends 1 s after the last good cursor, and nothing is skipped.
+from that tenant's same `S1`; the cursor sent to that tenant's mounts does not move until it
+succeeds. So the mounts' trust ends 1 s after the last good cursor, and nothing is skipped.
 
 **Connection lifetime.** Each connection gets a random age of 10–15 minutes
 (`MAX_CONNECTION_AGE` as in gRPC), then `going_away` and 1001. A draining instance sends
-`going_away` and 1001 to every feed at the start of the drain. The pod closes with 1008 at the
+`going_away` and 1001 to every feed at the start of the drain. The instance closes with 1008 at the
 token's `exp`. Each connection has a bounded send queue (1,000 messages); a full queue closes
 it with 1013 and drops its subscriptions.
 
@@ -318,7 +354,7 @@ it with 1013 and drops its subscriptions.
 `feed_idle_secs` (20).
 
 **Metrics** (the existing telemetry): `mindmount_feed_connections`, `mindmount_feed_folders`,
-`mindmount_feed_lines_total{kind}`, `mindmount_feed_frames_total`,
+`mindmount_feed_lines_total{kind}` (the report's `relist` count, decision 13), `mindmount_feed_frames_total`,
 `mindmount_feed_start_overs_total`, `mindmount_feed_check_seconds` (histogram, per check),
 `mindmount_feed_tenant_probes_total`.
 
@@ -337,8 +373,9 @@ confirmed with its trust cursor, refused (until its use starts afresh), or none.
 
 **Subscribing** (note decision 2). A lookup, `stat`, open, read or write subscribes the path's
 parent folder; a listing subscribes the folder itself; a path walk subscribes every folder on
-it; the subtree prefetch subscribes every folder it fetched. Subscribes are sent at most once
-per check interval, batched. A subscription ends 20 s (`idle_secs`) after the folder's last
+it; the subtree prefetch subscribes every folder it fetched. At a folder's first use the mount
+records the cursor it holds then, the folder's trust cursor. Subscribes are sent at most once
+per check interval, batched, each batch with the oldest trust cursor in it (decision 5). A subscription ends 20 s (`idle_secs`) after the folder's last
 use; past `max_folders` the least recently used folder is dropped first. Either way the mount
 sends `unsubscribe` and its records there return to the 1 s rule.
 
@@ -362,8 +399,9 @@ the next open fetches the new version. The group commit queue's view still wins 
 record, as it does over server answers today.
 
 **Listings.** A listing of a confirmed folder is kept with its entries while the folder is
-subscribed and updated by lines; `readdir` answers from it with no request. A `relist` or
-`child_changed` drops it, and the next `readdir` lists again.
+subscribed and updated by lines; `readdir` answers from it with no request. After a `relist`
+the next use of the folder lists it again (decision 13), and that listing replaces the folder's
+listing and every record in it.
 
 **Kernel** (note decision 6). The kernel timeouts stay at 1 s. For a line that changes what the
 mount holds, the feed task calls `inval_entry(parent inode, name)` and `inval_inode(inode)`
@@ -449,16 +487,20 @@ PR #58 is open on `feat/large-file-writes` and lands first. Where both change th
 Each test maps to a hard gate or to a decision.
 
 - **Server `it`, module `feed`** (two server instances on one database, as today):
-  - lines for a write, create, delete and move in a subscribed folder; `child_changed` for a
-    deep create and for the last delete under an implicit child; `relist` above 100 lines;
+  - lines for a write, create, delete and move in a subscribed folder; for a subscribed
+    ancestor, an `entry` for its implicit child at a deep create, a `gone` at the last delete
+    under it, and no line for a deep content write; `relist` above 100 lines;
   - out-of-order commit: T1 inserts and stays open, T2 inserts and commits, a check sends T2's
     line, T1 commits, the next check sends T1's line; the same with the mount reconnecting to
     the other instance between the two commits;
   - catch-up: a change committed between the cursor and `confirmed` arrives before
-    `confirmed`; `start_over` above 10,000 rows and for an unparsable cursor;
+    `confirmed`; `start_over` (with a fresh cursor) above 10,000 rows read and for an
+    unparsable cursor;
   - access: no line (not even `gone`) for a path the token cannot read, before and after a
-    move into or out of a readable folder; token paths; an ACL change ends the subscription
-    with `no_access`; `acl`, `policy` and `purge` rows give no lines;
+    move into or out of a readable folder; token paths; a grant and a revoke each end the
+    subscriptions at or below the carrier with `access_changed`, and after a grant the mount
+    sees the files within 1 s; a subscribe of an unreadable folder and of a missing one get the
+    same answer; `acl`, `policy` and `purge` rows give no content lines;
   - links: a folder under a link is refused with `link`; a link created at or above a
     subscribed path ends it;
   - limits: `max_folders`, `max_connections` (`503`), a full send queue (1013), the token's
@@ -478,7 +520,7 @@ Each test maps to a hard gate or to a decision.
 
 - Longer kernel timeouts in subscribed folders: a follow-up only if FUSE round trips show up
   in the benchmark.
-- Pods closing connections early to rebalance faster than the connection age.
+- Instances closing connections early to rebalance faster than the connection age.
 - Silent refused saves (`close()` returns 0; only `/.mindmount/errors` records them): its own
   topic.
 - Trust that grows with a folder's age, or with this mount's use.
