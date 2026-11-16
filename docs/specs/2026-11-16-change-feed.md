@@ -2,8 +2,10 @@
 
 **Status:** designed on 2026-11-16 by the tech lead with the owner proxy, from the scope the
 owner agreed on 2026-11-15/16 (initiative note `docs/product/initiatives/15-change-feed.md`,
-decisions 1–6 and the defaults stated there). Built on main at ce673a0 (file history, #50);
-the code is built on main after large-file writes (PR #58) merges (see "Overlap with
+decisions 1–6 and the defaults stated there). Owner decisions on the issue (#59,
+2026-11-16): subscriptions by path (decision 1), trust from the cursor of a folder's first use
+(decision 5), and the hard-to-reverse items approved (the `changes.xid` column and index, and
+the `/v1/feed` wire format). Rebased on main at 6e3d68e (large-file writes, #58; see "After
 large-file writes").
 
 ## Goal
@@ -37,14 +39,16 @@ rule.
 - **Goal, measured (not gated):** while the feed is connected, at most 1% of requests during
   `npm ci` and `npm install` are repeat `stat` or listing requests for subscribed folders no
   one else changed. A miss means looking for the next improvement.
+- **Cost gate:** a check with no changes takes at most 2 ms + 0.1 ms per active tenant at the
+  median (server benchmark, 1, 10 and 100 active tenants; see "Cost of a check").
 - **Reported:** wall time, total requests, share of answers trusted through the feed, folders
-  subscribed per step, feed frames per second, and the server's tenant probes and query time
-  per check; for `npm ci`, `npm install`, `git status` and `git checkout`, cloud-like, against
+  subscribed per step, feed frames per second, checks per second, feed statements per second,
+  milliseconds per check (median and p99), and tenant probes per check; for `npm ci`, `npm install`, `git status` and `git checkout`, cloud-like, against
   the latest run. The numbers set the 2,000-folder default. The remote-mount profile runs once,
   at the very end, after the cloud-like numbers satisfy the owner, and not as part of this work
   (owner's standing rule).
 
-## Context (main, ce673a0)
+## Context (main, 6e3d68e)
 
 - **Three 1 s settings** (`crates/mindmount-mount/src/config.rs:10-12`): `attr_ttl` (kernel
   entry and attribute timeout), `negative_ttl` (kernel "not found" timeout) and
@@ -55,13 +59,13 @@ rule.
   `max(ANSWER_WINDOW, freshness)` = 120 s (`meta.rs:103-105`, `own_change_log.rs:14`). A
   `404` is kept as an absence the same way. Folder prefetch answers found / not found from a
   listing for one window (`core/recent_listings.rs`, `RecentListings::new(metadata_freshness)`,
-  `core/mod.rs:188`). A subtree snapshot is trusted while `is_fresh(freshness)`
+  `core/mod.rs:191`). A subtree snapshot is trusted while `is_fresh(freshness)`
   (`prefetch.rs:120-122`). `LastListings` (`core/listings.rs`) keeps the names of a folder's
   last listing for `rmdir` after `rm -r`.
 - **Own changes win over older answers** (`meta.rs:12-17`, `own_change_log.rs`): an answer whose
   request was sent before this mount changed the path, or a folder above it, is dropped.
 - **Kernel.** The mount clears attributes only (`KernelNotifier::inval_inode`,
-  `notify.rs:9-12`, called from `core/read.rs:101,283,317`); it never clears names.
+  `notify.rs:9-12`, called from `core/read.rs:102,284,338`); it never clears names.
 - **Folders are implicit.** A folder exists while something is stored under it; only anchors
   are rows (glossary "Implicit folder", "Node"). `EntryMeta::implicit_dir` has `node_id: None`
   (`crates/mindmount-proto/src/types.rs:116-136`). An implicit folder is visible to a caller
@@ -71,15 +75,15 @@ rule.
   `old_acl_node_id`, `actor`, `created_at` (transaction start). Hash-partitioned by tenant
   (32 partitions), row-level security by tenant (`0001_init.sql:131-145`). Never pruned. One
   request writes many rows in one transaction: `record_changes` inserts them in one statement
-  (`store/audit.rs:259-269`), a folder move writes one row per moved node
+  (`store/audit.rs:260-273`), a folder move writes one row per moved node
   (`store/moves.rs:310-325`), and a `/v1/batch` group commit puts many operations in one
   transaction. 0008 added `op = 'purge'` and `changes_created`.
-- **Reading `changes`.** `GET /v1/changes` (`CHANGES_SQL`, `store/history.rs:23-48`; `list_changes`, `:85`) shows the
+- **Reading `changes`.** `GET /v1/changes` (`CHANGES_SQL`, `store/history.rs:24-49`; `list_changes`, `:86`) shows the
   new side of a row when its recorded carrier is readable and the node's current carrier is
   readable when the node still exists; the old side of a move when its recorded old carrier is
   readable; `acl`, `policy` and `purge` rows to admins only. Token paths are applied in Rust
   (`check_requested_path`, `store/access.rs:189`). History is at physical paths: a path through
-  a link answers with its target's rows (`history.rs:80-82`).
+  a link answers with its target's rows (`history.rs:81-83`).
 - **Tenancy.** Each request runs in a tenant transaction (`db.rs`, `tenant_tx`,
   `tenant_read_tx`); the server refuses a role that skips row-level security (`RoleIsolation`,
   `db.rs:12-31`). Background jobs loop over tenants one transaction each (`jobs.rs:197-211`).
@@ -87,7 +91,7 @@ rule.
 - **Several instances.** Any number of server instances share one database, behind any load
   balancer, through PgBouncer in transaction mode; `LISTEN/NOTIFY` was rejected for that
   (`docs/specs/2026-11-12-several-server-copies.md`, decision 4). A draining instance answers
-  `Connection: close` for `shutdown_drain` (5 s, `config.rs:67-71`, `app.rs:129-143`).
+  `Connection: close` for `shutdown_drain` (5 s, `config.rs:76-83`, `app.rs:129-143`).
 - **Postgres 17+** is already required (`README.md:360`); the snapshot functions need 13+.
 - **No push.** No long-poll, server-sent events, websocket or `LISTEN/NOTIFY` in the server.
   axum 0.8 is used without its `ws` feature (`crates/mindmount-server/Cargo.toml:20`). The
@@ -107,7 +111,8 @@ repeated in full. The design decisions below were answered by the owner proxy or
 defaults by the tech lead; the issue's decisions comment lists each with its implications and
 reversibility.
 
-1. **A folder subscription names the folder's path, not a node id** (proxy, question 1). Most
+1. **A folder subscription names the folder's path, not a node id** (proxy, question 1; owner
+   decision on #59, 2026-11-16). Most
    folders are implicit and have no node id, so "by node id" in the note's decision 2 would
    leave `node_modules` uncovered. The note meant that the mount owns the list; the key is the
    path, the same key as the mount's cache. A renamed anchor does not carry its subscription
@@ -121,13 +126,18 @@ reversibility.
    for nothing. The mount ignores a line that matches what it holds, and an implicit folder's
    `EntryMeta` does not change while it exists, so `npm ci` under a subscribed project root
    costs the root nothing.
-3. **The instance's check reads one tenant at a time, under row-level security** (proxy, question 2).
-   One query per tenant that has a connected mount with at least one subscription on this instance,
-   each in a normal tenant transaction, as `jobs.rs` does, in sequence on one pooled
-   connection. One `pg_current_snapshot()` per check is shared by every tenant's query. No new
-   role, no `SECURITY DEFINER` function, `RoleIsolation` unchanged. The report gives probes and
-   query time per check; a definer function that reads every tenant in one query is the next
-   step only if those numbers show a problem.
+3. **The instance's check reads one tenant at a time, under row-level security, in one round
+   trip** (proxy, question 2; round trips cut after the owner asked for the cost). One query
+   per tenant that has at least one subscription on this instance, not per mount, under the
+   tenant's row-level security, in sequence on one pooled connection. No new role, no
+   `SECURITY DEFINER` function, `RoleIsolation` unchanged. The per-tenant queries run inside
+   one plain (invoker's rights) PL/pgSQL function, `mindmount_feed_changes(tenants, since)`,
+   that sets `mindmount.tenant` and then reads that tenant's rows, for each tenant in turn: the
+   app role can set any tenant today (`db.rs` `tenant_scope_sql`), so the function grants
+   nothing new, and row-level security still applies to each read. A tenant transaction per
+   tenant, as `jobs.rs` does, would cost 3 round trips a tenant: 300 ms a check at 100 active
+   tenants in the cloud-like profile (1 ms to Postgres), more than the 250 ms interval. See
+   "Cost of a check".
 4. **Folders at or below a link are not subscribable** (proxy, question 3). `changes` holds
    physical paths, and the mount asks by the path it sees, so a subscription through a link
    would never match. The server, not the mount, decides: it resolves every subscribed path and
@@ -141,7 +151,7 @@ reversibility.
    (`store/stat.rs:157-178`), and a change of the target writes no row at the link's path. So
    the mount never trusts a link's entry beyond 1 s.
 5. **The trust point is the cursor the subscription catches up from** (proxy, question 4;
-   refines the note's decision 2, "fetched after the server confirmed the folder's
+   owner decision on #59, 2026-11-16; refines the note's decision 2, "fetched after the server confirmed the folder's
    subscription"). The mount records, at a folder's first use since its subscription began,
    the cursor it held then (its trust cursor). A `subscribe` message carries the oldest trust
    cursor of the folders in it; one catch-up from there is still exact for all of them. The instance registers the folders
@@ -182,7 +192,7 @@ reversibility.
    pre-review of the design, change 2). A row gives a line about its new path only when the
    token can read the row's carrier and the node's current carrier (when the node still
    exists), and a line about its old path only when the token can read the row's old carrier:
-   the rule `GET /v1/changes` uses (`history.rs:23-27`). Token paths apply too. `acl`, `policy`
+   the rule `GET /v1/changes` uses (`history.rs:24-28`). Token paths apply too. `acl`, `policy`
    and `purge` rows give no content lines. Each line's content is then the answer of the
    existing stat code under the token's access, never a second filter written for the feed.
    The stat is batched per principal and token paths, not per connection, so ten mounts of one
@@ -203,7 +213,7 @@ reversibility.
      of its parent folder and of every subscribed folder above, to each connection whose token
      stat shows that folder. Access changes are rare admin acts, so a few listings are cheap.
      Moves need no such trigger, although every `move` row has `old_acl_node_id` set
-     (`store/audit.rs:145-156`): a moved node's lines are already filtered by its old and new
+     (`store/audit.rs:146-157`): a moved node's lines are already filtered by its old and new
      carrier, so a move into a readable folder gives an `entry` and a move out gives a `gone`
      only to tokens that could read it before.
    - **A subscribe never tells existence** (proxy pre-review). "Not found" and "forbidden" look
@@ -301,19 +311,24 @@ cursor as the trust point (decision 5); and overlapping connections or one recon
 
 ### 1. The cursor
 
-**Migration `0010_change_feed.sql`** (0009 is taken by PR #58):
+**Migration `0010_change_feed.sql`** (0009 is `0009_content_hash.sql`, from large-file
+writes):
 
 ```sql
 ALTER TABLE changes ADD COLUMN xid xid8 NOT NULL DEFAULT pg_current_xact_id();
 CREATE INDEX changes_xid ON changes (tenant_id, xid);
+-- mindmount_feed_changes(tenants uuid[], since pg_snapshot): for each tenant, set
+-- mindmount.tenant (transaction-local), then RETURN QUERY the check query below for it.
+-- Invoker's rights: row-level security applies to every read. Granted to mindmount_app.
 ```
 
 No backfill (no live installs). `pg_current_xact_id()` returns the top-level transaction id, so
 every row of one transaction has the same `xid`, savepoints included.
 
 **The feed cursor** is a `pg_snapshot` (`xmin:xmax:xip,...` as text), opaque to the mount. A
-check with previous snapshot `S1` and new snapshot `S2 = pg_current_snapshot()` reads, per
-tenant:
+check runs in one read-only `REPEATABLE READ` transaction, so every statement in it sees one
+snapshot, `S2 = pg_current_snapshot()`, and the lines' stat reads the same state the rows were
+read in. With a tenant's previous snapshot `S1`, it reads, per tenant:
 
 ```sql
 SELECT path, old_path, op, node_id, acl_node_id, old_acl_node_id, current carrier
@@ -337,12 +352,53 @@ is cheaper). Rows in `changes` are never deleted, so no cursor is too old for th
 themselves.
 
 **Per tenant.** The instance keeps the last finished snapshot per tenant. A tenant whose check
-failed keeps its older one, and its next check reads from there (see "Check task").
+failed keeps its older one, and its next check reads from there (see "Check task"). Since the
+function takes one `since` for all, a check passes the tenants grouped by their `S1` (nearly
+always one group); each group is one call.
+
+### Cost of a check
+
+The owner accepted the 250 ms heartbeat on condition that it is cheap. What runs, per server
+instance, every 250 ms:
+
+| Step | Statements | Round trips |
+|---|---|---|
+| Open the read-only `REPEATABLE READ` transaction and take `S2` | 1 (simple query, as `db.rs` `tenant_scope_sql` opens a transaction today) | 1 |
+| `mindmount_feed_changes(tenants, S1)` for every active tenant | 1 | 1 |
+| Only when rows matched: per (tenant, principal and token paths) group, set the tenant and run the batched stat | about 2 per group | about 2 per group |
+| Close the transaction | 1 | 1 |
+
+- **Per tenant, not per mount.** The hub groups connections by tenant; a tenant with 50 mounts
+  costs one probe. A tenant with no subscription on the instance is not passed at all: zero
+  queries. A tenant whose mounts are connected but idle costs one index probe inside the one
+  function call, no round trip.
+- **The probe** is an index range scan of `changes_xid (tenant_id, xid)` in the tenant's hash
+  partition, from `xmin(S1)`: with no changes it reads no rows, a few tens of microseconds.
+- **No changes, cloud-like (1 ms to Postgres):** 3 round trips, about 3 ms, plus about 0.05 ms
+  per active tenant: about 3.5 ms at 10 tenants, 8 ms at 100. Statements per second: 12, at
+  any tenant count. Locally, under 1 ms.
+- **With changes:** plus about 2 ms per (tenant, principal) group with matched rows, and the
+  rows themselves (about 200 bytes each, read once, matched in memory). 500 changed rows of one
+  agent in one check (an `npm ci` burst): about 6 ms.
+- **The timer** starts the next check 250 ms after the last one started, or at once when a
+  check took longer; checks never overlap. `age_ms` (decision 8) carries any delay to the
+  mounts.
+- **Per socket.** A `cursor` frame is about 70 bytes of JSON (`{"type":"cursor","cursor":
+  "812345:812350:812347","age_ms":3}`; the snapshot grows by about 8 bytes per transaction in
+  progress) plus 2 bytes of websocket header: about 300 bytes a second per mount, 3 MB a second
+  at an instance's 10,000-connection cap. The frame is serialized once per tenant and the same
+  bytes are queued on every connection of that tenant (axum's `Message::Text` holds shared
+  `Bytes`). `lines` frames are serialized once per (principal, token paths) group.
+- **Budget, gated in the server benchmark** (`cargo test --release -p mindmount-server --test
+  bench`, a new case): with no changes, a check takes at most 2 ms + 0.1 ms per active tenant
+  at the median, measured at 1, 10 and 100 active tenants with one subscribed connection each,
+  against a local Postgres. **Reported** in the mount benchmark (cloud-like): checks per second,
+  feed statements per second and milliseconds per check (median and p99), per step.
 
 ### 2. The wire
 
 **`GET /v1/feed`**, a websocket upgrade (RFC 6455), with the bearer token and the `Identity`
-extractor every route uses (`app.rs:58`; routes in `api/mod.rs:48`). Any scope that can read can open a feed. The
+extractor every route uses (`app.rs:58`; routes in `api/mod.rs:49`). Any scope that can read can open a feed. The
 route answers `503 unavailable` when the instance is draining or at `feed_max_connections`;
 the mount then stays on the 1 s rule and tries again with backoff.
 
@@ -392,10 +448,11 @@ catch-up per tenant.
 **Check task.** One task per instance, every `feed_check_interval_ms`, only while some
 connection has a subscription. One pooled connection, in sequence:
 
-1. `S2 = pg_current_snapshot()`, once per check, shared by every tenant.
-2. For each tenant with a subscription: the query above from the tenant's last finished
-   snapshot `S1` to `S2`, in a tenant read transaction. A tenant advances to `S2` only when
-   its check succeeds (step 6).
+1. Open the check's read-only `REPEATABLE READ` transaction; `S2 = pg_current_snapshot()`,
+   once per check, shared by every tenant.
+2. For the tenants with a subscription: one call of `mindmount_feed_changes` per group of
+   tenants with the same last finished snapshot `S1` (see "Cost of a check"). A tenant
+   advances to `S2` only when its check succeeds (step 6).
 3. Endings first. A row about a link node ends every subscription at or below its path and
    its old path (`ended {link}`, decision 4). An `acl` row, or a `policy` row whose
    `old_acl_node_id` differs from its `acl_node_id`, ends every subscription at or below its
@@ -522,20 +579,21 @@ and `git checkout`, local and cloud-like, against the latest run.
   column, the hub, the settings and the metrics.
 - `docs/product/initiatives/15-change-feed.md`: status, and a link to this spec.
 
-## Overlap with large-file writes (PR #58)
+## After large-file writes
 
-PR #58 is open on `feat/large-file-writes` and lands first. Where both change the same things:
+Large-file writes merged as 6e3d68e (#58), and this branch is rebased on it. What that means
+here:
 
-- **Migration number:** #58 adds `0009_content_hash.sql`; this work is `0010`.
-- **`EntryMeta`:** #58 renames `content_sha256` to `content_hash` (`types.rs`, `api.rs`).
-  `entry` lines carry `EntryMeta`, so the feed is built after #58 merges and uses the new name.
-- **Mount files both change:** `core/mod.rs`, `core/namespace.rs`, `core/read.rs`, `config.rs`
-  (#58 removes `IN_MEMORY_UPLOAD_MAX_BYTES`), `remote.rs`. **Server:** `api/mod.rs` (#58's
-  `PATCH` route), `config.rs`. **Docs:** the glossary and both main specs. Text conflicts only;
-  no behaviour depends on the other.
-- **Content after a line:** a `entry` line with a new version makes the next open fetch that
-  version; #58's partial buffer is unaffected, because a write state is keyed to its base
-  version and a save onto a replaced base is refused as today.
+- **Migration number:** `0009_content_hash.sql` exists; this work adds `0010_change_feed.sql`.
+  0009 renamed `changes.content_sha256` to `content_hash`; the feed's check query does not
+  read that column.
+- **`EntryMeta`** now carries `content_hash` (the Dropbox content hash), not `content_sha256`.
+  `entry` lines carry `EntryMeta` as it is, so they carry `content_hash`; nothing in this
+  design reads the field.
+- **Content after a line:** an `entry` line with a new version makes the next open fetch that
+  version. The partial buffer is unaffected: a write state is keyed to its base version, and
+  a save onto a replaced base is refused as today.
+- The code references in this spec are checked against 6e3d68e.
 
 ## Accepted limitations
 
@@ -610,7 +668,12 @@ Each test maps to a hard gate or to a decision.
   refused saves counted against today; drain (SIGTERM and restart of the server) and kill
   (SIGKILL, and a toxiproxy cut with no close): no answer older than 1 s, and every change
   arrives after the reconnect.
-- **Query plans** (`tests/query_plans.rs`): the check query and the catch-up use `changes_xid`.
+- **Query plans** (`tests/query_plans.rs`): the check query (the function's per-tenant
+  statement, kept as a Rust constant that the test also finds in the migration text) and the
+  catch-up use `changes_xid`, as the app role under row-level security, both as a custom and
+  as a generic plan (the file's existing rule), with no `Seq Scan` on the tenant's partition.
+- **Server benchmark** (`tests/bench.rs`, a new ignored case): the cost gate of "Cost of a
+  check" at 1, 10 and 100 active tenants.
 
 ## Out of scope
 
