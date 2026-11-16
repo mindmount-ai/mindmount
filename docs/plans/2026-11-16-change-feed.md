@@ -130,6 +130,8 @@
     - a test writes a request file (`sigterm`, `sigkill` or `start`);
     - the loop runs `docker compose -p <project> kill -s TERM|KILL mindmount` or `start mindmount`, then writes a done file;
     - the test waits for the done file.
+    - The loop takes a fixed allow-list only: `sigterm`, `sigkill` and `start`, for the one server service named in `run.sh`. Any other request file is logged and deleted, never passed to `docker` as text.
+    - `run.sh` starts the loop in the background and stops it in its existing exit trap, along with `down -v`. An interrupted run leaves no loop and no `control/` directory behind.
     - The connection-cut test needs none of this: a toxiproxy toxic does it.
   - **The initiative note** `docs/product/initiatives/15-change-feed.md` is git-ignored (`docs/product/.gitignore`). The team lead updates it, not this branch.
 
