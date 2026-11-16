@@ -5,7 +5,10 @@ owner agreed on 2026-11-15/16 (initiative note `docs/product/initiatives/15-chan
 decisions 1–6 and the defaults stated there). Owner decisions on the issue (#59,
 2026-11-16): subscriptions by path (decision 1), trust from the cursor of a folder's first use
 (decision 5), and the hard-to-reverse items approved (the `changes.xid` column and index, and
-the `/v1/feed` wire format). Rebased on main at 6e3d68e (large-file writes, #58; see "After
+the `/v1/feed` wire format). Owner approval of the design (#59, 2026-11-16): the cross-tenant
+read through the definer function (decision 3, "a good compromise to allow scale"), the drop
+rule (decision 5), and a mount whose `--root` crosses a link staying on the 1 s rule
+(decision 4; the fix is a follow-up). Rebased on main at 6e3d68e (large-file writes, #58; see "After
 large-file writes").
 
 ## Goal
@@ -405,6 +408,20 @@ deleted, so no cursor is too old for the rows themselves.
 | A narrower definer function that returns only the ids of tenants with new rows, then reads under row-level security | Tenant ids with recent activity. | It is not narrower in practice: matching needs paths, so every tenant that changed anything gets a per-tenant read whether or not a subscription matches, and with thousands of tenants writing the per-tenant reads come back. The routing columns are the minimum; content, actor and context are already left out. |
 | One query per tenant under row-level security (the proxy's first answer) | Nothing new. | No new bug class, but cost grows with tenants: thousands of tenants means thousands of statements per check per instance. |
 
+**Security posture** (owner's question on #59: is this acceptable for a system that wants to
+be secure?). The honest answer:
+
+- The app role can already set any tenant (`db.rs` `tenant_scope_sql`). SQL injection under the
+  app role can therefore already read every tenant's data. The function adds routing metadata
+  of recent changes to what such an attacker sees, nothing beyond that.
+- Row-level security here protects against bugs in the application's logic: a query that
+  forgets its tenant, or a path check that is wrong. The function does not weaken that: line
+  content and the access filter still run under the subscriber's row-level security, and a
+  routing bug gives at most a spurious line about the subscriber's own path.
+- The hardening that would matter is a tenant context that SQL under the app role cannot
+  change: a signed or role-bound tenant, or a dedicated feed role that can only execute this
+  function. That is a separate topic, not part of this initiative.
+
 Also considered and dropped:
 
 - **`LISTEN/NOTIFY` as a wake-up hint.** It needs a session connection, which PgBouncer in
@@ -694,7 +711,8 @@ here:
 
 - **Folders under links** keep the 1 s rule (decision 4). Inside a mount this is rare: links
   show as symlinks (`attr.rs:51`), and the kernel looks up the target path, which is physical
-  and subscribable. Only a mount whose `--root` itself crosses a link stays on the 1 s rule.
+  and subscribable. Only a mount whose `--root` itself crosses a link stays on the 1 s rule
+  (owner, #59: accepted; mapping the root's physical path is a follow-up).
 - **Every instance reads every change of the cluster** once (decision 3): the index range scan
   covers all tenants' rows since the last check, and the instance keeps only its own tenants'
   rows. At 10,000 changes a second, about 2,500 rows (about 500 KB) per check per instance.
