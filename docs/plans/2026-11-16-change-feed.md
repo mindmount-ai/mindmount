@@ -83,7 +83,7 @@
   - Record which form passed.
 - **Benchmarks** (owner rule from #57: a cap and a fallback):
   - Never the remote-mount profile. Always name the profile: `docker/mount-bench/run.sh --profile local`, then `--profile cloud-like` (each runs the npm, git and grep groups). Never run `run.sh` without `--profile`: that runs every profile, including remote-mount.
-  - Cap: if one profile run passes 2 hours, stop it and tell the team lead.
+  - Cap: 45 minutes per run. A run never goes past the cap. If a run would pass it, stop it, run the fallback set, and tell the team lead.
   - Fallback set: `npm ci` and `git status` only, cloud-like only; then `--smoke`.
   - Task 0 and Task 10 use the same set. The agent tells the team lead which set ran.
 - **Words:** glossary terms or plain English; never item codes. Say "server instance" or "instance", never "pod".
@@ -124,7 +124,13 @@
     - It gets a `query_plans` entry, which replaces `STAT_SQL`'s.
   - **Subtree snapshot:** a line in a folder drops that folder from the subtree snapshot (`SubtreeSnapshot::invalidate`). The snapshot's validity goes through the trust function, with its `taken` time as the request time.
   - **Server tests** drive the websocket with `tokio-tungstenite`, a dev-dependency of `mindmount-server`.
-  - **The e2e `runner` container** gets the docker socket and the docker CLI. These are test infrastructure, not product code. They let the tests SIGTERM, SIGKILL and restart the `mindmount` service of their own compose project.
+  - **No Docker socket anywhere.** The drain and kill tests must stop and restart the `mindmount` server container, which the `runner` container cannot do. Mounting the Docker socket would give that container root on the host, so a compose-level step on the host does it instead:
+    - `docker/mount-e2e/run.sh` starts a small host-side control loop for the run;
+    - the runner and the loop share a `control/` volume;
+    - a test writes a request file (`sigterm`, `sigkill` or `start`);
+    - the loop runs `docker compose -p <project> kill -s TERM|KILL mindmount` or `start mindmount`, then writes a done file;
+    - the test waits for the done file.
+    - The connection-cut test needs none of this: a toxiproxy toxic does it.
   - **The initiative note** `docs/product/initiatives/15-change-feed.md` is git-ignored (`docs/product/.gitignore`). The team lead updates it, not this branch.
 
 ## Review Focus
@@ -553,9 +559,9 @@
 
 **Files:**
 - Modify:
-  - `docker/mount-e2e/docker-compose.yaml`: the `runner` gets `/var/run/docker.sock`, and the compose project name in its env. A comment says this is test infrastructure for the e2e runner only, never in the playground or any image a user runs;
-  - the runner image: add the docker CLI;
-  - `docker/mount-e2e/tests/test_two_mounts.py`.
+  - `docker/mount-e2e/docker-compose.yaml`: a `control` volume shared by the `runner` and the host (a bind mount under the run's temp directory);
+  - `docker/mount-e2e/run.sh`: the host-side control loop (Global Constraints), started before pytest and stopped after it;
+  - `docker/mount-e2e/tests/test_two_mounts.py`, with a `server_control(action)` helper that writes the request and waits for the done file.
 
 Every test asserts that mount A's feed is in use: its status shows `feed: connected` and `answers trusted by feed` > 0. Without that, the test would pass on today's 1 s rule.
 
@@ -568,8 +574,8 @@ Every test asserts that mount A's feed is in use: its status shows `feed: connec
   - `test_a_polling_loop_sees_the_other_mounts_file_within_1s` (`while [ ! -f done ]`);
   - `test_a_folder_quiet_for_60s_shows_a_change_within_1s`;
   - `test_a_read_then_write_script_has_no_refused_save`: zero refused saves in `/.mindmount/errors`. One writer runs after B's hand-off, so the expected count is zero;
-  - `test_a_drained_server_loses_no_change`: `docker compose kill -s SIGTERM mindmount`, then `start`; every counter value arrives, and the lag never exceeds 1.1 s;
-  - `test_a_killed_server_loses_no_change` (SIGKILL);
+  - `test_a_drained_server_loses_no_change`: `server_control("sigterm")`, then `server_control("start")`; every counter value arrives, and the lag never exceeds 1.1 s;
+  - `test_a_killed_server_loses_no_change` (`server_control("sigkill")`, then `start`);
   - `test_a_cut_connection_loses_no_change`: a toxiproxy `timeout` toxic on mount A's proxy, so the connection is cut with no close.
 - [ ] **Step 2:** Run `docker/mount-e2e/run.sh -k two_mounts`. Expected: PASS.
 - [ ] **Step 3:** Commit: `test(mount-e2e): change feed across two mounts, drains, kills and cuts`.
