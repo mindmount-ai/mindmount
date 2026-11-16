@@ -2,6 +2,7 @@ pub mod api;
 pub mod content_hash;
 pub mod delta;
 pub mod error;
+pub mod feed;
 pub mod ids;
 pub mod limits;
 pub mod names;
