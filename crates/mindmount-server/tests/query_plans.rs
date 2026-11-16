@@ -1653,8 +1653,8 @@ const MIGRATION_0010: &str = include_str!("../../../migrations/0010_change_feed.
 /// the function's own settings, as the generic plan it caches, each arm must probe
 /// `changes_xid` in every one of the 32 partitions and scan nothing. A catch-up reads one
 /// small tenant among many under row-level security through `changes_tenant_xid`, custom and
-/// generic. Run last inside `hot_queries_use_indexes_as_the_rls_role`, which holds
-/// `NEIGHBOUR_SEEDING`.
+/// generic. Run first inside `hot_queries_use_indexes_as_the_rls_role`, which holds
+/// `NEIGHBOUR_SEEDING`; `seeded` has already seeded its data, so its place changes no plan.
 async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
     assert!(
         MIGRATION_0010.contains(FEED_ROWS_QUERY),
@@ -1724,12 +1724,13 @@ async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
 /// planned; it gets `PLANNED_TENANT_NODES` nodes, so its node lookups meet a partition of
 /// realistic size. Each round is one transaction writing a change per tenant.
 ///
-/// Isolation, not order: the data stays out of the partition of the app's own tenant, which
-/// the other guards plan against as `seeded` builds it, and each small tenant has one node.
-/// Thousands of tenants with many nodes each lower every generic plan's estimate of one
-/// tenant to a few rows, and then about ten existing statements (the resolve, stat, the
-/// change log, links in a subtree, the batch's version records) hash all of a large tenant's
-/// nodes. That holds without the feed's indexes too: it is not this guard's to settle.
+/// Kept small so the other guards pass, until a known exposure is fixed: the data stays out
+/// of the partition of the app's own tenant, and each small tenant has one node. With
+/// thousands of tenants holding many nodes each, a generic plan estimates one tenant at a
+/// few rows, and about 9 existing generic plans (the resolve, stat, the change log, links in
+/// a subtree, the batch's version records) then read all of a large tenant's nodes. That
+/// happens on main too, without the feed's indexes; see the issue draft
+/// target/issue-drafts/generic-plan-tenant-skew.md.
 async fn seed_spread_tenants(app: &TestApp) -> Uuid {
     let tenant = app.tenant_id().await;
     let owner = app.owner_pool().await;

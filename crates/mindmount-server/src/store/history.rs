@@ -281,7 +281,7 @@ SELECT v.change_id, v.kind, c.op, v.path, c.created_at, v.updated_at, c.actor, v
 FROM versions v
 CROSS JOIN LATERAL (
     SELECT c.op, c.created_at, c.actor FROM changes c
-    WHERE c.tenant_id = v.tenant_id AND c.id = v.change_id
+    WHERE c.tenant_id = $1 AND c.id = v.change_id
     OFFSET 0
 ) c
 WHERE v.tenant_id = $1 AND v.node_id = $2
