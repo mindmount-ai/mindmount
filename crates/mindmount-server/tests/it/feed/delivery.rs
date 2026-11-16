@@ -1,0 +1,287 @@
+//! The check task's inbox and delivery (spec Design §3): connections send commands, the task
+//! owns the hub, and each connection gets its frames through its own bounded queue. Each
+//! test drives a task of its own `Feed`, not the test server's, so no other check runs it.
+
+use crate::common;
+
+use common::{TestApp, p, reset_statements_of, spawn_counting, statements_of};
+use mindmount_proto::feed::{Line, ServerMessage};
+use mindmount_proto::path::FsPath;
+use mindmount_server::app::AppState;
+use mindmount_server::auth::{Caller, Scopes};
+use mindmount_server::db::Db;
+use mindmount_server::feed::hub::ConnectionId;
+use mindmount_server::feed::task::{
+    CheckTask, Command, Feed, Outbound, SEND_QUEUE_MESSAGES, queue,
+};
+use tokio::sync::mpsc;
+
+const ALICE: ConnectionId = ConnectionId(1);
+const ALICE_AGAIN: ConnectionId = ConnectionId(2);
+
+fn reader(principal: &str) -> Caller {
+    Caller {
+        principal: principal.to_owned(),
+        groups: Vec::new(),
+        scopes: Scopes::parse("fs:read fs:write"),
+        paths: None,
+    }
+}
+
+struct Driven {
+    feed: Feed,
+    task: CheckTask,
+}
+
+impl Driven {
+    fn new() -> Self {
+        let feed = Feed::new();
+        let task = feed.take_task().expect("a new feed has its task");
+        Self { feed, task }
+    }
+
+    async fn register(&self, app: &TestApp, conn: ConnectionId) -> mpsc::Receiver<Outbound> {
+        let (sender, receiver) = queue();
+        self.feed.send(Command::Register {
+            conn,
+            tenant: app.tenant_id().await,
+            caller: reader("alice"),
+            queue: sender,
+        });
+        receiver
+    }
+
+    async fn subscribe(&self, app: &TestApp, conn: ConnectionId, folders: &[&str]) {
+        let cursor = self.feed.hello_cursor(app.state.db.pool()).await.unwrap();
+        self.feed.send(Command::Subscribe {
+            conn,
+            folders: folders.iter().map(|folder| p(folder)).collect(),
+            cursor,
+        });
+    }
+}
+
+/// Everything queued so far.
+fn queued(receiver: &mut mpsc::Receiver<Outbound>) -> Vec<Outbound> {
+    let mut items = Vec::new();
+    while let Ok(item) = receiver.try_recv() {
+        items.push(item);
+    }
+    items
+}
+
+fn messages(items: &[Outbound]) -> Vec<ServerMessage> {
+    items
+        .iter()
+        .map(|item| match item {
+            Outbound::Frame(bytes) => serde_json::from_str(bytes.as_str()).unwrap(),
+            Outbound::Slow => panic!("unexpected Slow in {items:?}"),
+        })
+        .collect()
+}
+
+fn kinds(items: &[Outbound]) -> Vec<&'static str> {
+    messages(items)
+        .iter()
+        .map(|message| match message {
+            ServerMessage::Hello { .. } => "hello",
+            ServerMessage::Lines { .. } => "lines",
+            ServerMessage::Confirmed { .. } => "confirmed",
+            ServerMessage::Cursor { .. } => "cursor",
+            ServerMessage::StartOver { .. } => "start_over",
+            ServerMessage::GoingAway { .. } => "going_away",
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_check_queues_lines_then_confirmed_then_cursor_and_shares_the_bytes() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/p/before.md", "x").await;
+    let mut driven = Driven::new();
+    let cursor_before = driven.feed.hello_cursor(app.state.db.pool()).await.unwrap();
+    let mut alice = driven.register(&app, ALICE).await;
+    let mut again = driven.register(&app, ALICE_AGAIN).await;
+    app.root().seed_text("/p/caught-up.md", "x").await;
+    for conn in [ALICE, ALICE_AGAIN] {
+        driven.feed.send(Command::Subscribe {
+            conn,
+            folders: vec![p("/p")],
+            cursor: cursor_before.clone(),
+        });
+    }
+    driven.task.check(&app.state).await;
+
+    let first = queued(&mut alice);
+    assert_eq!(kinds(&first), ["lines", "confirmed", "cursor"]);
+    let ServerMessage::Lines { lines } = &messages(&first)[0] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&lines[..], [Line::Entry { path, .. }] if path.as_str() == "/p/caught-up.md"),
+        "{lines:?}"
+    );
+    let second = queued(&mut again);
+    assert_eq!(kinds(&second), ["lines", "confirmed", "cursor"]);
+    let shared = |items: &[Outbound], at: usize| match &items[at] {
+        Outbound::Frame(bytes) => bytes.as_str().as_ptr(),
+        Outbound::Slow => unreachable!(),
+    };
+    assert_eq!(
+        shared(&first, 0),
+        shared(&second, 0),
+        "one lines frame per caller"
+    );
+    assert_eq!(
+        shared(&first, 2),
+        shared(&second, 2),
+        "one cursor frame per check"
+    );
+
+    app.root().seed_text("/p/next.md", "x").await;
+    driven.feed.send(Command::Unsubscribe {
+        conn: ALICE_AGAIN,
+        folders: vec![p("/p")],
+    });
+    driven.task.check(&app.state).await;
+    assert_eq!(kinds(&queued(&mut alice)), ["lines", "cursor"]);
+    assert_eq!(
+        kinds(&queued(&mut again)),
+        ["cursor"],
+        "an unsubscribed folder gets nothing"
+    );
+
+    driven.feed.send(Command::Drop { conn: ALICE_AGAIN });
+    driven.task.check(&app.state).await;
+    assert_eq!(kinds(&queued(&mut alice)), ["cursor"]);
+    assert!(queued(&mut again).is_empty());
+    assert!(
+        again.recv().await.is_none(),
+        "a dropped connection's queue closes"
+    );
+}
+
+#[tokio::test]
+async fn a_full_queue_gets_slow_and_the_connection_is_dropped() {
+    let app = TestApp::spawn().await;
+    let mut driven = Driven::new();
+    let (sender, mut receiver) = queue();
+    let filler = sender.clone();
+    driven.feed.send(Command::Register {
+        conn: ALICE,
+        tenant: app.tenant_id().await,
+        caller: reader("alice"),
+        queue: sender,
+    });
+    driven.subscribe(&app, ALICE, &["/p"]).await;
+    for _ in 0..SEND_QUEUE_MESSAGES {
+        filler.try_send(Outbound::Frame("x".into())).unwrap();
+    }
+    drop(filler);
+
+    driven.task.check(&app.state).await;
+    let items = queued(&mut receiver);
+    assert_eq!(items.len(), SEND_QUEUE_MESSAGES + 1);
+    assert_eq!(items.last(), Some(&Outbound::Slow));
+    assert_eq!(driven.task.hub().connection_count(), 0);
+    assert!(receiver.recv().await.is_none(), "nothing more is sent");
+}
+
+#[tokio::test]
+async fn a_failed_check_keeps_the_pending_subscribes() {
+    let app = TestApp::spawn().await;
+    let mut driven = Driven::new();
+    let mut alice = driven.register(&app, ALICE).await;
+    driven.subscribe(&app, ALICE, &["/p"]).await;
+
+    let broken_db = Db::connect(&common::env().app_db_url, 1).await.unwrap();
+    broken_db.pool().close().await;
+    let broken = AppState {
+        db: broken_db,
+        ..app.state.clone()
+    };
+    driven.task.check(&broken).await;
+    assert!(
+        queued(&mut alice).is_empty(),
+        "a failed check sends nothing"
+    );
+
+    driven.task.check(&app.state).await;
+    let items = queued(&mut alice);
+    assert_eq!(kinds(&items), ["confirmed", "cursor"]);
+    assert_eq!(
+        messages(&items)[0],
+        ServerMessage::Confirmed {
+            folders: vec![p("/p")],
+            refused: Vec::new(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn hello_keeps_one_snapshot_until_the_hub_empties() {
+    let app = TestApp::spawn().await;
+    let mut driven = Driven::new();
+    let pool = app.state.db.pool();
+    let first = driven.feed.hello_cursor(pool).await.unwrap();
+    app.root().seed_text("/moved-on.md", "x").await;
+    assert_eq!(driven.feed.hello_cursor(pool).await.unwrap(), first);
+
+    driven.task.check(&app.state).await;
+    let after = driven.feed.hello_cursor(pool).await.unwrap();
+    assert!(
+        after.xmax() > first.xmax(),
+        "an empty hub forgets its snapshot"
+    );
+}
+
+/// The catch-up is one statement per subscribe, whatever its folder count, and subscribes of
+/// one connection from one cursor merge into one.
+#[tokio::test]
+async fn a_subscribe_of_fifty_folders_runs_one_catch_up() {
+    let (app, role) = spawn_counting().await;
+    let mut driven = Driven::new();
+    let mut alice = driven.register(&app, ALICE).await;
+    let folders: Vec<FsPath> = (0..50).map(|at| p(&format!("/f{at}"))).collect();
+    let catch_ups = async || -> i64 {
+        statements_of(&app, role)
+            .await
+            .iter()
+            .filter(|(query, _)| query.contains("pg_visible_in_snapshot"))
+            .map(|(_, calls)| calls)
+            .sum()
+    };
+    // The first run of a statement on a connection may look up types first.
+    driven.subscribe(&app, ALICE, &["/warm"]).await;
+    driven.task.check(&app.state).await;
+
+    let cursor = driven.feed.hello_cursor(app.state.db.pool()).await.unwrap();
+    reset_statements_of(&app, role).await;
+    driven.feed.send(Command::Subscribe {
+        conn: ALICE,
+        folders: folders.clone(),
+        cursor: cursor.clone(),
+    });
+    driven.task.check(&app.state).await;
+    assert_eq!(catch_ups().await, 1);
+
+    reset_statements_of(&app, role).await;
+    for half in folders.chunks(25) {
+        driven.feed.send(Command::Subscribe {
+            conn: ALICE,
+            folders: half.to_vec(),
+            cursor: cursor.clone(),
+        });
+    }
+    driven.task.check(&app.state).await;
+    assert_eq!(catch_ups().await, 1, "two subscribes from one cursor merge");
+    let confirmed: Vec<ServerMessage> = messages(&queued(&mut alice))
+        .into_iter()
+        .filter(|message| matches!(message, ServerMessage::Confirmed { .. }))
+        .collect();
+    assert_eq!(
+        confirmed.len(),
+        3,
+        "warm-up, the fifty, the merged two halves"
+    );
+}

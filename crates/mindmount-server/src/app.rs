@@ -24,7 +24,7 @@ use crate::blobs::{BlobStore, build_blob_store};
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
-use crate::feed::check::Feed;
+use crate::feed::task::Feed;
 use crate::store::access::Access;
 use crate::store::ids::TenantId;
 use crate::tenancy::TenantRegistry;
@@ -44,7 +44,7 @@ pub struct AppState {
     pub buffered_bodies: Arc<Semaphore>,
     /// Set when shutdown starts; `/ready` and `Connection: close` read it.
     pub shutting_down: Arc<AtomicBool>,
-    /// The change feed's subscriptions and last snapshot, shared with its check task.
+    /// The change feed: the inbox of its check task and its last finished snapshot.
     pub feed: Arc<Feed>,
 }
 
@@ -330,7 +330,7 @@ pub async fn serve_on(
     let flag = state.shutting_down.clone();
     let drain = state.config.shutdown_drain;
     let checks_stop = CancellationToken::new();
-    let checks = crate::feed::check::spawn(state.clone(), checks_stop.clone());
+    let checks = crate::feed::task::spawn(state.clone(), checks_stop.clone());
     let served = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
             shutdown.cancelled_owned().await;

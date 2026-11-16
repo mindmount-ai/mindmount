@@ -1,0 +1,373 @@
+//! The check task and its delivery (spec Design §3). The task owns the hub alone: feed
+//! connections send it commands through an inbox, and it sends each connection its frames
+//! through that connection's bounded queue. Nothing ever waits on the hub while a check talks
+//! to the database, and no outcome is shared that a slow connection could miss.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use axum::extract::ws::Utf8Bytes;
+use mindmount_proto::feed::{Line, ServerMessage};
+use mindmount_proto::path::FsPath;
+use sqlx::PgPool;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+
+use crate::app::AppState;
+use crate::auth::Caller;
+use crate::error::AppResult;
+use crate::feed::check::{CheckOutcome, PendingSubscribe, run_once};
+use crate::feed::hub::{ConnectionId, Hub};
+use crate::feed::rows::FeedSnapshot;
+use crate::store::ids::TenantId;
+use crate::telemetry;
+
+/// Messages a connection's queue holds (decision 10). A connection that falls this far
+/// behind is closed with 1013 and reconnects; the catch-up covers what it missed.
+pub const SEND_QUEUE_MESSAGES: usize = 1_000;
+
+/// What a feed connection asks of the check task. Commands are applied in order at the start
+/// of the next check.
+#[derive(Debug)]
+pub enum Command {
+    /// A new connection, before its first subscribe. `queue` comes from [`queue`].
+    Register {
+        conn: ConnectionId,
+        tenant: TenantId,
+        caller: Caller,
+        queue: mpsc::Sender<Outbound>,
+    },
+    /// A mount's `subscribe`, with its cursor already parsed.
+    Subscribe {
+        conn: ConnectionId,
+        folders: Vec<FsPath>,
+        cursor: FeedSnapshot,
+    },
+    Unsubscribe {
+        conn: ConnectionId,
+        folders: Vec<FsPath>,
+    },
+    /// The connection closed; its queue is dropped.
+    Drop { conn: ConnectionId },
+}
+
+/// One item of a connection's queue.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outbound {
+    /// A serialized `ServerMessage`, sent as one text frame. The bytes are shared: a frame
+    /// serialized once is queued on every connection that gets it.
+    Frame(Utf8Bytes),
+    /// The queue was full: the connection is dropped from the hub and gets nothing more. Close
+    /// it with 1013 (`close_code::TRY_AGAIN_LATER`).
+    Slow,
+}
+
+/// A connection's queue. It holds one item more than `SEND_QUEUE_MESSAGES`, the room for
+/// `Outbound::Slow` when the messages fill it.
+pub fn queue() -> (mpsc::Sender<Outbound>, mpsc::Receiver<Outbound>) {
+    mpsc::channel(SEND_QUEUE_MESSAGES + 1)
+}
+
+/// The instance's feed: the inbox of its check task and its last finished snapshot.
+pub struct Feed {
+    inbox: mpsc::UnboundedSender<Command>,
+    task: Mutex<Option<CheckTask>>,
+    snapshot: Arc<watch::Sender<Option<FeedSnapshot>>>,
+}
+
+impl Default for Feed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Feed {
+    pub fn new() -> Self {
+        let (inbox, commands) = mpsc::unbounded_channel();
+        let snapshot = Arc::new(watch::Sender::new(None));
+        let task = CheckTask {
+            inbox: commands,
+            snapshot: snapshot.clone(),
+            hub: Hub::new(),
+            queues: HashMap::new(),
+            pending: Vec::new(),
+        };
+        Self {
+            inbox,
+            task: Mutex::new(Some(task)),
+            snapshot,
+        }
+    }
+
+    /// Queues a command for the next check. After the task stopped, it is dropped.
+    pub fn send(&self, command: Command) {
+        let _ = self.inbox.send(command);
+    }
+
+    /// The check task, once: `spawn` takes it, or a test that drives checks itself.
+    pub fn take_task(&self) -> Option<CheckTask> {
+        self.task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// The cursor `hello` carries (decision 12): the last finished check's snapshot, or, when
+    /// the instance has none, the database's snapshot now, which becomes its starting one.
+    pub async fn hello_cursor(&self, pool: &PgPool) -> AppResult<FeedSnapshot> {
+        if let Some(held) = self.snapshot.borrow().clone() {
+            return Ok(held);
+        }
+        let current = FeedSnapshot::current(pool).await?;
+        let mut chosen = current.clone();
+        self.snapshot.send_if_modified(|held| match held {
+            Some(other) => {
+                chosen = other.clone();
+                false
+            }
+            None => {
+                *held = Some(current);
+                true
+            }
+        });
+        Ok(chosen)
+    }
+}
+
+/// The check task's own state: the hub, every connection's queue, and the subscribes waiting
+/// for a check.
+pub struct CheckTask {
+    inbox: mpsc::UnboundedReceiver<Command>,
+    snapshot: Arc<watch::Sender<Option<FeedSnapshot>>>,
+    hub: Hub,
+    queues: HashMap<ConnectionId, mpsc::Sender<Outbound>>,
+    /// In arrival order; a failed check keeps them, ahead of later ones.
+    pending: Vec<PendingSubscribe>,
+}
+
+/// Starts the check task; it stops when `stop` is cancelled. The next check starts one
+/// interval after the last one started, or at once when that one took longer; checks never
+/// overlap.
+pub fn spawn(state: AppState, stop: CancellationToken) -> JoinHandle<()> {
+    let Some(mut task) = state.feed.take_task() else {
+        tracing::error!("the feed check task was started twice; the second does nothing");
+        return tokio::spawn(async {});
+    };
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(state.config.feed.check_interval);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                _ = ticks.tick() => {}
+            }
+            task.check(&state).await;
+        }
+    })
+}
+
+impl CheckTask {
+    pub fn hub(&self) -> &Hub {
+        &self.hub
+    }
+
+    /// Applies every command waiting in the inbox, in order.
+    pub fn drain(&mut self) {
+        while let Ok(command) = self.inbox.try_recv() {
+            self.apply(command);
+        }
+        self.record_size();
+    }
+
+    fn apply(&mut self, command: Command) {
+        match command {
+            Command::Register {
+                conn,
+                tenant,
+                caller,
+                queue,
+            } => {
+                self.hub.register(conn, tenant, caller);
+                self.queues.insert(conn, queue);
+            }
+            Command::Subscribe {
+                conn,
+                folders,
+                cursor,
+            } => self.add_pending(conn, folders, cursor),
+            Command::Unsubscribe { conn, folders } => {
+                self.hub.unsubscribe(conn, &folders);
+                for pending in self.pending.iter_mut().filter(|p| p.conn == conn) {
+                    pending.folders.retain(|folder| !folders.contains(folder));
+                }
+            }
+            Command::Drop { conn } => self.drop_connection(conn),
+        }
+    }
+
+    /// Subscribes of one connection from one cursor merge into one, so they cost one
+    /// catch-up.
+    fn add_pending(&mut self, conn: ConnectionId, folders: Vec<FsPath>, cursor: FeedSnapshot) {
+        if !self.queues.contains_key(&conn) {
+            return;
+        }
+        let same = self
+            .pending
+            .iter_mut()
+            .find(|pending| pending.conn == conn && pending.cursor == cursor);
+        match same {
+            Some(pending) => pending.folders.extend(folders),
+            None => self.pending.push(PendingSubscribe {
+                conn,
+                folders,
+                cursor,
+            }),
+        }
+    }
+
+    fn drop_connection(&mut self, conn: ConnectionId) {
+        self.hub.drop_connection(conn);
+        self.queues.remove(&conn);
+        self.pending.retain(|pending| pending.conn != conn);
+    }
+
+    fn record_size(&self) {
+        telemetry::set_feed_size(self.hub.connection_count(), self.hub.subscription_count());
+    }
+
+    /// One step of the task: the inbox, then a check while some connection has a
+    /// subscription or a subscribe waits. A failed check sends nothing and keeps the pending
+    /// subscribes; the next one retries from the same snapshot.
+    pub async fn check(&mut self, state: &AppState) {
+        self.drain();
+        if self.hub.is_empty() && self.pending.is_empty() {
+            self.snapshot.send_if_modified(|held| held.take().is_some());
+            return;
+        }
+        let held = self.snapshot.borrow().clone();
+        let since = match held {
+            Some(snapshot) => snapshot,
+            None => match FeedSnapshot::current(state.db.pool()).await {
+                Ok(snapshot) => {
+                    self.snapshot.send_replace(Some(snapshot.clone()));
+                    snapshot
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error.report(), "could not start the feed check");
+                    return;
+                }
+            },
+        };
+        let pending = self.pending.clone();
+        match run_once(state, &mut self.hub, &since, pending).await {
+            Ok(outcome) => {
+                self.pending.clear();
+                let kept = (!self.hub.is_empty()).then(|| outcome.snapshot.clone());
+                self.snapshot.send_replace(kept);
+                self.deliver(&outcome);
+                self.record_size();
+            }
+            Err(error) => {
+                tracing::warn!(error = %error.report(), "the feed check failed; the next one retries from the same snapshot");
+            }
+        }
+    }
+
+    /// Queues each connection's frames: its lines (catch-up lines first), its `confirmed`,
+    /// a `start_over`, then the check's `cursor`. A `lines` frame is serialized once per
+    /// caller and list of lines, the `cursor` frame once per check. A connection whose queue
+    /// is full gets `Slow` and is dropped; one whose queue is gone is dropped silently.
+    fn deliver(&mut self, outcome: &CheckOutcome) {
+        let age_ms = u32::try_from(outcome.taken_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let cursor = frame(&ServerMessage::Cursor {
+            cursor: outcome.snapshot.as_str().to_owned(),
+            age_ms,
+        });
+        let start_overs: HashSet<ConnectionId> = outcome.start_overs.iter().copied().collect();
+        let mut lines_frames: HashMap<&Caller, Vec<(&[Line], Utf8Bytes)>> = HashMap::new();
+        let mut sent = 0;
+        let mut dropped = Vec::new();
+        for (conn, queue) in &self.queues {
+            let mut frames = Vec::new();
+            if let (Some(lines), Some((_, caller))) =
+                (outcome.lines.get(conn), self.hub.connection(*conn))
+            {
+                frames.push(lines_frame(&mut lines_frames, caller, lines));
+            }
+            for (_, folders, refused) in outcome.confirmed.iter().filter(|c| c.0 == *conn) {
+                frames.push(frame(&ServerMessage::Confirmed {
+                    folders: folders.clone(),
+                    refused: refused.clone(),
+                }));
+            }
+            if start_overs.contains(conn) {
+                frames.push(frame(&ServerMessage::StartOver {
+                    cursor: outcome.snapshot.as_str().to_owned(),
+                }));
+            }
+            frames.push(cursor.clone());
+            for item in frames {
+                match push(queue, item) {
+                    Pushed::Sent => sent += 1,
+                    Pushed::Dropped => {
+                        dropped.push(*conn);
+                        break;
+                    }
+                }
+            }
+        }
+        telemetry::count_feed_frames(sent);
+        for conn in dropped {
+            self.drop_connection(conn);
+        }
+    }
+}
+
+/// The `lines` frame for `lines`, serialized once for equal lines of one caller: connections
+/// of one caller with the same folders share the bytes.
+fn lines_frame<'o>(
+    cache: &mut HashMap<&'o Caller, Vec<(&'o [Line], Utf8Bytes)>>,
+    caller: &'o Caller,
+    lines: &'o [Line],
+) -> Utf8Bytes {
+    let built = cache.entry(caller).or_default();
+    if let Some((_, bytes)) = built.iter().find(|(held, _)| *held == lines) {
+        return bytes.clone();
+    }
+    let bytes = frame(&ServerMessage::Lines {
+        lines: lines.to_vec(),
+    });
+    built.push((lines, bytes.clone()));
+    bytes
+}
+
+fn frame(message: &ServerMessage) -> Utf8Bytes {
+    // Feed messages hold only strings, numbers and paths: serializing them cannot fail.
+    Utf8Bytes::from(serde_json::to_string(message).unwrap_or_default())
+}
+
+enum Pushed {
+    Sent,
+    /// Full (it got `Slow`) or gone: drop the connection.
+    Dropped,
+}
+
+fn push(queue: &mpsc::Sender<Outbound>, frame: Utf8Bytes) -> Pushed {
+    // The last place is kept for `Slow`.
+    if queue.capacity() <= 1 {
+        let _ = queue.try_send(Outbound::Slow);
+        return Pushed::Dropped;
+    }
+    match queue.try_send(Outbound::Frame(frame)) {
+        Ok(()) => Pushed::Sent,
+        Err(TrySendError::Full(_)) => {
+            let _ = queue.try_send(Outbound::Slow);
+            Pushed::Dropped
+        }
+        Err(TrySendError::Closed(_)) => Pushed::Dropped,
+    }
+}

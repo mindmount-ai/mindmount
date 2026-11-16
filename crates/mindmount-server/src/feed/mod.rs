@@ -6,3 +6,4 @@ pub mod hub;
 pub mod lines;
 pub mod matching;
 pub mod rows;
+pub mod task;

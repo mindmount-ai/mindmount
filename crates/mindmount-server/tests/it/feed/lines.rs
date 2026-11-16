@@ -686,3 +686,77 @@ async fn after_a_check_the_connection_has_no_tenant_set() {
             .unwrap();
     assert_eq!(tenant, None);
 }
+
+/// A `link` refusal would tell that a link exists where the stat route answers "not found",
+/// so it is given only to a token that can see the link.
+#[tokio::test]
+async fn a_link_the_token_cannot_see_is_not_refused() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/pub/x.md", "x").await;
+    app.root().seed_text("/secret/s.md", "x").await;
+    link(&app, "/secret/l", "/pub").await;
+    app.db_make_carrier("/secret", &[]).await;
+    let mut feed = Feed::new(&app).await;
+    let alice = feed.register(reader("alice"));
+    let root = feed.register(admin("root"));
+    let cursor = feed.since.clone();
+    let subscribe = |conn| PendingSubscribe {
+        conn,
+        folders: paths(&["/secret/l/x"]),
+        cursor: cursor.clone(),
+    };
+
+    let outcome = feed
+        .check_with(vec![subscribe(alice), subscribe(root)])
+        .await;
+    assert_eq!(
+        outcome.confirmed,
+        [
+            (alice, paths(&["/secret/l/x"]), Vec::new()),
+            (
+                root,
+                Vec::new(),
+                vec![Refused {
+                    path: p("/secret/l/x"),
+                    reason: RefuseReason::Link,
+                }],
+            ),
+        ],
+        "accepted like any unreadable folder for alice, refused for the admin"
+    );
+}
+
+/// A cursor from another instance can be ahead of this instance's last snapshot and behind
+/// the check's: the check's own read from that last snapshot covers every row after it.
+#[tokio::test]
+async fn a_cursor_between_the_last_check_and_this_one_needs_no_catch_up() {
+    let app = TestApp::spawn().await;
+    let mut feed = Feed::new(&app).await;
+    let alice = feed.register(reader("alice"));
+    app.root().seed_text("/p/a.md", "x").await;
+    let cursor = FeedSnapshot::current(app.state.db.pool()).await.unwrap();
+    app.root().seed_text("/p/b.md", "x").await;
+    assert!(cursor.xmax() > feed.since.xmax());
+
+    let outcome = feed
+        .check_with(vec![PendingSubscribe {
+            conn: alice,
+            folders: paths(&["/p"]),
+            cursor,
+        }])
+        .await;
+    let lines = summary(&outcome, alice);
+    assert_eq!(
+        lines.iter().filter(|line| *line == "entry /p/b.md").count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| line == "entry /p/b.md" || line == "entry /p/a.md"),
+        "{lines:?}"
+    );
+    assert!(outcome.start_overs.is_empty());
+    assert_eq!(outcome.confirmed, [(alice, paths(&["/p"]), Vec::new())]);
+}

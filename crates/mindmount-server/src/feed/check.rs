@@ -5,17 +5,12 @@
 //! the next one retries from the same snapshot, and no cursor is sent in between.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::Instant;
 
 use mindmount_proto::feed::{Line, RefuseReason, Refused};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::{Postgres, Transaction};
-use tokio::sync::{Mutex, MutexGuard, broadcast};
-use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
-use tokio_util::sync::CancellationToken;
 
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -25,9 +20,9 @@ use crate::feed::hub::{ConnectionId, Hub};
 use crate::feed::lines::{ConnectionLines, tenant_lines};
 use crate::feed::matching::match_rows;
 use crate::feed::rows::{CatchUp, FeedSnapshot, new_rows, open_check, tenant_rows_between};
-use crate::store::access::paths_allow;
+use crate::store::access::{paths_allow, readable_carrier_ids};
 use crate::store::ids::TenantId;
-use crate::store::node::fetch_nodes_at;
+use crate::store::node::{NodeRow, fetch_nodes_at};
 use crate::telemetry;
 
 pub use crate::feed::lines::collapse;
@@ -35,9 +30,6 @@ pub use crate::feed::lines::collapse;
 /// A catch-up that would read more rows than this answers `start_over` (decision 10): the
 /// limit bounds the work a mount away for long adds to the shared check.
 pub const CATCH_UP_ROW_LIMIT: usize = 10_000;
-
-/// Outcomes a connection may fall behind by before it misses one.
-const OUTCOME_CHANNEL_CAPACITY: usize = 16;
 
 /// A mount's `subscribe`, waiting for the next check.
 #[derive(Debug, Clone)]
@@ -60,103 +52,9 @@ pub struct CheckOutcome {
     pub lines: HashMap<ConnectionId, Vec<Line>>,
     /// Per subscribe: the folders now held and the folders refused.
     pub confirmed: Vec<(ConnectionId, Vec<FsPath>, Vec<Refused>)>,
-    /// Connections that must start over; the hub holds none of their folders any more.
+    /// Connections that must start over. A start-over drops every folder of that connection,
+    /// not only the subscribe's: the mount drops all its subscriptions and subscribes again.
     pub start_overs: Vec<ConnectionId>,
-}
-
-/// The instance's feed, shared by the check task and the feed connections.
-pub struct Feed {
-    shared: Mutex<FeedState>,
-    outcomes: broadcast::Sender<Arc<CheckOutcome>>,
-}
-
-#[derive(Debug, Default)]
-pub struct FeedState {
-    pub hub: Hub,
-    /// The last finished check's snapshot; `None` while no connection has a subscription
-    /// (decision 12).
-    pub snapshot: Option<FeedSnapshot>,
-    pub pending: Vec<PendingSubscribe>,
-}
-
-impl Default for Feed {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Feed {
-    pub fn new() -> Self {
-        let (outcomes, _) = broadcast::channel(OUTCOME_CHANNEL_CAPACITY);
-        Self {
-            shared: Mutex::new(FeedState::default()),
-            outcomes,
-        }
-    }
-
-    /// The hub, the snapshot and the pending subscribes. A check holds the lock while it
-    /// runs, so they never change under it.
-    pub async fn lock(&self) -> MutexGuard<'_, FeedState> {
-        self.shared.lock().await
-    }
-
-    /// Every successful check's outcome, from now on.
-    pub fn outcomes(&self) -> broadcast::Receiver<Arc<CheckOutcome>> {
-        self.outcomes.subscribe()
-    }
-}
-
-/// Starts the check task; it stops when `stop` is cancelled. The next check starts one
-/// interval after the last one started, or at once when that one took longer; checks never
-/// overlap.
-pub fn spawn(state: AppState, stop: CancellationToken) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticks = tokio::time::interval(state.config.feed.check_interval);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => return,
-                _ = ticks.tick() => {}
-            }
-            check_step(&state).await;
-        }
-    })
-}
-
-async fn check_step(state: &AppState) {
-    let mut shared = state.feed.lock().await;
-    if shared.hub.is_empty() && shared.pending.is_empty() {
-        shared.snapshot = None;
-        return;
-    }
-    let since = match shared.snapshot.clone() {
-        Some(snapshot) => snapshot,
-        None => match FeedSnapshot::current(state.db.pool()).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                tracing::warn!(error = %error.report(), "could not start the feed check");
-                return;
-            }
-        },
-    };
-    let pending = shared.pending.clone();
-    let checked = run_once(state, &mut shared.hub, &since, pending).await;
-    match checked {
-        Ok(outcome) => {
-            shared.pending.clear();
-            shared.snapshot = (!shared.hub.is_empty()).then(|| outcome.snapshot.clone());
-            telemetry::set_feed_size(
-                shared.hub.connection_count(),
-                shared.hub.subscription_count(),
-            );
-            // No receiver means no connection to send to.
-            let _ = state.feed.outcomes.send(Arc::new(outcome));
-        }
-        Err(error) => {
-            tracing::warn!(error = %error.report(), "the feed check failed; the next one retries from the same snapshot");
-        }
-    }
 }
 
 /// One check from `since`: each pending subscribe is registered and caught up from its
@@ -333,7 +231,7 @@ impl Check<'_> {
         let mut sorted = SortedFolders::default();
         let mut seen: HashSet<&FsPath> = HashSet::new();
         let asked: Vec<&FsPath> = folders.iter().filter(|f| seen.insert(*f)).collect();
-        let links = links_on_the_way(tx, tenant, &asked).await?;
+        let links = visible_links_on_the_way(tx, tenant, caller, &asked).await?;
         let mut held = hub.folders_of(conn).len();
         let max_folders = self.state.config.feed.max_folders;
         for folder in asked {
@@ -372,10 +270,16 @@ struct SortedFolders {
     refused: Vec<Refused>,
 }
 
-/// The links at or above any of `folders`, in one statement. The tenant is set on `tx`.
-async fn links_on_the_way(
+/// The links at or above any of `folders` that the caller can see: their carrier is
+/// readable to it, or it bypasses the ACL. A link the caller cannot see is not refused: that
+/// refusal would tell that it exists, where the stat route answers "not found". Such a folder
+/// is accepted like any unreadable one and gets no lines; a grant that shows the link writes
+/// an `acl` row at or above it, and any row about the link node ends the subscription. One
+/// statement for the chains, one more for the readable carriers when there is a link.
+async fn visible_links_on_the_way(
     tx: &mut Transaction<'static, Postgres>,
     tenant: TenantId,
+    caller: &Caller,
     folders: &[&FsPath],
 ) -> AppResult<HashSet<FsPath>> {
     let mut chain: Vec<String> = folders
@@ -388,11 +292,19 @@ async fn links_on_the_way(
     }
     chain.sort_unstable();
     chain.dedup();
-    let nodes = fetch_nodes_at(tx, tenant, &chain).await?;
-    Ok(nodes
+    let links: Vec<NodeRow> = fetch_nodes_at(tx, tenant, &chain)
+        .await?
         .into_iter()
         .filter(|node| node.kind == NodeKind::Link)
-        .map(|node| node.path)
+        .collect();
+    if links.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let readable = readable_carrier_ids(tx, tenant, caller).await?;
+    Ok(links
+        .into_iter()
+        .filter(|link| readable.allows(link.carrier_id))
+        .map(|link| link.path)
         .collect())
 }
 
