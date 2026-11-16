@@ -84,7 +84,7 @@
 - **Benchmarks** (owner rule from #57: a cap and a fallback):
   - Never the remote-mount profile. Always name the profile: `docker/mount-bench/run.sh --profile local`, then `--profile cloud-like` (each runs the npm, git and grep groups). Never run `run.sh` without `--profile`: that runs every profile, including remote-mount.
   - Cap: 45 minutes per run. A run never goes past the cap. If a run would pass it, stop it, run the fallback set, and tell the team lead.
-  - Fallback set: `run.sh --profile cloud-like --group npm`, then `--group git`; then `--smoke`.
+  - Fallback set, smaller: `run.sh --profile cloud-like --group npm` only (the goal's measure); if that also hits the cap, `--smoke`.
   - Task 0 and Task 10 use the same set. The agent tells the team lead which set ran.
 - **Words:** glossary terms or plain English; never item codes. Say "server instance" or "instance", never "pod".
 - **Git:**
