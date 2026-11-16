@@ -75,8 +75,12 @@
   - lines are grouped by the whole `Caller` (principal, groups, scopes, token paths), never by principal alone. An admin token's stat must never reach a non-admin token.
 - **The read is PgQ's exact form:** "not visible in S1" means `xid >= pg_snapshot_xmax(S1) OR xid` is one of `pg_snapshot_xip(S1)`. Never `>= xmin`. The catch-up uses the same form under row-level security.
   - The statement that runs must use `changes_xid` (or `changes_tenant_xid`) in **every** partition, in the plan that actually runs.
-  - A `SECURITY DEFINER` function is not inlined, and its statements get parameter-less plans. So the chosen form is PL/pgSQL with `RETURN QUERY EXECUTE`, which puts the snapshot's `xmax` and its `xip` list in as literals (`format('%L')` from the validated `pg_snapshot`). Each call then gets a custom plan.
-  - If the Task 10 gate fails on planning cost, try the two arms as `UNION ALL` with `xid = ANY(ARRAY(SELECT pg_snapshot_xip(since)))`, and record which one passed.
+  - A `SECURITY DEFINER` function is not inlined, and its statements get parameter-less plans. The form is chosen by measurement: the Task 1 `query_plans` guard (every partition, no `Seq Scan`) and the Task 10 gates.
+  - Try the static form first: the two arms as `UNION ALL`, the second with `xid = ANY(ARRAY(SELECT pg_snapshot_xip(since)))`. If it passes both, keep it. It has no dynamic SQL in a function that skips row-level security, so the security story is simpler.
+  - Use the other form only if the static one fails: PL/pgSQL `RETURN QUERY EXECUTE` with the snapshot's `xmax` and `xip` as literals, so each call gets a custom plan. The rule, stated in the function's comment too:
+    - the literals come only from typed values, `pg_snapshot_xmax($1)` and `pg_snapshot_xip($1)` (`xid8`), inserted with `format('%L', …)`, never from text;
+    - the parameter is typed `pg_snapshot`, so a malformed cursor fails at the cast, before the function runs.
+  - Record which form passed.
 - **Benchmarks** (owner rule from #57: a cap and a fallback):
   - Never the remote-mount profile. Always name the profile: `docker/mount-bench/run.sh --profile local`, then `--profile cloud-like` (each runs the npm, git and grep groups). Never run `run.sh` without `--profile`: that runs every profile, including remote-mount.
   - Cap: if one profile run passes 2 hours, stop it and tell the team lead.
@@ -115,8 +119,9 @@
     - `connection_age_min_secs` 600 and `connection_age_max_secs` 900. These are real settings; a test sets them short.
   - **Check timeout:** the check runs under a `statement_timeout` of 1 s (constant `CHECK_STATEMENT_TIMEOUT`), so a check stuck on a lock fails and sends no cursor.
   - **Batched stat:** a new `store::stat::stat_many(conn, tenant, caller, paths) -> AppResult<Vec<(FsPath, Option<EntryMeta>)>>`.
-    - One statement over `unnest(paths)`, joined to `nodes`, plus a per-path readable-descendant flag for implicit folders. It answers exactly what `stat` answers per path.
-    - It gets a `query_plans` entry. The existing `stat` stays as it is.
+    - One statement over `unnest(paths)`, joined to `nodes`, plus a per-path readable-descendant flag for implicit folders.
+    - The existing `stat` calls `stat_many` with one path, so the rule has one owner and the existing stat tests cover both.
+    - It gets a `query_plans` entry, which replaces `STAT_SQL`'s.
   - **Subtree snapshot:** a line in a folder drops that folder from the subtree snapshot (`SubtreeSnapshot::invalidate`). The snapshot's validity goes through the trust function, with its `taken` time as the request time.
   - **Server tests** drive the websocket with `tokio-tungstenite`, a dev-dependency of `mindmount-server`.
   - **The e2e `runner` container** gets the docker socket and the docker CLI. These are test infrastructure, not product code. They let the tests SIGTERM, SIGKILL and restart the `mindmount` service of their own compose project.
@@ -184,7 +189,7 @@
     - one `sqlx::raw_sql` round trip, reading the last result. Two round trips are fine if the gate holds.
     - The check ends the transaction itself (`ROLLBACK`).
   - `pub async fn new_rows(conn, since: &FeedSnapshot) -> AppResult<Vec<FeedRow>>`: `SELECT * FROM mindmount_feed_rows($1)`.
-  - `pub const FEED_ROWS_QUERY: &str`: the statement the function runs, with `{xmax}` and `{xip}` placeholders.
+  - `pub const FEED_ROWS_QUERY: &str`: the statement the function runs (with `$1` for `since` in the static form; with `{xmax}` and `{xip}` placeholders in the `EXECUTE` form).
     - It also appears verbatim in the migration, and a test asserts that.
     - Comment line: "kept here because a SECURITY DEFINER function is not inlined: planning `SELECT * FROM mindmount_feed_rows($1)` shows only a function scan, so query_plans plans this text".
   - `pub const CATCH_UP_SQL: &str` and `pub async fn tenant_rows_between(conn, tenant, from: &FeedSnapshot, until: &FeedSnapshot, limit: usize) -> AppResult<CatchUp>`:
@@ -199,6 +204,7 @@
   - `feed_rows_isolation`:
     - rows of tenants A and B come back each with its own tenant;
     - `PUBLIC` cannot execute the function;
+    - an unparsable cursor fails at the `pg_snapshot` cast in Rust (`FeedSnapshot` validation), and never reaches the function;
     - the app role still reads no other tenant's `changes` without it;
   - `a_delete_row_with_its_node_gone_is_read_with_is_link_none`;
   - `an_unlink_row_is_a_link_row`;
@@ -206,11 +212,11 @@
   - `catch_up_reads_one_tenant_between_two_snapshots`: no row from before `from`, and none after `until`;
   - `catch_up_answers_start_over_above_the_rows_read_limit`: rows of the same tenant outside the subscribed folders count too.
 - [ ] **Step 2:** Run `cargo test -p mindmount-server --test it feed::rows::`. Expected: FAIL (no migration).
-- [ ] **Step 3:** Write the migration as in spec Design §1: the column, both indexes, the function in the PL/pgSQL `RETURN QUERY EXECUTE` form from Global Constraints, the revoke and the grant. Then write `feed::rows`.
+- [ ] **Step 3:** Write the migration as in spec Design §1: the column, both indexes, the function in the form Global Constraints chooses (static `UNION ALL` first), the revoke and the grant. Then write `feed::rows`.
 - [ ] **Step 4:** Same command. Expected: PASS.
 - [ ] **Step 5: Query plans.** In `tests/query_plans.rs`:
   - Add a guard over **all 32** `changes_p*` partitions. The existing guard only checks the tenant's own partition.
-  - Plan `FEED_ROWS_QUERY` with literals filled in, as the table owner. It must show an index scan on `changes_xid` in every partition and no `Seq Scan`.
+  - Plan `FEED_ROWS_QUERY` as the table owner, as it runs: as a generic plan in the static form, or with literals filled in for the `EXECUTE` form. It must show an index scan on `changes_xid` in every partition and no `Seq Scan`.
   - Plan `CATCH_UP_SQL` as the app role, custom and generic. It must use `changes_tenant_xid`, with no `Seq Scan`.
   - Assert that `FEED_ROWS_QUERY` appears in `migrations/0010_change_feed.sql`.
   - Run `cargo test -p mindmount-server --test query_plans`. Expected: PASS.
@@ -332,7 +338,7 @@
     - `mindmount_feed_check_seconds` (histogram);
     - `mindmount_feed_rows_read_total`.
 - [ ] **Step 1: Write the failing tests:**
-  - `stat_many_answers_like_stat`: each path's answer equals `GET /v1/stat` for a file, a link, an anchor, an unreadable anchor (shown as implicit), an implicit folder, a folder with only unreadable files (not found), and a missing path;
+  - `stat_many_answers_several_paths_in_one_batch`: a file, a link, an anchor, an unreadable anchor (shown as implicit), an implicit folder, a folder with only unreadable files (not found) and a missing path, all in one call. Single paths are covered by the existing stat tests, since `stat` now calls `stat_many`;
   - `write_create_delete_and_move_give_entry_and_gone_lines`;
   - `a_deep_create_and_last_delete_give_the_ancestor_its_implicit_child`;
   - `no_line_for_a_path_the_token_cannot_read_not_even_gone`, before and after a move into and out of a readable folder;
@@ -547,7 +553,7 @@
 
 **Files:**
 - Modify:
-  - `docker/mount-e2e/docker-compose.yaml`: the `runner` gets `/var/run/docker.sock`, and the compose project name in its env;
+  - `docker/mount-e2e/docker-compose.yaml`: the `runner` gets `/var/run/docker.sock`, and the compose project name in its env. A comment says this is test infrastructure for the e2e runner only, never in the playground or any image a user runs;
   - the runner image: add the docker CLI;
   - `docker/mount-e2e/tests/test_two_mounts.py`.
 
@@ -589,7 +595,7 @@ Every test asserts that mount A's feed is in use: its status shows `feed: connec
 - **Fan-out:** report the cursor fan-out time for 1,000 real connections of one tenant.
 - **Index cost:** report the write cost of the extra index, from the existing write targets, before and after, in one line.
 
-- [ ] **Step 1:** Write `feed_check_cost` with the gates above, each printed PASS or FAIL. Run `cargo test --release -p mindmount-server --test bench -- --ignored --nocapture feed_check_cost`, alone. Expected: every gate PASS. If a gate fails on planning cost, try the fallback SQL form from Global Constraints and record which form passed.
+- [ ] **Step 1:** Write `feed_check_cost` with the gates above, each printed PASS or FAIL. Run `cargo test --release -p mindmount-server --test bench -- --ignored --nocapture feed_check_cost`, alone. Expected: every gate PASS. If a gate fails, try the other SQL form from Global Constraints and record which form passed.
 - [ ] **Step 2:** In `metrics.mjs` and `report.mjs`, add per step:
   - answers trusted by feed;
   - repeat requests in subscribed folders (the 1% goal);
