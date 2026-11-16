@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use mindmount_proto::feed::{GoingAwayReason, MountMessage, ServerMessage, close_code};
-use mindmount_proto::path::MAX_PATH_BYTES;
+use mindmount_proto::path::{FsPath, MAX_PATH_BYTES};
 use rand::RngExt;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
@@ -244,7 +244,8 @@ impl Connection {
         }
     }
 
-    /// A frame the connection says itself.
+    /// A frame the connection says itself: only `hello`, before anything is queued, and the
+    /// closing frames, which `close` bounds by `CLOSE_TIMEOUT`.
     async fn write(&mut self, bytes: Utf8Bytes) -> Result<(), End> {
         self.socket
             .send(Message::Text(bytes))
@@ -280,31 +281,20 @@ impl Connection {
         }
     }
 
-    /// Queues the subscribe for the next check, or, when its cursor is not a snapshot,
-    /// answers `start_over` with the instance's cursor (decision 12) and queues nothing.
-    async fn subscribe(
-        &mut self,
-        folders: Vec<mindmount_proto::path::FsPath>,
-        cursor: &str,
-    ) -> Result<(), End> {
-        let pool = self.state.db.pool();
-        let parsed = FeedSnapshot::parse(pool, cursor).await;
-        let cursor = match parsed {
-            Ok(Some(cursor)) => cursor,
-            Ok(None) => {
-                let fresh = self.state.feed.hello_cursor(pool).await.map_err(failed)?;
-                let start_over = ServerMessage::StartOver {
-                    cursor: fresh.as_str().to_owned(),
-                };
-                return self.write(frame(&start_over)).await;
-            }
+    /// Queues the subscribe for the next check, or, when its cursor is not a snapshot, asks
+    /// the check task for a `start_over` (decision 12) and queues nothing.
+    async fn subscribe(&mut self, folders: Vec<FsPath>, cursor: &str) -> Result<(), End> {
+        let parsed = FeedSnapshot::parse(self.state.db.pool(), cursor).await;
+        let command = match parsed {
+            Ok(Some(cursor)) => Command::Subscribe {
+                conn: self.conn,
+                folders,
+                cursor,
+            },
+            Ok(None) => Command::StartOver { conn: self.conn },
             Err(error) => return Err(failed(error)),
         };
-        self.state.feed.send(Command::Subscribe {
-            conn: self.conn,
-            folders,
-            cursor,
-        });
+        self.state.feed.send(command);
         Ok(())
     }
 

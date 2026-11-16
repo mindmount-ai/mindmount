@@ -191,13 +191,15 @@ impl FeedClient {
             .is_err()
     }
 
-    /// Reads and drops whatever arrives during `span`.
-    async fn skip_for(&mut self, span: Duration) {
-        let until = tokio::time::Instant::now() + span;
-        while tokio::time::timeout_at(until, self.socket.next())
-            .await
-            .is_ok()
-        {}
+    /// Reads and drops messages until none comes for `quiet`, within `WAIT`.
+    async fn skip_until_quiet(&mut self, quiet: Duration) {
+        let started = Instant::now();
+        while !self.silent_for(quiet).await {
+            assert!(
+                started.elapsed() < WAIT,
+                "no quiet {quiet:?} within {WAIT:?}"
+            );
+        }
     }
 }
 
@@ -424,6 +426,38 @@ async fn an_unparsable_cursor_is_start_over() {
     assert_eq!(confirmed(&got[0]), (vec!["/p".to_owned()], vec![]));
 }
 
+/// The start-over drops the folders held before it, as a check's start-over does: they no
+/// longer count against `max_folders` and get no lines.
+#[tokio::test]
+async fn an_unparsable_cursor_drops_the_folders_held_before() {
+    let app = TestApp::spawn_with(|config| config.feed.max_folders = 1).await;
+    let mut feed = FeedClient::open(&app, Who::Root).await;
+    let cursor = feed.hello().await;
+    feed.subscribe(&["/a"], &cursor).await;
+    let got = without_cursors(feed.until(is_confirmed).await);
+    assert_eq!(confirmed(&got[0]), (vec!["/a".to_owned()], vec![]));
+
+    feed.subscribe(&["/b"], "not a snapshot").await;
+    let got = without_cursors(feed.until(is_start_over).await);
+    let [ServerMessage::StartOver { cursor }] = &got[..] else {
+        panic!("only start_over: {got:?}");
+    };
+    feed.subscribe(&["/b"], cursor).await;
+    let got = without_cursors(feed.until(is_confirmed).await);
+    assert_eq!(
+        confirmed(&got[0]),
+        (vec!["/b".to_owned()], vec![]),
+        "/a no longer counts"
+    );
+
+    app.root().seed_text("/a/x.md", "x").await;
+    app.root().seed_text("/b/y.md", "y").await;
+    let got = feed
+        .until(|message| matches!(message, ServerMessage::Lines { lines } if lines.iter().any(|line| matches!(line, Line::Entry { path, .. } if path.as_str() == "/b/y.md"))))
+        .await;
+    assert_eq!(described(&got), ["entry /b/y.md"], "no line for /a");
+}
+
 #[tokio::test]
 async fn refusals_never_tell_existence() {
     let app = TestApp::spawn().await;
@@ -607,7 +641,8 @@ async fn a_malformed_mount_message_closes_with_1002() {
 /// role loses `mindmount_app` for a while, so no other test's check is touched.
 #[tokio::test]
 async fn a_failed_check_sends_no_cursor() {
-    const SETTLE: Duration = Duration::from_millis(500);
+    // Four check intervals: checks that still succeed would send a cursor in that time.
+    const QUIET: Duration = Duration::from_secs(1);
     const FAILING: Duration = Duration::from_millis(1_500);
     let (database_url, _) = common::counting_role().await;
     let role = reqwest::Url::parse(&database_url)
@@ -628,8 +663,9 @@ async fn a_failed_check_sends_no_cursor() {
             .unwrap();
     };
     owner(format!("REVOKE mindmount_app FROM {role}")).await;
-    // A check that started before the revoke may still finish.
-    feed.skip_for(SETTLE).await;
+    // A check that started before the revoke may still finish, late on a busy box: skip
+    // until the cursors stop.
+    feed.skip_until_quiet(QUIET).await;
     let silent = feed.silent_for(FAILING).await;
     owner(format!("GRANT mindmount_app TO {role}")).await;
     assert!(silent, "a failed check sends no cursor");

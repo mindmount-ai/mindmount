@@ -76,6 +76,12 @@ impl Hub {
         }
     }
 
+    /// Removes every subscription of the connection; it stays registered.
+    pub fn unsubscribe_all(&mut self, conn: ConnectionId) {
+        let held = self.folders_of(conn);
+        self.unsubscribe(conn, &held);
+    }
+
     /// Forgets the connection and all its subscriptions.
     pub fn drop_connection(&mut self, conn: ConnectionId) {
         let Some(connection) = self.connections.remove(&conn) else {

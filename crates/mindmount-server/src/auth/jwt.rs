@@ -515,6 +515,10 @@ impl Authenticate for JwtAuthenticator {
             })
             .transpose()
             .map_err(|_| AppError::unauthenticated("token has an invalid paths claim"))?;
+        // An `exp` past what the clock can hold is refused, never a panic on every route.
+        let expires_at = UNIX_EPOCH
+            .checked_add(Duration::from_secs(claims.exp))
+            .ok_or_else(|| AppError::unauthenticated("invalid or expired token"))?;
         Ok(Identity {
             tenant_external_id: claims.tenant,
             caller: Caller {
@@ -523,7 +527,7 @@ impl Authenticate for JwtAuthenticator {
                 scopes: Scopes::parse(&claims.scope),
                 paths,
             },
-            expires_at: Some(UNIX_EPOCH + Duration::from_secs(claims.exp)),
+            expires_at: Some(expires_at),
         })
     }
 
@@ -743,6 +747,21 @@ mod tests {
         });
         let key = jsonwebtoken::EncodingKey::from_ed_pem(private_pem.as_bytes()).unwrap();
         jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::EdDSA), &claims, &key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_exp_past_the_clock_is_refused_like_an_invalid_token() {
+        let keys = generate_keypair();
+        let claims = serde_json::json!({
+            "iss": ISSUER, "aud": AUDIENCE, "exp": u64::MAX,
+            "sub": "user_1", "tenant": "acme", "scope": "fs:read",
+        });
+        let key = jsonwebtoken::EncodingKey::from_ed_pem(keys.private_pem.as_bytes()).unwrap();
+        let token =
+            jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::EdDSA), &claims, &key)
+                .unwrap();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        assert_eq!(rejection(&auth, &bearer(&token)).await, INVALID_TOKEN);
     }
 
     #[tokio::test]

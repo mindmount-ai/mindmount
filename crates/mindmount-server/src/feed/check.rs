@@ -323,8 +323,7 @@ impl Checked {
         }
         let mut lines = self.lines;
         for conn in &self.start_overs {
-            let held = hub.folders_of(*conn);
-            hub.unsubscribe(*conn, &held);
+            hub.unsubscribe_all(*conn);
             lines.remove(conn);
         }
         let lines: HashMap<ConnectionId, Vec<Line>> = lines

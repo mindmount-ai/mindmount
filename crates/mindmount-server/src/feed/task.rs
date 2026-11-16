@@ -38,8 +38,8 @@ pub enum Command {
     /// the queue's only sender: the connection keeps no clone. The queue keeps its last place
     /// for `Outbound::Slow`, which only the check task may take; and the connection learns that
     /// the task dropped it when this sender is gone. What the connection sends itself
-    /// (`hello`, `going_away`, a `start_over` for an unparsable cursor, a close) it writes to
-    /// the socket directly.
+    /// (`hello`, `going_away`, a close) it writes to the socket directly; everything after
+    /// `hello` that the task decides comes through the queue, in order.
     Register {
         conn: ConnectionId,
         tenant: TenantId,
@@ -56,6 +56,10 @@ pub enum Command {
         conn: ConnectionId,
         folders: Vec<FsPath>,
     },
+    /// The mount sent a cursor that is not a snapshot. Like a check's start-over, the
+    /// connection's folders and pending subscribes are dropped, and `start_over` is queued
+    /// after what the queue holds already.
+    StartOver { conn: ConnectionId },
     /// The connection closed; its queue is dropped.
     Drop { conn: ConnectionId },
 }
@@ -119,6 +123,7 @@ impl Feed {
             hub: Hub::new(),
             queues: HashMap::new(),
             pending: Vec::new(),
+            start_overs: Vec::new(),
         };
         Self {
             inbox,
@@ -205,6 +210,8 @@ pub struct CheckTask {
     queues: HashMap<ConnectionId, mpsc::Sender<Outbound>>,
     /// In arrival order; a failed check keeps them, ahead of later ones.
     pending: Vec<PendingSubscribe>,
+    /// Connections that sent an unparsable cursor, to answer `start_over`.
+    start_overs: Vec<ConnectionId>,
 }
 
 /// Starts the check task; it stops when `stop` is cancelled. The next check starts one
@@ -264,6 +271,14 @@ impl CheckTask {
                     pending.folders.retain(|folder| !folders.contains(folder));
                 }
             }
+            Command::StartOver { conn } => {
+                if !self.queues.contains_key(&conn) {
+                    return;
+                }
+                self.hub.unsubscribe_all(conn);
+                self.pending.retain(|pending| pending.conn != conn);
+                self.start_overs.push(conn);
+            }
             Command::Drop { conn } => self.drop_connection(conn),
         }
     }
@@ -292,6 +307,44 @@ impl CheckTask {
         self.hub.drop_connection(conn);
         self.queues.remove(&conn);
         self.pending.retain(|pending| pending.conn != conn);
+        self.start_overs.retain(|asked| *asked != conn);
+    }
+
+    /// Answers the start-overs asked for: the instance's snapshot, or a fresh one when it has
+    /// none, which becomes its snapshot (decision 12). When none can be taken, they wait for
+    /// the next step.
+    async fn answer_start_overs(&mut self, state: &AppState) {
+        if self.start_overs.is_empty() {
+            return;
+        }
+        let held = self.snapshot.borrow().clone();
+        let cursor = match held {
+            Some(snapshot) => snapshot,
+            None => match FeedSnapshot::current(state.db.pool()).await {
+                Ok(snapshot) => {
+                    self.snapshot.send_replace(Some(snapshot.clone()));
+                    snapshot
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error.report(), "could not take a start_over cursor");
+                    return;
+                }
+            },
+        };
+        let start_over = frame(&ServerMessage::StartOver {
+            cursor: cursor.as_str().to_owned(),
+        });
+        let asked = std::mem::take(&mut self.start_overs);
+        telemetry::count_feed_start_overs(asked.len());
+        for conn in asked {
+            let Some(queue) = self.queues.get(&conn) else {
+                continue;
+            };
+            if let Pushed::Dropped = push(queue, start_over.clone()) {
+                self.drop_connection(conn);
+            }
+        }
+        self.record_size();
     }
 
     fn record_size(&self) {
@@ -303,6 +356,7 @@ impl CheckTask {
     /// subscribes; the next one retries from the same snapshot.
     pub async fn check(&mut self, state: &AppState) {
         self.drain();
+        self.answer_start_overs(state).await;
         if self.hub.is_empty() && self.pending.is_empty() {
             self.snapshot.send_if_modified(|held| held.take().is_some());
             return;
