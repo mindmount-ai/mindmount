@@ -77,14 +77,14 @@
   - The statement that runs must use `changes_xid` (or `changes_tenant_xid`) in **every** partition, in the plan that actually runs.
   - A `SECURITY DEFINER` function is not inlined, and its statements get parameter-less plans. The form is chosen by measurement: the Task 1 `query_plans` guard (every partition, no `Seq Scan`) and the Task 10 gates.
   - Try the static form first: the two arms as `UNION ALL`, the second with `xid = ANY(ARRAY(SELECT pg_snapshot_xip(since)))`. If it passes both, keep it. It has no dynamic SQL in a function that skips row-level security, so the security story is simpler.
-  - Use the other form only if the static one fails: PL/pgSQL `RETURN QUERY EXECUTE` with the snapshot's `xmax` and `xip` as literals, so each call gets a custom plan. The rule, stated in the function's comment too:
+  - Use the other form only if the static one fails: PL/pgSQL `RETURN QUERY EXECUTE format(FEED_ROWS_QUERY, xmax, xip)` with `c.xid >= %L::xid8 OR c.xid = ANY(%L::xid8[])`, an array literal that is `'{}'` when no transaction is in progress (never `IN (…)`, which is a syntax error when empty). Each call gets a custom plan. The rule, stated in the function's comment too:
     - the literals come only from typed values, `pg_snapshot_xmax($1)` and `pg_snapshot_xip($1)` (`xid8`), inserted with `format('%L', …)`, never from text;
     - the parameter is typed `pg_snapshot`, so a malformed cursor fails at the cast, before the function runs.
   - Record which form passed.
 - **Benchmarks** (owner rule from #57: a cap and a fallback):
   - Never the remote-mount profile. Always name the profile: `docker/mount-bench/run.sh --profile local`, then `--profile cloud-like` (each runs the npm, git and grep groups). Never run `run.sh` without `--profile`: that runs every profile, including remote-mount.
   - Cap: 45 minutes per run. A run never goes past the cap. If a run would pass it, stop it, run the fallback set, and tell the team lead.
-  - Fallback set: `npm ci` and `git status` only, cloud-like only; then `--smoke`.
+  - Fallback set: `run.sh --profile cloud-like --group npm`, then `--group git`; then `--smoke`.
   - Task 0 and Task 10 use the same set. The agent tells the team lead which set ran.
 - **Words:** glossary terms or plain English; never item codes. Say "server instance" or "instance", never "pod".
 - **Git:**
@@ -189,22 +189,23 @@
 **Interfaces:**
 - Produces:
   - `pub struct FeedSnapshot(String)`: a `pg_snapshot` as text, validated by a `::pg_snapshot` cast. It has `fn as_str(&self) -> &str`.
-  - `pub struct FeedRow { tenant: TenantId, op: ChangeOp, path: FsPath, old_path: Option<FsPath>, node_id: NodeId, carrier: CarrierId, old_carrier: Option<CarrierId>, is_link: Option<bool> }`:
-    - no `xid` field (nothing reads it), and the function does not return it;
+  - `pub struct FeedRow { tenant: TenantId, op: ChangeOp, path: FsPath, old_path: Option<FsPath>, node_id: NodeId, carrier: CarrierId, old_carrier: Option<CarrierId>, current_carrier: Option<CarrierId>, is_link: Option<bool> }`:
+    - `current_carrier` is the node's carrier now (`None` when the node is gone), which the `GET /v1/changes` filter rule needs;
+    - no `xid` field (nothing reads it), and the function does not return it (spec Design §1 column list);
     - `FeedRow::is_link_row(&self) -> bool` is `op` in (`Link`, `Unlink`) or `is_link == Some(true)`.
-  - `pub async fn open_check(conn: &mut PoolConnection<Postgres>) -> AppResult<FeedSnapshot>`:
-    - `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`, the 1 s `statement_timeout`, and `SELECT pg_current_snapshot()::text`;
-    - one `sqlx::raw_sql` round trip, reading the last result. Two round trips are fine if the gate holds.
-    - The check ends the transaction itself (`ROLLBACK`).
-  - `pub async fn new_rows(conn, since: &FeedSnapshot) -> AppResult<Vec<FeedRow>>`: `SELECT * FROM mindmount_feed_rows($1)`.
-  - `pub const FEED_ROWS_QUERY: &str`: the statement the function runs (with `$1` for `since` in the static form; with `{xmax}` and `{xip}` placeholders in the `EXECUTE` form).
+  - `pub async fn open_check(pool: &PgPool) -> AppResult<(Transaction<'static, Postgres>, FeedSnapshot)>`:
+    - `pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL statement_timeout = '1s'")`, then `SELECT pg_current_snapshot()::text`: two round trips;
+    - a `Transaction` guard, so an error or a cancel never hands a connection back to the pool inside the check's snapshot or with a tenant set (rolled back on drop).
+  - `pub async fn new_rows(tx, since: &FeedSnapshot) -> AppResult<Vec<FeedRow>>`: `SELECT * FROM mindmount_feed_rows($1::pg_snapshot)`.
+  - `pub const FEED_ROWS_QUERY: &str`: the statement the function runs (with `$1` for `since` in the static form; with the two `%L` placeholders in the `EXECUTE` form, so the same text appears in the migration).
     - It also appears verbatim in the migration, and a test asserts that.
     - Comment line: "kept here because a SECURITY DEFINER function is not inlined: planning `SELECT * FROM mindmount_feed_rows($1)` shows only a function scan, so query_plans plans this text".
   - `pub const CATCH_UP_SQL: &str` and `pub async fn tenant_rows_between(conn, tenant, from: &FeedSnapshot, until: &FeedSnapshot, limit: usize) -> AppResult<CatchUp>`:
     - rows not visible in `from` and visible in `until`, under row-level security, through `changes_tenant_xid`;
     - `enum CatchUp { Rows(Vec<FeedRow>), StartOver }`: more than `limit` rows **read** gives `StartOver`.
 - [ ] **Step 1: Write the failing tests** in `tests/it/feed/rows.rs`:
-  - `new_rows_returns_rows_committed_between_two_snapshots`;
+  - `new_rows_returns_rows_committed_between_two_snapshots`, including a check with no transaction in progress (an empty in-progress list);
+  - `current_carrier_is_the_nodes_carrier_now_and_none_when_it_is_gone`;
   - `a_transaction_open_across_checks_is_read_once_when_it_commits`:
     - T1 inserts and stays open; T2 inserts and commits;
     - check 1 returns T2's row only; two more checks return nothing;
@@ -404,7 +405,7 @@
   - `the_age_limit_sends_going_away_age` (`connection_age_min_secs = connection_age_max_secs = 1`);
   - `a_drain_sends_going_away_drain_then_1001`;
   - `a_malformed_mount_message_closes_with_1002`;
-  - `a_failed_check_sends_no_cursor`: the table owner holds `LOCK TABLE changes IN ACCESS EXCLUSIVE MODE` for 2 s, so the check fails on its 1 s `statement_timeout`. No `cursor` arrives in that window, and cursors come again after the lock is released.
+  - `a_failed_check_sends_no_cursor`: fail only this instance's check, never the shared database. The test instance's `database_url` sets its own `application_name`; for 2 s the table owner runs `pg_cancel_backend` on that instance's backends whose query calls `mindmount_feed_rows`. No `cursor` arrives in that window, and cursors come again after it. No other test's instance is touched.
 - [ ] **Step 2:** Run `cargo test -p mindmount-server --test it feed::connection::`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Same command. Expected: PASS. Then run the whole `it` binary and `--test openapi`.
@@ -545,6 +546,7 @@
   - `ended_link_is_not_subscribed_again_until_its_use_starts_afresh`;
   - `ended_access_changed_drops_and_resubscribes_on_use`;
   - `losing_the_feed_falls_back_to_the_1s_rule`;
+  - `a_malformed_server_message_closes_with_1002_and_reconnects` (a fake server through a test listener in the test file);
   - `reconnect_resubscribes_and_loses_nothing`;
   - `requested_folders_resubscribe_from_their_own_trust_cursor`;
   - `going_away_age_reconnects_at_once_and_drain_after_a_random_delay`;

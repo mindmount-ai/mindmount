@@ -329,18 +329,19 @@ CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);   -- a catch-up, on
 -- The feed check's only way past row-level security: routing columns of the rows that
 -- became visible since `since`, for every tenant. Called by name from the check task only.
 CREATE FUNCTION mindmount_feed_rows(since pg_snapshot)
-RETURNS TABLE (tenant_id uuid, xid xid8, op text, path text, old_path text, node_id uuid,
-               acl_node_id uuid, old_acl_node_id uuid, is_link boolean)
+RETURNS TABLE (tenant_id uuid, op text, path text, old_path text, node_id uuid,
+               acl_node_id uuid, old_acl_node_id uuid, node_acl_node_id uuid, is_link boolean)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-  SELECT c.tenant_id, c.xid, c.op, c.path, c.old_path, c.node_id, c.acl_node_id,
-         c.old_acl_node_id, (n.kind = 'link')   -- NULL when the node is gone
+  SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id,
+         c.old_acl_node_id, n.acl_node_id,        -- the node's current carrier, for the filter
+         (n.kind = 'link')                        -- NULL when the node is gone
   FROM public.changes c
   LEFT JOIN public.nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
   -- Not visible in `since`: started at or after its xmax, or in progress then.
   WHERE c.xid >= pg_snapshot_xmax(since)
      OR c.xid IN (SELECT pg_snapshot_xip(since))
 $$;
--- The meaning is fixed; the exact form is the plan's: the statement that runs must use
+-- The meaning and the columns are fixed; the exact form is the plan's: the statement that runs must use
 -- changes_xid in every partition (for example, PL/pgSQL with the snapshot's xmax and xip as
 -- literals in RETURN QUERY EXECUTE, or the two arms as UNION ALL).
 REVOKE ALL ON FUNCTION mindmount_feed_rows(pg_snapshot) FROM PUBLIC;
