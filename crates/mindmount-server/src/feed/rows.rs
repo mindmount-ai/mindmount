@@ -45,8 +45,29 @@ impl FeedSnapshot {
         }
     }
 
+    /// The database's snapshot now, outside any check: the starting snapshot of an instance
+    /// that has none (spec decision 12).
+    pub async fn current(conn: impl PgExecutor<'_>) -> AppResult<Self> {
+        sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+            .fetch_one(conn)
+            .await
+            .map(Self)
+            .db("take feed snapshot")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The first transaction id not yet started at the snapshot. The text always comes from
+    /// Postgres, so it parses; were it not to, the largest value makes the snapshot look
+    /// ahead of every other, which answers `start_over`, never a skipped row.
+    pub fn xmax(&self) -> u64 {
+        self.0
+            .split(':')
+            .nth(1)
+            .and_then(|xmax| xmax.parse().ok())
+            .unwrap_or(u64::MAX)
     }
 }
 
@@ -107,11 +128,8 @@ pub async fn open_check(
         .begin_with(open_check_sql())
         .await
         .db("open feed check")?;
-    let snapshot = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
-        .fetch_one(&mut *tx)
-        .await
-        .db("take feed snapshot")?;
-    Ok((tx, FeedSnapshot(snapshot)))
+    let snapshot = FeedSnapshot::current(&mut *tx).await?;
+    Ok((tx, snapshot))
 }
 
 /// The statement `mindmount_feed_rows` runs (migration `0010_change_feed.sql`), `$1` being
@@ -164,8 +182,10 @@ pub enum CatchUp {
 ///     and reads the whole tenant instead;
 ///   - each row's node is one primary-key probe, never a hash of the tenant's nodes; its
 ///     tenant is `$1`, not the row's, so the plan keeps only the tenant's partition.
-/// - A row committed after `until` passes the range and fails the visibility filter: the
-///   next check reads it.
+/// - The new-range arm ends at `until`'s xmax, also a scalar sub-select, so a row started
+///   after `until` is never read: every row read is one `until` may see, and the rows-read
+///   limit counts exactly the rows read. A row in progress at `until` is in the range and
+///   fails the visibility filter: the next check reads it.
 pub const CATCH_UP_SQL: &str = "\
 SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id,
        n.acl_node_id AS node_acl_node_id, n.kind = 'link' AS is_link
@@ -176,6 +196,7 @@ LEFT JOIN LATERAL (
     OFFSET 0) n ON true
 WHERE c.tenant_id = $1
   AND c.xid >= (SELECT pg_snapshot_xmax($2::pg_snapshot))
+  AND c.xid < (SELECT pg_snapshot_xmax($3::pg_snapshot))
   AND pg_visible_in_snapshot(c.xid, $3::pg_snapshot)
 UNION ALL
 SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id,
@@ -195,7 +216,9 @@ LIMIT $4";
 /// A catch-up: the rows of `tenant` committed after `from` and visible in `until`, read
 /// under that tenant's row-level security, which this sets on `tx` and leaves set. More than
 /// `limit` rows read, matched to a folder or not, is `StartOver`: the limit bounds the work
-/// inside the shared check, and listing the folders again is cheaper.
+/// inside the shared check, and listing the folders again is cheaper. So is a `from` ahead of
+/// `until` (a cursor from a database restored to an older state): nothing between them is
+/// known, and an empty answer would trust the mount's cache across the restore.
 pub async fn tenant_rows_between(
     tx: &mut Transaction<'static, Postgres>,
     tenant: TenantId,
@@ -203,6 +226,9 @@ pub async fn tenant_rows_between(
     until: &FeedSnapshot,
     limit: usize,
 ) -> AppResult<CatchUp> {
+    if from.xmax() > until.xmax() {
+        return Ok(CatchUp::StartOver);
+    }
     scope_to_tenant(tx, tenant).await?;
     let one_over_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
     let rows: Vec<FeedRow> = sqlx::query_as(CATCH_UP_SQL)
@@ -245,6 +271,13 @@ mod tests {
         assert!(row(ChangeOp::Move, Some(true)).is_link_row());
         assert!(!row(ChangeOp::Write, Some(false)).is_link_row());
         assert!(!row(ChangeOp::Delete, None).is_link_row());
+    }
+
+    #[test]
+    fn xmax_is_the_second_field_and_an_unreadable_one_is_ahead_of_all() {
+        assert_eq!(FeedSnapshot("10:12:10,11".to_owned()).xmax(), 12);
+        assert_eq!(FeedSnapshot("5:5:".to_owned()).xmax(), 5);
+        assert_eq!(FeedSnapshot("junk".to_owned()).xmax(), u64::MAX);
     }
 
     #[test]

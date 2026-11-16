@@ -14,8 +14,8 @@ use mindmount_proto::path::FsPath;
 use mindmount_server::app::{AppState, build_state, serve_metrics_on, serve_on};
 use mindmount_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use mindmount_server::config::{
-    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, IssuerConfig,
-    IssuerKeys, JobsConfig, Limits,
+    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, FeedConfig,
+    IssuerConfig, IssuerKeys, JobsConfig, Limits,
 };
 use sqlx::PgPool;
 use testcontainers_modules::postgres::Postgres;
@@ -380,6 +380,7 @@ pub fn test_config() -> Config {
             enabled: false,
             ..JobsConfig::default()
         },
+        feed: FeedConfig::default(),
         shutdown_drain: Duration::ZERO,
     }
 }

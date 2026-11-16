@@ -18,7 +18,7 @@ const SCOPE_ADMIN: &str = "fs:admin";
 const SCOPE_HISTORY: &str = "fs:history";
 const SCOPE_VERSIONS: &str = "fs:versions";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Scopes {
     pub read: bool,
     pub write: bool,
@@ -66,7 +66,8 @@ pub struct Identity {
     pub caller: Caller,
 }
 
-#[derive(Debug, Clone)]
+/// Equal callers get equal answers: the change feed builds lines once per caller.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Caller {
     pub principal: String,
     pub groups: Vec<String>,

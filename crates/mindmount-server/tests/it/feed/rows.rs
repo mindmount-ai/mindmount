@@ -379,3 +379,18 @@ async fn catch_up_answers_start_over_above_the_rows_read_limit() {
     };
     assert_eq!(rows.len(), 3);
 }
+
+#[tokio::test]
+async fn catch_up_answers_start_over_for_a_cursor_ahead_of_until() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    let until = snapshot(&app).await;
+    app.root().seed_text("/a.md", "x").await;
+    let from = snapshot(&app).await;
+
+    assert_eq!(
+        catch_up(&app, tenant, &from, &until, LIMIT).await,
+        CatchUp::StartOver,
+        "a cursor from a newer database state than the instance's"
+    );
+}

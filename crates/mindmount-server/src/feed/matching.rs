@@ -33,8 +33,6 @@ pub struct TenantMatches {
     /// whether a token may see it. The consumer dedupes by (folder, path) after the carrier
     /// and token-path filter, before the stat and before counting the 100 lines of a folder.
     pub candidates: Vec<Candidate>,
-    /// An access row changed what principals can read: their readable sets are stale.
-    pub access_changed: bool,
 }
 
 /// A path a subscribed folder may get a line about, if the token passes the row's carriers.
@@ -66,10 +64,7 @@ pub struct RowCarriers {
 
 impl TenantMatches {
     fn is_empty(&self) -> bool {
-        self.endings.is_empty()
-            && self.relists.is_empty()
-            && self.candidates.is_empty()
-            && !self.access_changed
+        self.endings.is_empty() && self.relists.is_empty() && self.candidates.is_empty()
     }
 }
 
@@ -145,7 +140,6 @@ impl TenantMatcher<'_> {
             // The access change also changes answers above it: the anchor's own entry, the
             // write bit, and whether an implicit folder above is visible.
             self.relist_ancestors(&row.path);
-            self.matches.access_changed = true;
         } else if row.op == ChangeOp::Policy {
             // An anchor made or removed with no carrier change writes only this row, no
             // `create` or `delete`, and policy rows give no content lines: the folders above
@@ -391,7 +385,6 @@ mod tests {
         );
         assert!(matches.endings.is_empty());
         assert!(matches.relists.is_empty());
-        assert!(!matches.access_changed);
     }
 
     #[test]
@@ -538,7 +531,6 @@ mod tests {
         );
         assert_eq!(relisted(matches), ["/", "/p"]);
         assert!(matches.candidates.is_empty());
-        assert!(matches.access_changed);
     }
 
     #[test]
@@ -559,7 +551,6 @@ mod tests {
         assert_eq!(ended(matches), [(A, "/p/a/b", EndReason::AccessChanged)]);
         assert_eq!(relisted(matches), ["/p"]);
         assert!(matches.candidates.is_empty());
-        assert!(matches.access_changed);
 
         let same = row(tenant, ChangeOp::Policy, "/p/a")
             .carrier(parent)
@@ -571,7 +562,6 @@ mod tests {
         assert!(matches.endings.is_empty());
         assert_eq!(relisted(matches), ["/p"]);
         assert!(matches.candidates.is_empty());
-        assert!(!matches.access_changed);
     }
 
     /// An anchor made or removed with no carrier change writes only a `policy` row, so the
@@ -596,7 +586,6 @@ mod tests {
             assert_eq!(relisted(matches), ["/", "/p"]);
             assert!(matches.endings.is_empty());
             assert!(matches.candidates.is_empty());
-            assert!(!matches.access_changed);
         }
     }
 
@@ -614,7 +603,6 @@ mod tests {
         let matched = match_rows(&hub, &[moved]);
         let matches = only(&matched, tenant);
         assert!(matches.endings.is_empty());
-        assert!(!matches.access_changed);
         assert_eq!(
             candidate_paths(matches),
             [("/p", "/p/z", Side::New), ("/p", "/p/a", Side::Old)]
@@ -651,7 +639,6 @@ mod tests {
         let matched = match_rows(&hub, &rows);
         let matches = only(&matched, tenant);
         assert!(matches.candidates.is_empty(), "{matches:?}");
-        assert!(matches.access_changed);
     }
 
     #[test]

@@ -128,6 +128,40 @@ impl Hub {
             .map(|(folder, conns)| (folder, conns.as_slice()))
     }
 
+    /// The tenant and caller of a registered connection.
+    pub fn connection(&self, conn: ConnectionId) -> Option<(TenantId, &Caller)> {
+        self.connections
+            .get(&conn)
+            .map(|connection| (connection.tenant, &connection.caller))
+    }
+
+    /// Whether the connection holds a subscription of `folder`.
+    pub fn holds(&self, conn: ConnectionId, folder: &FsPath) -> bool {
+        self.connections
+            .get(&conn)
+            .is_some_and(|connection| connection.folders.contains(folder))
+    }
+
+    /// The folders the connection holds, in no order.
+    pub fn folders_of(&self, conn: ConnectionId) -> Vec<FsPath> {
+        self.connections
+            .get(&conn)
+            .map(|connection| connection.folders.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.connections.len()
+    }
+
+    /// Subscriptions over all connections: a folder held by two connections counts twice.
+    pub fn subscription_count(&self) -> usize {
+        self.connections
+            .values()
+            .map(|connection| connection.folders.len())
+            .sum()
+    }
+
     /// The caller a registered connection authenticated as.
     ///
     /// # Panics

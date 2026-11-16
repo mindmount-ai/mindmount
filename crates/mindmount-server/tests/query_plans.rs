@@ -370,6 +370,14 @@ fn index_names(plan: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The `Index Cond` of every index scan in `plan`.
+fn index_conditions(plan: &Value) -> Vec<String> {
+    plan_nodes(plan)
+        .into_iter()
+        .filter_map(|node| node.get("Index Cond")?.as_str().map(str::to_owned))
+        .collect()
+}
+
 type Explain<'q> = QueryScalar<'q, Postgres, Value, PgArguments>;
 
 struct Planner {
@@ -597,22 +605,31 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         .await;
     let deep_file = folder.join("doc1507.md").unwrap();
     let missing_name = folder.join("missing.md").unwrap();
-    for (label, path) in [
-        ("stat: a deep file", deep_file),
-        ("stat: a missing name", missing_name),
+    for (label, paths) in [
+        ("stat: a deep file", vec![deep_file.clone()]),
+        ("stat: a missing name", vec![missing_name.clone()]),
+        (
+            "stat: a feed check's batch",
+            vec![deep_file, missing_name, folder.clone()],
+        ),
     ] {
-        let chain: Vec<String> = path
-            .ancestors_and_self()
+        let mut chain: Vec<String> = paths
             .iter()
+            .flat_map(FsPath::ancestors_and_self)
             .map(|step| step.as_str().to_owned())
             .collect();
-        let (below_lo, below_hi) = path.descendant_bounds();
+        chain.sort_unstable();
+        chain.dedup();
+        let targets: Vec<String> = paths.iter().map(|path| path.as_str().to_owned()).collect();
+        let (below_lo, below_hi): (Vec<String>, Vec<String>) =
+            paths.iter().map(FsPath::descendant_bounds).unzip();
         let plans = planner
             .check(label, &STAT_SQL, |q| {
                 q.bind(tenant)
                     .bind(chain)
                     .bind(STAT_PRINCIPAL)
                     .bind(Vec::<String>::new())
+                    .bind(targets)
                     .bind(below_lo)
                     .bind(below_hi)
                     .bind(false)
@@ -1714,6 +1731,13 @@ async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
         assert!(
             !changes_scans.is_empty() && by_tenant_xid,
             "the catch-up does not read changes_tenant_xid:\n{plan:#}"
+        );
+        assert!(
+            index_conditions(plan)
+                .iter()
+                .any(|condition| condition.contains("xid >=") && condition.contains("xid <")),
+            "the catch-up's new-range arm is not bounded by until's xmax in its index \
+             condition, so it would read rows it cannot count:\n{plan:#}"
         );
     }
     planner.assert_indexed();
