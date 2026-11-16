@@ -41,7 +41,8 @@ rule.
   one else changed. A miss means looking for the next improvement.
 - **Cost gate** (server benchmark, local Postgres; see "Cost of a check"): a check with no
   changes takes at most 2 ms at the median, the same at 1, 1,000 and 10,000 tenants with a
-  subscription; at 1,000 changes a second spread over 100 tenants, at most 20 ms.
+  subscription; at 1,000 changes a second spread over 100 tenants, at most 20 ms; with no
+  changes, at most 2 ms while one transaction stays open across many checks.
 - **Reported:** wall time, total requests, share of answers trusted through the feed, folders
   subscribed per step, feed frames per second, checks per second, feed statements per second,
   milliseconds per check (median and p99), and tenant probes per check; for `npm ci`, `npm install`, `git status` and `git checkout`, cloud-like, against
@@ -132,7 +133,7 @@ reversibility.
    question-2 answer of one query per tenant). The cost of a check follows the number of
    changes, not the number of tenants. One `SECURITY DEFINER` function,
    `mindmount_feed_rows(since pg_snapshot)`, reads `changes` across tenants
-   through a global index on `xid` and returns only what routing needs: tenant, `xid`, `op`,
+   through an index on `xid` (a partitioned index: one per hash partition) and returns only what routing needs: tenant, `xid`, `op`,
    `path`, `old_path`, node id, the two carriers and whether the node is a link. It returns no
    content, no actor and no context. Everything a mount sees, the line's content and its access
    filter, is still built under the tenant's row-level security, and only for tenants with a
@@ -323,21 +324,45 @@ CREATE INDEX changes_xid ON changes (xid);                     -- the check, all
 CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);   -- a catch-up, one tenant
 
 -- The feed check's only way past row-level security: routing columns of the rows that
--- became visible since `since`, for every tenant. Called by name from the check task
--- only. SECURITY DEFINER, owned by the table owner, fixed search_path, EXECUTE granted to
--- mindmount_app only (revoked from PUBLIC).
+-- became visible since `since`, for every tenant. Called by name from the check task only.
 CREATE FUNCTION mindmount_feed_rows(since pg_snapshot)
 RETURNS TABLE (tenant_id uuid, xid xid8, op text, path text, old_path text, node_id uuid,
                acl_node_id uuid, old_acl_node_id uuid, is_link boolean)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT c.tenant_id, c.xid, c.op, c.path, c.old_path, c.node_id, c.acl_node_id,
          c.old_acl_node_id, (n.kind = 'link')
-  FROM changes c
-  LEFT JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
-  WHERE c.xid >= pg_snapshot_xmin(since)
-    AND NOT pg_visible_in_snapshot(c.xid, since)
+  FROM public.changes c
+  LEFT JOIN public.nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
+  -- Not visible in `since`: started at or after its xmax, or in progress then.
+  WHERE c.xid >= pg_snapshot_xmax(since)
+     OR c.xid IN (SELECT pg_snapshot_xip(since))
 $$;
+REVOKE ALL ON FUNCTION mindmount_feed_rows(pg_snapshot) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mindmount_feed_rows(pg_snapshot) TO mindmount_app;
 ```
+
+**Two indexes, and why.** `changes` is hash-partitioned, so each is a partitioned index: one
+local index per partition. `changes_xid` serves the check across tenants (32 probes per check).
+`changes_tenant_xid` serves a catch-up, which reads a long range of one tenant: through
+`changes_xid` it would count other tenants' rows against the 10,000-rows-read limit and answer
+`start_over` far more often. The extra index costs one more index insert per change row; the
+existing server benchmark reports the write cost before and after (one line).
+
+**No rescan for long transactions** (proxy, the way PgQ reads). A row is not visible in `S1`
+exactly when its `xid` is at or above `pg_snapshot_xmax(S1)`, or is one of the transactions in
+progress at `S1` (`pg_snapshot_xip(S1)`). So the read is the new range plus one probe per
+transaction that was in progress, never everything since `xmin(S1)`. A transaction held open
+for minutes costs one probe per check, and its rows are read once, in the first check whose
+snapshot sees it committed. Rows that are not yet committed at `S2` are not visible to the
+check's transaction, so they are not read. The catch-up reads the same way.
+
+**Definer hygiene.** Owned by the migration role, which owns the tables and is separate from
+the app role (`RoleIsolation` refuses an app role that owns the tables), so the function skips
+row-level security as the table owner does. `search_path` is fixed with `pg_temp` last, and
+every table name is schema-qualified. `EXECUTE` is revoked from `PUBLIC` and granted to
+`mindmount_app` only. Who can call it and see what: only the app role, and only routing columns.
+The app role can already set any tenant (`db.rs` `tenant_scope_sql`), so the function gives it
+no power it lacks; what it removes is the per-tenant loop.
 
 No backfill (no live installs). `pg_current_xact_id()` returns the top-level transaction id, so
 every row of one transaction has the same `xid`, savepoints included. Besides
@@ -375,6 +400,7 @@ deleted, so no cursor is too old for the rows themselves.
 |---|---|---|
 | **`SECURITY DEFINER` function (chosen)**, fixed columns, owned by the table owner | Routing columns (paths, node ids, carriers) of every tenant's recent changes, to a caller that has the app role. That role can already set any tenant (`db.rs` `tenant_scope_sql`), so nothing new to the server; a SQL injection elsewhere in the server could call it. | A routing bug sends a row to another tenant's subscription: that tenant's stat answers for its own path, so a spurious line at worst, never another tenant's data. A wrong `WHERE` in the function shows in the isolation test. |
 | A dedicated login role with `BYPASSRLS`, used only by the feed task | Any column of any table the role is granted, through any query that pool runs. | A query bug in the feed task can read across tenants with no fixed column list. Needs a second connection string, a second pool and a PgBouncer user; `RoleIsolation` must learn to allow it. Some managed databases do not let the migration role grant `BYPASSRLS`. |
+| A narrower definer function that returns only the ids of tenants with new rows, then reads under row-level security | Tenant ids with recent activity. | It is not narrower in practice: matching needs paths, so every tenant that changed anything gets a per-tenant read whether or not a subscription matches, and with thousands of tenants writing the per-tenant reads come back. The routing columns are the minimum; content, actor and context are already left out. |
 | One query per tenant under row-level security (the proxy's first answer) | Nothing new. | No new bug class, but cost grows with tenants: thousands of tenants means thousands of statements per check per instance. |
 
 Also considered and dropped:
@@ -426,7 +452,8 @@ follow the changes, not the tenants. What runs, per server instance, every 250 m
 - **Budget, gated in the server benchmark** (`cargo test --release -p mindmount-server --test
   bench`, a new case, local Postgres): a check with no changes takes at most 2 ms at the median,
   at 1, 1,000 and 10,000 tenants with a subscription; at 1,000 changes a second spread over 100
-  tenants, at most 20 ms. The tenants' subscriptions are registered in the hub in-process, with
+  tenants, at most 20 ms; a check with no changes stays at most 2 ms while one transaction is
+  held open across many checks and other tenants write. The tenants' subscriptions are registered in the hub in-process, with
   no sockets: the check's cost does not depend on sockets, and 10,000 websockets do not fit a
   test box. A separate case measures 1,000 real connections of one tenant (the cursor fan-out). **Reported** in the mount benchmark (cloud-like): checks per second,
   feed statements per second, rows read per check and milliseconds per check (median and p99),
@@ -663,9 +690,6 @@ here:
 - **Folders under links** keep the 1 s rule (decision 4). Inside a mount this is rare: links
   show as symlinks (`attr.rs:51`), and the kernel looks up the target path, which is physical
   and subscribable. Only a mount whose `--root` itself crosses a link stays on the 1 s rule.
-- **A long-open transaction** holds the snapshot's `xmin` back, so each check rescans the rows
-  committed since it began (filtered out by `NOT pg_visible_in_snapshot`). PgQ has the same
-  cost. The check's query time is in the report.
 - **Every instance reads every change of the cluster** once (decision 3): the index range scan
   covers all tenants' rows since the last check, and the instance keeps only its own tenants'
   rows. At 10,000 changes a second, about 2,500 rows (about 500 KB) per check per instance.
@@ -745,7 +769,9 @@ Each test maps to a hard gate or to a decision.
   without the function; `PUBLIC` cannot execute it.
 - **Server benchmark** (`tests/bench.rs`, a new ignored case): the cost gate of "Cost of a
   check": no changes at 1, 1,000 and 10,000 tenants with a subscription; 1,000 changes a second
-  over 100 tenants; 1,000 connections of one tenant.
+  over 100 tenants; no changes while a transaction stays open across many checks and other
+  tenants write; 1,000 connections of one tenant. The existing write benchmark reports the cost
+  of the extra index.
 
 ## Out of scope
 
