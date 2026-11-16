@@ -368,8 +368,10 @@ No backfill (no live installs). `pg_current_xact_id()` returns the top-level tra
 every row of one transaction has the same `xid`, savepoints included. Besides
 `mindmount_current_tenant()` (`0001_init.sql:11`), it is the schema's only function; it holds
 no business rule, only the read, and the check task is its one caller. The instance keeps the
-rows of its own tenants in memory and drops the rest: a tenant list as a parameter would be up
-to 10,000 ids every 250 ms. It is a function because a statement cannot read across tenants under the
+rows of its own tenants in memory and drops the rest, instead of passing a tenant list of up
+to 10,000 ids every 250 ms. The cost of that choice is the rows read per check: the whole
+cluster's write rate × 0.25 s, on every instance with a subscription. The 1,000-changes-a-second
+gate measures it. It is a function because a statement cannot read across tenants under the
 policy, and the app role must not skip row-level security.
 
 **The feed cursor** is a `pg_snapshot` (`xmin:xmax:xip,...` as text), opaque to the mount. A
@@ -434,6 +436,9 @@ follow the changes, not the tenants. What runs, per server instance, every 250 m
   kept; a tenant with no change in the last 250 ms is never queried. Every instance reads
   every change of the cluster since `S1` once, about 200 bytes each, and drops the rows of
   tenants it does not serve.
+- **Scaling:** each instance with at least one subscription reads every new row of the cluster
+  once per check, so database reads grow with instances × the cluster's write rate, not with
+  tenants. An instance with no subscription runs no check.
 - **With changes:** plus the rows read, and about 2 round trips per (tenant, principal) group
   with a matching row. 1,000 changes a second over 100 tenants is about 250 rows and at most 100
   groups per check: about 20 ms locally.
