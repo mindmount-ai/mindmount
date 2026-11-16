@@ -64,6 +64,9 @@ English. A new internal term is added here first.
 - **Feed cursor**: the position of a mount in the change feed: a Postgres snapshot, opaque to
   the mount. Any server instance resumes a mount from it. The mount trusts its answers only
   until 1 s after the last cursor arrived.
+- **Feed line**: one message on the change feed about one path or folder: the path's new state
+  as `stat` would answer it for the mount's token, its absence, a request to list a folder
+  again, or the end of a subscription.
 - **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
   within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
 - **Folder subscription**: a folder path a mount named on its change feed, because it holds

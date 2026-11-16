@@ -74,7 +74,7 @@ rule.
   (`store/audit.rs:259-269`), a folder move writes one row per moved node
   (`store/moves.rs:310-325`), and a `/v1/batch` group commit puts many operations in one
   transaction. 0008 added `op = 'purge'` and `changes_created`.
-- **Reading `changes`.** `GET /v1/changes` (`store/history.rs:28-48`, `list_changes`) shows the
+- **Reading `changes`.** `GET /v1/changes` (`CHANGES_SQL`, `store/history.rs:23-48`; `list_changes`, `:85`) shows the
   new side of a row when its recorded carrier is readable and the node's current carrier is
   readable when the node still exists; the old side of a move when its recorded old carrier is
   readable; `acl`, `policy` and `purge` rows to admins only. Token paths are applied in Rust
@@ -132,8 +132,14 @@ reversibility.
    physical paths, and the mount asks by the path it sees, so a subscription through a link
    would never match. The server, not the mount, decides: it resolves every subscribed path and
    refuses one that crosses a link (`refused`, reason `link`). Such folders keep the 1 s rule.
-   A `link` row at or above a subscribed path ends those subscriptions (`ended`, reason
-   `link`), whatever other rows the same change wrote.
+   A link can reach a path at or above a subscription in more ways than a `link` row: moves
+   and restores carry links (`store/moves.rs:34-47`). So any row about a link node (`link` and
+   `unlink` rows, and any row whose node is a link, which the check reads from its join with
+   `nodes`) ends the subscriptions at or below its path and its old path (`ended`, reason
+   `link`), whatever other rows the same change wrote (spec review). A link's own entry also
+   depends on its target: it shows only when the caller can see the target
+   (`store/stat.rs:157-178`), and a change of the target writes no row at the link's path. So
+   the mount never trusts a link's entry beyond 1 s.
 5. **The trust point is the cursor the subscription catches up from** (proxy, question 4;
    refines the note's decision 2, "fetched after the server confirmed the folder's
    subscription"). The mount records, at a folder's first use, the cursor it held then (its
@@ -147,9 +153,21 @@ reversibility.
    batched for up to one check interval. Two guards:
    - The catch-up runs inside the instance's check task and ends at the snapshot of the last
      finished check; the next check carries on from there. No seam can lose a row.
-   - A line that arrives while a request covering the same path (or its folder's listing) is in
-     flight leaves that request's answer on the 1 s rule. The answer may carry the state before
-     the line's change; no version comparison is needed, and deletes have no version.
+   - A line that arrives while a request covering the same path is in flight leaves that
+     request's answer on the 1 s rule. "Covering" means a request for the path, a listing of
+     its folder (a listing of several pages counts from its first page's request), or any line
+     for a folder above the path (`gone`, `relist`, `ended`). The answer may carry the state
+     before the line's change, and the 1 s rule bounds that.
+   - **A line never replaces newer state** (spec review). A line is built at check time; an
+     HTTP answer, or the mount's own save, can land after that and before the line arrives.
+     `entry` and `gone` lines carry the node id and version of what they describe (`gone`: the
+     row's node). The mount ignores an `entry` for the node it holds at a version at or below
+     the one it holds, and a `gone` for a node other than the one it holds. A line that still
+     differs from what the mount holds, at a path this mount changed itself within the own-change
+     window (`ANSWER_WINDOW`, `own_change_log.rs:14`), does not replace the record: it drops it,
+     so the path falls back to the 1 s rule and the next use asks the server. That covers a
+     delete then re-create, where versions do not compare. The mount's own saves are never
+     rolled back, so refused saves are no more than today.
 6. **Lines are filtered by the row's carriers first, then built by the stat code** (proxy
    pre-review of the design, change 2). A row gives a line about its new path only when the
    token can read the row's carrier and the node's current carrier (when the node still
@@ -168,7 +186,13 @@ reversibility.
      every connection of the tenant: `ended {folder, access_changed}`, one reason for a grant and a
      revoke. The mount drops what it cached there and subscribes again at the next use. No
      stream of `gone` lines, and no per-connection logic about whether access got better or
-     worse. Moves need no such trigger, although every `move` row has `old_acl_node_id` set
+     worse. An access change also changes answers above its path (spec review): the
+     anchor's own entry (an unreadable anchor shows as an implicit folder,
+     `store/stat.rs:180-191`), the write bit, and whether an implicit folder above it is
+     visible (`store/listing.rs:253-275`). So the same row sends `relist` to the subscription
+     of its parent folder and of every subscribed folder above, to each connection whose token
+     stat shows that folder. Access changes are rare admin acts, so a few listings are cheap.
+     Moves need no such trigger, although every `move` row has `old_acl_node_id` set
      (`store/audit.rs:145-156`): a moved node's lines are already filtered by its old and new
      carrier, so a move into a readable folder gives an `entry` and a move out gives a `gone`
      only to tokens that could read it before.
@@ -183,11 +207,24 @@ reversibility.
    set and cursor, and the new instance's catch-up covers everything after the cursor. Trust lasts
    until 1 s after the last cursor, so a reconnect that finishes within 1 s loses nothing; a
    slower one puts answers on the 1 s rule for a moment. Freshness is unharmed either way.
+   - **A confirmation belongs to one connection** (spec review). After a reconnect every folder
+     is unconfirmed again: cursors on the new connection do not extend trust for a folder until
+     the new connection confirmed it, after its catch-up. Until then, answers confirmed on the
+     old connection stay trusted only until 1 s after the old connection's last cursor. A
+     folder keeps its trust cursor across the reconnect; the resubscribe catches up from the
+     mount's last cursor, and the rows between the two arrived on the old connection.
+   - `going_away` carries a reason: `age`, `drain`, `token` or `slow`, so the mount knows
+     which reconnect delay applies (decision 10).
 8. **The heartbeat is the cursor, sent after every check, about every 250 ms** (tech lead;
    proxy accepted, flagged for the owner). The note says "a heartbeat about every second" and
    "trusts answers only until 1 s after the last heartbeat"; with a 1 s heartbeat, trust would
    lapse at every jitter. Cost: about 4 small frames a second per mount, 40,000 a second at
    an instance's 10,000-connection cap. The report measures it.
+   - **Trust counts from the snapshot, not from the arrival** (spec review). A check that runs
+     long, or a catch-up inside it, makes a cursor's snapshot older than its arrival. The
+     `cursor` message carries `age_ms`, the time from taking the snapshot to sending the
+     message, and the mount trusts until arrival − `age_ms` + 1 s. A tenant whose check failed
+     gets no `cursor` message at all in that check, so its mounts' trust runs out.
 9. **JSON text frames with a `type` field** (tech lead; proxy accepted), in the style of
    Kubernetes watch events, and the same serde types the rest of the API uses. One message per
    frame.
@@ -204,14 +241,23 @@ reversibility.
 11. **Words** (initiative): change feed, folder subscription and feed cursor are added to the
     glossary with this spec. "Server instance" (or "instance") names a running server, as in the
     several-server-copies spec; the note's "pod" means the same.
-12. **`start_over` carries a fresh cursor** (proxy pre-review). It holds the last finished
-    check's snapshot, and the mount subscribes again from that. `hello`'s cursor can be minutes
-    old and would hit the catch-up limit again.
+12. **`start_over` and `hello` carry a fresh cursor** (proxy pre-review; spec review). Each
+    holds the tenant's last finished snapshot on this instance; when the tenant has none yet
+    (the check task runs only while some connection has a subscription, so a stored snapshot
+    could be old), the instance takes `pg_current_snapshot()` for it, and that becomes the
+    tenant's starting snapshot. A stale cursor would hit the catch-up limit again.
 13. **`relist` makes the mount list the folder once** (proxy pre-review; the note's "list it
     again"). At the folder's next use the mount lists it (paged, a few requests), and that
     listing replaces every record in it. A mount writing hundreds of files into one folder
     (npm extracting a package) then pays one listing, not one `stat` per file. The report
-    counts `relist` lines per step, so a change of the 100 threshold rests on data.
+    counts `relist` lines per step, so a change of the 100 threshold rests on data. The 100
+    lines are counted after the carrier and token-path filter, so a `relist` never tells of
+    activity in files the token cannot read.
+14. **A move is two lines** (tech lead; refines the note's decision 5, "deleted / moved to"):
+    `gone` at the old path and `entry` at the new one, each sent to its own parent folder's
+    subscription and filtered by its own carrier. A "moved to" field would name a path the
+    token may not be allowed to see. A row at a subscribed folder's own path (an anchor
+    created, removed or moved) also sends `relist` to that folder.
 
 ## Approaches
 
@@ -279,7 +325,7 @@ failed keeps its older one, and its next check reads from there (see "Check task
 ### 2. The wire
 
 **`GET /v1/feed`**, a websocket upgrade (RFC 6455), with the bearer token and the `Identity`
-extractor every route uses (`api/mod.rs:48`). Any scope that can read can open a feed. The
+extractor every route uses (`app.rs:58`; routes in `api/mod.rs:48`). Any scope that can read can open a feed. The
 route answers `503 unavailable` when the instance is draining or at `feed_max_connections`;
 the mount then stays on the 1 s rule and tries again with backoff.
 
@@ -288,21 +334,21 @@ Messages are JSON text frames with a `type` field. The types live in `mindmount-
 
 | From | `type` | Fields | Meaning |
 |---|---|---|---|
-| server | `hello` | `cursor`, `max_folders`, `idle_secs` | Sent first. The cursor is the tenant's last finished snapshot on this instance, or the instance's last check snapshot when the tenant has none yet. |
+| server | `hello` | `cursor`, `max_folders`, `idle_secs` | Sent first. The cursor is the tenant's last finished snapshot on this instance, or a fresh `pg_current_snapshot()` when the tenant has none yet (decision 12). |
 | mount | `subscribe` | `folders: [path]`, `cursor` | Subscribe these folders, catching up from `cursor`. |
 | mount | `unsubscribe` | `folders: [path]` | The mount dropped them (idle, or least recently used). |
 | server | `confirmed` | `folders: [path]`, `refused: [{path, reason}]` | Sent after the catch-up lines. `reason`: `link`, `outside_paths`, `limit` (decision 6: never one that tells existence). |
 | server | `lines` | `lines: [line]` | One check's lines for this mount, in row order. |
-| server | `cursor` | `cursor` | Sent after every check, after its lines. The heartbeat. |
-| server | `start_over` | `cursor` | The last finished check's snapshot. The mount drops all trust and every subscription, and subscribes again from this cursor (decision 12). |
-| server | `going_away` | | The connection ends now; reconnect. |
+| server | `cursor` | `cursor`, `age_ms` | Sent after every successful check of the tenant, after its lines. The heartbeat. `age_ms`: from taking the snapshot to sending (decision 8). |
+| server | `start_over` | `cursor` | The tenant's last finished snapshot, or a fresh one (decision 12). The mount drops all trust and every subscription, and subscribes again from this cursor (decision 12). |
+| server | `going_away` | `reason`: `age`, `drain`, `token`, `slow` | The connection ends now; reconnect (decision 7). |
 
 Line kinds:
 
 | `kind` | Fields | The mount does |
 |---|---|---|
-| `entry` | `path`, `meta` | `meta` is the `EntryMeta` `GET /v1/stat` returns for this token. Replace the record; update the folder's listing. |
-| `gone` | `path` | Stat would answer not found. Keep an absence; remove the name from the listing; drop everything cached below the path. |
+| `entry` | `path`, `meta` | `meta` (with its node id and version) is the `EntryMeta` `GET /v1/stat` returns for this token. Replace the record; update the folder's listing. |
+| `gone` | `path`, `node_id` | Stat would answer not found; `node_id` is the row's node. Keep an absence; remove the name from the listing; drop everything cached below the path. |
 | `relist` | `folder` | More than 100 lines for this folder in one check. The folder's listing and records stay on the 1 s rule until the mount lists the folder again at its next use; that listing replaces them (decision 13). |
 | `ended` | `folder`, `reason` | The subscription ended (`link`, `access_changed`). Drop everything cached at and below the folder. After `link`, do not subscribe it again until its use starts afresh; after `access_changed`, subscribe again at the next use. |
 
@@ -313,8 +359,9 @@ connection's send queue is full. A protocol error from the mount closes with 100
 ### 3. The server
 
 **Hub.** One per instance, in memory: tenant → folder path → connections, and per connection
-its folders, principal, readable carriers and token paths. About 50 bytes a folder, about
-100 KB for a mount at the 2,000-folder limit. Nothing is stored in Postgres; no sticky routing.
+its folders, principal, readable carriers and token paths. A folder costs its path plus map
+overhead: a deep `node_modules` path runs past 100 bytes, so a mount at the 2,000-folder limit
+costs a few hundred KB. Nothing is stored in Postgres; no sticky routing.
 
 **Subscribe.** For each folder the instance resolves the path in a tenant read transaction (the
 stat route's resolution). It refuses a folder that crosses a link, that is outside the
@@ -332,18 +379,22 @@ connection has a subscription. One pooled connection, in sequence:
 2. For each tenant with a subscription: the query above from the tenant's last finished
    snapshot `S1` to `S2`, in a tenant read transaction. A tenant advances to `S2` only when
    its check succeeds (step 6).
-3. Endings first. A `link` row ends every subscription at or below its path (`ended {link}`,
-   decision 4). An `acl` row, or a `policy` row whose `old_acl_node_id` differs from its
-   `acl_node_id`, ends every subscription at or below its path for every connection of the
-   tenant (`ended {access_changed}`, decision 6), and marks the tenant's readable sets to be
-   computed again.
+3. Endings first. A row about a link node ends every subscription at or below its path and
+   its old path (`ended {link}`, decision 4). An `acl` row, or a `policy` row whose
+   `old_acl_node_id` differs from its `acl_node_id`, ends every subscription at or below its
+   path for every connection of the tenant (`ended {access_changed}`), sends `relist` to the
+   subscriptions of its parent and of every folder above (decision 6), and marks the tenant's
+   readable sets to be computed again. Only these access rows change a principal's readable
+   carriers; moves and restores do not.
 4. Match each remaining row (decision 2): the row's `path` and `old_path` each go to a
-   subscription of their parent folder. A row that can make a child appear or vanish
-   (`create`, `delete`, `move`, `restore`, `link`, `unlink`) also gives, to each subscribed
-   ancestor above the parent, the path of its child on the way down, once per (folder, child).
-5. Filter by carriers and token paths (decision 6), then build `entry` or `gone` lines with one
-   batched stat per (principal, token paths) for the paths that passed.
-6. Collapse more than 100 lines for one folder into `relist`. Queue `lines`, then `cursor`
+   subscription of their parent folder; a path that is itself a subscribed folder gives that
+   folder `relist` (decision 14). A row that can make a child appear or vanish (`create`,
+   `delete`, `move`, `restore`, `link`, `unlink`) also gives, to each subscribed ancestor
+   above the parent, the path of its child on the way down, once per (folder, child).
+5. Filter by carriers and token paths (decision 6): an ancestor's child path passes only when
+   its row passes. Then build `entry` or `gone` lines with one batched stat per (principal,
+   token paths) for the paths that passed.
+6. Collapse more than 100 lines (counted after step 5) for one folder into `relist`. Queue `lines`, then `cursor`
    (`S2`), on each connection of the tenant. `S2` becomes the tenant's last finished snapshot.
 
 The check of one tenant that fails (a lost connection, a timeout) is retried in the next check
@@ -390,17 +441,20 @@ sends `unsubscribe` and its records there return to the 1 s rule.
 `prefetch.rs:120-122`). An answer is valid when:
 
 - its request was sent less than `metadata_freshness` (1 s) ago, as today; or
-- its folder is confirmed, the request was sent after the mount received the folder's trust
-  cursor (decision 5), no line for that path or folder arrived while the request was in
-  flight, and the last `cursor` message arrived less than 1 s ago.
+- it is not a link's entry (decision 4), its folder is confirmed on the current connection
+  (decision 7), the request was sent after the mount received the folder's trust cursor
+  (decision 5), no line covering the path arrived while the request was in flight, and the
+  last `cursor` message's snapshot is less than 1 s old (arrival − `age_ms`, decision 8).
 
 While a folder is subscribed, its records are not pruned at 120 s. The own-change rules
 (`meta.rs:12-17`) are unchanged: an answer sent before this mount's own change is still
 dropped.
 
 **Applying a line.** A line that matches what the mount holds (same node, version, kind and
-size) is ignored; this covers the mount's own changes with no mount id. Otherwise the mount
-applies it as the line-kind table says, to `MetaCache`, the folder's listing and the subtree
+size) is ignored; this covers the mount's own changes with no mount id. A line older than
+what the mount holds is ignored, and one that differs at a path this mount changed within the
+own-change window drops the record instead (decision 5, "A line never replaces newer
+state"). Otherwise the mount applies it as the line-kind table says, to `MetaCache`, the folder's listing and the subtree
 snapshot. A file's content is not touched: the content cache is keyed by (node, version), so
 the next open fetches the new version. The group commit queue's view still wins over any
 record, as it does over server answers today.
@@ -507,15 +561,23 @@ Each test maps to a hard gate or to a decision.
     move into or out of a readable folder; token paths; a grant and a revoke each end the
     subscriptions at or below the carrier with `access_changed`, and after a grant the mount
     sees the files within 1 s; the same when an anchor that carried an ACL is removed (a
-    `policy` row); a move within one carrier ends nothing; a subscribe of an unreadable folder and of a missing one get the
-    same answer; `acl`, `policy` and `purge` rows give no content lines;
-  - links: a folder under a link is refused with `link`; a link created at or above a
-    subscribed path ends it;
+    `policy` row); a grant under a subscribed folder sends `relist` to it and to the
+    subscribed folders above; a move within one carrier ends nothing; a subscribe of an
+    unreadable folder and of a missing one get the same answer; `relist` counts only lines
+    that passed the filter; `acl`, `policy` and `purge` rows give no content lines;
+  - links: a folder under a link is refused with `link`; a link created at, moved to or
+    restored at or above a subscribed path ends it;
+  - a failed tenant check sends no `cursor` to that tenant and is retried from its old
+    snapshot, while another tenant's mounts keep getting cursors;
   - limits: `max_folders`, `max_connections` (`503`), a full send queue (1013), the token's
-    `exp` (1008), the age limit and a drain (`going_away`, 1001).
+    `exp` (1008), the age limit and a drain (`going_away` with its reason, 1001).
 - **Mount core tests** (`crates/mindmount-mount/tests/it/`, module `feed`) with a fake feed: the
-  trust check (sent after the trust cursor; a line racing a request; cursor older than 1 s);
+  trust check (sent after the trust cursor; a line racing a request, a listing page or a
+  folder above; a cursor whose snapshot is older than 1 s by `age_ms`; trust not renewed by a
+  new connection before the folder is confirmed again; a link's entry never trusted);
   each line kind against `MetaCache`, listings and the subtree snapshot; own changes ignored;
+  a stale `entry` (lower version) and a `gone` for another node ignored; a line at a path
+  this mount just deleted and created again drops the record and does not roll it back;
   idle end and LRU drop; `start_over`; kernel calls recorded by `RecordingNotifier`.
 - **e2e** (`docker/mount-e2e/tests/test_two_mounts.py`): mount B changes, mount A sees within
   1 s in a polling loop, after a folder quiet for 60 s, and in a read-then-write script, with
