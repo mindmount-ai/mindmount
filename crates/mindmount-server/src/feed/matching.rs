@@ -30,6 +30,11 @@ pub struct TenantMatches {
     /// (its parent and every subscribed folder above), or after a row at the folder's own
     /// path.
     pub relists: Vec<FsPath>,
+    /// Subscribed folders to list again only for a caller that can read the carrier: above a
+    /// `policy` row that changed no carrier (a history policy, an anchor made or removed with
+    /// its carrier unchanged). A caller that cannot read that carrier must not learn that
+    /// something it cannot see changed below its folder. Each (folder, carrier) once.
+    pub guarded_relists: Vec<(FsPath, CarrierId)>,
     /// Paths to filter by carriers and stat, in row order. One (folder, path) can repeat: once
     /// per side and once per distinct set of carriers, since each row's carriers decide alone
     /// whether a token may see it. The consumer dedupes by (folder, path) after the carrier
@@ -66,7 +71,10 @@ pub struct RowCarriers {
 
 impl TenantMatches {
     fn is_empty(&self) -> bool {
-        self.endings.is_empty() && self.relists.is_empty() && self.candidates.is_empty()
+        self.endings.is_empty()
+            && self.relists.is_empty()
+            && self.guarded_relists.is_empty()
+            && self.candidates.is_empty()
     }
 }
 
@@ -142,8 +150,15 @@ impl TenantMatcher<'_> {
         } else if row.op == ChangeOp::Policy {
             // An anchor made or removed with no carrier change writes only this row, no
             // `create` or `delete`, and policy rows give no content lines: the folders above
-            // learn of the entry by listing again.
-            self.relist_ancestors(&row.path);
+            // learn of the entry by listing again, if they can read its carrier.
+            for folder in row.path.ancestors() {
+                if self.is_open(&folder) {
+                    let guarded = (folder, row.carrier);
+                    if !self.matches.guarded_relists.contains(&guarded) {
+                        self.matches.guarded_relists.push(guarded);
+                    }
+                }
+            }
         }
     }
 
@@ -561,14 +576,16 @@ mod tests {
         let matched = match_rows(&hub, &[same, set]);
         let matches = only(&matched, tenant);
         assert!(matches.endings.is_empty());
-        assert_eq!(relisted(matches), ["/p"]);
+        assert!(relisted(matches).is_empty());
+        assert_eq!(guarded(matches), [("/p", parent)], "once for both rows");
         assert!(matches.candidates.is_empty());
     }
 
     /// An anchor made or removed with no carrier change writes only a `policy` row, so the
-    /// folders above learn of the entry appearing or vanishing only by listing again.
+    /// folders above learn of the entry appearing or vanishing only by listing again: for a
+    /// caller that can read the row's carrier.
     #[test]
-    fn a_policy_row_without_a_carrier_change_relists_its_parent_and_above() {
+    fn a_policy_row_without_a_carrier_change_relists_its_parent_and_above_for_its_readers() {
         let tenant = TenantId::new_v4();
         let hub = hub_with(tenant, &["/", "/p"]);
         let carrier = NodeId::new_v4().as_carrier();
@@ -584,10 +601,19 @@ mod tests {
         for policy in [created, removed] {
             let matched = match_rows(&hub, &[policy]);
             let matches = only(&matched, tenant);
-            assert_eq!(relisted(matches), ["/", "/p"]);
+            assert!(relisted(matches).is_empty());
+            assert_eq!(guarded(matches), [("/", carrier), ("/p", carrier)]);
             assert!(matches.endings.is_empty());
             assert!(matches.candidates.is_empty());
         }
+    }
+
+    fn guarded(matches: &TenantMatches) -> Vec<(&str, CarrierId)> {
+        matches
+            .guarded_relists
+            .iter()
+            .map(|(folder, carrier)| (folder.as_str(), *carrier))
+            .collect()
     }
 
     #[test]

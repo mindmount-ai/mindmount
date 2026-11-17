@@ -320,6 +320,8 @@ async fn write_create_delete_and_move_give_entry_and_gone_lines() {
 #[tokio::test]
 async fn a_deep_create_and_last_delete_give_the_ancestor_its_implicit_child() {
     let app = TestApp::spawn().await;
+    // Keeps `/p` itself visible once `/p/a` is gone.
+    app.root().seed_text("/p/keep.md", "x").await;
     let mut feed = Feed::new(&app).await;
     let alice = feed.connect(reader("alice"), &["/p"]);
 
@@ -379,7 +381,8 @@ async fn token_paths_filter_lines() {
     let mut feed = Feed::new(&app).await;
     let mut narrow = reader("alice");
     narrow.paths = Some(paths(&["/p/a"]));
-    // Registered past the subscribe's refusal, so only the line filter stands between.
+    // Registered past the subscribe's refusal: its folder, which its stat does not show,
+    // ends at its first line.
     let past_refusal = feed.connect(narrow.clone(), &["/p"]);
     let subscriber = feed.register(narrow);
     let cursor = feed.since.clone();
@@ -405,7 +408,11 @@ async fn token_paths_filter_lines() {
     app.root().seed_text("/p/a/x.md", "x").await;
     app.root().seed_text("/p/b.md", "x").await;
     let outcome = feed.check().await;
-    assert_eq!(summary(&outcome, past_refusal), ["entry /p/a implicit"]);
+    assert_eq!(
+        summary(&outcome, past_refusal),
+        ["ended /p AccessChanged"],
+        "outside its paths, its stat does not show `/p`: the folder ends, with no line in it"
+    );
     assert_eq!(summary(&outcome, subscriber), ["entry /p/a/x.md"]);
 }
 

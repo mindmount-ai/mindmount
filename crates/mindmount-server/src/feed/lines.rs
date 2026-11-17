@@ -21,6 +21,7 @@ use crate::store::access::{Readable, paths_allow};
 use crate::store::ids::TenantId;
 use crate::store::stat::{StatRows, answer_loaded};
 use crate::telemetry;
+use mindmount_proto::ids::CarrierId;
 
 /// More `entry` and `gone` lines than this for one folder in one check become one `relist`
 /// (decision 13): one listing costs the mount less than hundreds of line updates.
@@ -157,6 +158,7 @@ fn caller_groups<'h>(
     let folders: HashSet<&FsPath> = matches
         .relists
         .iter()
+        .chain(matches.guarded_relists.iter().map(|(folder, _)| folder))
         .chain(matches.candidates.iter().map(|candidate| &candidate.folder))
         .collect();
     let mut groups: HashMap<&Caller, HashSet<ConnectionId>> = HashMap::new();
@@ -179,6 +181,8 @@ struct GroupWork<'h, 'm> {
     tenant: TenantId,
     group: CallerGroup<'h>,
     relists: Vec<&'m FsPath>,
+    /// Relists for a caller that can read the carrier (`TenantMatches::guarded_relists`).
+    guarded_relists: Vec<(&'m FsPath, CarrierId)>,
     /// Candidates in the group's folders that the token's paths allow; the carrier filter
     /// comes after the read.
     candidates: Vec<&'m Candidate>,
@@ -199,6 +203,12 @@ impl<'h, 'm> GroupWork<'h, 'm> {
                 .any(|connection| group.conns.contains(connection))
         };
         let relists: Vec<&FsPath> = matches.relists.iter().filter(|f| in_group(f)).collect();
+        let guarded_relists: Vec<(&FsPath, CarrierId)> = matches
+            .guarded_relists
+            .iter()
+            .filter(|(folder, _)| in_group(folder) && !relists.contains(&folder))
+            .map(|(folder, carrier)| (folder, *carrier))
+            .collect();
         let candidates: Vec<&Candidate> = matches
             .candidates
             .iter()
@@ -207,9 +217,13 @@ impl<'h, 'm> GroupWork<'h, 'm> {
             .collect();
         let mut asked: Vec<FsPath> = Vec::new();
         let mut seen: HashSet<&FsPath> = HashSet::new();
+        // The candidates' folders too: a held folder its caller can no longer see (deleted,
+        // moved away) is ended with its lines (`lines`).
         for path in relists
             .iter()
             .copied()
+            .chain(guarded_relists.iter().map(|(folder, _)| *folder))
+            .chain(candidates.iter().map(|c| &c.folder))
             .chain(candidates.iter().map(|c| &c.path))
         {
             if seen.insert(path) {
@@ -220,6 +234,7 @@ impl<'h, 'm> GroupWork<'h, 'm> {
             tenant,
             group,
             relists,
+            guarded_relists,
             candidates,
             asked,
         }
@@ -227,7 +242,9 @@ impl<'h, 'm> GroupWork<'h, 'm> {
 
     /// Relists of the folders the caller's stat shows, then an `entry` or `gone` for each
     /// candidate that passes the carrier filter, once per (folder, path), collapsed per
-    /// folder; and the relist folders its stat no longer shows.
+    /// folder; and the held folders its stat no longer shows, to end: a relist folder, or a
+    /// folder with a line that passed the filter (it was deleted or moved away, which writes
+    /// no access row). A guarded relist counts only for a caller that can read its carrier.
     async fn lines(
         &self,
         state: &AppState,
@@ -236,11 +253,20 @@ impl<'h, 'm> GroupWork<'h, 'm> {
         loaded: &StatRows,
     ) -> AppResult<(Vec<Line>, Vec<FsPath>)> {
         let shown = self.visible_entries(state, conn, loaded).await?;
-        let (shown_relists, out_of_view): (Vec<&FsPath>, Vec<&FsPath>) = self
+        let is_shown = |folder: &FsPath| shown.get(folder).is_some_and(Option::is_some);
+        let readable_guarded = self
+            .guarded_relists
+            .iter()
+            .filter(|(_, carrier)| readable.allows(*carrier))
+            .map(|(folder, _)| *folder);
+        let mut relisted: HashSet<&FsPath> = HashSet::new();
+        let (shown_relists, mut out_of_view): (Vec<&FsPath>, Vec<&FsPath>) = self
             .relists
             .iter()
             .copied()
-            .partition(|folder| shown.get(*folder).is_some_and(Option::is_some));
+            .chain(readable_guarded)
+            .filter(|folder| relisted.insert(*folder))
+            .partition(|folder| is_shown(folder));
         let mut lines: Vec<Line> = shown_relists
             .into_iter()
             .map(|folder| Line::Relist {
@@ -254,6 +280,10 @@ impl<'h, 'm> GroupWork<'h, 'm> {
             .filter(|candidate| carriers_pass(readable, candidate))
             .filter(|candidate| seen.insert((&candidate.folder, &candidate.path)));
         for candidate in passed {
+            let folder = &candidate.folder;
+            if !is_shown(folder) && !out_of_view.contains(&folder) {
+                out_of_view.push(folder);
+            }
             let path = candidate.path.clone();
             lines.push(match shown.get(&candidate.path).cloned().flatten() {
                 Some(meta) => Line::Entry { path, meta },

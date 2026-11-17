@@ -17,7 +17,8 @@ use crate::common;
 
 use common::{TestApp, p};
 use mindmount_proto::api::{
-    AclEntry, CreateLinkRequest, DeleteFolderRequest, MoveRequest, PrincipalType, SetAclRequest,
+    AclEntry, CreateLinkRequest, DeleteFolderRequest, HistorySetting, MoveRequest, PrincipalType,
+    PutAnchorRequest, SetAclRequest,
 };
 use mindmount_proto::feed::{EndReason, Line, RefuseReason};
 use mindmount_proto::path::FsPath;
@@ -59,6 +60,15 @@ enum Change {
     /// its `relist` would go nowhere, as the caller's stat no longer shows the folder, so it is
     /// ended instead.
     RevokeBelowImplicit,
+    /// The folder is deleted (no access row); then, after its check, made again as an anchor
+    /// the caller cannot read.
+    DeletedThenHiddenAnchor,
+    /// A history policy set on an anchor below the folder that the caller cannot read.
+    HistoryPolicyBelowHidden,
+    /// The same on an anchor the caller can read.
+    HistoryPolicyBelowReadable,
+    /// The file `top/s/x/f.md` carries its own ACL, revoked in place for the caller.
+    FileAclRevoke,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,13 +96,24 @@ use Change::*;
 use Mode::*;
 use State::*;
 
-const ACCESS: Option<EndReason> = Some(EndReason::AccessChanged);
-const LINK: Option<EndReason> = Some(EndReason::Link);
+/// What the caller gets about its folder in the check after the change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Got {
+    Nothing,
+    Ended(EndReason),
+    /// A `relist` of the folder, and nothing else.
+    Relist,
+}
+
+const NOTHING: Got = Got::Nothing;
+const ACCESS: Got = Got::Ended(EndReason::AccessChanged);
+const LINK: Got = Got::Ended(EndReason::Link);
+const RELIST: Got = Got::Relist;
 const Y: bool = true;
 const N: bool = false;
 
-/// One row: the caller can see the folder `before` and `after` the change; it is told
-/// `ended`; the folder's state `then` (after the check that follows the change: on a fresh
+/// One row: the caller can see the folder `before` and `after` the change; what it `got`
+/// (`ended`, a `relist`, or nothing); the folder's state `then` (after the check that follows the change: on a fresh
 /// instance, the answer to the resubscribe) and `next` (at a subscribe after that, as the
 /// mount sends at its next use).
 struct Row {
@@ -100,7 +121,7 @@ struct Row {
     before: bool,
     after: bool,
     mode: Mode,
-    ended: Option<EndReason>,
+    got: Got,
     then: State,
     next: State,
 }
@@ -110,7 +131,7 @@ const fn row(
     before: bool,
     after: bool,
     mode: Mode,
-    ended: Option<EndReason>,
+    got: Got,
     then: State,
     next: State,
 ) -> Row {
@@ -119,7 +140,7 @@ const fn row(
         before,
         after,
         mode,
-        ended,
+        got,
         then,
         next,
     }
@@ -127,41 +148,41 @@ const fn row(
 
 #[rustfmt::skip]
 const TABLE: &[Row] = &[
-    //   change       before after mode        ended   then          next
+    //   change       before after mode        got     then          next
     row(Grant,       Y, Y, Stays,      ACCESS, Unconfirmed, Confirmed),
     row(Grant,       Y, N, Stays,      ACCESS, Unconfirmed, NotVisible),
-    row(Grant,       N, Y, Stays,      None,   NotVisible,  Confirmed),
-    row(Grant,       N, N, Stays,      None,   NotVisible,  NotVisible),
+    row(Grant,       N, Y, Stays,      NOTHING,NotVisible,  Confirmed),
+    row(Grant,       N, N, Stays,      NOTHING,NotVisible,  NotVisible),
     row(Grant,       Y, Y, Reconnects, ACCESS, Unconfirmed, Confirmed),
-    row(Grant,       Y, N, Reconnects, None,   NotVisible,  NotVisible),
+    row(Grant,       Y, N, Reconnects, NOTHING,NotVisible,  NotVisible),
     row(Grant,       N, Y, Reconnects, ACCESS, Unconfirmed, Confirmed),
-    row(Grant,       N, N, Reconnects, None,   NotVisible,  NotVisible),
+    row(Grant,       N, N, Reconnects, NOTHING,NotVisible,  NotVisible),
     row(Revoke,      Y, Y, Stays,      ACCESS, Unconfirmed, Confirmed),
     row(Revoke,      Y, N, Stays,      ACCESS, Unconfirmed, NotVisible),
-    row(Revoke,      N, Y, Stays,      None,   NotVisible,  Confirmed),
-    row(Revoke,      N, N, Stays,      None,   NotVisible,  NotVisible),
+    row(Revoke,      N, Y, Stays,      NOTHING,NotVisible,  Confirmed),
+    row(Revoke,      N, N, Stays,      NOTHING,NotVisible,  NotVisible),
     row(Revoke,      Y, Y, Reconnects, ACCESS, Unconfirmed, Confirmed),
-    row(Revoke,      Y, N, Reconnects, None,   NotVisible,  NotVisible),
+    row(Revoke,      Y, N, Reconnects, NOTHING,NotVisible,  NotVisible),
     row(Revoke,      N, Y, Reconnects, ACCESS, Unconfirmed, Confirmed),
-    row(Revoke,      N, N, Reconnects, None,   NotVisible,  NotVisible),
+    row(Revoke,      N, N, Reconnects, NOTHING,NotVisible,  NotVisible),
     row(EditInPlace, Y, Y, Stays,      ACCESS, Unconfirmed, Confirmed),
     row(EditInPlace, Y, N, Stays,      ACCESS, Unconfirmed, NotVisible),
-    row(EditInPlace, N, Y, Stays,      None,   NotVisible,  Confirmed),
-    row(EditInPlace, N, N, Stays,      None,   NotVisible,  NotVisible),
+    row(EditInPlace, N, Y, Stays,      NOTHING,NotVisible,  Confirmed),
+    row(EditInPlace, N, N, Stays,      NOTHING,NotVisible,  NotVisible),
     row(EditInPlace, Y, Y, Reconnects, ACCESS, Unconfirmed, Confirmed),
-    row(EditInPlace, Y, N, Reconnects, None,   NotVisible,  NotVisible),
+    row(EditInPlace, Y, N, Reconnects, NOTHING,NotVisible,  NotVisible),
     row(EditInPlace, N, Y, Reconnects, ACCESS, Unconfirmed, Confirmed),
-    row(EditInPlace, N, N, Reconnects, None,   NotVisible,  NotVisible),
+    row(EditInPlace, N, N, Reconnects, NOTHING,NotVisible,  NotVisible),
     // A link row changes no ACL: the caller can read the place before and after alike, so
     // "before only" and "after only" cannot occur for links (not listed).
     row(LinkCreated, Y, Y, Stays,      LINK,   Unconfirmed, RefusedLink),
-    row(LinkCreated, N, N, Stays,      None,   NotVisible,  NotVisible),
-    row(LinkCreated, Y, Y, Reconnects, None,   RefusedLink, RefusedLink),
-    row(LinkCreated, N, N, Reconnects, None,   NotVisible,  NotVisible),
-    row(LinkRemoved, Y, Y, Stays,      None,   RefusedLink, Confirmed),
-    row(LinkRemoved, N, N, Stays,      None,   NotVisible,  NotVisible),
+    row(LinkCreated, N, N, Stays,      NOTHING,NotVisible,  NotVisible),
+    row(LinkCreated, Y, Y, Reconnects, NOTHING,RefusedLink, RefusedLink),
+    row(LinkCreated, N, N, Reconnects, NOTHING,NotVisible,  NotVisible),
+    row(LinkRemoved, Y, Y, Stays,      NOTHING,RefusedLink, Confirmed),
+    row(LinkRemoved, N, N, Stays,      NOTHING,NotVisible,  NotVisible),
     row(LinkRemoved, Y, Y, Reconnects, LINK,   Unconfirmed, Confirmed),
-    row(LinkRemoved, N, N, Reconnects, None,   NotVisible,  NotVisible),
+    row(LinkRemoved, N, N, Reconnects, NOTHING,NotVisible,  NotVisible),
     row(LinkRemoved, Y, Y, SameCheck,  LINK,   Unconfirmed, Confirmed),
     // The reviewer's rows. "Before" and "after" are the caller's view of the folder.
     row(AnchorDeletedThenRevoke, Y, N, Stays, ACCESS, Unconfirmed, NotVisible),
@@ -170,11 +191,24 @@ const TABLE: &[Row] = &[
     row(OuterEditDeeperAnchor,   Y, Y, Stays, ACCESS, Unconfirmed, Confirmed),
     // Accepted limitation: told although it cannot read the edited carrier.
     row(OuterEditImplicit,       Y, Y, Stays, ACCESS, Unconfirmed, Confirmed),
-    row(LinkToHiddenTarget,      N, N, Stays, None,   NotVisible,  NotVisible),
+    row(LinkToHiddenTarget,      N, N, Stays, NOTHING,NotVisible,  NotVisible),
     row(RevokeBelowImplicit,     Y, N, Stays, ACCESS, Unconfirmed, NotVisible),
+    // The final review's rows.
+    // A held folder deleted (no access row) is ended in the delete's check, with its gone
+    // lines: a hidden anchor made at its path afterwards tells the caller nothing.
+    row(DeletedThenHiddenAnchor, Y, N, Stays, ACCESS, Unconfirmed, NotVisible),
+    // A history policy set below the folder (a `policy` row, carrier unchanged): a relist
+    // only for a caller that can read that carrier.
+    row(HistoryPolicyBelowHidden,   Y, Y, Stays, NOTHING, Confirmed, Confirmed),
+    row(HistoryPolicyBelowReadable, Y, Y, Stays, RELIST,  Confirmed, Confirmed),
+    // An access row in the check that confirms: ended, and left out of `confirmed`.
+    row(EditInPlace,             Y, Y, SameCheck, ACCESS,  Unconfirmed, Confirmed),
+    row(RevokeBelowImplicit,     Y, N, SameCheck, NOTHING, NotVisible,  NotVisible),
+    // A file's own ACL revoked in place (the file is its carrier) in the held folder: no
+    // ending, the folder is listed again.
+    row(FileAclRevoke,           Y, Y, Stays, RELIST,  Confirmed,   Confirmed),
     // Not listed: the reviewer's rows for a caller that cannot see the folder before the
-    // change (it is never confirmed, so nothing can reach it: the rows above show it), and
-    // `SameCheck` for access rows (the same path as `LinkRemoved`, `SameCheck`).
+    // change (it is never confirmed, so nothing can reach it: the rows above show it).
 ];
 
 const ALICE: &str = "alice";
@@ -225,14 +259,21 @@ async fn run_row(app: &TestApp, top: &str, row: &Row) -> Result<(), String> {
             let initial = state_in(&first, alice, &folder);
             change(app, top, row).await;
             let outcome = feed.check(Vec::new()).await;
-            let ended = ended_for(&outcome, alice, &folder, &label)?;
+            let ended = got_for(&outcome, alice, &folder, &label)?;
             let then = if feed.hub.holds(alice, &folder) {
                 Confirmed
-            } else if ended.is_some() {
+            } else if matches!(ended, Got::Ended(_)) {
                 Unconfirmed
             } else {
                 initial
             };
+            if follow_up(app, top, row).await {
+                let outcome = feed.check(Vec::new()).await;
+                let after = got_for(&outcome, alice, &folder, &label)?;
+                if after != NOTHING {
+                    return Err(format!("{label}: after the follow-up, got {after:?}"));
+                }
+            }
             let next = feed.subscribe(alice, &folder, None).await;
             (ended, then, state_in(&next, alice, &folder))
         }
@@ -242,7 +283,7 @@ async fn run_row(app: &TestApp, top: &str, row: &Row) -> Result<(), String> {
             let mut fresh = Feed::new(app).await;
             let alice = fresh.hub_register(reader(ALICE));
             let first = fresh.subscribe(alice, &folder, Some(before)).await;
-            let ended = ended_for(&first, alice, &folder, &label)?;
+            let ended = got_for(&first, alice, &folder, &label)?;
             let then = state_in(&first, alice, &folder);
             let next = fresh.subscribe(alice, &folder, None).await;
             (ended, then, state_in(&next, alice, &folder))
@@ -252,19 +293,19 @@ async fn run_row(app: &TestApp, top: &str, row: &Row) -> Result<(), String> {
             let alice = feed.hub_register(reader(ALICE));
             change(app, top, row).await;
             let first = feed.subscribe(alice, &folder, None).await;
-            let ended = ended_for(&first, alice, &folder, &label)?;
+            let ended = got_for(&first, alice, &folder, &label)?;
             let then = state_in(&first, alice, &folder);
             let next = feed.subscribe(alice, &folder, None).await;
             (ended, then, state_in(&next, alice, &folder))
         }
     };
     let got = (ended, then, next);
-    let expected = (row.ended, row.then, row.next);
+    let expected = (row.got, row.then, row.next);
     if got == expected {
         Ok(())
     } else {
         Err(format!(
-            "{label}: (ended, then, next) {got:?}, expected {expected:?}"
+            "{label}: (got, then, next) {got:?}, expected {expected:?}"
         ))
     }
 }
@@ -298,6 +339,25 @@ async fn set_up(app: &TestApp, top: &str, row: &Row) {
             set_acl(app, top, readers(false)).await;
             app.root().seed_text(&format!("{x}/f.md"), "x").await;
             set_acl(app, &x, readers(true)).await;
+        }
+        DeletedThenHiddenAnchor => {
+            set_acl(app, top, readers(true)).await;
+            app.root().seed_text(&format!("{x}/f.md"), "x").await;
+        }
+        HistoryPolicyBelowHidden | HistoryPolicyBelowReadable => {
+            set_acl(app, top, readers(true)).await;
+            let h = format!("{x}/h");
+            app.root().seed_text(&format!("{x}/f.md"), "x").await;
+            app.root().seed_text(&format!("{h}/f.md"), "x").await;
+            let readable = row.change == HistoryPolicyBelowReadable;
+            set_acl(app, &h, readers(readable)).await;
+        }
+        FileAclRevoke => {
+            set_acl(app, top, readers(true)).await;
+            // Another file keeps the folder visible after the revoke.
+            app.root().seed_text(&format!("{x}/g.md"), "x").await;
+            app.root().seed_text(&format!("{x}/f.md"), "x").await;
+            set_acl(app, &format!("{x}/f.md"), readers(true)).await;
         }
         LinkToHiddenTarget => {
             let hidden = format!("{top}h");
@@ -362,6 +422,22 @@ async fn change(app: &TestApp, top: &str, row: &Row) {
         }
         LinkToHiddenTarget => {}
         RevokeBelowImplicit => set_acl(app, &x, readers(false)).await,
+        DeletedThenHiddenAnchor => delete_folder(app, &x).await,
+        HistoryPolicyBelowHidden | HistoryPolicyBelowReadable => {
+            let response = app
+                .root()
+                .request(Method::PUT, "/v1/anchors")
+                .json(&PutAnchorRequest {
+                    path: p(&format!("{x}/h")),
+                    history: Some(HistorySetting::On),
+                    window_days: None,
+                })
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+        }
+        FileAclRevoke => set_acl(app, &format!("{x}/f.md"), readers(false)).await,
         Grant => set_acl(app, &s, readers(row.after)).await,
         Revoke => {
             let response = app
@@ -397,23 +473,24 @@ async fn change(app: &TestApp, top: &str, row: &Row) {
     }
 }
 
-/// The `ended` the caller got for `folder`, if any. A caller not told gets no line at all;
-/// one told gets nothing else about the folder.
-fn ended_for(
+/// What the caller got about `folder`: its `ended` and nothing else on it, a lone `relist`
+/// of it, or no line at all.
+fn got_for(
     outcome: &CheckOutcome,
     conn: ConnectionId,
     folder: &FsPath,
     label: &str,
-) -> Result<Option<EndReason>, String> {
+) -> Result<Got, String> {
     let lines = outcome.lines.get(&conn).map_or(&[][..], Vec::as_slice);
     let ended = lines.iter().find_map(|line| match line {
         Line::Ended { folder: at, reason } if at == folder => Some(*reason),
         _ => None,
     });
-    match ended {
-        None if !lines.is_empty() => Err(format!("{label}: no line expected, got {lines:?}")),
-        Some(_) if lines.len() != 1 => Err(format!("{label}: only the ending, got {lines:?}")),
-        _ => Ok(ended),
+    match (ended, lines) {
+        (Some(reason), [_]) => Ok(Got::Ended(reason)),
+        (None, []) => Ok(Got::Nothing),
+        (None, [Line::Relist { folder: at }]) if at == folder => Ok(Got::Relist),
+        _ => Err(format!("{label}: unexpected lines {lines:?}")),
     }
 }
 
@@ -509,6 +586,17 @@ async fn set_acl(app: &TestApp, path: &str, readers: &[&str]) {
     assert!(response.status().is_success(), "{}", response.status());
 }
 
+/// A second change after the first check, for the rows that have one: true when it ran.
+async fn follow_up(app: &TestApp, top: &str, row: &Row) -> bool {
+    if row.change != DeletedThenHiddenAnchor {
+        return false;
+    }
+    let x = format!("{top}/s/x");
+    app.root().seed_text(&format!("{x}/f.md"), "x").await;
+    set_acl(app, &x, readers(false)).await;
+    true
+}
+
 async fn delete_folder(app: &TestApp, path: &str) {
     let response = app
         .root()
@@ -560,9 +648,6 @@ async fn an_in_place_revoke_after_an_in_place_grant_reaches_the_caller() {
 
     set_acl(&app, "/s", &[OTHER]).await;
     let outcome = feed.check(Vec::new()).await;
-    assert_eq!(
-        ended_for(&outcome, alice, &folder, "revoke"),
-        Ok(Some(EndReason::AccessChanged))
-    );
+    assert_eq!(got_for(&outcome, alice, &folder, "revoke"), Ok(ACCESS));
     assert!(!feed.hub.holds(alice, &folder));
 }
