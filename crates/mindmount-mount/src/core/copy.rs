@@ -156,7 +156,15 @@ impl MountCore {
                     .map_err(|_| NOT_BY_REFERENCE)?;
                 continue;
             }
-            return self.send_copy(&inode, &mut state, &path, source).await;
+            let copied = self.send_copy(&inode, &mut state, &path, source).await;
+            drop((state, inode, pass));
+            // A copy that may have landed: the kernel's attributes (size 0) are dropped with no
+            // lock held, since an invalidation can wait on page write-back, whose writes need
+            // the state's lock.
+            if copied.is_err_and(|errno| errno != NOT_BY_REFERENCE) {
+                self.inner.notifier.inval_inode(ino);
+            }
+            return copied;
         }
     }
 
@@ -180,7 +188,7 @@ impl MountCore {
         let (meta, manifest) = match answer {
             Ok(answer) => answer,
             Err(error) if may_have_landed(&error) => {
-                return Err(self.copy_outcome_unknown(inode.ino(), state, path, &error));
+                return Err(self.copy_outcome_unknown(state, path, &error));
             }
             Err(error) => {
                 tracing::debug!(%error, from = %source.path, to = %path, "no copy by reference: the kernel copies through read and write");
@@ -215,18 +223,17 @@ impl MountCore {
     /// A copy whose outcome is unknown, or that landed with an answer that cannot be read.
     /// `EOPNOTSUPP` would claim nothing was copied, and the kernel's own copy would then
     /// save over what may have landed: the destination's state is lost instead (its close
-    /// and release upload nothing), what this mount and the kernel hold of its record is
-    /// dropped, and the call fails as a save does, with a line in the errors file.
+    /// and release upload nothing), this mount's record of it is dropped (the kernel's
+    /// attributes by `copy_into`, once its locks are gone), and the call fails as a save
+    /// does, with a line in the errors file.
     fn copy_outcome_unknown(
         &self,
-        ino: Ino,
         state: &mut WriteState,
         path: &FsPath,
         error: &ClientError,
     ) -> Errno {
         state.mark_lost();
         self.inner.meta.lock().invalidate(path);
-        self.inner.notifier.inval_inode(ino);
         self.remote_failure(Op::Save, path, error, RecordOnFailure::Keep)
     }
 }
