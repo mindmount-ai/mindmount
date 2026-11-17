@@ -23,6 +23,17 @@ struct ChunkRead {
     range: ByteRange,
 }
 
+/// What a missing chunk means to the reader, which decides how it is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingChunk {
+    /// A read of a live file or a version: its manifest names the chunk, so the chunk being
+    /// gone is a fault (an error line).
+    Fault,
+    /// A delta write's base, read with no lock: once its grace has passed, a base that was
+    /// replaced may be gone, which the caller answers `412` (a debug line).
+    Expected,
+}
+
 /// The bytes of `range` (the whole file for `None`) of the file `manifest` describes, in
 /// order. The first chunk's `GET` is answered before this returns, so a missing first chunk
 /// is an error before the response starts (`500`); a chunk missing later cuts the stream.
@@ -34,7 +45,7 @@ pub async fn stream_range(
     manifest: &Manifest,
     range: Option<ByteRange>,
 ) -> AppResult<ByteStream> {
-    let mut gets = chunk_gets(blobs, prefix, tenant, manifest, range)?;
+    let mut gets = chunk_gets(blobs, prefix, tenant, manifest, range, MissingChunk::Fault)?;
     let first = match gets.next().await {
         Some(first) => first?,
         None => return Ok(stream::empty().boxed()),
@@ -43,15 +54,16 @@ pub async fn stream_range(
 }
 
 /// `stream_range` without waiting for the first chunk: every error, the first chunk's too,
-/// comes in the stream.
+/// comes in the stream; `missing` says how a missing chunk is logged.
 pub fn chunk_stream(
     blobs: Arc<dyn BlobStore>,
     prefix: &str,
     tenant: TenantId,
     manifest: &Manifest,
     range: Option<ByteRange>,
+    missing: MissingChunk,
 ) -> AppResult<ByteStream> {
-    Ok(chunk_gets(blobs, prefix, tenant, manifest, range)?
+    Ok(chunk_gets(blobs, prefix, tenant, manifest, range, missing)?
         .try_flatten()
         .boxed())
 }
@@ -63,6 +75,7 @@ fn chunk_gets(
     tenant: TenantId,
     manifest: &Manifest,
     range: Option<ByteRange>,
+    missing: MissingChunk,
 ) -> AppResult<BoxStream<'static, Result<ByteStream, BlobError>>> {
     let range = range.unwrap_or(ByteRange {
         start: 0,
@@ -76,7 +89,7 @@ fn chunk_gets(
                 blobs
                     .get(&read.key, Some(read.range))
                     .await
-                    .map_err(|error| missing_chunk(tenant, read.id, error))
+                    .map_err(|error| log_missing(tenant, read.id, error, missing))
             }
         })
         .buffered(CHUNK_GETS_IN_FLIGHT)
@@ -120,11 +133,18 @@ fn chunk_reads(
         .collect()
 }
 
-/// A chunk whose `GET` failed. A missing one is logged here with the tenant and chunk id: the
-/// error itself carries no detail a reader could use.
-fn missing_chunk(tenant: TenantId, id: Uuid, error: BlobError) -> BlobError {
+/// A chunk whose `GET` failed. A missing one is logged here with the tenant and chunk id, at
+/// the level `missing` gives: the error itself carries no detail a reader could use.
+fn log_missing(tenant: TenantId, id: Uuid, error: BlobError, missing: MissingChunk) -> BlobError {
     if matches!(error, BlobError::NotFound) {
-        tracing::error!(%tenant, chunk = %id, "a chunk a manifest names is missing from object storage");
+        match missing {
+            MissingChunk::Fault => {
+                tracing::error!(%tenant, chunk = %id, "a chunk a manifest names is missing from object storage");
+            }
+            MissingChunk::Expected => {
+                tracing::debug!(%tenant, chunk = %id, "a delta's base chunk is gone");
+            }
+        }
     }
     error
 }

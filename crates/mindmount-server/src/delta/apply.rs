@@ -16,7 +16,7 @@ use sha2::Digest;
 use crate::app::AppState;
 use crate::blobs::{BlobError, BlobStore, ByteRange};
 use crate::chunks::manifest::Manifest;
-use crate::chunks::read::chunk_stream;
+use crate::chunks::read::{MissingChunk, chunk_stream};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{ExpectedContent, IngestLimits, Ingested, file_too_large, ingest};
 use crate::store::ids::{Sha256, TenantId};
@@ -143,7 +143,15 @@ impl BaseSource {
                     start: range.start,
                     end_exclusive: range.end,
                 };
-                match chunk_stream(blobs.clone(), prefix, *tenant, manifest, Some(range)) {
+                let missing = MissingChunk::Expected;
+                match chunk_stream(
+                    blobs.clone(),
+                    prefix,
+                    *tenant,
+                    manifest,
+                    Some(range),
+                    missing,
+                ) {
                     Ok(bytes) => bytes.map_err(base_read_error).boxed(),
                     Err(error) => stream::once(async move { Err(error) }).boxed(),
                 }

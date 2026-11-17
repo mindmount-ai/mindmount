@@ -341,7 +341,8 @@ async fn changed_base_is_412() {
     assert_stored(&app, "/f.md", b"two", false).await;
 }
 
-/// A base chunk missing from storage (`NoSuchKey`) answers as a replaced base does.
+/// A base chunk missing from storage (`NoSuchKey`) answers as a replaced base does, and is
+/// not logged as an error: once its grace has passed, a replaced base is expected to be gone.
 #[tokio::test]
 async fn a_missing_base_chunk_is_412() {
     let app = TestApp::spawn().await;
@@ -355,8 +356,16 @@ async fn a_missing_base_chunk_is_412() {
         .collect();
     app.state.blobs.delete_many(&keys).await;
     let delta = encode(&[copy(0, 10)]);
+    let (_guard, logs) = common::logs::capture();
     let response = patch(&app, "/big.bin", Some(&etag), delta, &[]).await;
     assert_refused(response, 412, ErrorCode::VersionConflict).await;
+    let text = logs.text();
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("ERROR") && line.contains("missing from object storage")),
+        "{text}"
+    );
 }
 
 /// The chunk ids registered as pending uploads, as the table owner reads them.
