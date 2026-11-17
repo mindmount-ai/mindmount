@@ -521,6 +521,12 @@ impl MountCore {
     /// Concurrent reads of the same piece (the kernel's reads in flight, a read-ahead, a hole
     /// read) join one request: the first caller sends it, the rest wait for its result. A
     /// foreground read joined to a read-ahead that fails fails too.
+    ///
+    /// The fetch is joined by key, and a range key names a chunk, not a version: a reader of
+    /// one version can join a fetch pinned to another version's ETag when both share the
+    /// chunk. If that other handle is stale (its version replaced), the joined reader gets
+    /// its `ESTALE` too. Rare (two open versions sharing a chunk, one already replaced, read
+    /// at the same moment) and accepted: the reader's next read fetches the range itself.
     pub(crate) async fn fetch_piece(
         &self,
         ino: Ino,

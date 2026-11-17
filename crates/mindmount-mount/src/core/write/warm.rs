@@ -16,6 +16,12 @@ use crate::content::ContentKey;
 use crate::core::read::read_piece;
 use crate::core::{Layout, MountCore, Piece};
 
+/// A save warms at most the cache's capacity divided by this (256 MiB of the 1 GiB default),
+/// in file order, then stops. Local disk is cheaper than another download, so a file up to
+/// that size stays fully warm after this mount saves it; and one save cannot flush the rest of
+/// the cache.
+const WARM_SHARE_OF_CAPACITY: u64 = 4;
+
 /// A range of the saved version to cache, and where its bytes are.
 pub(super) struct WarmRange {
     key: ContentKey,
@@ -72,12 +78,15 @@ impl MountCore {
 
     /// The ranges of the saved version (`layout`) to cache, from the buffer as it was saved;
     /// called before the buffer is rebased, while its base is still the version its holes
-    /// are of. At most the cache's capacity is planned: more would only evict what was just
-    /// stored.
+    /// are of. At most `1 / WARM_SHARE_OF_CAPACITY` of the cache is planned, in file order.
+    /// A buffer of another size than the saved version holds none of it: nothing is planned.
     pub(super) fn plan_warm(&self, state: &WriteState, layout: &Layout) -> Vec<WarmRange> {
+        if state.size() != layout.size() {
+            return Vec::new();
+        }
         let content = &self.inner.content;
         let base = self.base_pieces(state);
-        let mut budget = content.capacity();
+        let mut budget = content.capacity() / WARM_SHARE_OF_CAPACITY;
         let mut plan = Vec::new();
         for number in 0..layout.count() {
             let piece = layout.piece(number);
@@ -151,6 +160,10 @@ impl MountCore {
             };
             if !unchanged() {
                 return;
+            }
+            // A read may have cached it since the plan was made.
+            if content.contains(&range.key) {
+                continue;
             }
             if let Err(error) = content.insert(range.key, &bytes) {
                 tracing::debug!(%error, key = ?range.key, "caching a saved range failed");

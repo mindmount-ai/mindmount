@@ -403,11 +403,15 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   downloaded range is written to the cache off the reader's path. A failed read-ahead is not
   logged; a read that fails is. `head` and `tail` on a 50 MB file read about 1 MiB.
   - **Own saves keep the cache warm.** A save of a file over 8 MiB asks for the new
-    version's manifest (`?manifest` on the `PUT` or `PATCH`), which replaces the old one in
-    the map. Off the reply path (two saves at a time, at most the cache's capacity each),
-    the mount caches every range of the new version it fully holds: written bytes, plus base
-    bytes it holds in the cache for the buffer's holes. A range it does not fully hold is not
-    cached; a range of an unchanged chunk is cached already under the same chunk id.
+    version's manifest (`?manifest` on the `PUT` or `PATCH`), which is added to the map
+    under the new version's key; the old version's manifest ages out of the map as the least
+    recently used. Off the reply path (two saves at a time), the mount caches every range of
+    the new version it fully holds: written bytes, plus base bytes it holds in the cache for
+    the buffer's holes. A range it does not fully hold is not cached, and neither is a range
+    already cached (a range of an unchanged chunk has the same chunk id; a read may have
+    cached one meanwhile). One save warms at most a quarter of the cache's capacity (256 MiB
+    of the 1 GiB default), in file order, then stops: local disk is cheaper than another
+    download, a file up to that size stays fully warm, and one save cannot flush the cache.
   - **The kernel's copy.** The version served is recorded apart from the cache key (a range
     key names no version), so a version change still drops the kernel's attributes and pages.
   - **Pinned to a version.** The handle records the ETag it was opened at, and the manifest
