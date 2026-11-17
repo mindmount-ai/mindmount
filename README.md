@@ -561,7 +561,9 @@ How it behaves:
   The server takes only folders the token can see; a missing or unreadable folder stays on
   the 1 s rule and is tried again at a use a second or more later (a folder made through the
   mount reaches the server when something in it is saved).
-  The server sends a line for each change in them and a cursor about every 250 ms. While the
+  The server sends a line for each change in them and a cursor about every 250 ms, which
+  says how old its snapshot is; the mount also counts the largest recent ping round trip
+  into that age, so no answer it trusts is older than 1 s. While the
   cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not found" and `ls`
   from the mount's cache with no request, and a change made by another mount or an API
   client still shows within about 1 s: its line updates or drops what the mount holds and the

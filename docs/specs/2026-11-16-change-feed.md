@@ -326,7 +326,12 @@ reversibility.
    - **Trust counts from the snapshot, not from the arrival** (spec review). A check that runs
      long, or a catch-up inside it, makes a cursor's snapshot older than its arrival. The
      `cursor` message carries `age_ms`, the time from taking the snapshot to sending the
-     message, and the mount trusts until arrival − `age_ms` + `metadata_freshness` (1 s). A
+     message, and the mount trusts until arrival − `age_ms` − the transit bound +
+     `metadata_freshness` (1 s). The transit bound is the largest round trip of the
+     connection's last 4 pings (several, so one fast ping does not shrink it), or the connect
+     round trip (TCP, TLS and the upgrade) before the first pong: `age_ms` covers only the
+     server's side, and a slow network must not stretch trust either (changed during the
+     build). A
      failed check sends no `cursor` message at all, so every mount's trust runs out. A failure
      inside one (tenant, Caller) group fails only that group: the check's other lines and its
      cursor still go out (changed during the build; see "One snapshot per instance").
@@ -882,7 +887,8 @@ sends `unsubscribe` and its records there return to the 1 s rule.
 - it is not a link's entry (decision 4), the request was sent after the mount received the
   folder's trust cursor (decision 5), no line covering the path arrived while the request was
   in flight, and the folder is confirmed on a connection whose last `cursor` message's
-  snapshot is less than `metadata_freshness` old (arrival − `age_ms`, decision 8). That
+  snapshot is less than `metadata_freshness` old (arrival − `age_ms` − the largest recent
+  ping round trip, decision 8). That
   connection is the current one, or, during a reconnect, the previous one (decision 7).
 
 One window bounds both ages: the mount's `metadata_freshness` (default 1 s). The feed never
