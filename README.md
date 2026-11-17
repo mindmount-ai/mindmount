@@ -567,9 +567,12 @@ How it behaves:
   entry, and folders at or below a link, stay on the 1 s rule. Without a feed (the server
   refuses it, or the connection is lost) every answer falls back to the 1 s rule within 1 s;
   the mount reconnects (a random 0–1 s, then 1 s doubling to 30 s) and catches up. The mount
-  pings the server every 5 s; a connection silent for 10 s (a cut with no close) is taken as
-  lost, and after a silent end or a 1011 close (the server keeps failing on this token's
-  lines) the backoff keeps doubling instead of starting over. No setting turns the feed off.
+  pings the server every 5 s; a connection silent for 10 s (a cut with no close) is given up.
+  After a silent end the backoff is not reset, and after a 1011 close (the server keeps
+  failing on this token's lines) it keeps doubling too, instead of starting over. When the
+  server sends `start_over` (it lost its place, for example after repeated failed checks),
+  the mount drops its trust and subscribes again after a random 0–1 s; folders are listed
+  again only when used. No setting turns the feed off.
 - Names and attributes are cached for 1 s (longer in a subscribed folder, see above), folder
   listings are fetched on every `opendir` (except in a subscribed folder the feed keeps up to
   date), and file content is cached on disk, validated by the file's ETag. Files

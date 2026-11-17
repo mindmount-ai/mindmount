@@ -63,7 +63,7 @@ English. A new internal term is added here first.
   it can find the file again whatever its path.
 - **Feed cursor**: the position of a mount in the change feed: a Postgres snapshot, opaque to
   the mount. Any server instance resumes a mount from it. The mount trusts its answers only
-  until 1 s after the last cursor's snapshot was taken.
+  until `metadata_freshness` (1 s by default) after the last cursor's snapshot was taken.
 - **Feed line**: one message on the change feed about one path or folder: the path's new state
   as `stat` would answer it for the mount's token, its absence, a request to list a folder
   again, or the end of a subscription.

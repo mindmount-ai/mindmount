@@ -153,7 +153,7 @@ save-report lines.
 | Rejected names | see "Rejected names" |
 | Change feed | always on, no setting (see "Change feed"); a server that refuses feeds leaves every answer on the 1 s freshness |
 | Folders subscribed | at most the server's `max_folders` (2,000), each until 20 s (`idle_secs`) after its last use |
-| Feed reconnect | none after the connection's age limit, a random 0–1 s after any other end, then 1 s doubling to 30 s while attempts fail |
+| Feed reconnect | none after the connection's age limit; a random 0–1 s after a drain or a lost connection; 1 s doubling to 30 s while attempts fail; after a silent connection (10 s with nothing heard; pings every 5 s) or a 1011 close the backoff keeps doubling instead of starting over (1011 adds the random 0–1 s) |
 
 **The mount's own folder.** `--cache-dir` (default `/var/cache/mindmount`) is a parent
 folder that several mounts may share. Each mount creates its own `mount-<random>/`
@@ -331,15 +331,18 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   while attempts fail. The mount pings the server every 5 s; an instance with no subscription
   sends no cursor, and its pong keeps an idle connection alive. A connection from which
   nothing arrives for 10 s (two missed pongs, and 40 times the 250 ms cursor interval) is
-  taken as lost, and so is one that cannot take a frame within 10 s: a cut with no close
-  ends there. A silent end does not start the backoff over: the mount waits the current
+  given up, and so is one that cannot take a frame within 10 s: a cut with no close ends
+  there. A silent end does not start the backoff over: the mount waits the current
   backoff (1 s the first time) and doubles it, up to 30 s, so a path that keeps going
   silent is retried less and less often. A close with 1011 (the server failed to build this
   token's lines three checks in a row) backs off the same way, plus the random 0–1 s, so a
   token the server keeps failing on reconnects at most about every 30 s. The mount sends its set again: folders confirmed on the old connection
   from its last cursor, the others from their oldest trust cursor. They stay trusted through
-  the old connection's last cursor until the new one confirms them. On `start_over` every
-  trust cursor becomes the new cursor and every folder is subscribed again. A message the
+  the old connection's last cursor until the new one confirms them. On `start_over` (the
+  server lost its place: a catch-up too long, a cursor it cannot use, a failed group, a check
+  over its row limit, or repeated failed checks) every trust cursor becomes the new cursor, so answers fall back to
+  the 1 s rule, and every folder is subscribed again after a random 0–1 s; a folder is listed
+  again only when it is used. A message the
   mount cannot read closes the feed with 1002 and reconnects.
 
 ### Content
