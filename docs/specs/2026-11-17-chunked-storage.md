@@ -613,7 +613,7 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   next read of a written range); an `r+` open fetches nothing and its first hole read fetches
   the manifest once; a manifest with another `chunk_bytes` fails with `EIO`;
   `copy_file_range`: a whole-file copy, `cp` over an existing file with a pending truncate, a
-  source over the cap (`EOPNOTSUPP`), a short `len` (`EOPNOTSUPP`), a non-zero offset
+  short `len`, as a capping kernel sends for a larger file (`EOPNOTSUPP`), a non-zero offset
   (`EOPNOTSUPP`), a failed copy request (`EOPNOTSUPP`).
 - **e2e** (`docker/mount-e2e/tests/`): `cp` of a 1 GiB file reads back identical, and the
   server's chunk write counter does not move; a range copy (`copy_file_range` with an offset,

@@ -204,7 +204,9 @@ release code (Step 5) as one unit, against Review Focus 1–3.
   `purge.rs:43` `PURGE_CANDIDATES_SQL`; `subtree.rs:7,53` folder-delete rows), `src/store/restore/folder.rs`,
   `src/store/batch/{bulk,prefetch}.rs` (`prefetch.rs:44` returns `chunk_ids`);
   `src/api/{files,responses}.rs` (`redirect_response` deleted); `src/feed/groups.rs` (stat text
-  without `object_key`; `include_str!` of 0011 at `:308`); `docker/playground/queries.sql:6,10`.
+  without `object_key`; the text test at `:306-335` keeps a 0010 constant for `NODE_FACTS_SQL`,
+  whose function 0011 does not touch, and adds a 0011 constant for the stat and carriers
+  statements); `docker/playground/queries.sql:6,10`.
 - Create: `src/chunks/{manifest,key,upload,read}.rs`;
   `crates/mindmount-proto/src/types.rs`: `Manifest`, `ManifestChunk` (Task 4 uses them on the wire).
 - Test: `tests/it/chunks/{storage,release,races}.rs`. Existing tests updated where they name
@@ -538,8 +540,10 @@ release code (Step 5) as one unit, against Review Focus 1–3.
 line 958, file-history spec (versions share chunks by reference; initiative 4 decision 5
 reversed), README API list.
 
-- [ ] **Step 1:** Update the docs above. `grep -rn "object_key\|presign\|part copy\|range_chunk_bytes" docs/specs/2026-10-23* docs/specs/2026-10-24* docs/specs/2026-11-13* docs/specs/2026-11-16* docs/glossary.md README.md crates`
-  shows nothing left (historical specs and plans, and 0011's `DROP` lines, are not searched).
+- [ ] **Step 1:** Update the docs above. `grep -rn "object_key\|presign\|part copy\|range_chunk_bytes" README.md docs/glossary.md crates`
+  shows nothing left. In the server spec's API table, data model and delete-worker sections,
+  and in the file-history spec, every remaining match is rewritten or marked as history
+  ("before chunked storage, …"); other specs and plans are design records and stay.
 - [ ] **Step 2:** `cargo fmt --all --check`; `cargo clippy --all-targets -- -D warnings`; the
   CLI dependency check; `timeout 90m cargo test --workspace`; `timeout 45m docker/mount-e2e/run.sh`.
   Expected: all PASS; the pjdfstest baseline unchanged.
