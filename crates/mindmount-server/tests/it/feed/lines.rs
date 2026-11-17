@@ -964,11 +964,12 @@ const CONTAINED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 /// `CONTAINED_TIMEOUT`, for a handful of paths and no row.
 const SEALED_DEPTH: usize = 100;
 const SEALED_FILES: i64 = 50_000;
-/// `$2` files under `$3`, carried by the anchor `/sealed`.
+/// `$2` files under `$3`, carried by the anchor `/sealed`. Named `z…` to sort after `sealed`: a
+/// key check that walks the `(tenant_id, name, path)` index then finds the carrier first.
 const SEED_SEALED_SQL: &str = "
     INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash,
                        size_bytes, created_by, modified_by)
-    SELECT $1, $3 || '/f' || i, 'file',
+    SELECT $1, $3 || '/z' || i, 'file',
            (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/sealed'),
            'x', sha256('x'::bytea), 1, 's', 's'
     FROM generate_series(1, $2) i";
