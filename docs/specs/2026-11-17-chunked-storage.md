@@ -3,9 +3,9 @@
 **Status:** designed on 2026-11-17 by the tech lead with the owner proxy, from the scope the
 owner agreed on 2026-11-16/17 (initiative note `docs/product/initiatives/16-chunked-storage.md`,
 decisions 1–7, the defaults accepted with them, the out-of-scope list and the "For the spec"
-list). Built on `feat/change-feed` at e41ce3c (PR #60, not merged yet), because it needs the
-change feed's migration 0010, its definer-function rules and its generic-plan guards. If #60
-merges first, this branch rebases on main.
+list). Owner answers on #61 (2026-11-17) are recorded under "Owner decisions on the issue".
+Built on main at ba7d1e9 (the change feed, #60), because it needs the change feed's migration
+0010, its definer-function rules and its generic-plan guards.
 
 ## Goal
 
@@ -45,7 +45,7 @@ reported, not a goal.
   random writes are expected to miss: 256 distinct 4 KiB writes touch about 162 of the 256
   blocks (256 × (1 − (255/256)^256)), so the save reads and writes about 650 MiB of chunks,
   close to today's 629 MiB uploaded; the number is reported against that expectation and
-  #58's 13.8 s. The miss comes from decision 1's fixed 4 MiB unit, whatever the code does: the
+  #58's 13.8 s. The owner accepted this miss on #61. The miss comes from decision 1's fixed 4 MiB unit, whatever the code does: the
   only levers are smaller chunks (which reopens decision 1 and the content hash) or accepting
   it. New
   scenarios: a second mount re-reads the 1 GiB file after a small commit and downloads only the
@@ -59,7 +59,7 @@ reported, not a goal.
 - The remote-mount profile is not run in this work (owner's standing rule: once, at the very
   end, after the cloud-like numbers satisfy the owner).
 
-## Context (feat/change-feed, e41ce3c)
+## Context (main, ba7d1e9)
 
 ### Today, in the code
 
@@ -136,10 +136,21 @@ Defaults accepted with the scope: no migration of existing objects (a clean brea
 installs); glossary terms first (chunk, manifest, chunk id: added); a copy by reference is
 recorded as a `create` change (a `write` when the destination file existed).
 
+### Owner decisions on the issue (#61, 2026-11-17)
+
+- **Release with no lock per chunk** (rewords decision 3): every dropped chunk id goes to the
+  delete queue, and the delete worker deletes only the ids no row holds. Accepted.
+- **The manifest is fetched at the first read**, not at open (refines decision 5). Accepted.
+- **The 256 random 4 KiB writes miss the 0.5 s goal** by design (about 650 MiB read and written
+  per save with 4 MiB chunks). The miss is accepted; the number is reported.
+- **The manifest JSON fields and the copy headers** are confirmed as written in sections 4
+  and 5.
+- Still open with the owner: the isolation gate's reading ("Done when") and the
+  `copy_file_range` rule for files over 4 GiB (section 6).
+
 ### Design session (owner proxy, 2026-11-17)
 
-- **Q1. Release: check at delete time** (rewords decision 3; see "Needs your call" on the
-  issue). Every remover queues the chunk ids it drops in `object_deletes`, with no lock and no
+- **Q1. Release: check at delete time** (rewords decision 3; accepted by the owner on #61). Every remover queues the chunk ids it drops in `object_deletes`, with no lock and no
   GIN read. The delete worker calls `mindmount_unused_chunks` on each claimed batch and deletes
   only the unused; it drops the row of an id still in use. Adders hold the row they copy ids
   from. One lock per chunk would have been thousands of advisory locks for a large delete, past
@@ -264,9 +275,6 @@ between:
   wherever it is shown. `bytes_queued` (expiry and purge, `versions.rs:570`) goes: what a release frees is
   known only when the worker deletes. The check command and the benchmark's Postgres and S3
   sizes report physical storage.
-- **Wording.** 0010 is not edited (an applied migration on #60's branch). 0011's header says
-  that the schema now has two definer functions, each a fixed read, and the change-feed spec's
-  "only way past row-level security" text is reworded to match.
 
 **Invariant (stated in the code and in the spec):** a chunk id enters a manifest only (a) by
 copying it from a row the transaction holds locked (`FOR SHARE` or `FOR UPDATE`), or (b) by
@@ -426,7 +434,7 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   (the mount keeps the manifests of open files and of its last saves, in a bounded map). Opens
   stay free: the append, random-write and SQLite scenarios open `r+`, and a manifest fetched at
   open would exceed the benchmark's 64 KiB open gate for a 5 GiB file (about 140 KB). This
-  refines decision 5's "at open" (listed for the owner). A manifest whose `chunk_bytes` is not
+  refines decision 5's "at open" (accepted by the owner on #61). A manifest whose `chunk_bytes` is not
   4 MiB is an error: `EIO` and one log line (the mount and the server ship together; no
   second read path).
 - **The cache unit** is a 1 MiB range of a chunk, keyed (chunk id, range index); the range size
@@ -523,7 +531,7 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   as superuser at set-up, never the server's migrations).
 - **Baseline:** a fresh local and cloud-like run of the `large` group on the branch's base
   commit, by the plan's first task before any code changes (one run at a time on the box),
-  because the base is `feat/change-feed`, not the main of #58's numbers. The new scenarios have
+  because the base is main with the change feed (ba7d1e9), not the main of #58's numbers. The new scenarios have
   no baseline: reported only.
 
 ### 9. Docs
@@ -533,8 +541,7 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
 - Mount spec (`docs/specs/2026-10-24-mindmount-mount-design.md`): "Content cache" and line 330
   ("keyed by version": now by version for small files and by chunk id for large ones), "Large
   files", a new "Copies" section, "Known limitations".
-- Change-feed spec: line 958 ("keyed by (node, version)") and the "only way past row-level
-  security" wording.
+- Change-feed spec: line 958 ("keyed by (node, version)").
 - File-history spec: "each version holds its own content" for chunks (initiative 4 decision 5,
   reversed: shared by reference, released only when no row holds them).
 - README "Mount" (cache, copies) and API list (`?manifest`, copy, `?redirect` gone).
