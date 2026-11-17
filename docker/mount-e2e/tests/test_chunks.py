@@ -60,6 +60,8 @@ def test_cp_of_1_gib_writes_no_chunk(folder, tmp_path):
     local.unlink()
     wait_until_visible(f"{folder}/source.bin", mounts=(MOUNT_B,))
     written = server_metric(OBJECT_BYTES_WRITTEN)
+    # The upload wrote its chunks, so the counter is read for real, not absent.
+    assert written > 0
     before = requests_of(MOUNT_B)
     run_bounded(COPY_DEADLINE_SECONDS, ["cp", f"{MOUNT_B}{folder}/source.bin", f"{MOUNT_B}{folder}/copy.bin"])
     sync_mount(MOUNT_B)

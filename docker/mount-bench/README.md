@@ -21,7 +21,7 @@ docker/mount-bench/run.sh            # every group, every benchmark profile
 docker/mount-bench/run.sh --smoke    # the small fixtures; ends with a compare of the run against itself
 docker/mount-bench/run.sh --profile cloud-like   # the local-disk passes, then only that profile
 docker/mount-bench/run.sh --versioned            # history on (30 days) for the tenant
-docker/mount-bench/run.sh --group large          # only the large-file group (never part of a default run)
+docker/mount-bench/run.sh --group large --profile local|cloud-like   # only the large-file group (never part of a default run)
 BENCH_SQLITE_COMMITS=3 docker/mount-bench/run.sh --group large --profile local
 docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR
 ```

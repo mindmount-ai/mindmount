@@ -161,6 +161,7 @@ const BYTE_FIELDS = [
   "tx_bytes", "rx_bytes", "open_rx_bytes", "changed_bytes", "saves", "file_bytes", "commits", "channel_seconds",
   "object_uploaded_bytes", "object_copied_bytes", "object_requests", "manifest_bytes",
   "copy_requests", "reads", "read_ms_median", "read_ms_p99", "object_deletes_rows",
+  "range_requests", "manifest_requests", "get_requests", "cache_bytes_before",
 ];
 
 function profileEntry(steps, profile, group, step) {
@@ -224,7 +225,7 @@ export function readStorage(header, outDir) {
       const before = readJson(join(outDir, `release-${profile}-before.json`));
       const after = readJson(join(outDir, `release-${profile}-after.json`));
       const release = readJson(join(outDir, `release-${profile}.json`));
-      const deletes = before && after ? (after.requests.delete ?? 0) - (before.requests.delete ?? 0) : null;
+      const deletes = before?.requests && after?.requests ? (after.requests.delete ?? 0) - (before.requests.delete ?? 0) : null;
       return [
         profile,
         {
@@ -364,13 +365,22 @@ function reportedOnlyDetail(entry) {
     const queue = samples ? `; \`object_deletes\` rows by commit: ${samples.map(({ commits, rows }) => `${commits}: ${formatCount(rows)}`).join(", ")}` : "";
     return `per commit: ${formatSeconds(entry.seconds / entry.commits)}, ${formatBytes(entry.tx_bytes / entry.commits)} sent${queue}`;
   }
-  return `received ${formatBytes(entry.rx_bytes)} of a ${formatBytes(entry.file_bytes)} file`;
+  const received = `received ${formatBytes(entry.rx_bytes)} of a ${formatBytes(entry.file_bytes)} file`;
+  if (typeof entry.range_requests !== "number") return received;
+  const cache = typeof entry.cache_bytes_before === "number" ? formatBytes(entry.cache_bytes_before) : NO_VALUE;
+  const gets = entry.get_requests ? `, whole-file gets ${formatCount(entry.get_requests)}` : "";
+  return `${received}; ranges ${formatCount(entry.range_requests)}, manifest ${formatCount(entry.manifest_requests)}${gets}; ` +
+    `the cache held ${cache} before, all files together`;
 }
 
 function reportedOnlyTable(entries) {
   const lines = [
     "Reported only, never gated: reads after another writer's commit, a copy, cold reads and SQLite with a long history. " +
-      "Received and sent are the mount's network bytes over the step (sent includes the TCP acknowledgements of what it receives):",
+      "Received and sent are the mount's network bytes over the step (sent includes the TCP acknowledgements of what it receives).",
+    "",
+    "The two re-read steps: another writer commits one 4 KiB page as a delta `PATCH` through the API (what a second mount sends); " +
+      "the benchmark's one mount is the second mount that re-reads. Ranges and manifest are that mount's requests during the re-read " +
+      "(a large file's ranges are 1 MiB; the changed 4 MiB chunk is 4 ranges, more means ranges were evicted or not cached).",
     "",
     "| Step | Time | Received | Sent | Object storage written (uploaded + copied) | Object requests | Manifest | Detail |",
     "|---|---|---|---|---|---|---|---|",
@@ -425,7 +435,8 @@ export function storageSection(storage) {
       : release.claim_seen
         ? `${formatSeconds(release.seconds)} from its first claim to its finish`
         : `claimed and settled between two reads ${release.poll_seconds} s apart`;
-    const deletes = release.object_delete_requests === null ? "" : `, ${formatCount(release.object_delete_requests)} object-storage delete requests`;
+    const count = release.object_delete_requests;
+    const deletes = count === null ? "" : `, ${formatCount(count)} object-storage delete ${count === 1 ? "request" : "requests"}`;
     lines.push(
       `- Delete worker, with all ${formatCount(release.rows_due)} queued rows made due at once: ${took}; ` +
         `${formatSeconds(release.waited_seconds)} including the wait for the job's turn; ${formatCount(release.rows_left)} rows left${deletes}.`,

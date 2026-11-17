@@ -399,8 +399,9 @@ large_finish() {
         const [objectBefore, objectAfter] = [object(env.OBJECT_BEFORE), object(env.OBJECT_AFTER)];
         fields.object_uploaded_bytes = objectAfter.uploaded - objectBefore.uploaded;
         fields.object_copied_bytes = objectAfter.copied - objectBefore.copied;
-        fields.object_requests = Object.fromEntries(
-          Object.entries(objectAfter.requests).map(([op, count]) => [op, count - (objectBefore.requests[op] ?? 0)]),
+        // null for a server without the request counter, so the report prints "-".
+        fields.object_requests = objectAfter.requests && Object.fromEntries(
+          Object.entries(objectAfter.requests).map(([op, count]) => [op, count - (objectBefore.requests?.[op] ?? 0)]),
         );
         fields.manifest_bytes = env.MANIFEST_BYTES === "null" ? null : Number(env.MANIFEST_BYTES);
         fields.saves = JSON.parse(env.SAVE_ROUTES).reduce((sum, key) => sum + (routes[key]?.count ?? 0), 0);
@@ -410,14 +411,19 @@ large_finish() {
 }
 
 # manifest_bytes SERVER_PATH: the size of the file's manifest as the server answers it
-# (`GET ?manifest`, the manifest a save's answer carries), or null when it answers none (a
-# file under the inline limit, or a file the step removed).
+# (`GET ?manifest`, the manifest a save's answer carries; an inline file answers one with no
+# chunks), or null when there is no file (404). Any other answer fails.
 manifest_bytes() {
   # shellcheck disable=SC2016  # JavaScript template strings
   node --input-type=module -e '
     const [api, path] = process.argv.slice(1);
     const response = await fetch(`${api}/v1/files${path}?manifest`, { signal: AbortSignal.timeout(30_000) });
-    console.log(response.ok ? (await response.arrayBuffer()).byteLength : "null");
+    if (response.ok) console.log((await response.arrayBuffer()).byteLength);
+    else if (response.status === 404) console.log("null");
+    else {
+      console.error(`GET ${path}?manifest answered ${response.status}: ${await response.text()}`);
+      process.exit(1);
+    }
   ' "$BENCH_API_URL" "$1"
 }
 

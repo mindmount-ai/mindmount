@@ -6,7 +6,7 @@
 //       checks that it sees the commit (a stale read fails the step).
 import { closeSync, fstatSync, openSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { FIXTURE_FILES, MIB, PAGE_BYTES, commitOffset, commitPage, printResult } from "./common.mjs";
+import { FIXTURE_FILES, MIB, PAGE_BYTES, commitOffset, commitPage, mountStatus, onMount, printResult } from "./common.mjs";
 
 // librsync's delta format (crates/mindmount-proto/src/delta.rs): magic, COPY of 8-byte offset
 // and 8-byte length, LITERAL with a 4-byte length, END.
@@ -90,7 +90,21 @@ if (mode === "commit" && (args.length === 1 || args.length === 3)) {
   if (apiUrl) await commitThroughApi(apiUrl, serverPath);
   else commitInPlace(file);
 } else if (mode === "read" && args.length === 2 && Object.hasOwn(FIXTURE_FILES, args[1])) {
-  printResult({ changed_bytes: PAGE_BYTES, saves_expected: 0, file_bytes: readWhole(join(args[0], FIXTURE_FILES[args[1]])) });
+  // On the mount, its requests during the read and what its cache held before it, so a re-read
+  // that downloads more than the changed chunk shows whether ranges were evicted.
+  const before = onMount(args[0]) ? mountStatus() : null;
+  const size = readWhole(join(args[0], FIXTURE_FILES[args[1]]));
+  const after = before && mountStatus();
+  const used = (kind) => (before ? (after.requests[kind] ?? 0) - (before.requests[kind] ?? 0) : null);
+  printResult({
+    changed_bytes: PAGE_BYTES,
+    saves_expected: 0,
+    file_bytes: size,
+    range_requests: used("range"),
+    manifest_requests: used("manifest"),
+    get_requests: used("get"),
+    cache_bytes_before: before?.cacheBytes ?? null,
+  });
 } else {
   console.error("usage: node reread.mjs commit FILE [API_URL SERVER_PATH] | node reread.mjs read DIR KIND");
   process.exit(2);

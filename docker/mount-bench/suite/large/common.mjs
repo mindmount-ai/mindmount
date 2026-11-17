@@ -1,5 +1,6 @@
 // What the large-file scenarios share: sizes, the seeded generator, the files' names and the
 // one-line result each scenario prints.
+import { readFileSync } from "node:fs";
 import { channelSeconds } from "./channel.mjs";
 
 export const GIB = 2 ** 30;
@@ -63,8 +64,20 @@ const COMMIT_PAGES_INTO_CHUNK = 2;
 export const commitOffset = (size) => Math.floor(size / 2 / CHUNK_BYTES) * CHUNK_BYTES + COMMIT_PAGES_INTO_CHUNK * PAGE_BYTES;
 export const commitPage = () => fillRandom(Buffer.alloc(PAGE_BYTES), seeded(COMMIT_SEED));
 
-// The mount's request counters by kind, from the `requests:` line of its status file.
-export function mountRequests(statusText) {
-  const line = statusText.split("\n").find((text) => text.startsWith("requests:")) ?? "";
-  return Object.fromEntries([...line.matchAll(/(\w+)=(\d+)/g)].map((match) => [match[1], Number(match[2])]));
+// The mount's status file in the runner (run-suite.sh's MOUNT_ROOT); local disk has none.
+const MOUNT_ROOT = "/share/fs/";
+const MOUNT_STATUS = `${MOUNT_ROOT}.mindmount/status`;
+
+export const onMount = (dir) => dir.startsWith(MOUNT_ROOT);
+
+// The mount's request counters by kind (its `requests:` line) and the bytes its content cache
+// holds (`cache_bytes: held/capacity`), from its status file.
+export function mountStatus() {
+  const lines = readFileSync(MOUNT_STATUS, "utf8").split("\n");
+  const requests = lines.find((text) => text.startsWith("requests:")) ?? "";
+  const cache = /^cache_bytes: (\d+)\//.exec(lines.find((text) => text.startsWith("cache_bytes:")) ?? "");
+  return {
+    requests: Object.fromEntries([...requests.matchAll(/(\w+)=(\d+)/g)].map((match) => [match[1], Number(match[2])])),
+    cacheBytes: cache ? Number(cache[1]) : null,
+  };
 }

@@ -51,7 +51,7 @@ export function diffMetrics(before, after) {
 
 // What the server did in object storage so far: the bytes it wrote, by how (uploaded by the
 // server, or copied inside object storage), and its requests by operation (put, get, delete,
-// ...). A server without a counter has none: its values are 0, its requests empty.
+// ...). A server without a counter has none: its bytes are 0, its requests null.
 const OBJECT_BYTES_METRIC = "mindmount_object_bytes_written_total{";
 const OBJECT_REQUESTS_METRIC = "mindmount_object_requests_total{";
 
@@ -67,6 +67,7 @@ export function parseObjectStorage(text) {
       if (op) storage.requests[op] = (storage.requests[op] ?? 0) + value(line);
     }
   }
+  if (!Object.keys(storage.requests).length) storage.requests = null;
   return storage;
 }
 
