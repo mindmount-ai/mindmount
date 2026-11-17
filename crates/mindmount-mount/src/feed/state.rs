@@ -13,7 +13,7 @@ pub const DEFAULT_MAX_FOLDERS: usize = 2_000;
 /// `idle_secs`.
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(20);
 
-/// The ping round trips a connection keeps; the largest bounds the transit delay of a cursor.
+/// The ping round trips a connection keeps; the largest bounds a cursor's time on the network.
 /// Several, so one fast ping after a slow one does not shrink the margin while the network may
 /// still be slow.
 pub const ROUND_TRIPS_KEPT: usize = 4;
@@ -74,14 +74,17 @@ pub struct ConnectionFeed {
     /// here have every row up to it, so they resubscribe from it after a reconnect.
     pub last_cursor: Option<String>,
     /// When the snapshot of the last `cursor` message was taken, at the latest: its arrival −
-    /// `age_ms` − the transit bound (decision 8). `age_ms` covers the server's side only; the
-    /// message also spent its transit on the network, which the transit bound covers. `None`
-    /// until the first `cursor` message.
+    /// `age_ms` − the longest the message may have spent on the network (`max_network_delay`,
+    /// decision 8). `age_ms` covers the server's side, up to the write; the network time is
+    /// the mount's to bound. `None` until the first `cursor` message.
     pub last_snapshot_at: Option<Instant>,
     /// The round trip of the websocket connect (TCP, TLS and the upgrade).
     pub connect_round_trip: Duration,
     /// The round trips of the last `ROUND_TRIPS_KEPT` pings, oldest first.
     pub ping_round_trips: VecDeque<Duration>,
+    /// When the ping not yet answered was sent, if one is: its round trip is at least as long
+    /// as it has been out, a slow network's included (pings go every 5 s).
+    pub ping_in_flight_since: Option<Instant>,
 }
 
 impl ConnectionFeed {
@@ -92,17 +95,24 @@ impl ConnectionFeed {
             last_snapshot_at: None,
             connect_round_trip: Duration::ZERO,
             ping_round_trips: VecDeque::with_capacity(ROUND_TRIPS_KEPT),
+            ping_in_flight_since: None,
         }
     }
 
-    /// An upper bound on a message's one-way transit: the largest of the last pings' round
-    /// trips, or the connect's round trip before the first pong.
-    pub fn transit_bound(&self) -> Duration {
-        self.ping_round_trips
+    /// An upper bound, at `at`, on a message's one-way transit: the largest of the last pings'
+    /// round trips (the connect's round trip before the first pong), or how long the ping in
+    /// flight has been out, if that is longer.
+    pub fn max_network_delay(&self, at: Instant) -> Duration {
+        let measured = self
+            .ping_round_trips
             .iter()
             .copied()
             .max()
-            .unwrap_or(self.connect_round_trip)
+            .unwrap_or(self.connect_round_trip);
+        let in_flight = self
+            .ping_in_flight_since
+            .map_or(Duration::ZERO, |since| at.saturating_duration_since(since));
+        measured.max(in_flight)
     }
 }
 
@@ -329,14 +339,15 @@ impl FeedState {
         self.hold(cursor, now);
     }
 
-    /// A `cursor` message arrived at `now`; the server took its snapshot `age` before it sent
-    /// it. The snapshot time also subtracts the current connection's transit bound, so a slow
-    /// network never stretches trust past `metadata_freshness` after the real snapshot.
+    /// A `cursor` message arrived at `now` (when the connection read its frame); the server took
+    /// its snapshot `age` before it wrote it. The snapshot time also subtracts an upper bound on
+    /// the message's time on the network (`ConnectionFeed::max_network_delay`), so a slow network
+    /// never stretches trust past `metadata_freshness` after the real snapshot.
     pub fn on_cursor(&mut self, cursor: String, age: Duration, now: Instant) {
         if let Some(current) = &mut self.current {
             current.last_cursor = Some(cursor.clone());
             // No instant that far back: no trust rather than trust counted from a later time.
-            current.last_snapshot_at = now.checked_sub(age + current.transit_bound());
+            current.last_snapshot_at = now.checked_sub(age + current.max_network_delay(now));
         }
         self.hold(cursor, now);
     }
@@ -345,6 +356,14 @@ impl FeedState {
     pub fn on_connect_round_trip(&mut self, round_trip: Duration) {
         if let Some(current) = &mut self.current {
             current.connect_round_trip = round_trip;
+        }
+    }
+
+    /// The ping not yet answered on the current connection was sent at `since` (`None`: every
+    /// ping was answered).
+    pub fn on_ping_in_flight(&mut self, since: Option<Instant>) {
+        if let Some(current) = &mut self.current {
+            current.ping_in_flight_since = since;
         }
     }
 

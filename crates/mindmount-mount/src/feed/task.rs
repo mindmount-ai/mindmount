@@ -346,8 +346,9 @@ impl Runner {
                     return self.failed(connection, error, going_away, true).await;
                 }
                 Event::Message(Some(Ok(message))) => {
-                    // A pong read before this message bounds its transit (`on_cursor`).
+                    // A pong read before this message bounds its time on the network (`on_cursor`).
                     self.note_round_trips(&mut connection);
+                    let arrived_at = connection.message_read_at();
                     if let ServerMessage::GoingAway { reason } = message {
                         going_away = Some(reason);
                         continue;
@@ -357,7 +358,7 @@ impl Runner {
                         return Outcome::Stopped;
                     };
                     let start_over = matches!(message, ServerMessage::StartOver { .. });
-                    let calls = self.apply(&core, message);
+                    let calls = self.apply(&core, message, arrived_at);
                     drop(core);
                     self.call_kernel(calls).await;
                     if start_over {
@@ -372,20 +373,25 @@ impl Runner {
         }
     }
 
-    /// Hands the ping round trips the connection measured to the feed state.
+    /// Hands the ping round trips the connection measured, and its ping in flight, to the feed
+    /// state.
     fn note_round_trips(&self, connection: &mut FeedConnection) {
         let round_trips = connection.take_ping_round_trips();
-        if round_trips.is_empty() {
-            return;
-        }
         let mut state = self.feed.state();
         for round_trip in round_trips {
             state.on_ping_round_trip(round_trip);
         }
+        state.on_ping_in_flight(connection.ping_in_flight_since());
     }
 
-    /// Applies one message; returns the kernel calls its lines need, made with no lock held.
-    fn apply(&self, core: &MountCore, message: ServerMessage) -> Vec<KernelCall> {
+    /// Applies one message whose frame was read at `arrived_at`; returns the kernel calls its
+    /// lines need, made with no lock held.
+    fn apply(
+        &self,
+        core: &MountCore,
+        message: ServerMessage,
+        arrived_at: Instant,
+    ) -> Vec<KernelCall> {
         let now = Instant::now();
         match message {
             ServerMessage::Lines { lines } => {
@@ -402,7 +408,8 @@ impl Runner {
             }
             ServerMessage::Cursor { cursor, age_ms } => {
                 let age = Duration::from_millis(age_ms.into());
-                self.feed.state().on_cursor(cursor, age, now);
+                // Counted from the frame's arrival, not from after the messages before it.
+                self.feed.state().on_cursor(cursor, age, arrived_at);
                 Vec::new()
             }
             ServerMessage::StartOver { cursor } => {

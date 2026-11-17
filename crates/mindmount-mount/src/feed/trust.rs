@@ -32,10 +32,11 @@ pub struct RecordFacts {
 /// - **The folder is confirmed on a connection whose last cursor's snapshot is younger than
 ///   `metadata_freshness`.** A confirmation means the catch-up ran on that connection, and its
 ///   cursor means every row up to the snapshot arrived; counting from the snapshot (arrival −
-///   `age_ms` − the transit bound, `FeedState::on_cursor`), not the arrival, keeps a slow
-///   check or a slow network from stretching trust (decision 8). The transit bound is the
-///   largest round trip of the connection's last pings, or its connect round trip before the
-///   first pong. A
+///   `age_ms` − the longest the cursor may have spent on the network, `FeedState::on_cursor`),
+///   not the arrival, keeps a slow check, a queue on the server or a slow network from
+///   stretching trust (decision 8). That network time is bounded by the largest round trip of
+///   the connection's last pings (its connect round trip before the first pong), or by how
+///   long its ping in flight has been out, if longer. A
 ///   setting below about the check interval plus a check's age lets trust lapse between
 ///   heartbeats: the user's choice. The connection is the current one or, during a reconnect,
 ///   the previous one: a new connection's cursors do not cover a folder before it confirmed it
@@ -222,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn the_transit_counts_into_the_snapshot_age() {
+    fn the_network_time_counts_into_the_snapshot_age() {
         let t0 = Instant::now();
         let feed = confirmed_after(t0, ms(5), &[300]);
         let arrival = t0 + ms(2_000);
@@ -232,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_of_the_last_round_trips_bounds_the_transit() {
+    fn the_largest_of_the_last_round_trips_bounds_the_network_time() {
         let t0 = Instant::now();
         let arrival = t0 + ms(2_000);
         // A fast ping after a slow one: the slow one still counts.
@@ -245,7 +246,26 @@ mod tests {
     }
 
     #[test]
-    fn before_the_first_pong_the_connect_round_trip_bounds_the_transit() {
+    fn a_ping_out_longer_than_the_measured_round_trips_bounds_the_network_time() {
+        let t0 = Instant::now();
+        let arrival = t0 + ms(2_000);
+        let mut feed = FeedState::new(FRESHNESS);
+        feed.on_reconnect(1);
+        feed.on_connect_round_trip(ms(5));
+        feed.on_hello("hello".into(), 2_000, 20, t0);
+        feed.subscribe_on_use(&folder(), t0);
+        feed.take_subscribes();
+        feed.on_confirmed(&[folder()], &[], t0);
+        feed.on_ping_round_trip(ms(10));
+        // Sent 400 ms before the cursor arrived and still unanswered: the network is that slow now.
+        feed.on_ping_in_flight(Some(t0 + ms(1_600)));
+        feed.on_cursor("c".into(), Duration::ZERO, arrival);
+        assert!(valid(&answer(t0), &feed, arrival + ms(599)));
+        assert!(!valid(&answer(t0), &feed, arrival + ms(700)));
+    }
+
+    #[test]
+    fn before_the_first_pong_the_connect_round_trip_bounds_the_network_time() {
         let t0 = Instant::now();
         let arrival = t0 + ms(2_000);
         let feed = confirmed_after(t0, ms(300), &[]);

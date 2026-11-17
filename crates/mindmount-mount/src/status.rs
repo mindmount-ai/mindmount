@@ -85,8 +85,9 @@ impl ErrorLog {
 }
 
 /// The status file's feed lines (spec "Status file"; the benchmark reads them):
-/// `feed: connected|reconnecting|refused`, `feed folders: N`, `feed cursor age: N ms` (`none`
-/// before the first cursor), `answers trusted by feed: N` and
+/// `feed: connected|reconnecting|refused`, `feed folders: N`, `feed cursor age: N ms` (since the
+/// last cursor's snapshot as trust counts it, the longest network time included; `none` before
+/// the first cursor), `answers trusted by feed: N` and
 /// `repeat requests in subscribed folders: N`.
 pub fn feed_lines(report: &FeedReport) -> String {
     let cursor_age = report.cursor_age.map_or_else(
