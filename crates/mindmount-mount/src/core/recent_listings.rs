@@ -350,6 +350,21 @@ impl RecentListings {
         })
     }
 
+    /// Whether some listing at or below `root` is refused because this mount added an entry
+    /// under its folder after it was sent (`added_here`): the tree changed here since it was
+    /// listed, and a walk of it would list those folders one by one.
+    pub fn added_at_or_below(&self, root: &FsPath) -> bool {
+        let state = self.state.lock().unwrap();
+        state.folders.iter().any(|(folder, entry)| {
+            folder.is_same_or_descendant_of(root)
+                && entry
+                    .answer
+                    .as_ref()
+                    .zip(entry.added_here_at)
+                    .is_some_and(|(listed, added)| added >= listed.sent_at)
+        })
+    }
+
     /// Whether `folder` has a listing, valid or not (a request for it is a repeat).
     pub fn has_listing(&self, folder: &FsPath) -> bool {
         let state = self.state.lock().unwrap();

@@ -241,17 +241,34 @@ impl SubtreePrefetcher {
     }
 }
 
+/// How the `opendir` that `prefetch_for_walk` observes was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkStep {
+    /// From a kept listing, with no request.
+    KeptListing,
+    /// By a request (or a subtree read).
+    Listed,
+}
+
 impl MountCore {
     /// `opendir` of `path` just happened: when it completes a recursive walk, reads the
     /// walk's root in one go (unless that read is already fresh or recently failed). It reads
     /// nothing while this mount has a delete queued or in flight at or below the root: a delete
     /// walk (`rm -r`) never uses the content, and its folders are gone a moment later, so each
     /// opendir would start the whole read again and wait for it. A read already running goes on.
-    pub(crate) async fn prefetch_for_walk(&self, path: &FsPath) {
+    ///
+    /// An opendir a kept listing answered counts toward the walk too, but starts the read only
+    /// when this mount added something under a listed folder at or below the root since that
+    /// listing (`RecentListings::added_at_or_below`): those folders would each be listed again.
+    /// A walk over an unchanged kept tree sends nothing.
+    pub(crate) async fn prefetch_for_walk(&self, path: &FsPath, step: WalkStep) {
         let prefetcher = &self.inner.prefetcher;
         let Some(root) = prefetcher.observe_opendir(path) else {
             return;
         };
+        if step == WalkStep::KeptListing && !self.inner.recent_listings.added_at_or_below(&root) {
+            return;
+        }
         if prefetcher.fresh_snapshot(path).is_some() || prefetcher.recently_abandoned(&root) {
             return;
         }

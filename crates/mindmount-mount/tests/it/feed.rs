@@ -215,17 +215,32 @@ fn remove_tree<'a>(
     })
 }
 
-/// `git checkout` then `rm -rf`: the checkout's own saves refuse the leaves' kept listings
-/// until they are listed again, while the folders above still answer from theirs. The walk
-/// detector sees every `opendir` of a server folder, answered from a kept listing or not, so
-/// the walk is one read of the whole tree, not one listing per leaf.
-#[tokio::test]
-async fn a_walk_through_kept_and_refused_listings_reads_the_tree_in_one_go() {
-    let (h, _feed) = feed_mount().await;
+/// `find`: depth first, `opendir` and `readdir` each folder, nothing else.
+fn walk_folders<'a>(
+    h: &'a Harness,
+    folder: Ino,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    use mindmount_mount::attr::Kind;
+    Box::pin(async move {
+        let fh = h.core.opendir(folder).await.unwrap();
+        let items = h.core.readdir(fh, 0).unwrap();
+        h.core.releasedir(fh);
+        for item in items.into_iter().skip(2) {
+            if item.attr.kind == Kind::Dir {
+                walk_folders(h, item.attr.ino).await;
+            }
+        }
+    })
+}
+
+/// The walk tree on the server, every folder listed (in an order no walk is seen in) and
+/// confirmed by the feed, and the leaves' names.
+async fn listed_walk_tree(h: &Harness) -> Vec<String> {
     let folders = walk_tree_bottom_up();
-    let leaves: Vec<&String> = folders
+    let leaves: Vec<String> = folders
         .iter()
         .filter(|f| f.matches('/').count() == 4)
+        .cloned()
         .collect();
     h.put_many(
         leaves
@@ -237,9 +252,35 @@ async fn a_walk_through_kept_and_refused_listings_reads_the_tree_in_one_go() {
     let before = h.counts();
     for folder in folders.iter().chain(std::iter::once(&"/tree".to_owned())) {
         h.names_at(folder).await;
-        wait_confirmed(&h, folder).await;
+        wait_confirmed(h, folder).await;
     }
     assert_eq!(h.counts().since(&before)[RequestKind::ReadBatch], 0);
+    leaves
+}
+
+/// A warm `find` over a tree whose listings the feed keeps: every folder answers from its
+/// kept listing, and the walk it makes starts no read of the tree.
+#[tokio::test]
+async fn a_walk_over_an_unchanged_kept_tree_sends_no_request() {
+    let (h, _feed) = feed_mount().await;
+    listed_walk_tree(&h).await;
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+
+    let tree = h.ino("/tree").await;
+    let before = h.counts();
+    walk_folders(&h, tree).await;
+    let used = h.counts().since(&before);
+    assert_eq!(used.total(), 0, "{used:?}");
+}
+
+/// `git checkout` then `rm -rf`: the checkout's own saves refuse the leaves' kept listings
+/// until they are listed again, while the folders above still answer from theirs. The walk
+/// detector sees every `opendir` of a server folder, answered from a kept listing or not, so
+/// the walk is one read of the whole tree, not one listing per leaf.
+#[tokio::test]
+async fn a_walk_through_kept_and_refused_listings_reads_the_tree_in_one_go() {
+    let (h, _feed) = feed_mount().await;
+    let leaves = listed_walk_tree(&h).await;
     for leaf in &leaves {
         h.write_file(&format!("{leaf}/mine"), b"mine")
             .await

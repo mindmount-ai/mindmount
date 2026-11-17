@@ -414,9 +414,12 @@ within a short window), the mount reads that subtree with the resumable `read-ba
 prefix mode (see "Server and client changes"): metadata for everything below, plus
 inline content for small text files. `find` and the first `grep -r` then cost a few
 calls instead of one per folder and one per file. Every `opendir` of a server folder counts,
-also one that a kept listing answers (a folder the change feed confirmed): a walk whose upper
-folders answer from kept listings and whose lower ones do not (this mount saved into them
-since their listing) is still one walk, read in one go. A plain `ls` never prefetches. The read is
+also one that a kept listing answers (a folder the change feed confirmed). Such an opendir
+starts the read only when this mount added something under a listed folder at or below the
+walk's root since that listing: a walk whose upper folders answer from kept listings and whose
+lower ones do not (this mount saved into them, say a `git checkout` before `rm -r`) is still
+one walk, read in one go, and a walk over an unchanged kept tree sends no request. A plain `ls`
+never prefetches. The read is
 not started while this mount has a delete queued or in flight at or below its root: a delete
 walk (`rm -r`) never reads the content, and the walk lists folder by folder instead. A read
 that is running goes on.

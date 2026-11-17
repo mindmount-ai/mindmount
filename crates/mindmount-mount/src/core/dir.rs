@@ -10,6 +10,7 @@ use crate::inodes::Origin;
 use crate::names::STATUS_DIR_NAME;
 use crate::remote::Fresh;
 
+use super::prefetcher::WalkStep;
 use super::recent_listings::{Covers, ListTicket};
 use super::{Binding, MountCore, RecordOnFailure, VirtualNode};
 use crate::feed::InFlightGuard;
@@ -131,12 +132,18 @@ impl MountCore {
             // A listing uses the folder itself (spec "Subscribing").
             self.inner.feed.use_folder(&path);
             // Every opendir of a server folder counts toward a recursive walk, a kept listing's
-            // or not: a walk whose upper folders answer from kept listings is still one walk, and
-            // its read must start before the walk's first delete (spec "Recursive reads").
-            self.prefetch_for_walk(&path).await;
+            // or not (spec "Recursive reads"): a walk whose upper folders answer from kept
+            // listings and whose lower ones do not is still one walk, and its read must start
+            // before the walk's first delete.
             match self.entries_from_kept_listing(&path) {
-                Some(entries) => entries,
-                None => self.list_server_folder(&path).await?,
+                Some(entries) => {
+                    self.prefetch_for_walk(&path, WalkStep::KeptListing).await;
+                    entries
+                }
+                None => {
+                    self.prefetch_for_walk(&path, WalkStep::Listed).await;
+                    self.list_server_folder(&path).await?
+                }
             }
         };
         if !local_only {

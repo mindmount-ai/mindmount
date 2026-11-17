@@ -627,6 +627,8 @@ How it behaves:
 - A recursive read does not start while this mount has a delete queued or in flight at or below its root.
   Every `opendir` counts toward the walk, also one a kept listing answers, so a walk is
   recognised before its first delete even when its upper folders answer from kept listings.
+  A walk over an unchanged kept tree sends no request: a kept listing starts the read only
+  after this mount added something below the walk's root.
 - Saves are grouped. Written data is queued on `close`, and `close()` of a queued new file returns
   before the save, while `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; a file saved directly (see below: over the inline limit, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see
