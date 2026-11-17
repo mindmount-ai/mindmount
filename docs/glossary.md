@@ -36,6 +36,10 @@ English. A new internal term is added here first.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
+- **Change feed**: the one websocket a mount keeps to the server (`GET /v1/feed`). The
+  server sends a line for each change in the mount's subscribed folders, and a feed cursor
+  about every 250 ms. While it is connected, the mount answers from its cache in those folders
+  with no request.
 - **Chunk**: one 4 MiB block of a file over the inline limit, stored as its own S3 object
   (the last chunk of a file can be shorter). A chunk never changes: a save writes new chunks
   for the blocks it changes and keeps the others by reference. Chunks are shared only by
@@ -44,10 +48,6 @@ English. A new internal term is added here first.
 - **Chunk id**: a chunk's random identity (UUID v4), never reused. Its S3 key is
   `{prefix}/tenants/{tenant}/chunks/{chunk id}`. Anyone who can read the file can see its
   chunk ids; no route takes a chunk id.
-- **Change feed**: the one websocket a mount keeps to the server (`GET /v1/feed`). The
-  server sends a line for each change in the mount's subscribed folders, and a feed cursor
-  about every 250 ms. While it is connected, the mount answers from its cache in those folders
-  with no request.
 - **Content cache**: the mount's copy of file content on local disk, kept under
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.

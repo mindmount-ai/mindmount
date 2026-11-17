@@ -24,16 +24,24 @@ reported, not a goal.
   - Nothing lost: after the race tests and after a benchmark run, `mindmount-server chunks
     check` finds no missing chunks and no orphans (section 7; stricter than "no orphans outside
     the delete grace", since the check needs no grace).
-  - Races: a restore or copy racing the release of its chunks; expiry racing a save; a queued
-    chunk id taken again while the delete worker checks it; a download running while its
-    version expires completes within the grace.
+  - Races: a restore or copy racing the release of its chunks; expiry racing a save; a chunk
+    id queued again between the delete worker's claim and its check, and between its check and
+    its drop; a download running while its version expires completes within the grace.
   - Isolation: `mindmount_unused_chunks` never answers from another tenant's rows, and answers
-    nothing with no tenant set; its plan test shows the GIN index in use.
+    nothing with no tenant set; its plan test shows the GIN index in use. (The note's wording is
+    "never reports another tenant's chunk". The function cannot know whose an id is without
+    reading other tenants' rows, so an id of tenant B passed with tenant A set is answered from
+    A's rows: "unused". Its S3 key is built under A's prefix, so nothing of B's can be deleted.
+    This reading of the gate is listed for the owner.)
   - `copy_file_range`: `cp` of a 1 GiB file in the mount writes no chunk and reads back
-    identical; unsupported ranges fall back and never turn copies off.
+    identical; other ranges are copied by the kernel through read and write, and never turn
+    copies off.
 - **Goal, measured (cloud-like, against the latest run of each scenario):** under 0.5 s per
   save for the 1 GiB append, a SQLite commit and the 256 random 4 KiB writes; under 2 s for the
-  rewrite with one line changed in place; the insert near the top reported only. New
+  rewrite with one line changed in place; the insert near the top reported only. The 256
+  random writes are expected to miss: 256 distinct 4 KiB writes touch about 162 of the 256
+  blocks (256 × (1 − (255/256)^256)), so the save reads and writes about 650 MiB of chunks,
+  close to today's 629 MiB uploaded; the number is reported against that expectation. New
   scenarios: a second mount re-reads the 1 GiB file after a small commit and downloads only the
   changed 1 MiB ranges it reads; `cp` of a 1 GiB file under 1 s. A miss ships with its numbers
   and an issue.
@@ -146,7 +154,8 @@ recorded as a `create` change (a `write` when the destination file existed).
 - **Q6. Design approved**, with: the race test drives the worker's steps directly (no pause seam); the
   migration's own checks refuse old rows (no extra guard code); `upload_parts_in_flight`
   becomes `upload_chunks_in_flight`; the worker runs the function in a tenant transaction and
-  logs an error if none is set.
+  logs an error if none is set. (The proxy's first change, a delta reusing a whole base block
+  at any position, was dropped afterwards by the team lead: see section 3.)
 
 ## Approaches
 
@@ -178,8 +187,14 @@ between:
   - `(chunk_ids IS NULL) = (content_blocks IS NULL)`;
   - `content_blocks IS NULL OR octet_length(content_blocks) = 32 * cardinality(chunk_ids)`;
   - the 0009 size check (`32 * ceil(size / 4 MiB)`) stays;
-  - the 0008 shape checks with `chunk_ids` in place of `object_key` (files: at most one of
-    `content_bytes`, `chunk_ids`; links and folders: none; a delete version: none).
+  - every check that names `object_key` goes with the column (Postgres drops a check whose
+    column is dropped) and is added again with `chunk_ids` in its place: on `nodes`,
+    `nodes_file_has_content`, `nodes_file_text_is_alone`, `nodes_text_content_matches_size`,
+    `nodes_link_has_no_content`, `nodes_dir_has_no_content` and
+    `nodes_content_blocks_follow_object_key` (renamed `..._follow_chunk_ids`); on `versions`,
+    the three unnamed checks of 0008 (lines 95–97: inline or chunks, never both; a delete
+    version has neither; any other version has one) and
+    `versions_content_blocks_follow_object_key`.
   `chunk_ids` holds no NULL element and has at least one element (a file over the inline
   limit has at least one chunk).
 - **Indexes.** `CREATE INDEX nodes_chunk_ids ON nodes USING gin (chunk_ids)` and
@@ -197,7 +212,8 @@ between:
   no node and no version of the current tenant holds. Rules, as `mindmount_feed_rows` (0010):
   `SECURITY DEFINER`, owned by the migration role, `LANGUAGE plpgsql STABLE STRICT`,
   `search_path = pg_catalog, pg_temp`, every name schema-qualified, static SQL only, `SET jit =
-  off`, `SET max_parallel_workers_per_gather = 0`, `SET enable_seqscan = off`, `REVOKE ALL ...
+  off`, `SET max_parallel_workers_per_gather = 0`, `SET enable_seqscan = off`, `SET
+  plan_cache_mode = force_generic_plan` (so the plan test checks the one plan that runs), `REVOKE ALL ...
   FROM PUBLIC`, `GRANT EXECUTE ... TO mindmount_app`. The tenant comes from
   `current_setting('mindmount.tenant', true)`, never from a parameter; unset or empty, it
   returns nothing. The query, per distinct id:
@@ -223,9 +239,28 @@ between:
   statistics, and requires the GIN index in both arms. If the planner still prefers the btree,
   the measured fallback is a `btree_gin` index on `(tenant_id, chunk_ids)` (`btree_gin` is a
   trusted extension since Postgres 13).
-- **Wording.** The 0010 comment ("the feed check's only way past row-level security") and the
-  change-feed spec's matching text are reworded: the schema has two definer functions, each a
-  fixed read.
+- **`mindmount_feed_groups` (0010) is replaced.** It selects `n.object_key` and returns an
+  `object_key text` column (`0010_change_feed.sql:154,203,237`). Dropping the column would
+  succeed (a PL/pgSQL body records no dependency) and every feed check would then fail. 0011
+  drops and creates it again without that column (the return type changes); the stat it runs
+  carries no manifest. Its statement texts in `feed::groups`, which a test finds in the
+  migration text, are found in 0011 from then on.
+- **Columns read elsewhere.** `object_key` leaves `NODE_COLUMNS` and `FILE_RETURNING`
+  (`store/node.rs:19,28`), `VERSIONS_SQL` (`store/history.rs:278`) and `PAST_FILES_SQL`
+  (`store/at.rs:408`); those two keep the change feed's generic-plan guard (lateral primary-key
+  probes). No manifest joins the node, stat, listing, feed or version-list columns (4 KiB per
+  GiB in every row would cost every listing). Reads, writes, copies and `at` reads load
+  `chunk_ids` and `content_blocks` with their own primary-key query in the same transaction.
+  Any new manifest query follows the same guard: a probe by `(tenant_id, id)` or
+  `(tenant_id, change_id)`, checked in `query_plans` on the skewed seed.
+- **The history gauge.** `HISTORY_SIZE_SQL` (`expiry.rs:61-64`) sums `size_bytes` per version:
+  with shared chunks that is the logical size, not storage. It stays, documented as logical
+  bytes. `bytes_queued` (expiry and purge, `versions.rs:570`) goes: what a release frees is
+  known only when the worker deletes. The check command and the benchmark's Postgres and S3
+  sizes report physical storage.
+- **Wording.** 0010 is not edited (an applied migration on #60's branch). 0011's header says
+  that the schema now has two definer functions, each a fixed read, and the change-feed spec's
+  "only way past row-level security" text is reworded to match.
 
 **Invariant (stated in the code and in the spec):** a chunk id enters a manifest only (a) by
 copying it from a row the transaction holds locked (`FOR SHARE` or `FOR UPDATE`), or (b) by
@@ -245,11 +280,15 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
   SELECT $1, d.id, now() + make_interval(secs => $3)
   FROM (SELECT DISTINCT u.id FROM unnest($2::uuid[]) AS u(id)) d
+  ORDER BY d.id
   ON CONFLICT (tenant_id, chunk_id) DO UPDATE
       SET next_attempt_at = greatest(object_deletes.next_attempt_at, EXCLUDED.next_attempt_at)
   ```
 
-  `DISTINCT`, because `ON CONFLICT DO UPDATE` cannot touch one row twice in a statement. A
+  The input is `ORDER BY d.id`, so every remover and the worker lock `object_deletes` rows in
+  one order and cannot deadlock on them (`DO UPDATE` locks the existing row, where today's
+  `DO NOTHING` did not). `DISTINCT`, because `ON CONFLICT DO UPDATE` cannot touch one row twice
+  in a statement. A
   save queues only `old − new` (as sets). An id still held by another row is queued anyway;
   the worker drops it. The last drop of an id always gets the full grace (`greatest`).
   Expiry and purge keep their 1,000-version batches; their release is one statement, with no
@@ -262,29 +301,45 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   upload that never commits, or a stale one, moves to `object_deletes` like any dropped id.
   `queue_delete` and `release_keys` become one path; `lock_keys`, `release_keys_locked`,
   `RELEASE_KEYS_SQL` and `LockClass::Key` go.
+- **The restore guard goes.** Today a restore refuses a reused key found in `object_deletes`
+  (`KEY_NOT_QUEUED`, `store/write.rs:583-594`: "released meanwhile; retry"). Now a save queues
+  ids that versions still hold, for an hour, so that guard would refuse every restore of a
+  recently saved file. The held source row is the guard: it goes, with `reused_key_queued`.
 - **The delete worker** (`run_delete_pass`), per tenant, in three plain functions, each its own
   short transaction:
   1. **claim** due rows, as today (`CLAIM_DUE_DELETES_SQL`, lease, `SKIP LOCKED`, 1,000 rows),
      returning each row's new `next_attempt_at`;
-  2. **check:** in a tenant transaction (`tenant_tx`, which sets `mindmount.tenant`), call
-     `mindmount_unused_chunks(claimed ids)`. If the tenant setting is unset there, the worker
+  2. **check:** in a tenant transaction (`tenant_tx`, which sets `mindmount.tenant`), one
+     statement that calls `mindmount_unused_chunks(claimed ids)` and keeps only the ids whose
+     row still has the claimed `next_attempt_at`, read in the same snapshot. A remover's
+     re-queue commits with its removal: if the check sees the removal that made an id unused,
+     it also sees the re-queue that moved `next_attempt_at`, and the id is not deleted now (it
+     comes due again after the full grace). If the tenant setting is unset there, the worker
      logs an error and deletes nothing (the function would answer nothing: never a loss, but a
      silent leak);
-  3. **delete and drop:** S3 `DeleteObjects` for the unused ids (up to 1,000 a call), then
-     delete their rows; for the ids still in use, delete the row only where `next_attempt_at`
-     still equals the claimed value, so a re-queue that raced the check is kept. Failed deletes
-     back off as today.
+  3. **delete and drop:** S3 `DeleteObjects` for the ids the check kept (up to 1,000 a call),
+     then delete their rows. For the other claimed ids (still in use, or re-queued), delete the
+     row only where `next_attempt_at` still equals the claimed value, locking the rows in
+     `chunk_id` order (`SELECT … ORDER BY chunk_id FOR UPDATE`, then `DELETE`). Failed S3
+     deletes back off as today; their rows stay.
   The check needs no lock: it is monotone (see the invariant). An id the check found unused
-  can never be held again, so deleting its object after the check is safe whenever it runs.
+  can never be held again, and so never queued again, so deleting its object and its row after
+  the check is safe whenever it runs.
 - **Adders hold their source row.** A save: the node, `FOR UPDATE` (as today). A restore and a
   folder restore: the source versions, `FOR SHARE` (as today). A baseline: the node row it
   copies (already locked, `history_policy.rs:419`). A copy: the source node, `FOR SHARE`, not
   `FOR KEY SHARE`, because a save to the source is an `UPDATE` and must wait.
+- **A delta write holds no lock while it builds** (as today, `delta/apply.rs:57-61`): it reads
+  the base manifest with the base version, builds and uploads its chunks, and only then its
+  write transaction locks the node `FOR UPDATE` and refuses (`412`) if the version moved. By
+  the invariant (every manifest change bumps the version), an unchanged version means the
+  locked row still holds the kept ids: they are copied from a held row.
 
 ### 3. Server writes
 
 - **`BlobStore`** becomes `put(key, bytes)`, `get(key, range)`, `head(key)` and
-  `delete_many(keys)`, the same on every backend. `compose_upload`, `ComposedUpload`, `start_upload`/`BlobUpload`
+  `delete_many(keys)`, the same on every backend (`head` beyond the note's "put, ranged get and
+  delete", for the check command). `compose_upload`, `ComposedUpload`, `start_upload`/`BlobUpload`
   (multipart), `presign_get`, `blobs/s3_compose.rs`, `S3_MIN_PART_BYTES`,
   `S3_MAX_PARTS`, `S3_MAX_COPY_PART_BYTES` and `MAX_FILE_BYTES_CEILING` (and its config check)
   go. Settings: `upload_part_bytes` and `presign_ttl_secs` go; `upload_parts_in_flight`
@@ -295,7 +350,7 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   block hashes are the content hash's blocks. A body that ends within the inline limit is
   inline, as today. Every chunk is new: a full upload never compares blocks with the old
   content (decision 2: never by hash).
-- **A delta write** starts from the base's manifest (read with the node, `FOR UPDATE`) and
+- **A delta write** starts from the base's manifest (read without a lock, see section 2) and
   produces the output in 4 MiB blocks:
   - output block i keeps base chunk id i and block hash i when the delta's `COPY` commands
     cover exactly base block i at the same position (by reference to the base the delta
@@ -334,8 +389,8 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   threat model.
 - **File bytes** stream through the server: a `Range` (or the whole file) maps to the chunks it
   covers; each is one ranged S3 GET, in order, up to 4 in flight (a constant), so the response
-  reads ahead. The read stays in its read-only snapshot as today; a version that expires
-  meanwhile keeps its chunks for the grace.
+  reads ahead. The read's snapshot ends before the body streams (`api/files.rs:472`), as today:
+  the delete grace is what keeps the chunks of a version that is dropped meanwhile.
 - **`?redirect=presigned` is removed** from the route, the OpenAPI document and the docs, with
   `presign_get`. Follow-up issue (not this work): the CLI resumes a cut download with `Range`
   plus `If-Match`.
@@ -352,17 +407,22 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   exclusive, in the usual lock order, and holds the source node `FOR SHARE`. An inline source
   copies its bytes (and searchable text); a large source's `chunk_ids` and `content_blocks` are
   copied as they are, with no S3 call. History, the change row (`create` for a new file,
-  `write` otherwise), idempotency and the response are the write path's. Copies across tenants
+  `write` otherwise), idempotency and the response are the write path's; the idempotency
+  request hash includes the copy headers, since the body is empty. Copies across tenants
   cannot happen (paths are per tenant).
 
 ### 6. The mount
 
 - **Which files.** Files up to `whole_file_max_bytes` (8 MiB) stay as today: one `GET`, cached
   whole by (node, version). Larger files use the chunk cache.
-- **Opening** a larger file for reading sends `GET ?manifest` with `If-Match` of the record's
-  ETag, once per version (the mount keeps the manifests of open files and of its last saves, in
-  a bounded map). A manifest whose `chunk_bytes` is not 4 MiB is not an error: the file is read
-  with plain pinned ranges, uncached.
+- **The manifest** is fetched with `GET ?manifest` and `If-Match` of the version's ETag, once
+  per version, at the first range read or hole read of a larger file, whatever the open mode
+  (the mount keeps the manifests of open files and of its last saves, in a bounded map). Opens
+  stay free: the append, random-write and SQLite scenarios open `r+`, and a manifest fetched at
+  open would pass the benchmark's 64 KiB open gate for a 5 GiB file (about 140 KB). This
+  refines decision 5's "at open" (listed for the owner). A manifest whose `chunk_bytes` is not
+  4 MiB is an error: `EIO` and one log line (the mount and the server ship together; no
+  second read path).
 - **The cache unit** is a 1 MiB range of a chunk, keyed (chunk id, range index); the range size
   is a constant that divides 4 MiB. A miss is a ranged `GET` of the file, pinned with
   `If-Match`, inside one chunk. Content for a key never changes (chunk ids are never reused), so
@@ -370,9 +430,9 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   `range_chunk_bytes`, its setting, docs and tests go. In the mount code, today's "chunk" (the
   1 MiB piece) becomes "range"; "chunk" means the glossary's chunk.
 - **The partial buffer** is unchanged. Opening for writing still fetches nothing (the
-  `OPEN_RX_MAX_BYTES` gate). A hole read uses the chunk cache when the mount holds the base's
-  manifest, else a plain pinned range. A rewrite's signature reads the base from the cache by
-  chunk id the same way.
+  benchmark's open gate). Hole reads go through the chunk cache, with the base's manifest
+  fetched at the first one, so SQLite on a second mount reads each range once. A rewrite's
+  signature reads the base from the cache by chunk id the same way.
 - **Own saves keep the cache warm.** A save of a large file sends `?manifest`. Off the reply
   path, the mount caches every 1 MiB range of the new version that it fully holds: written
   bytes, plus base bytes it holds in the cache for the holes. A range it does not hold is not
@@ -383,20 +443,30 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   down to the page size, 0xFFFFF000 on 4 KiB pages, because `fuse_write_out.size` is 32 bits):
   the program asked for more than one call can carry. Then the mount:
   1. saves unsaved edits to the source (decision 2's note);
-  2. sends the copy (`If-None-Match: *` when the destination is not on the server yet, else
-     `If-Match` of its empty version, plus `x-mindmount-copy-source-if-match` of the source
-     version it saved or holds), with `?manifest`;
+  2. waits for the group-commit queue's pending create or delete of the destination path (as
+     `claim_now` does with `hides`, `core/write/open.rs:44-48`), then sends the copy:
+     `If-None-Match: *` when the destination is not on the server, else `If-Match` of the server
+     version its empty state is based on (for `cp` over an existing file, the version its
+     pending `O_TRUNC` would replace; the pending truncate is dropped), plus
+     `x-mindmount-copy-source-if-match` of the source version it saved or holds, with
+     `?manifest`;
   3. resets the destination's write state to the copied version, caches nothing new (the
      source's ranges are already keyed by the same chunk ids), and answers
-     k = min(`len`, size);
+     k = min(`len`, size, the cap): fuser 0.18's reply is a `u32` (`ReplyWrite::written`), and
+     a kernel without the clamp passes the program's full length in one call;
   4. remembers (destination, source node, source version, k). A next call (k, k, `len2`) on the
      same pair, with nothing changed, answers min(`len2`, size − k) with no request and moves k.
      While k is below the source's size the destination shows size k. If the destination is
      released with k below the size (a program that asked for exactly the cap and stopped), the
      mount saves a truncate to k (a delta that drops tail chunks).
   Every other call, and any failure before the copy commits (`412`, `404`, the network),
-  answers `EOPNOTSUPP`, never `ENOSYS`, so the tool falls back to reading and writing that
-  file. The handler subscribes the source's and the destination's folders (`use_folder_of`), as
+  answers `EOPNOTSUPP`, never `ENOSYS` (which turns copies off for the whole connection). On
+  `EOPNOTSUPP` the kernel itself copies that call through FUSE read and write
+  (`fuse_copy_file_range` falls back to a splice copy), so the program sees a successful
+  call. The design is not tied to a kernel version: the cap rule holds whether or not the
+  kernel clamps, and the plan confirms the fallback and the 64-bit copy request (which fuser
+  0.18 answers `ENOSYS`, and the kernel then retries with the 32-bit one) against the e2e
+  image's kernel source. The handler subscribes the source's and the destination's folders (`use_folder_of`), as
   open, read and write do. If the truncate guard proves messy in `core/write`, the plan's
   fallback is "only `len` ≥ size counts" (files over 4 GiB copy normally), written as an
   accepted limitation with an issue; never shipped silently.
@@ -413,17 +483,21 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
 
 - For each tenant: list `{prefix}/tenants/{t}/chunks/` (S3 `ListObjectsV2`, paged); then, in
   one `REPEATABLE READ` snapshot taken after the listing, stream the tenant's manifests
-  (`nodes`, `versions`), `object_uploads` and `object_deletes`. Never load a large tenant
-  whole.
+  (`nodes`, `versions`), `object_uploads` and `object_deletes`. What is held: the listed chunk
+  ids as a sorted set, 16 bytes each (about 40 MB for a 10 TB tenant, 2.5 million chunks).
+  Manifests stream against it and are not kept; a missing id is noted as it streams.
 - **Orphans:** listed objects in no manifest, not pending and not queued. Each is checked with
   a `HEAD` before it is reported (an object the worker deleted after
   the listing is not an orphan). No grace is needed: at any moment a chunk object is in a
   manifest, a pending upload or the queue, or already deleted, and each move between them is
-  one transaction. An orphan of any age is a leak.
+  one transaction. An orphan of any age is a leak, with one short exception: a pending upload
+  the worker found stale and deleted, whose slow `PUT` lands afterwards, is an orphan until its
+  upload guard queues it again (`object_queue.rs:194-197`); a second run no longer reports
+  it.
 - **Missing:** manifest ids with no listed object, re-checked once with a fresh manifest read
   and a `HEAD` before they are reported. This report never changes anything.
-- `--queue-orphans` inserts the orphans into `object_deletes`; the worker's own check guards
-  the delete, so the command never deletes. `--help` says which report acts.
+- `--queue-orphans` inserts the orphans into `object_deletes`, due after the usual grace; the
+  worker's own check guards the delete, so the command never deletes. `--help` says which report acts.
 - Output: one JSON line per finding and a summary line; exit code 1 when anything is reported.
 
 ### 8. Benchmark harness
@@ -436,11 +510,15 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   history on.
 - After the large group, `run.sh` runs `chunks check` in the server container; a non-zero exit
   marks the run.
-- Reports as listed in "Done when", including Postgres sizes (`pg_relation_size` of `nodes`,
-  `versions`, their GIN indexes and `object_deletes`) and the GIN pending list
-  (`pgstatginindex`).
-- **Baseline:** the latest cloud-like and local runs of the `large` group on the branch's base
-  commit, run by the plan's first task before any code changes (one run at a time on the box).
+- Reports as listed in "Done when", including Postgres sizes (`pg_relation_size` summed over
+  `pg_partition_tree` of `nodes`, `versions`, their GIN indexes and `object_deletes`; a
+  partitioned parent alone reports 0) and the GIN pending list (`pgstatginindex` per partition
+  index; `pgstattuple` is not a trusted extension, so the benchmark's own database installs it
+  as superuser at set-up, never the server's migrations).
+- **Baseline:** a fresh local and cloud-like run of the `large` group on the branch's base
+  commit, by the plan's first task before any code changes (one run at a time on the box),
+  because the base is `feat/change-feed`, not the main of #58's numbers. The new scenarios have
+  no baseline: reported only.
 
 ### 9. Docs
 
@@ -471,6 +549,10 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   instance replaced mid-download cuts a single-request download; the mount retries one range.
 - **`object_deletes` holds ids still in use** until their first due check (1 h): rows grow with
   churn and are cleared at that check. The SQLite run reports the row count.
+- **A download longer than the grace can fail** if its version is dropped meanwhile: a 5 GiB
+  download below about 12 MB/s whose version expires or is overwritten loses its chunks 1 h
+  after the drop, as today (where only the presign TTL could add to the hour). The mount is
+  unaffected: it retries one range on the new version.
 - **A copy by reference covers whole files only**, through `cp` and the tools listed in
   section 6; other tools write the copy.
 
@@ -478,10 +560,11 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
 
 - A chunk read that fails (S3 down): `503` with `Retry-After`, as today; the mount's range
   retry rules apply.
-- A chunk missing from S3 while a manifest names it: `500` and an error log line naming the
-  tenant and chunk id (never the bucket endpoint); `chunks check` reports it.
+- A chunk missing from S3 while a manifest names it: `500` before the first byte of the body,
+  a cut response after it, and an error log line naming the tenant and chunk id (never the
+  bucket endpoint); `chunks check` reports it.
 - A copy whose source is gone or unreadable: `404`; whose source version changed: `412`; the
-  mount answers `EOPNOTSUPP` and the tool falls back.
+  mount answers `EOPNOTSUPP` and the kernel copies through read and write.
 - The delete worker: an S3 delete failure backs off as today; a check that fails (statement
   error) leaves the rows claimed until their lease ends, then they are retried.
 
@@ -494,17 +577,17 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
     chunk;
   - races, each ending with `chunks::check` finding nothing: a restore (and a folder restore)
     racing expiry of its version; a copy racing a save that drops the source's chunks; expiry
-    racing a save of the same file; a re-queue between the worker's check and drop (the test
-    calls claim, check and drop itself and re-queues in between: the row stays); a download
-    started before its version expires completes;
+    racing a save of the same file; a re-queue between the worker's claim and check, and
+    between its check and drop (the test calls claim, check and drop itself and re-queues in
+    between: the S3 object and the row stay); a download started before its version expires
+    completes; a restore right after a save with history on succeeds (no restore guard);
   - isolation: with tenant A set, an id held only by tenant B is answered from A's rows only;
     a chunk held by A is never answered unused; no tenant set answers nothing; `PUBLIC` cannot
-    execute the function; after the worker's transaction no tenant setting is left on the
-    connection;
+    execute the function;
   - `?manifest` on `GET` (with `If-Match`, `at`, an inline file) and on `PUT`/`PATCH`; the
     copy route (new destination, existing empty destination, unreadable source `404`,
-    `if-match` `412`, body with copy header `400`, inline source, history on);
-  - `?redirect=presigned` is gone (the parameter is not documented and not honoured);
+    `if-match` `412`, body with copy header `400`, inline source, history on, a replayed copy
+    under one idempotency key);
   - the check command: an orphan, a missing chunk, `--queue-orphans`, the exit code.
 - **Query plans** (`tests/query_plans.rs`): the function's query, kept as a Rust constant the
   test also finds in the migration text, planned as the owner with the function's settings, on
@@ -512,15 +595,17 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   statistics: the GIN index in both arms, no `Seq Scan`; a 1,000-id batch.
 - **Mount core** (`crates/mindmount-mount/tests/it/`): a second open after a small save by
   another mount fetches only the changed ranges; own save warms the cache (no request on the
-  next read of a written range); a manifest with another `chunk_bytes` reads uncached;
-  `copy_file_range`: a 5 GiB copy in two calls, a lone cap-sized call that truncates on
-  release, a source changed between calls (`EOPNOTSUPP`), a non-zero offset (`EOPNOTSUPP`), a
+  next read of a written range); an `r+` open fetches nothing and its first hole read fetches
+  the manifest once; a manifest with another `chunk_bytes` fails with `EIO`;
+  `copy_file_range`: a 5 GiB copy in two calls, and in one call (a kernel without the clamp),
+  a lone cap-sized call that truncates on release, `cp` over an existing file with a pending
+  truncate, a source changed between calls (`EOPNOTSUPP`), a non-zero offset (`EOPNOTSUPP`), a
   failed copy request (`EOPNOTSUPP`).
 - **e2e** (`docker/mount-e2e/tests/`): `cp` of a 1 GiB file reads back identical, and the
   server's chunk write counter does not move; a range copy (`copy_file_range` with an offset,
-  from Python) falls back and a later whole-file `cp` still copies by reference; a second mount
-  sees a small commit and re-reads only the changed ranges. A `cp` of a file over 4 GiB if the
-  e2e disk allows; otherwise the core test alone.
+  from Python) succeeds with identical bytes and the server's copy counter does not move, and a
+  later whole-file `cp` still copies by reference; a second mount sees a small commit and
+  re-reads only the changed ranges. Files over 4 GiB are covered by the core test only.
 - **Benchmark:** section 8.
 
 ## Out of scope
