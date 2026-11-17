@@ -664,7 +664,9 @@ How it behaves:
   file up to about 4 GiB. The source's unsaved edits are saved first, and `cp` over an
   existing file replaces the version it truncated. Any other copy call (an offset, part of a
   file), or a copy the server refuses (the source changed or is gone), is copied by the
-  kernel through read and write.
+  kernel through read and write. A copy whose answer is lost may have landed: `cp` then
+  fails with `EIO` (a `save` line in `/.mindmount/errors`) and the mount saves nothing over
+  the destination; check it and copy again.
 - Within one mount, a reader sees writes that are not saved yet.
 - A file replaced by a folder (or the reverse) on another client shows as the new kind;
   descriptors already open on the old file keep reading it and save nothing. A folder made

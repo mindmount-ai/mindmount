@@ -37,8 +37,11 @@ enum WholeOpen {
 
 #[derive(Clone)]
 pub(crate) enum ReadSource {
-    /// A small file, whole, from the content cache.
-    Whole(Arc<std::fs::File>),
+    /// A small file, whole, from the content cache, and the version it is.
+    Whole {
+        file: Arc<std::fs::File>,
+        version: ServedVersion,
+    },
     /// A large file read by version-pinned ranges.
     Ranged(Arc<RangedFile>),
     /// A read-only handle on a file this mount is writing (Concurrency model rule 3).
@@ -121,7 +124,7 @@ impl MountCore {
             }
             Handle::Read {
                 ino,
-                source: ReadSource::Whole(file),
+                source: ReadSource::Whole { file, .. },
                 ..
             } => read_at(&file, offset, size).map_err(|error| self.cache_read_failure(ino, &error)),
             Handle::Read {
@@ -320,7 +323,7 @@ impl MountCore {
         };
         let keep_cache = match key {
             ContentKey::Whole { node, version } => {
-                self.keep_kernel_cache_for(ino, (node, version), served)
+                self.keep_kernel_cache_for(ino, (node, version), served.clone())
             }
             // Never cached whole; nothing is known of the kernel's copy.
             ContentKey::Range { .. } => false,
@@ -328,7 +331,10 @@ impl MountCore {
         self.inner.files.set_cached(ino, key, etag);
         let fh = self.insert_handle(Handle::Read {
             ino,
-            source: ReadSource::Whole(Arc::new(file)),
+            source: ReadSource::Whole {
+                file: Arc::new(file),
+                version: served,
+            },
             opened_at: self.inner.files.next_epoch(),
         });
         Ok(Opened::new(fh, keep_cache))

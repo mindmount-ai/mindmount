@@ -7,6 +7,7 @@ use crate::common;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use common::proxy::Mode;
 use common::{Harness, p, truncate_mode, wait_until};
 use mindmount_mount::OpenMode;
 use mindmount_mount::attr::{Fh, Ino, ROOT_INO};
@@ -23,6 +24,8 @@ const LARGE_LEN: usize = 9 * MIB + 100;
 const CP_LEN: u64 = 0xFFFF_F000;
 /// A group-commit window that never ends during a test: only a wait sends the queue.
 const NO_WINDOW_END: Duration = Duration::from_secs(60);
+/// How long a test waits for one copy call before it fails.
+const COPY_LIMIT: Duration = Duration::from_secs(30);
 /// How long a test waits for the feed before it fails.
 const FEED_LIMIT: Duration = Duration::from_secs(10);
 
@@ -78,11 +81,12 @@ async fn copy_at(
     off_out: u64,
     len: u64,
 ) -> Result<u32, Errno> {
-    h.core
-        .copy_file_range(
-            source.ino, source.fh, off_in, dest.ino, dest.fh, off_out, len,
-        )
+    let call = h.core.copy_file_range(
+        source.ino, source.fh, off_in, dest.ino, dest.fh, off_out, len,
+    );
+    tokio::time::timeout(COPY_LIMIT, call)
         .await
+        .expect("the copy call returns")
 }
 
 /// `cp`'s close of both files, and the mount's queue sent and answered.
@@ -411,4 +415,102 @@ async fn the_handler_uses_both_folders() {
         last_use("/b").unwrap() > b_before,
         "the destination's folder"
     );
+}
+
+fn unavailable() -> ApiError {
+    ApiError {
+        code: ErrorCode::Unavailable,
+        message: "unavailable".into(),
+        path: Some("/dst".into()),
+        request_id: "test".into(),
+        item_index: None,
+    }
+}
+
+/// The errors file has a failed-save line about `path`.
+fn has_save_line(h: &Harness, path: &str) -> bool {
+    h.core
+        .error_log_text()
+        .lines()
+        .any(|line| line.contains(" save ") && line.contains(path))
+}
+
+/// `cp`'s close of both files after a failed copy (its close may report the failure), and
+/// the mount's queue sent and answered.
+async fn close_after_failure(h: &Harness, source: Open, dest: Open) {
+    let _ = h.core.flush(dest.fh).await;
+    h.core.release(dest.fh).await;
+    h.core.release(source.fh).await;
+    h.settle().await;
+}
+
+/// A copy whose answer never arrived may be on the server: `EOPNOTSUPP` would claim nothing
+/// was copied and let the kernel's own copy save over it. The call fails as a save does,
+/// and the destination's close and release upload nothing.
+#[tokio::test]
+async fn an_unknown_copy_outcome_is_eio_and_release_saves_nothing() {
+    let h = Harness::new().await;
+    h.put("/src", "source").await;
+    let source = open_source(&h, "/src").await;
+    let dest = create_dest(&h, "/dst").await;
+
+    // Answered without being sent: as the client's last retry would see it.
+    h.core.refuse_next(RequestKind::Copy, 503, unavailable());
+    let before = h.counts();
+    assert_eq!(copy_whole(&h, source, dest).await, Err(Errno::EIO));
+    assert!(has_save_line(&h, "/dst"), "{}", h.core.error_log_text());
+    close_after_failure(&h, source, dest).await;
+
+    assert_eq!(bodies_sent(&h, &before), 0, "nothing saved over the copy");
+    assert!(h.server_lacks("/dst").await);
+    assert_eq!(h.try_ino("/dst").await, Ok(None), "stat matches the server");
+}
+
+/// The copy landed and its answer was lost on the way back: the server's copy stays, and
+/// the mount shows it.
+#[tokio::test]
+async fn a_lost_copy_answer_keeps_what_landed() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/src", "source").await;
+    let source = open_source(&h, "/src").await;
+    let dest = create_dest(&h, "/dst").await;
+
+    proxy.set(Mode::DropResponse);
+    let before = h.counts();
+    let answer = copy_whole(&h, source, dest).await;
+    proxy.set(Mode::Pass);
+    assert!(
+        matches!(answer, Err(Errno::EIO | Errno::ETIMEDOUT)),
+        "{answer:?}"
+    );
+    assert!(has_save_line(&h, "/dst"), "{}", h.core.error_log_text());
+    close_after_failure(&h, source, dest).await;
+
+    assert_eq!(bodies_sent(&h, &before), 0, "nothing saved over the copy");
+    assert_eq!(h.server_bytes("/dst").await, b"source");
+    let ino = h.ino("/dst").await;
+    assert_eq!(
+        h.core.getattr(ino).await.unwrap().attr.size,
+        6,
+        "stat matches the server"
+    );
+}
+
+/// A `2xx` whose body is not the copy's answer: the copy landed, so it is not `EOPNOTSUPP`.
+/// (The proxy answers without forwarding, so only the mount's side is shown.)
+#[tokio::test]
+async fn a_copy_answer_that_cannot_be_read_is_eio() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/src", "source").await;
+    let source = open_source(&h, "/src").await;
+    let dest = create_dest(&h, "/dst").await;
+
+    proxy.set(Mode::Answer(mindmount_client::reqwest::StatusCode::OK));
+    let before = h.counts();
+    let answer = copy_whole(&h, source, dest).await;
+    proxy.set(Mode::Pass);
+    assert_eq!(answer, Err(Errno::EIO));
+    assert!(has_save_line(&h, "/dst"), "{}", h.core.error_log_text());
+    close_after_failure(&h, source, dest).await;
+    assert_eq!(bodies_sent(&h, &before), 0, "nothing saved over the copy");
 }

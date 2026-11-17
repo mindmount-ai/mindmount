@@ -494,9 +494,13 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
      `?manifest`;
   3. resets the destination's write state to the copied version, caches nothing new (the
      source's ranges are already keyed by the same chunk ids), and answers the source's size.
-  Every other call (an offset, a short `len`), and any failure before
-  the copy commits (`412`, `404`, the network), answers `EOPNOTSUPP`, never `ENOSYS` (which
-  turns copies off for the whole connection). On `EOPNOTSUPP` the kernel itself copies that
+  Every other call (an offset, a short `len`), and any refusal of the copy (`412`, `404`, any
+  other `4xx`), answers `EOPNOTSUPP`, never `ENOSYS` (which turns copies off for the whole
+  connection). A copy whose outcome is unknown (no answer, a `5xx` after retries) or that
+  landed with an answer the mount cannot read is not `EOPNOTSUPP`, which would claim nothing
+  was copied: the destination's state is lost (its close and release upload nothing), its
+  record is dropped, and the call fails as a save does (`EIO`, or `ETIMEDOUT`), with an
+  errors line. On `EOPNOTSUPP` the kernel itself copies that
   call through FUSE read and write (`fuse_copy_file_range` falls back to a splice copy), so the
   program sees a successful call. The plan confirms that fallback and the 64-bit copy request
   (which fuser 0.18 answers `ENOSYS`, and the kernel then retries with the 32-bit one) against
@@ -599,7 +603,9 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   a cut response after it, and an error log line naming the tenant and chunk id (never the
   bucket endpoint); `chunks check` reports it.
 - A copy whose source is gone or unreadable: `404`; whose source version changed: `412`; the
-  mount answers `EOPNOTSUPP` and the kernel copies through read and write.
+  mount answers `EOPNOTSUPP` and the kernel copies through read and write. A copy whose
+  answer is lost or unreadable may have landed: the mount answers `EIO` (or `ETIMEDOUT`) with
+  an errors line, and the destination's close and release upload nothing.
 - The delete worker: an S3 delete failure backs off as today; a check that fails (statement
   error) leaves the rows claimed until their lease ends, then they are retried.
 

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use mindmount_client::ClientError;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use tokio::sync::Mutex as AsyncMutex;
@@ -13,15 +14,19 @@ use crate::attr::{Fh, Ino, Kind, file_size};
 use crate::buffer::WriteState;
 use crate::core::file_table::ServedVersion;
 use crate::core::read::ReadSource;
-use crate::core::{Binding, Handle, MountCore, OwnChange};
-use crate::errno::Errno;
+use crate::core::write::outcome_unknown;
+use crate::core::{Binding, Handle, MountCore, OwnChange, RecordOnFailure};
+use crate::errno::{Errno, Op};
 use crate::locks::InodeGuard;
 
-/// The answer to every call that is not a whole-file copy, and to every failure before the
-/// copy commits: the kernel then copies that call through FUSE read and write
-/// (`fuse_copy_file_range` falls back to a splice copy), so the program's call succeeds.
-/// Never `ENOSYS`, which turns copies off for the whole connection.
+/// The answer to every call that is not a whole-file copy, and to every copy known not to
+/// have landed (refused before it is sent, or by the server): the kernel then copies that
+/// call through FUSE read and write (`fuse_copy_file_range` falls back to a splice copy), so
+/// the program's call succeeds. Never `ENOSYS`, which turns copies off for the whole
+/// connection. A copy that may have landed is `copy_outcome_unknown`.
 const NOT_BY_REFERENCE: Errno = Errno::EOPNOTSUPP;
+
+const COPIED_WITHOUT_ETAG: &str = "the copy's answer has no ETag";
 
 /// The version of the source a copy names, with `x-mindmount-copy-source-if-match`.
 struct SourceVersion {
@@ -53,6 +58,14 @@ impl MountCore {
         if off_in != 0 || off_out != 0 || ino_in == ino_out {
             return Err(NOT_BY_REFERENCE);
         }
+        // Checked again under its locks; first here, so a refused call saves no source.
+        let dest = match self.handle(fh_out) {
+            Ok(Handle::Write { ino, state, .. }) if ino == ino_out => state,
+            _ => return Err(NOT_BY_REFERENCE),
+        };
+        if !is_empty_destination(&*dest.lock().await) {
+            return Err(NOT_BY_REFERENCE);
+        }
         let Some(source) = self.copy_source(ino_in, fh_in).await else {
             return Err(NOT_BY_REFERENCE);
         };
@@ -60,10 +73,6 @@ impl MountCore {
         if len < source.size {
             return Err(NOT_BY_REFERENCE);
         }
-        let dest = match self.handle(fh_out) {
-            Ok(Handle::Write { ino, state, .. }) if ino == ino_out => state,
-            _ => return Err(NOT_BY_REFERENCE),
-        };
         self.copy_into(ino_out, &dest, &source).await?;
         Ok(copied)
     }
@@ -84,10 +93,7 @@ impl MountCore {
                 ..
             } if open_on == ino => match source {
                 ReadSource::Ranged(file) => (file.etag.clone(), file.size),
-                ReadSource::Whole(_) => {
-                    let served = self.inner.files.served(ino)?;
-                    (served.etag, served.size)
-                }
+                ReadSource::Whole { version, .. } => (version.etag, version.size),
                 ReadSource::Buffer(state) => self.saved_version(ino, &state).await?,
             },
             Handle::Write {
@@ -171,15 +177,21 @@ impl MountCore {
             .remote
             .copy(&source.path, &source.etag, path, condition, Uuid::new_v4())
             .await;
-        let (meta, manifest) = answer.map_err(|error| {
-            tracing::debug!(%error, from = %source.path, to = %path, "no copy by reference: the kernel copies through read and write");
-            NOT_BY_REFERENCE
-        })?;
+        let (meta, manifest) = match answer {
+            Ok(answer) => answer,
+            Err(error) if may_have_landed(&error) => {
+                return Err(self.copy_outcome_unknown(inode.ino(), state, path, &error));
+            }
+            Err(error) => {
+                tracing::debug!(%error, from = %source.path, to = %path, "no copy by reference: the kernel copies through read and write");
+                return Err(NOT_BY_REFERENCE);
+            }
+        };
         let Some(etag) = meta.etag.clone() else {
             // As a save answered with no version: the copy happened, nothing can be pinned.
             state.mark_lost();
             self.apply_own_change(path, OwnChange::Wrote { meta });
-            return Err(Errno::EIO);
+            return Err(self.log_failure(Op::Save, path, Errno::EIO, COPIED_WITHOUT_ETAG));
         };
         let size = file_size(&meta);
         if let Err(error) = state.replace_with_copy(etag.clone(), size) {
@@ -199,6 +211,34 @@ impl MountCore {
         self.apply_own_change(path, OwnChange::Wrote { meta });
         Ok(())
     }
+
+    /// A copy whose outcome is unknown, or that landed with an answer that cannot be read.
+    /// `EOPNOTSUPP` would claim nothing was copied, and the kernel's own copy would then
+    /// save over what may have landed: the destination's state is lost instead (its close
+    /// and release upload nothing), what this mount and the kernel hold of its record is
+    /// dropped, and the call fails as a save does, with a line in the errors file.
+    fn copy_outcome_unknown(
+        &self,
+        ino: Ino,
+        state: &mut WriteState,
+        path: &FsPath,
+        error: &ClientError,
+    ) -> Errno {
+        state.mark_lost();
+        self.inner.meta.lock().invalidate(path);
+        self.inner.notifier.inval_inode(ino);
+        self.remote_failure(Op::Save, path, error, RecordOnFailure::Keep)
+    }
+}
+
+/// The copy may be on the server: its answer never arrived (a `5xx` after retries, a
+/// timeout, a dropped connection), or a `2xx` arrived that could not be read.
+fn may_have_landed(error: &ClientError) -> bool {
+    outcome_unknown(error)
+        || matches!(
+            error,
+            ClientError::Decode { .. } | ClientError::MissingHeader(_)
+        )
 }
 
 /// A destination the copy may replace: live, of size 0 (nothing written, or a pending

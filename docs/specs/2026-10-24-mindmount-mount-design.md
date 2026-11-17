@@ -733,12 +733,18 @@ rsync and Python 3.13 and older write the copy through read and write.
   file over the copy. Its ranges have the source's chunk ids, so nothing new is cached; its
   manifest is kept. The call answers the source's size.
 - **Every other call** (an offset, a short `len`, a destination with bytes, a source that is
-  not a file), and every failure before the copy commits (`412`: the source changed; `404`:
-  it is gone or unreadable; a failed save of the source; the network), answers
-  `EOPNOTSUPP`. The kernel then copies that call itself through FUSE read and write
+  not a file), and every refusal before the copy is sent or by the server (`412`: the source
+  changed; `404`: it is gone or unreadable; any other `4xx`; a failed save of the source),
+  answers `EOPNOTSUPP`. The kernel then copies that call itself through FUSE read and write
   (`fuse_copy_file_range` falls back to a splice copy), so the program's call succeeds and
   unsaved source bytes are read from this mount. The handler never answers `ENOSYS`, which
   would turn copies off for the whole connection.
+- **A copy that may have landed** (no answer after the client's retries, a `5xx`, or a `2xx`
+  the mount cannot read) is not `EOPNOTSUPP`, which would claim nothing was copied and let
+  the kernel's own copy save over it. The destination's write state is lost, so its `close`
+  and last release upload nothing; its record here and the kernel's attributes are dropped,
+  so the next `stat` shows the server's file; and the call fails as a save does (`EIO`, or
+  `ETIMEDOUT`), with a `save` line in `/.mindmount/errors`.
 - **The 64-bit request.** Kernels with `FUSE_COPY_FILE_RANGE_64` send it first; `fuser` 0.18
   does not know the opcode and answers `ENOSYS`, and the kernel then sends the 32-bit
   request for this and every later call on the connection (checked against Linux 7.0's
