@@ -459,7 +459,15 @@ const MEASURED_CHECKS: usize = 100;
 /// statements a few times and settled its plans.
 const WARM_UP_CHECKS: usize = 40;
 const NO_CHANGE_BUDGET: Duration = Duration::from_millis(2);
-const CHANGES_BUDGET: Duration = Duration::from_millis(20);
+/// One transaction held open across many checks, nothing else written: owner decision,
+/// 2026-11-17. The open transaction must cost nothing beyond a check with no changes.
+const HELD_OPEN_BUDGET: Duration = Duration::from_millis(2);
+/// One transaction held open while other tenants write: owner decision, 2026-11-17. Each check
+/// also reads the `ROWS_PER_CHECK` new rows of the unsubscribed tenants.
+const HELD_OPEN_WITH_WRITES_BUDGET: Duration = Duration::from_millis(3);
+/// 1,000 changes a second over 100 groups: owner decision, 2026-11-17. About 0.44 ms per group
+/// is spent inside Postgres, reading the group's paths under its tenant's row-level security.
+const CHANGES_BUDGET: Duration = Duration::from_millis(75);
 /// The subscribed folder: the writers' files are in it.
 const WATCHED_FOLDER: &str = "/w";
 /// A tenant holding most of its partition: rounds of rows, one transaction each.
@@ -830,7 +838,32 @@ async fn print_statement_breakdown(app: &TestApp) {
     }
 }
 
-/// The no-change, long-transaction and 1,000-changes gates.
+/// The checks of a hub of the first `LONG_TRANSACTION_HUB` tenants while one transaction of an
+/// unsubscribed tenant stays open across all of them, `between` before each.
+async fn measure_with_transaction_open(
+    app: &TestApp,
+    tenants: &[uuid::Uuid],
+    unsubscribed: &[uuid::Uuid],
+    between: &BetweenChecks<'_>,
+) -> (Vec<Duration>, f64, f64) {
+    // Its own connection: the owner pool is small, and a case may write through it meanwhile.
+    let long_pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+    let mut long = long_pool.begin().await.unwrap();
+    sqlx::query(INSERT_CHANGES_SQL)
+        .bind(&unsubscribed[..1])
+        .bind(vec![uuid::Uuid::new_v4()])
+        .bind(vec!["/x/long.md"])
+        .execute(&mut *long)
+        .await
+        .unwrap();
+    let mut hub = hub_of(&tenants[..LONG_TRANSACTION_HUB]);
+    let measured = measure_checks(app, &mut hub, between).await;
+    long.commit().await.unwrap();
+    long_pool.close().await;
+    measured
+}
+
+/// The no-change, held-open (without and with writes) and 1,000-changes gates.
 async fn check_cost_gates(
     app: &TestApp,
     tenants: &[uuid::Uuid],
@@ -851,32 +884,33 @@ async fn check_cost_gates(
     }
 
     let unsubscribed = &tenants[tenants.len() - UNSUBSCRIBED_WRITERS..];
-    // Its own connection: the owner pool is small, and the case writes through it meanwhile.
-    let long_pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
-    let mut long = long_pool.begin().await.unwrap();
-    sqlx::query(INSERT_CHANGES_SQL)
-        .bind(&unsubscribed[..1])
-        .bind(vec![uuid::Uuid::new_v4()])
-        .bind(vec!["/x/long.md"])
-        .execute(&mut *long)
-        .await
-        .unwrap();
-    let mut hub = hub_of(&tenants[..LONG_TRANSACTION_HUB]);
-    let (samples, rows, statements) = measure_checks(
+    let (samples, rows, statements) =
+        measure_with_transaction_open(app, tenants, unsubscribed, &BetweenChecks::Nothing).await;
+    gates.push(feed_gate(
+        format!(
+            "held open, no writes: one transaction open, nothing else written, \
+             {LONG_TRANSACTION_HUB} tenants subscribed"
+        ),
+        samples,
+        HELD_OPEN_BUDGET,
+        rows,
+        statements,
+    ));
+
+    let (samples, rows, statements) = measure_with_transaction_open(
         app,
-        &mut hub,
+        tenants,
+        unsubscribed,
         &BetweenChecks::WriteUnsubscribed(unsubscribed),
     )
     .await;
-    long.commit().await.unwrap();
-    long_pool.close().await;
     let mut gate = feed_gate(
         format!(
-            "one transaction open, {UNSUBSCRIBED_WRITERS} unsubscribed tenants write \
-             {ROWS_PER_CHECK} rows a check, {LONG_TRANSACTION_HUB} tenants subscribed"
+            "held open, with writes: one transaction open, {UNSUBSCRIBED_WRITERS} unsubscribed \
+             tenants write {ROWS_PER_CHECK} rows a check, {LONG_TRANSACTION_HUB} tenants subscribed"
         ),
         samples,
-        NO_CHANGE_BUDGET,
+        HELD_OPEN_WITH_WRITES_BUDGET,
         rows,
         statements,
     );
@@ -899,8 +933,8 @@ async fn check_cost_gates(
     print_statement_breakdown(app).await;
     gates.push(feed_gate(
         format!(
-            "{ROWS_PER_CHECK} rows a check over {WRITER_TENANTS} subscribed tenants \
-             (1,000 a second), {FEED_TENANTS} tenants subscribed"
+            "busy: {ROWS_PER_CHECK} rows a check over {WRITER_TENANTS} groups \
+             (1,000 changes a second), {FEED_TENANTS} tenants subscribed"
         ),
         samples,
         CHANGES_BUDGET,
@@ -1454,12 +1488,12 @@ async fn feed_check_cost() {
     gates.push(burst_gate(&app, tenants[1], BurstStatistics::Stale).await);
     gates.push(burst_gate(&app, tenants[0], BurstStatistics::Fresh).await);
     println!(
-        "{:<104} {:>9} {:>9} {:>7} {:>10} {:>11}  gate",
+        "{:<120} {:>9} {:>9} {:>7} {:>10} {:>11}  gate",
         "feed check", "median", "p99", "budget", "rows/check", "stmts/check"
     );
     for gate in &gates {
         println!(
-            "{:<104} {:>9.2?} {:>9.2?} {:>7?} {:>10.1} {:>11.1}  {}",
+            "{:<120} {:>9.2?} {:>9.2?} {:>7?} {:>10.1} {:>11.1}  {}",
             gate.name,
             gate.median,
             gate.p99,
