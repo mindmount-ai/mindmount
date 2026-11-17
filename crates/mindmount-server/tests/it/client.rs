@@ -1646,6 +1646,29 @@ async fn a_refused_feed_is_a_503_unavailable() {
     assert_eq!(error.code(), Some(ErrorCode::Unavailable));
 }
 
+/// A ping is answered by the server's pong, which `next` reads without returning it and which
+/// refreshes `last_heard`: a mount with no subscriptions (and so no cursors) still hears its
+/// server.
+#[tokio::test]
+async fn a_ping_is_answered_and_the_pong_refreshes_last_heard() {
+    const QUIET: Duration = Duration::from_millis(500);
+    let app = TestApp::spawn().await;
+    let mut feed = client(&app).open_feed().await.unwrap();
+    let hello = tokio::time::timeout(QUIET * 10, feed.next())
+        .await
+        .expect("hello arrives");
+    assert!(matches!(hello, Some(Ok(ServerMessage::Hello { .. }))));
+    let after_hello = feed.last_heard();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    feed.ping().await.unwrap();
+    // No subscription, so no message comes: `next` reads the pong and keeps waiting.
+    assert!(
+        tokio::time::timeout(QUIET, feed.next()).await.is_err(),
+        "a pong is not a message"
+    );
+    assert!(feed.last_heard() > after_hello, "the pong was heard");
+}
+
 /// A server that says hello, then closes with 1013 and a frame that is not a message.
 #[tokio::test]
 async fn a_close_frame_ends_the_feed_with_its_code_and_a_bad_frame_is_an_error() {

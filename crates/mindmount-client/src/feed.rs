@@ -29,6 +29,8 @@ pub struct FeedConnection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     /// Set once the stream has ended, so `next` stays `None`.
     ended: bool,
+    /// When `next` last read a frame of any kind, a pong included.
+    last_heard: tokio::time::Instant,
 }
 
 impl Client {
@@ -61,6 +63,7 @@ impl Client {
             Ok((socket, _)) => Ok(FeedConnection {
                 socket,
                 ended: false,
+                last_heard: tokio::time::Instant::now(),
             }),
             Err(tungstenite::Error::Http(response)) => {
                 let body = response.body().as_deref().unwrap_or_default();
@@ -99,6 +102,21 @@ impl FeedConnection {
             .map_err(feed_error)
     }
 
+    /// Sends a websocket ping; the server's pong is read by `next`, which does not return it
+    /// but refreshes `last_heard`.
+    pub async fn ping(&mut self) -> Result<()> {
+        self.socket
+            .send(Message::Ping(Default::default()))
+            .await
+            .map_err(feed_error)
+    }
+
+    /// When `next` last read a frame from the server, of any kind (pongs included): a caller
+    /// tells a live connection from a silent one by it.
+    pub fn last_heard(&self) -> tokio::time::Instant {
+        self.last_heard
+    }
+
     /// The next server message. `None` once the feed has ended. A close frame is one
     /// `Err(ClientError::FeedClosed { code })` first (the code tells a drain, 1001, from a
     /// refusal to keep up, 1013, or an expired token, 1008); a lost socket is one
@@ -120,6 +138,7 @@ impl FeedConnection {
                 }
                 Some(Ok(frame)) => frame,
             };
+            self.last_heard = tokio::time::Instant::now();
             match frame {
                 Message::Text(text) => {
                     return Some(
