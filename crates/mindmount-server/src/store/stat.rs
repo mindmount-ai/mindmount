@@ -4,10 +4,11 @@ use std::sync::LazyLock;
 use mindmount_proto::ids::CarrierId;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
+use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
 
 use super::access::{Access, Need, Perm, Target, decide_target, principal_match};
-use super::node::{NodeRow, nodes_at_paths_sql};
+use super::node::{NodeRow, nodes_at_paths_by_key_sql, nodes_at_paths_sql};
 use super::resolver::{FollowFinal, Resolved, resolve, resolve_loaded};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -22,7 +23,16 @@ use crate::store::ids::TenantId;
 /// path whose chain holds a file or a link: its answer then never depends on it (a file or
 /// link at the path is answered from its own carrier, one on the way is an error or a link to
 /// follow). The token's scopes are applied in Rust, as `carrier_perm` applies them.
-pub static STAT_SQL: LazyLock<String> = LazyLock::new(|| {
+pub static STAT_SQL: LazyLock<String> = LazyLock::new(|| stat_sql(&nodes_at_paths_sql()));
+
+/// `STAT_SQL` as the change feed runs it, a generic plan for many tenants in one call
+/// (`feed::groups`): the chain's link targets are read by key (`nodes_at_paths_by_key_sql`), so
+/// the plan reads what it answers whatever the tenant's size.
+pub static FEED_STAT_SQL: LazyLock<String> =
+    LazyLock::new(|| stat_sql(&nodes_at_paths_by_key_sql()));
+
+/// The stat statement over `chain`, the statement of the chain's node rows (`$1`, `$2`).
+fn stat_sql(chain: &str) -> String {
     format!(
         "WITH chain AS ({chain})
          SELECT chain.*,
@@ -53,13 +63,12 @@ pub static STAT_SQL: LazyLock<String> = LazyLock::new(|| {
                  ORDER BY t.at
              ) AS readable_below
          ) below",
-        chain = nodes_at_paths_sql(),
         principal = principal_match(3, 4),
     )
-});
+}
 
 /// What `STAT_SQL` loaded, with the token's scopes applied.
-struct StatRows {
+pub struct StatRows {
     nodes: HashMap<FsPath, NodeRow>,
     perms: HashMap<CarrierId, Perm>,
     /// Per requested path, in order; `None` when the statement did not look (see `STAT_SQL`).
@@ -67,6 +76,43 @@ struct StatRows {
 }
 
 impl StatRows {
+    /// Reads `STAT_SQL`'s rows for `paths` requested paths (rows of `FEED_STAT_SQL` read the
+    /// same; other columns are ignored).
+    pub fn decode(rows: &[PgRow], caller: &Caller, paths: usize) -> AppResult<Self> {
+        let bypass = caller.bypasses_acl();
+        let mut loaded = Self {
+            nodes: HashMap::with_capacity(rows.len()),
+            perms: HashMap::with_capacity(rows.len()),
+            readable_below: vec![None; paths],
+        };
+        // Every row carries the same array: the statement computes it once for all paths.
+        if let Some(first) = rows.first() {
+            let readable_below: Vec<Option<bool>> =
+                first.try_get("readable_below").db("fetch_stat_rows")?;
+            loaded.readable_below = readable_below
+                .into_iter()
+                .map(|below| below.map(|below| below && (bypass || caller.scopes.read)))
+                .collect();
+        }
+        for row in rows {
+            let node = NodeRow::from_row(row).db("fetch_stat_rows")?;
+            let (read, write): (bool, bool) = (
+                row.try_get("can_read").db("fetch_stat_rows")?,
+                row.try_get("can_write").db("fetch_stat_rows")?,
+            );
+            let perm = Perm::capped_by_scopes(caller, read, write);
+            loaded.perms.insert(node.carrier_id, perm);
+            loaded.nodes.insert(node.path.clone(), node);
+        }
+        Ok(loaded)
+    }
+
+    /// Whether a loaded row is a link: some path may then resolve hop by hop, which reads
+    /// the database again.
+    pub fn has_link(&self) -> bool {
+        self.nodes.values().any(is_link)
+    }
+
     /// The loaded rows on `path`'s chain: what `resolve_loaded` reads for that path alone.
     fn chain_of(&self, path: &FsPath) -> HashMap<FsPath, NodeRow> {
         path.ancestors_and_self()
@@ -76,61 +122,56 @@ impl StatRows {
     }
 }
 
+/// `STAT_SQL`'s path parameters for `paths`: the union of their chains (`$2`), the paths
+/// (`$5`) and their descendant bounds (`$6`, `$7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatInputs {
+    pub chain: Vec<String>,
+    pub targets: Vec<String>,
+    pub below_lo: Vec<String>,
+    pub below_hi: Vec<String>,
+}
+
+impl StatInputs {
+    pub fn of(paths: &[FsPath]) -> Self {
+        let mut chain: Vec<String> = paths
+            .iter()
+            .flat_map(FsPath::ancestors_and_self)
+            .map(|step| step.as_str().to_owned())
+            .collect();
+        chain.sort_unstable();
+        chain.dedup();
+        let targets = paths.iter().map(|path| path.as_str().to_owned()).collect();
+        let (below_lo, below_hi) = paths.iter().map(FsPath::descendant_bounds).unzip();
+        Self {
+            chain,
+            targets,
+            below_lo,
+            below_hi,
+        }
+    }
+}
+
 async fn fetch_stat_rows(
     conn: &mut PgConnection,
     tenant: TenantId,
     caller: &Caller,
     paths: &[FsPath],
 ) -> AppResult<StatRows> {
-    let mut chain: Vec<String> = paths
-        .iter()
-        .flat_map(FsPath::ancestors_and_self)
-        .map(|step| step.as_str().to_owned())
-        .collect();
-    chain.sort_unstable();
-    chain.dedup();
-    let targets: Vec<&str> = paths.iter().map(FsPath::as_str).collect();
-    let (below_lo, below_hi): (Vec<String>, Vec<String>) =
-        paths.iter().map(FsPath::descendant_bounds).unzip();
-    let bypass = caller.bypasses_acl();
+    let inputs = StatInputs::of(paths);
     let rows = sqlx::query(sqlx::AssertSqlSafe(STAT_SQL.as_str()))
         .bind(tenant)
-        .bind(&chain)
+        .bind(&inputs.chain)
         .bind(&caller.principal)
         .bind(&caller.groups)
-        .bind(&targets)
-        .bind(below_lo)
-        .bind(below_hi)
-        .bind(bypass)
+        .bind(&inputs.targets)
+        .bind(&inputs.below_lo)
+        .bind(&inputs.below_hi)
+        .bind(caller.bypasses_acl())
         .fetch_all(&mut *conn)
         .await
         .db("fetch_stat_rows")?;
-
-    let mut loaded = StatRows {
-        nodes: HashMap::with_capacity(rows.len()),
-        perms: HashMap::with_capacity(rows.len()),
-        readable_below: vec![None; paths.len()],
-    };
-    // Every row carries the same array: the statement computes it once for all paths.
-    if let Some(first) = rows.first() {
-        let readable_below: Vec<Option<bool>> =
-            first.try_get("readable_below").db("fetch_stat_rows")?;
-        loaded.readable_below = readable_below
-            .into_iter()
-            .map(|below| below.map(|below| below && (bypass || caller.scopes.read)))
-            .collect();
-    }
-    for row in rows {
-        let node = NodeRow::from_row(&row).db("fetch_stat_rows")?;
-        let (read, write): (bool, bool) = (
-            row.try_get("can_read").db("fetch_stat_rows")?,
-            row.try_get("can_write").db("fetch_stat_rows")?,
-        );
-        let perm = Perm::capped_by_scopes(caller, read, write);
-        loaded.perms.insert(node.carrier_id, perm);
-        loaded.nodes.insert(node.path.clone(), node);
-    }
-    Ok(loaded)
+    StatRows::decode(&rows, caller, paths.len())
 }
 
 /// The entry for the node at `path`. A link in the final segment is reported itself (lstat),
@@ -171,9 +212,23 @@ pub async fn stat_many(
         return Ok(Vec::new());
     }
     let loaded = fetch_stat_rows(conn, tenant, caller, paths).await?;
+    answer_loaded(state, conn, tenant, caller, paths, &loaded).await
+}
+
+/// The stat answers of `paths` from what `STAT_SQL` (or `FEED_STAT_SQL`) loaded for them. A
+/// path with a link on its chain resolves hop by hop on `conn`, which must be scoped to the
+/// tenant then (`StatRows::has_link`).
+pub async fn answer_loaded(
+    state: &AppState,
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    caller: &Caller,
+    paths: &[FsPath],
+    loaded: &StatRows,
+) -> AppResult<Vec<(FsPath, AppResult<EntryMeta>)>> {
     let mut answers = Vec::with_capacity(paths.len());
     for (path, readable_below) in paths.iter().zip(&loaded.readable_below) {
-        let answer = match stat_loaded(conn, tenant, caller, path, &loaded, *readable_below).await {
+        let answer = match stat_loaded(conn, tenant, caller, path, loaded, *readable_below).await {
             Some(answer) => answer,
             None => stat_through_links(state, conn, tenant, caller, path).await,
         };

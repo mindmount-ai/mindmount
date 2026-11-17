@@ -17,7 +17,7 @@ use crate::auth::Caller;
 use crate::db::scope_to_tenant;
 use crate::error::{AppResult, DbContext};
 use crate::feed::hub::{ConnectionId, Hub};
-use crate::feed::lines::{ConnectionLines, tenant_lines};
+use crate::feed::lines::{CheckLines, ConnectionLines, FailedGroup, check_lines};
 use crate::feed::matching::match_rows;
 use crate::feed::rows::{CatchUp, FeedSnapshot, new_rows, open_check, tenant_rows_between};
 use crate::store::access::{paths_allow, readable_carrier_ids};
@@ -55,6 +55,12 @@ pub struct CheckOutcome {
     /// Connections that must start over. A start-over drops every folder of that connection,
     /// not only the subscribe's: the mount drops all its subscriptions and subscribes again.
     pub start_overs: Vec<ConnectionId>,
+    /// Groups whose reads failed. Their connections got no lines and their folders are
+    /// dropped from the hub; the check task answers them `start_over`, or closes them after
+    /// repeated failures.
+    pub failed_groups: Vec<FailedGroup>,
+    /// Groups whose reads succeeded: their failure count starts over.
+    pub groups_read: Vec<(TenantId, Caller)>,
 }
 
 /// One check from `since`: each pending subscribe is registered and caught up from its
@@ -110,6 +116,8 @@ struct Checked {
     confirmed: Vec<(ConnectionId, Vec<FsPath>, Vec<Refused>)>,
     start_overs: Vec<ConnectionId>,
     endings: Vec<(ConnectionId, FsPath)>,
+    failed_groups: Vec<FailedGroup>,
+    groups_read: Vec<(TenantId, Caller)>,
     rows_read: usize,
 }
 
@@ -131,11 +139,14 @@ impl Check<'_> {
         let rows = new_rows(tx, self.since).await?;
         self.checked.rows_read += rows.len();
         let matched = match_rows(hub, &rows);
-        for (tenant, matches) in &matched.per_tenant {
-            telemetry::count_feed_statements(1);
-            scope_to_tenant(tx, *tenant).await?;
-            let lines = tenant_lines(self.state, tx, hub, *tenant, matches).await?;
-            self.checked.add_lines(lines);
+        let per_tenant: Vec<_> = matched
+            .per_tenant
+            .iter()
+            .map(|(tenant, matches)| (*tenant, matches))
+            .collect();
+        let built = check_lines(self.state, tx, hub, &per_tenant).await?;
+        self.checked.add(built);
+        for matches in matched.per_tenant.values() {
             let endings = matches.endings.iter();
             self.checked
                 .endings
@@ -197,8 +208,13 @@ impl Check<'_> {
         let mut ended: HashSet<FsPath> = HashSet::new();
         if let Some(matches) = matched.per_tenant.get(&tenant) {
             ended.extend(matches.endings.iter().map(|(_, folder, _)| folder.clone()));
-            let lines = tenant_lines(self.state, tx, &alone, tenant, matches).await?;
-            self.checked.add_lines(lines);
+            let built = check_lines(self.state, tx, &alone, &[(tenant, matches)]).await?;
+            let failed = !built.failed.is_empty();
+            self.checked.add(built);
+            if failed {
+                // Not subscribed and not confirmed: the connection starts over.
+                return Ok(());
+            }
         }
         let confirmed: Vec<FsPath> = sorted
             .accepted
@@ -314,6 +330,12 @@ async fn visible_links_on_the_way(
 }
 
 impl Checked {
+    fn add(&mut self, built: CheckLines) {
+        self.add_lines(built.lines);
+        self.failed_groups.extend(built.failed);
+        self.groups_read.extend(built.read);
+    }
+
     fn add_lines(&mut self, lines: ConnectionLines) {
         for (conn, mut more) in lines {
             self.lines.entry(conn).or_default().append(&mut more);
@@ -327,7 +349,8 @@ impl Checked {
             hub.unsubscribe(*conn, std::slice::from_ref(folder));
         }
         let mut lines = self.lines;
-        for conn in &self.start_overs {
+        let failed = self.failed_groups.iter().flat_map(|group| &group.conns);
+        for conn in self.start_overs.iter().chain(failed) {
             hub.unsubscribe_all(*conn);
             lines.remove(conn);
         }
@@ -345,6 +368,8 @@ impl Checked {
                 lines,
                 confirmed: self.confirmed,
                 start_overs: self.start_overs,
+                failed_groups: self.failed_groups,
+                groups_read: self.groups_read,
             },
             rows_read: self.rows_read,
         }

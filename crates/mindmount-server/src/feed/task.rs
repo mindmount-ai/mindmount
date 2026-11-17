@@ -30,6 +30,13 @@ use crate::telemetry;
 /// behind is closed with 1013 and reconnects; the catch-up covers what it missed.
 pub const SEND_QUEUE_MESSAGES: usize = 1_000;
 
+/// A (tenant, caller) group whose reads fail this many checks in a row has its connections
+/// closed with 1011 instead of answered `start_over` again. A cause that lasts would otherwise
+/// repeat start_over, subscribe, catch-up and failure every check interval; the mount backs off
+/// after a 1011 (1 s doubling to 30 s), which slows its reconnects and this instance's logs. Three
+/// gives a passing cause (a lock, a restart) two retries first.
+pub const GROUP_FAILURES_BEFORE_CLOSE: u32 = 3;
+
 /// What a feed connection asks of the check task. Commands are applied in order at the start
 /// of the next check.
 #[derive(Debug)]
@@ -73,6 +80,9 @@ pub enum Outbound {
     /// The queue was full: the connection is dropped from the hub and gets nothing more. Close
     /// it with 1013 (`close_code::TRY_AGAIN_LATER`).
     Slow,
+    /// This connection's lines failed `GROUP_FAILURES_BEFORE_CLOSE` checks in a row: it is
+    /// dropped from the hub. Close it with 1011 (`close_code::INTERNAL`).
+    Failed,
 }
 
 /// A connection's queue. It holds one item more than `SEND_QUEUE_MESSAGES`, the room for
@@ -124,6 +134,7 @@ impl Feed {
             queues: HashMap::new(),
             pending: Vec::new(),
             start_overs: Vec::new(),
+            group_failures: HashMap::new(),
         };
         Self {
             inbox,
@@ -212,6 +223,8 @@ pub struct CheckTask {
     pending: Vec<PendingSubscribe>,
     /// Connections that sent an unparsable cursor, to answer `start_over`.
     start_overs: Vec<ConnectionId>,
+    /// Consecutive failed checks of each (tenant, caller) group that has connections.
+    group_failures: HashMap<(TenantId, Caller), u32>,
 }
 
 /// Starts the check task; it stops when `stop` is cancelled. The next check starts one
@@ -379,9 +392,10 @@ impl CheckTask {
         match run_once(state, &mut self.hub, &since, pending).await {
             Ok(outcome) => {
                 self.pending.clear();
+                let start_overs = self.weigh_failures(&outcome);
                 let kept = (!self.hub.is_empty()).then(|| outcome.snapshot.clone());
                 self.snapshot.send_replace(kept);
-                self.deliver(&outcome);
+                self.deliver(&outcome, &start_overs);
                 self.record_size();
             }
             Err(error) => {
@@ -390,17 +404,52 @@ impl CheckTask {
         }
     }
 
+    /// Counts each group's consecutive failures: a group read again starts over at 0, a group
+    /// with no connection left is forgotten. A failed group's connections are answered
+    /// `start_over` (returned), or, at `GROUP_FAILURES_BEFORE_CLOSE`, every connection of the
+    /// group is closed with 1011. Each failure is logged once, with the tenant and the error's
+    /// kind only.
+    fn weigh_failures(&mut self, outcome: &CheckOutcome) -> HashSet<ConnectionId> {
+        for (tenant, caller) in &outcome.groups_read {
+            self.group_failures.remove(&(*tenant, caller.clone()));
+        }
+        let mut start_overs = HashSet::new();
+        for group in &outcome.failed_groups {
+            tracing::warn!(tenant = %group.tenant, sqlstate = %group.sqlstate, "a feed group's reads failed");
+            let key = (group.tenant, group.caller.clone());
+            let failures = self.group_failures.entry(key.clone()).or_default();
+            *failures += 1;
+            if *failures < GROUP_FAILURES_BEFORE_CLOSE {
+                start_overs.extend(group.conns.iter().copied());
+                continue;
+            }
+            self.group_failures.remove(&key);
+            for conn in self.hub.connections_of(group.tenant, &group.caller) {
+                if let Some(queue) = self.queues.get(&conn) {
+                    let _ = queue.try_send(Outbound::Failed);
+                }
+                self.drop_connection(conn);
+            }
+        }
+        telemetry::count_feed_start_overs(start_overs.len());
+        let hub = &self.hub;
+        self.group_failures
+            .retain(|(tenant, caller), _| !hub.connections_of(*tenant, caller).is_empty());
+        start_overs
+    }
+
     /// Queues each connection's frames: its lines (catch-up lines first), its `confirmed`,
     /// a `start_over`, then the check's `cursor`. A `lines` frame is serialized once per
     /// caller and list of lines, the `cursor` frame once per check. A connection whose queue
     /// is full gets `Slow` and is dropped; one whose queue is gone is dropped silently.
-    fn deliver(&mut self, outcome: &CheckOutcome) {
+    fn deliver(&mut self, outcome: &CheckOutcome, failed: &HashSet<ConnectionId>) {
         let age_ms = u32::try_from(outcome.taken_at.elapsed().as_millis()).unwrap_or(u32::MAX);
         let cursor = frame(&ServerMessage::Cursor {
             cursor: outcome.snapshot.as_str().to_owned(),
             age_ms,
         });
-        let start_overs: HashSet<ConnectionId> = outcome.start_overs.iter().copied().collect();
+        let mut start_overs: HashSet<ConnectionId> = outcome.start_overs.iter().copied().collect();
+        start_overs.extend(failed);
         let mut lines_frames: HashMap<&Caller, Vec<(&[Line], Utf8Bytes)>> = HashMap::new();
         let mut dropped = Vec::new();
         for (conn, queue) in &self.queues {

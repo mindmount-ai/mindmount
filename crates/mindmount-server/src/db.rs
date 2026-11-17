@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
 
 use crate::error::{AppResult, DbContext, is_connection_lost};
 use crate::store::ids::TenantId;
@@ -161,14 +161,11 @@ fn tenant_scope_sql(tenant: TenantId, begin: &str, plan_setting: &str) -> Assert
 }
 
 /// Scopes a transaction that `Db` did not open (tenant creation starts one before the tenant
-/// exists) to `tenant`.
-pub(crate) async fn scope_to_tenant(
-    tx: &mut Transaction<'static, Postgres>,
-    tenant: TenantId,
-) -> AppResult<()> {
+/// exists) to `tenant`. Transaction-local: it must run inside a transaction.
+pub(crate) async fn scope_to_tenant(conn: &mut PgConnection, tenant: TenantId) -> AppResult<()> {
     sqlx::query("SELECT set_config('mindmount.tenant', $1, true)")
         .bind(tenant.to_string())
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await
         .db("scope_to_tenant")?;
     Ok(())

@@ -604,13 +604,16 @@ async fn ten_connections_of_one_caller_cost_one_stat() {
     for conn in &conns {
         assert_eq!(summary(&outcome, *conn), ["entry /p/f.md"]);
     }
+    // Every group's stat runs inside one call of the group function; one group means one
+    // stat.
+    assert_eq!(outcome.groups_read.len(), 1, "one caller, one group");
     let statements = statements_of(&app, role).await;
-    let stats: i64 = statements
+    let calls: i64 = statements
         .iter()
-        .filter(|(query, _)| query.contains("readable_below"))
+        .filter(|(query, _)| query.contains("mindmount_feed_groups"))
         .map(|(_, calls)| calls)
         .sum();
-    assert_eq!(stats, 1, "{statements:#?}");
+    assert_eq!(calls, 1, "{statements:#?}");
 }
 
 #[tokio::test]
@@ -678,6 +681,62 @@ async fn after_a_check_the_connection_has_no_tenant_set() {
         ["entry /p/f.md"],
         "the check set a tenant"
     );
+
+    let tenant: Option<String> =
+        sqlx::query_scalar("SELECT nullif(current_setting('mindmount.tenant', true), '')")
+            .fetch_one(app.state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(tenant, None);
+}
+
+/// A token whose group claim holds a NUL character: Postgres cannot take the value, so the
+/// reads of this caller's group fail, and only this group's.
+fn failing_reader(principal: &str) -> Caller {
+    Caller {
+        groups: vec!["bad\0group".to_owned()],
+        ..reader(principal)
+    }
+}
+
+/// One call reads every group; a group whose reads fail gets no lines and loses its folders,
+/// and the other groups get theirs.
+#[tokio::test]
+async fn a_group_whose_reads_fail_gets_no_lines_and_the_others_get_theirs() {
+    let app = TestApp::spawn().await;
+    let mut feed = Feed::new(&app).await;
+    let alice = feed.connect(reader("alice"), &["/p"]);
+    let mallory = feed.connect(failing_reader("mallory"), &["/p"]);
+    app.root().seed_text("/p/f.md", "x").await;
+    let outcome = feed.check().await;
+
+    assert_eq!(summary(&outcome, alice), ["entry /p/f.md"]);
+    assert_eq!(summary(&outcome, mallory), none());
+    let [failed] = &outcome.failed_groups[..] else {
+        panic!("one failed group: {:?}", outcome.failed_groups)
+    };
+    assert_eq!(failed.conns, [mallory]);
+    assert_eq!(failed.sqlstate, "22P05", "an untranslatable character");
+    assert!(
+        feed.hub.folders_of(mallory).is_empty(),
+        "its folders are dropped"
+    );
+    assert_eq!(feed.hub.folders_of(alice), paths(&["/p"]));
+    assert_eq!(outcome.groups_read.len(), 1);
+}
+
+/// The group call sets each group's tenant and puts the setting back, even when a group
+/// fails; the check's transaction ends with a rollback.
+#[tokio::test]
+async fn after_a_check_whose_group_failed_the_connection_has_no_tenant_set() {
+    let app = TestApp::spawn_with(|config| config.limits.database.db_max_connections = 1).await;
+    let mut feed = Feed::new(&app).await;
+    let alice = feed.connect(reader("alice"), &["/p"]);
+    feed.connect(failing_reader("mallory"), &["/p"]);
+    app.root().seed_text("/p/f.md", "x").await;
+    let outcome = feed.check().await;
+    assert_eq!(summary(&outcome, alice), ["entry /p/f.md"]);
+    assert_eq!(outcome.failed_groups.len(), 1);
 
     let tenant: Option<String> =
         sqlx::query_scalar("SELECT nullif(current_setting('mindmount.tenant', true), '')")

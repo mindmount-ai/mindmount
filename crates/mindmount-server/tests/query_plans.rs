@@ -20,8 +20,12 @@ use mindmount_server::expiry::{
     EXPIRED_VERSIONS_SQL, EXPIRY_BATCH, LOCK_NODES_SQL,
     LOCK_VERSIONS_SQL as EXPIRY_LOCK_VERSIONS_SQL,
 };
-use mindmount_server::feed::rows::{CATCH_UP_SQL, FEED_ROWS_QUERY, FeedSnapshot, open_check};
+use mindmount_server::feed::rows::{
+    CATCH_UP_SQL, FEED_IN_PROGRESS_QUERY, FEED_NEW_RANGE_QUERY, FEED_NODES_QUERY, FeedSnapshot,
+    open_check,
+};
 use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
+use mindmount_server::store::access::readable_carriers_sql;
 use mindmount_server::store::advisory_locks::LOCK_PATHS_READING_SETTINGS_SQL;
 use mindmount_server::store::anchors::LIST_ANCHORS_SQL;
 use mindmount_server::store::at::{
@@ -58,7 +62,7 @@ use mindmount_server::store::restore::FOLDER_CHANGED_SINCE_SQL;
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
-use mindmount_server::store::stat::STAT_SQL;
+use mindmount_server::store::stat::{FEED_STAT_SQL, STAT_SQL};
 use mindmount_server::store::versions::{
     END_NEWEST_MANY_SQL, MERGE_MANY_SQL, READ_VERSION_CONTENT_SQL, RECORD_VERSIONS_SQL,
     RELEASE_VERSIONS_SQL,
@@ -1033,6 +1037,9 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     // Last: it ends and expires versions and adds folder rows, which the checks above must
     // not see.
     expiry_pass_uses_the_expiry_index(&seeded).await;
+    // After all: it adds thousands of tenants, which change the estimates the checks above
+    // were written against (target/issue-drafts/generic-plan-tenant-skew.md).
+    feed_group_reads_probe_by_key_among_many_tenants(&seeded).await;
 }
 
 /// Queued deletes and pending uploads per tenant: one in a hundred due or stale.
@@ -1673,10 +1680,16 @@ const MIGRATION_0010: &str = include_str!("../../../migrations/0010_change_feed.
 /// generic. Run first inside `hot_queries_use_indexes_as_the_rls_role`, which holds
 /// `NEIGHBOUR_SEEDING`; `seeded` has already seeded its data, so its place changes no plan.
 async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
-    assert!(
-        MIGRATION_0010.contains(FEED_ROWS_QUERY),
-        "FEED_ROWS_QUERY must be the text mindmount_feed_rows runs"
-    );
+    for query in [
+        FEED_NEW_RANGE_QUERY,
+        FEED_IN_PROGRESS_QUERY,
+        FEED_NODES_QUERY,
+    ] {
+        assert!(
+            MIGRATION_0010.contains(query),
+            "mindmount_feed_rows must run this text:\n{query}"
+        );
+    }
     let app = &seeded.app;
     let owner = app.owner_pool().await;
     let from = FeedSnapshot::parse(app.state.db.pool(), EARLIEST_CURSOR)
@@ -1685,22 +1698,49 @@ async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
         .unwrap();
     let until = check_snapshot(app).await;
 
-    let check = feed_rows_plan(owner).await;
-    assert!(
-        !seq_scans(&check, ""),
-        "the check scans a table:\n{check:#}"
-    );
-    for partition in 0..PARTITIONS {
-        let index = format!("changes_p{partition}{XID_INDEX}");
-        let probes = index_names(&check)
-            .iter()
-            .filter(|name| **name == index)
-            .count();
-        assert_eq!(
-            probes, 2,
-            "each arm of the check probes {index} once:\n{check:#}"
+    for query in [FEED_NEW_RANGE_QUERY, FEED_IN_PROGRESS_QUERY] {
+        let check = feed_rows_plan(owner, query).await;
+        assert!(
+            !seq_scans(&check, ""),
+            "the check scans a table:\n{check:#}"
         );
+        for partition in 0..PARTITIONS {
+            let index = format!("changes_p{partition}{XID_INDEX}");
+            let probes = index_names(&check)
+                .iter()
+                .filter(|name| **name == index)
+                .count();
+            assert_eq!(
+                probes, 1,
+                "each statement of the check probes {index} once:\n{check:#}"
+            );
+        }
     }
+    // The node lookup of the rows found: `found_rows` is the function's variable.
+    let nodes_query = FEED_NODES_QUERY.replace("found_rows", "$1::public.changes[]");
+    let lookup = feed_rows_plan(owner, &nodes_query).await;
+    assert!(
+        !seq_scans(&lookup, ""),
+        "the node lookup scans a table:\n{lookup:#}"
+    );
+    // Partitions of a few rows tie on cost and may take another index of the tenant; the
+    // tested tenant's large partition must be probed by its primary key.
+    let partition: String = sqlx::query_scalar(
+        "SELECT tableoid::regclass::text FROM nodes WHERE tenant_id = $1 LIMIT 1",
+    )
+    .bind(seeded.tenant)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    let probes: Vec<String> = index_names(&lookup)
+        .into_iter()
+        .filter(|name| name.starts_with(&format!("{partition}_")))
+        .collect();
+    assert_eq!(
+        probes,
+        [format!("{partition}_pkey")],
+        "the node lookup does not probe the tested tenant's partition by key:\n{lookup:#}"
+    );
 
     let tenant = TenantId::new(seeded.spread_tenant);
     let mut planner = Planner::open_for(app, tenant).await;
@@ -1806,9 +1846,9 @@ async fn check_snapshot(app: &TestApp) -> FeedSnapshot {
     snapshot
 }
 
-/// `FEED_ROWS_QUERY` planned as `mindmount_feed_rows` runs it: as the table owner, under the
-/// function's own settings (`proconfig`), as a generic plan.
-async fn feed_rows_plan(owner: &sqlx::PgPool) -> Value {
+/// A statement of `mindmount_feed_rows` planned as the function runs it: as the table owner,
+/// under the function's own settings (`proconfig`), as a generic plan.
+async fn feed_rows_plan(owner: &sqlx::PgPool, query: &str) -> Value {
     let mut tx = owner.begin().await.unwrap();
     let settings: Vec<String> = sqlx::query_scalar(
         "SELECT unnest(proconfig) FROM pg_proc
@@ -1826,7 +1866,7 @@ async fn feed_rows_plan(owner: &sqlx::PgPool) -> Value {
             .await
             .unwrap();
     }
-    let explain = format!("EXPLAIN (GENERIC_PLAN, FORMAT JSON) {FEED_ROWS_QUERY}");
+    let explain = format!("EXPLAIN (GENERIC_PLAN, FORMAT JSON) {query}");
     let row = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
         .fetch_one(&mut *tx)
         .await
@@ -1834,4 +1874,124 @@ async fn feed_rows_plan(owner: &sqlx::PgPool) -> Value {
     let plan: Value = row.try_get(0).unwrap();
     tx.rollback().await.unwrap();
     plan
+}
+
+/// Small tenants seeded for the feed's group reads: many per partition, the tested tenant's
+/// partition included, each with a few nodes and a grant, as a real database has.
+const SKEW_TENANTS: i64 = 4_000;
+const SKEW_NODES_PER_TENANT: i64 = 20;
+/// Not `/`: `NEIGHBOUR_TENANTS` are the tenants with a root.
+const SKEW_FOLDER: &str = "/skew";
+
+/// The statements of `mindmount_feed_groups` run as generic plans for every tenant. With
+/// thousands of small tenants in every partition, a generic plan estimates one tenant at a
+/// few rows, and a join by key may then read all of a large tenant's nodes (the issue draft
+/// target/issue-drafts/generic-plan-tenant-skew.md). For the large seeded tenant, the feed's
+/// stat (`FEED_STAT_SQL`) and readable carriers must stay key lookups and range probes.
+async fn feed_group_reads_probe_by_key_among_many_tenants(seeded: &Seeded) {
+    let app = &seeded.app;
+    let owner = app.owner_pool().await;
+    sqlx::query(
+        "WITH anchors AS (
+             INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+             SELECT u, u, $1, 'dir', u, 's', 's'
+             FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, $2)) t
+             RETURNING tenant_id),
+         grants AS (
+             INSERT INTO acl_entries (tenant_id, acl_node_id, principal_type, principal_id,
+                                      can_read, can_write, granted_by)
+             SELECT tenant_id, tenant_id, 'user', $4, true, false, 's' FROM anchors)
+         INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT a.tenant_id, $1 || '/d' || i, 'dir', a.tenant_id, 's', 's'
+         FROM anchors a CROSS JOIN generate_series(1, $3) i",
+    )
+    .bind(SKEW_FOLDER)
+    .bind(SKEW_TENANTS)
+    .bind(SKEW_NODES_PER_TENANT)
+    .bind(STAT_PRINCIPAL)
+    .execute(owner)
+    .await
+    .unwrap();
+    app.owner_raw("ANALYZE nodes; ANALYZE acl_entries;").await;
+
+    let tenant = seeded.tenant;
+    let mut planner = Planner::open(seeded).await;
+    apply_function_settings(&mut planner.tx, "mindmount_feed_groups(text[])").await;
+    let folder = FsPath::parse("/kb/f7").unwrap();
+    let deep_file = folder.join("doc1507.md").unwrap();
+    let missing_name = folder.join("missing.md").unwrap();
+    for (label, paths) in [
+        ("feed group stat: a deep file", vec![deep_file.clone()]),
+        (
+            "feed group stat: a check's batch",
+            vec![deep_file, missing_name, folder.clone()],
+        ),
+    ] {
+        let mut chain: Vec<String> = paths
+            .iter()
+            .flat_map(FsPath::ancestors_and_self)
+            .map(|step| step.as_str().to_owned())
+            .collect();
+        chain.sort_unstable();
+        chain.dedup();
+        let targets: Vec<String> = paths.iter().map(|path| path.as_str().to_owned()).collect();
+        let (below_lo, below_hi): (Vec<String>, Vec<String>) =
+            paths.iter().map(FsPath::descendant_bounds).unzip();
+        let [_, generic] = planner
+            .check(label, &FEED_STAT_SQL, |q| {
+                q.bind(tenant)
+                    .bind(chain)
+                    .bind(STAT_PRINCIPAL)
+                    .bind(Vec::<String>::new())
+                    .bind(targets)
+                    .bind(below_lo)
+                    .bind(below_hi)
+                    .bind(false)
+            })
+            .await;
+        assert!(
+            uses_index(&generic, NODES_PATH_INDEX) && uses_index(&generic, ACL_ENTRIES_INDEX),
+            "{label} does not use the nodes path index and an acl_entries index:\n{generic:#}"
+        );
+        assert!(
+            !seq_scans(&generic, ""),
+            "{label} scans a table:\n{generic:#}"
+        );
+    }
+    let [_, generic] = planner
+        .check(
+            "feed group: readable carriers",
+            &readable_carriers_sql(),
+            |q| {
+                q.bind(tenant)
+                    .bind(STAT_PRINCIPAL)
+                    .bind(Vec::<String>::new())
+            },
+        )
+        .await;
+    assert!(
+        !seq_scans(&generic, ""),
+        "the readable carriers scan a table:\n{generic:#}"
+    );
+    planner.assert_indexed();
+}
+
+/// The settings a function runs its statements under (`proconfig`), set on `tx` for the rest
+/// of it, so a plan taken there is the plan the function runs.
+async fn apply_function_settings(tx: &mut Transaction<'static, Postgres>, function: &str) {
+    let settings: Vec<String> =
+        sqlx::query_scalar("SELECT unnest(proconfig) FROM pg_proc WHERE oid = $1::regprocedure")
+            .bind(function)
+            .fetch_all(&mut **tx)
+            .await
+            .unwrap();
+    for setting in &settings {
+        let (name, value) = setting.split_once('=').unwrap();
+        sqlx::query("SELECT set_config($1, $2, true)")
+            .bind(name)
+            .bind(value)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+    }
 }

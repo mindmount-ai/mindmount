@@ -136,23 +136,34 @@ pub async fn open_check(
     Ok((tx, snapshot))
 }
 
-/// The statement `mindmount_feed_rows` runs (migration `0010_change_feed.sql`), `$1` being
-/// `since`. Kept here because a SECURITY DEFINER function is not inlined: planning
-/// `SELECT * FROM mindmount_feed_rows($1)` shows only a function scan, so query_plans plans
-/// this text. The migration holds the same text, which a test checks.
-pub const FEED_ROWS_QUERY: &str = "\
-SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id,
-       n.acl_node_id, n.kind = 'link'
-FROM public.changes c
-LEFT JOIN public.nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
+/// The statements `mindmount_feed_rows` (migration `0010_change_feed.sql`) runs, `$1` being
+/// `since`. Kept here because a SECURITY DEFINER function is not inlined: planning `SELECT *
+/// FROM mindmount_feed_rows($1)` shows only a function scan, so query_plans plans these texts.
+/// The migration holds the same texts, which a test checks.
+///
+/// The rows that started at or after `since`'s xmax: one range probe of `changes_xid` per
+/// partition.
+pub const FEED_NEW_RANGE_QUERY: &str = "\
+SELECT c FROM public.changes c
 WHERE c.xid >= pg_catalog.pg_snapshot_xmax($1)
-  AND c.xid < pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())
-UNION ALL
+  AND c.xid < pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())";
+
+/// The rows of the transactions in progress at `since`: one lookup of `changes_xid` per
+/// partition and transaction. Run only when there were any.
+pub const FEED_IN_PROGRESS_QUERY: &str = "\
+SELECT c FROM public.changes c
+WHERE c.xid = ANY(ARRAY(SELECT pg_catalog.pg_snapshot_xip($1)))";
+
+/// The routing columns of the rows found (`found_rows`, the function's variable), each with
+/// its node now: one primary-key probe per row. Run only when rows were found.
+pub const FEED_NODES_QUERY: &str = "\
 SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id,
        n.acl_node_id, n.kind = 'link'
-FROM public.changes c
-LEFT JOIN public.nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
-WHERE c.xid = ANY(ARRAY(SELECT pg_catalog.pg_snapshot_xip($1)))";
+FROM pg_catalog.unnest(found_rows) c
+LEFT JOIN LATERAL (
+    SELECT n.acl_node_id, n.kind FROM public.nodes n
+    WHERE n.tenant_id = c.tenant_id AND n.id = c.node_id
+    OFFSET 0) n ON true";
 
 /// The rows of every tenant committed after `since` and visible in the check's snapshot.
 pub async fn new_rows(

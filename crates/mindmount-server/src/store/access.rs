@@ -687,6 +687,14 @@ pub enum Target<'a> {
 }
 
 /// Carriers the caller may read, for `acl_node_id = ANY(..)` filters.
+/// The carriers the principal (`$2`) and its groups (`$3`) may read in the tenant (`$1`).
+pub fn readable_carriers_sql() -> String {
+    format!(
+        "SELECT DISTINCT acl_node_id FROM acl_entries WHERE tenant_id = $1 AND can_read AND {}",
+        principal_match(2, 3)
+    )
+}
+
 pub async fn readable_carrier_ids(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -698,16 +706,13 @@ pub async fn readable_carrier_ids(
     if !caller.scopes.read {
         return Ok(Readable::Only(CarrierIds::from(Vec::new())));
     }
-    let ids: Vec<CarrierId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT DISTINCT acl_node_id FROM acl_entries WHERE tenant_id = $1 AND can_read AND {}",
-        principal_match(2, 3)
-    )))
-    .bind(tenant)
-    .bind(&caller.principal)
-    .bind(&caller.groups)
-    .fetch_all(&mut *conn)
-    .await
-    .db("readable_carrier_ids")?;
+    let ids: Vec<CarrierId> = sqlx::query_scalar(sqlx::AssertSqlSafe(readable_carriers_sql()))
+        .bind(tenant)
+        .bind(&caller.principal)
+        .bind(&caller.groups)
+        .fetch_all(&mut *conn)
+        .await
+        .db("readable_carrier_ids")?;
     Ok(Readable::Only(CarrierIds::from(ids)))
 }
 

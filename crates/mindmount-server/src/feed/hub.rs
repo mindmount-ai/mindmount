@@ -156,6 +156,18 @@ impl Hub {
             .unwrap_or_default()
     }
 
+    /// The connections of `caller` in `tenant`.
+    pub fn connections_of(&self, tenant: TenantId, caller: &Caller) -> Vec<ConnectionId> {
+        let mut conns: Vec<ConnectionId> = self
+            .connections
+            .iter()
+            .filter(|(_, connection)| connection.tenant == tenant && connection.caller == *caller)
+            .map(|(conn, _)| *conn)
+            .collect();
+        conns.sort_unstable();
+        conns
+    }
+
     pub fn connection_count(&self) -> usize {
         self.connections.len()
     }

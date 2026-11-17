@@ -275,6 +275,21 @@ pub fn nodes_at_paths_sql() -> String {
     select_nodes("n.path = ANY($2)")
 }
 
+/// `NODE_FROM` with each link's target read by one primary-key probe of the tenant (`$1`).
+/// `OFFSET 0` keeps the probe a probe: as a generic plan, which does not know the tenant, the
+/// planner could otherwise hash all of a large tenant's nodes to join one target.
+const NODE_FROM_BY_KEY: &str = "nodes n LEFT JOIN LATERAL (
+         SELECT t.path, t.acl_node_id, t.kind FROM nodes t
+         WHERE t.tenant_id = $1 AND t.id = n.target_id OFFSET 0) t ON true";
+
+/// `nodes_at_paths_sql` for statements that run as generic plans: the same rows, with the
+/// link targets read by key (`NODE_FROM_BY_KEY`).
+pub fn nodes_at_paths_by_key_sql() -> String {
+    format!(
+        "SELECT {NODE_COLUMNS} FROM {NODE_FROM_BY_KEY} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
+    )
+}
+
 /// The node row `id`; an error when it does not exist.
 pub async fn fetch_node(
     conn: &mut PgConnection,

@@ -3,6 +3,7 @@
 
 pub mod check;
 pub mod connection;
+pub mod groups;
 pub mod hub;
 pub mod lines;
 pub mod matching;

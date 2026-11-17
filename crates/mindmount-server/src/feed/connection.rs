@@ -60,7 +60,8 @@ enum End {
     GoingAway(GoingAwayReason),
     /// The mount sent a message that is not one of the feed's: 1002.
     Protocol,
-    /// The instance could not answer the mount (a database error): 1011.
+    /// The instance could not answer the mount (a database error, or this token's lines
+    /// failed `GROUP_FAILURES_BEFORE_CLOSE` checks in a row): 1011.
     Failed,
 }
 
@@ -171,6 +172,7 @@ impl Connection {
                     self.write_watched(bytes, &queue, &draining).await
                 }
                 Event::Queued(Some(Outbound::Slow)) => Err(End::GoingAway(GoingAwayReason::Slow)),
+                Event::Queued(Some(Outbound::Failed)) => Err(End::Failed),
                 // The check task stopped: the instance is going away.
                 Event::Queued(None) => Err(End::GoingAway(GoingAwayReason::Drain)),
                 Event::Refilled => Ok(()),

@@ -12,7 +12,7 @@ use mindmount_server::auth::{Caller, Scopes};
 use mindmount_server::db::Db;
 use mindmount_server::feed::hub::ConnectionId;
 use mindmount_server::feed::task::{
-    CheckTask, Command, Feed, Outbound, SEND_QUEUE_MESSAGES, queue,
+    CheckTask, Command, Feed, GROUP_FAILURES_BEFORE_CLOSE, Outbound, SEND_QUEUE_MESSAGES, queue,
 };
 use tokio::sync::mpsc;
 
@@ -41,11 +41,20 @@ impl Driven {
     }
 
     async fn register(&self, app: &TestApp, conn: ConnectionId) -> mpsc::Receiver<Outbound> {
+        self.register_as(app, conn, reader("alice")).await
+    }
+
+    async fn register_as(
+        &self,
+        app: &TestApp,
+        conn: ConnectionId,
+        caller: Caller,
+    ) -> mpsc::Receiver<Outbound> {
         let (sender, receiver) = queue();
         self.feed.send(Command::Register {
             conn,
             tenant: app.tenant_id().await,
-            caller: reader("alice"),
+            caller,
             queue: sender,
         });
         receiver
@@ -75,7 +84,7 @@ fn messages(items: &[Outbound]) -> Vec<ServerMessage> {
         .iter()
         .map(|item| match item {
             Outbound::Frame(bytes) => serde_json::from_str(bytes.as_str()).unwrap(),
-            Outbound::Slow => panic!("unexpected Slow in {items:?}"),
+            Outbound::Slow | Outbound::Failed => panic!("unexpected end in {items:?}"),
         })
         .collect()
 }
@@ -125,7 +134,7 @@ async fn a_check_queues_lines_then_confirmed_then_cursor_and_shares_the_bytes() 
     assert_eq!(kinds(&second), ["lines", "confirmed", "cursor"]);
     let shared = |items: &[Outbound], at: usize| match &items[at] {
         Outbound::Frame(bytes) => bytes.as_str().as_ptr(),
-        Outbound::Slow => unreachable!(),
+        Outbound::Slow | Outbound::Failed => unreachable!(),
     };
     assert_eq!(
         shared(&first, 0),
@@ -284,4 +293,76 @@ async fn a_subscribe_of_fifty_folders_runs_one_catch_up() {
         3,
         "warm-up, the fifty, the merged two halves"
     );
+}
+
+/// A token whose group claim holds a NUL character: Postgres cannot take the value, so every
+/// read of this caller's group fails, and only this group's.
+fn failing_caller() -> Caller {
+    Caller {
+        groups: vec!["bad\0group".to_owned()],
+        ..reader("mallory")
+    }
+}
+
+/// A group whose reads fail gets `start_over` twice, then its connection is closed with 1011
+/// at the third failure in a row, while another caller's connection gets its lines and every
+/// cursor.
+#[tokio::test]
+async fn a_group_that_fails_three_checks_in_a_row_is_closed_with_1011() {
+    const MALLORY: ConnectionId = ConnectionId(3);
+    let app = TestApp::spawn().await;
+    let mut driven = Driven::new();
+    let mut alice = driven.register(&app, ALICE).await;
+    let mut mallory = driven.register_as(&app, MALLORY, failing_caller()).await;
+    driven.subscribe(&app, ALICE, &["/p"]).await;
+    driven.subscribe(&app, MALLORY, &["/p"]).await;
+    driven.task.check(&app.state).await;
+    assert_eq!(kinds(&queued(&mut alice)), ["confirmed", "cursor"]);
+    assert_eq!(kinds(&queued(&mut mallory)), ["confirmed", "cursor"]);
+
+    for round in 1..=GROUP_FAILURES_BEFORE_CLOSE {
+        app.root().seed_text(&format!("/p/f{round}.md"), "x").await;
+        driven.task.check(&app.state).await;
+        assert_eq!(
+            kinds(&queued(&mut alice)),
+            ["lines", "cursor"],
+            "round {round}: the other caller is served"
+        );
+        let got = queued(&mut mallory);
+        if round < GROUP_FAILURES_BEFORE_CLOSE {
+            let expected: &[&str] = if round == 1 {
+                &["start_over", "cursor"]
+            } else {
+                &["confirmed", "start_over", "cursor"]
+            };
+            assert_eq!(kinds(&got), expected, "round {round}");
+            assert!(driven.task.hub().folders_of(MALLORY).is_empty());
+            // The mount subscribes again from the start_over cursor.
+            let Some(ServerMessage::StartOver { cursor }) = messages(&got)
+                .into_iter()
+                .find(|message| matches!(message, ServerMessage::StartOver { .. }))
+            else {
+                unreachable!()
+            };
+            let cursor =
+                mindmount_server::feed::rows::FeedSnapshot::parse(app.state.db.pool(), &cursor)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            driven.feed.send(Command::Subscribe {
+                conn: MALLORY,
+                folders: vec![p("/p")],
+                cursor,
+            });
+        } else {
+            assert!(
+                matches!(&got[..], [.., Outbound::Failed]),
+                "round {round}: closed with 1011, got {got:?}"
+            );
+            assert!(driven.task.hub().connection(MALLORY).is_none());
+        }
+    }
+    app.root().seed_text("/p/after.md", "x").await;
+    driven.task.check(&app.state).await;
+    assert_eq!(kinds(&queued(&mut alice)), ["lines", "cursor"]);
 }

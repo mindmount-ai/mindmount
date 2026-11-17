@@ -1,5 +1,5 @@
-//! One tenant's lines (spec Design §3, check task steps 3, 5 and 6; decisions 2, 6 and 13).
-//! Everything here runs inside the check's transaction under the tenant's row-level
+//! A check's lines (spec Design §3, check task steps 3, 5 and 6; decisions 2, 6 and 13).
+//! Everything here runs inside the check's transaction under each tenant's row-level
 //! security: the carrier filter reads the token's readable carriers, and each line's content
 //! is what the stat code answers for the token, never a second rule written for the feed.
 
@@ -12,13 +12,14 @@ use sqlx::PgConnection;
 
 use crate::app::AppState;
 use crate::auth::Caller;
+use crate::db::scope_to_tenant;
 use crate::error::AppResult;
-use crate::feed::check::carrier_statements;
+use crate::feed::groups::{GroupAsk, GroupRead, read_groups};
 use crate::feed::hub::{ConnectionId, Hub};
 use crate::feed::matching::{Candidate, Side, TenantMatches};
-use crate::store::access::{Readable, paths_allow, readable_carrier_ids};
+use crate::store::access::{Readable, paths_allow};
 use crate::store::ids::TenantId;
-use crate::store::stat::stat_many;
+use crate::store::stat::{StatRows, answer_loaded};
 use crate::telemetry;
 
 /// More `entry` and `gone` lines than this for one folder in one check become one `relist`
@@ -29,38 +30,90 @@ pub const COLLAPSE_ABOVE: usize = 100;
 /// order.
 pub type ConnectionLines = HashMap<ConnectionId, Vec<Line>>;
 
-/// The lines `matches` give each of the tenant's connections in `hub`. Lines are built once
-/// per caller, the whole caller (principal, groups, scopes and token paths), and copied to
-/// each of its connections: ten mounts of one agent cost one stat, and an admin token's
-/// answer never reaches another token of the same principal.
-///
-/// The tenant must be set on `conn` already.
-pub async fn tenant_lines(
+/// A (tenant, caller) group whose reads failed in a check: its connections start over (or
+/// are closed after repeated failures, `feed::task`); the other groups are unaffected.
+#[derive(Debug, Clone)]
+pub struct FailedGroup {
+    pub tenant: TenantId,
+    pub caller: Caller,
+    pub conns: Vec<ConnectionId>,
+    /// The error's kind (SQLSTATE), for the log; never a path or row data.
+    pub sqlstate: String,
+}
+
+/// What a check's matches give the connections.
+#[derive(Debug, Default)]
+pub struct CheckLines {
+    pub lines: ConnectionLines,
+    pub failed: Vec<FailedGroup>,
+    /// The groups whose reads succeeded.
+    pub read: Vec<(TenantId, Caller)>,
+}
+
+/// The lines `matched` give each connection in `hub`. Lines are built once per caller, the
+/// whole caller (principal, groups, scopes and token paths), and copied to each of its
+/// connections: ten mounts of one agent cost one stat, and an admin token's answer never
+/// reaches another token of the same principal. Every group's reads go to the database in
+/// one call (`feed::groups`); a group whose reads fail is reported in `failed` and gets no
+/// lines, and the others get theirs.
+pub async fn check_lines(
     state: &AppState,
     conn: &mut PgConnection,
     hub: &Hub,
-    tenant: TenantId,
-    matches: &TenantMatches,
-) -> AppResult<ConnectionLines> {
-    let mut lines = ConnectionLines::new();
-    for (connection, folder, reason) in &matches.endings {
-        lines.entry(*connection).or_default().push(Line::Ended {
-            folder: folder.clone(),
-            reason: *reason,
-        });
-    }
-    for group in caller_groups(hub, tenant, matches) {
-        let built = group_lines(state, conn, hub, tenant, &group, matches).await?;
-        for line in built {
-            let folder = line_folder(&line);
-            for connection in hub.subscribers(tenant, &folder) {
-                if group.conns.contains(connection) {
-                    lines.entry(*connection).or_default().push(line.clone());
-                }
+    matched: &[(TenantId, &TenantMatches)],
+) -> AppResult<CheckLines> {
+    let mut out = CheckLines::default();
+    let mut works: Vec<GroupWork<'_, '_>> = Vec::new();
+    for (tenant, matches) in matched {
+        for (connection, folder, reason) in &matches.endings {
+            out.lines.entry(*connection).or_default().push(Line::Ended {
+                folder: folder.clone(),
+                reason: *reason,
+            });
+        }
+        for group in caller_groups(hub, *tenant, matches) {
+            let work = GroupWork::new(hub, *tenant, group, matches);
+            if !work.asked.is_empty() {
+                works.push(work);
             }
         }
     }
-    Ok(lines)
+    let asks: Vec<GroupAsk<'_>> = works
+        .iter()
+        .map(|work| GroupAsk {
+            tenant: work.tenant,
+            caller: work.group.caller,
+            paths: work.asked.clone(),
+        })
+        .collect();
+    let reads = read_groups(conn, &asks).await?;
+    for (work, read) in works.iter().zip(reads) {
+        match read {
+            GroupRead::Failed { sqlstate } => {
+                let mut conns: Vec<ConnectionId> = work.group.conns.iter().copied().collect();
+                conns.sort_unstable();
+                out.failed.push(FailedGroup {
+                    tenant: work.tenant,
+                    caller: work.group.caller.clone(),
+                    conns,
+                    sqlstate,
+                });
+            }
+            GroupRead::Read { readable, loaded } => {
+                let built = work.lines(state, conn, &readable, &loaded).await?;
+                for line in built {
+                    let folder = line_folder(&line);
+                    for connection in hub.subscribers(work.tenant, &folder) {
+                        if work.group.conns.contains(connection) {
+                            out.lines.entry(*connection).or_default().push(line.clone());
+                        }
+                    }
+                }
+                out.read.push((work.tenant, work.group.caller.clone()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The connections of one caller that subscribe a folder `matches` names.
@@ -94,81 +147,120 @@ fn caller_groups<'h>(
         .collect()
 }
 
-/// One caller's lines: relists of the folders its stat shows, then an `entry` or `gone` for
-/// each candidate that passes the carrier and token-path filter, collapsed per folder.
-async fn group_lines(
-    state: &AppState,
-    conn: &mut PgConnection,
-    hub: &Hub,
+/// One caller's share of a tenant's matches, and the paths its stat asks for.
+struct GroupWork<'h, 'm> {
     tenant: TenantId,
-    group: &CallerGroup<'_>,
-    matches: &TenantMatches,
-) -> AppResult<Vec<Line>> {
-    let in_group = |folder: &FsPath| {
-        hub.subscribers(tenant, folder)
-            .iter()
-            .any(|connection| group.conns.contains(connection))
-    };
-    let relists: Vec<&FsPath> = matches.relists.iter().filter(|f| in_group(f)).collect();
-    let candidates: Vec<&Candidate> = matches
-        .candidates
-        .iter()
-        .filter(|candidate| in_group(&candidate.folder))
-        .collect();
-    let passed = passing_candidates(conn, tenant, group.caller, &candidates).await?;
-
-    let mut asked: Vec<FsPath> = Vec::new();
-    let mut seen: HashSet<&FsPath> = HashSet::new();
-    for path in relists
-        .iter()
-        .copied()
-        .chain(passed.iter().map(|c| &c.path))
-    {
-        if seen.insert(path) {
-            asked.push(path.clone());
-        }
-    }
-    let shown = visible_entries(state, conn, tenant, group.caller, &asked).await?;
-
-    let mut lines: Vec<Line> = relists
-        .into_iter()
-        .filter(|folder| shown.get(*folder).is_some_and(Option::is_some))
-        .map(|folder| Line::Relist {
-            folder: folder.clone(),
-        })
-        .collect();
-    for candidate in passed {
-        let path = candidate.path.clone();
-        lines.push(match shown.get(&candidate.path).cloned().flatten() {
-            Some(meta) => Line::Entry { path, meta },
-            None => Line::Gone { path },
-        });
-    }
-    Ok(collapse(lines, COLLAPSE_ABOVE))
+    group: CallerGroup<'h>,
+    relists: Vec<&'m FsPath>,
+    /// Candidates in the group's folders that the token's paths allow; the carrier filter
+    /// comes after the read.
+    candidates: Vec<&'m Candidate>,
+    /// The relist folders, then the candidates' paths, each once.
+    asked: Vec<FsPath>,
 }
 
-/// The candidates the caller may hear about, once per (folder, path): a path passes when any
-/// of its rows passes. The readable carriers are read here, once per caller and check, so an
-/// `acl` row needs no extra step.
-async fn passing_candidates<'c>(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    caller: &Caller,
-    candidates: &[&'c Candidate],
-) -> AppResult<Vec<&'c Candidate>> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
+impl<'h, 'm> GroupWork<'h, 'm> {
+    fn new(
+        hub: &Hub,
+        tenant: TenantId,
+        group: CallerGroup<'h>,
+        matches: &'m TenantMatches,
+    ) -> Self {
+        let in_group = |folder: &FsPath| {
+            hub.subscribers(tenant, folder)
+                .iter()
+                .any(|connection| group.conns.contains(connection))
+        };
+        let relists: Vec<&FsPath> = matches.relists.iter().filter(|f| in_group(f)).collect();
+        let candidates: Vec<&Candidate> = matches
+            .candidates
+            .iter()
+            .filter(|candidate| in_group(&candidate.folder))
+            .filter(|candidate| paths_allow(group.caller, &[&candidate.path]))
+            .collect();
+        let mut asked: Vec<FsPath> = Vec::new();
+        let mut seen: HashSet<&FsPath> = HashSet::new();
+        for path in relists
+            .iter()
+            .copied()
+            .chain(candidates.iter().map(|c| &c.path))
+        {
+            if seen.insert(path) {
+                asked.push(path.clone());
+            }
+        }
+        Self {
+            tenant,
+            group,
+            relists,
+            candidates,
+            asked,
+        }
     }
-    telemetry::count_feed_statements(carrier_statements(caller));
-    let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    let mut seen: HashSet<(&FsPath, &FsPath)> = HashSet::new();
-    Ok(candidates
-        .iter()
-        .copied()
-        .filter(|candidate| paths_allow(caller, &[&candidate.path]))
-        .filter(|candidate| carriers_pass(&readable, candidate))
-        .filter(|candidate| seen.insert((&candidate.folder, &candidate.path)))
-        .collect())
+
+    /// Relists of the folders the caller's stat shows, then an `entry` or `gone` for each
+    /// candidate that passes the carrier filter, once per (folder, path), collapsed per
+    /// folder.
+    async fn lines(
+        &self,
+        state: &AppState,
+        conn: &mut PgConnection,
+        readable: &Readable,
+        loaded: &StatRows,
+    ) -> AppResult<Vec<Line>> {
+        let shown = self.visible_entries(state, conn, loaded).await?;
+        let mut lines: Vec<Line> = self
+            .relists
+            .iter()
+            .filter(|folder| shown.get(**folder).is_some_and(Option::is_some))
+            .map(|folder| Line::Relist {
+                folder: (*folder).clone(),
+            })
+            .collect();
+        let mut seen: HashSet<(&FsPath, &FsPath)> = HashSet::new();
+        let passed = self
+            .candidates
+            .iter()
+            .filter(|candidate| carriers_pass(readable, candidate))
+            .filter(|candidate| seen.insert((&candidate.folder, &candidate.path)));
+        for candidate in passed {
+            let path = candidate.path.clone();
+            lines.push(match shown.get(&candidate.path).cloned().flatten() {
+                Some(meta) => Line::Entry { path, meta },
+                None => Line::Gone { path },
+            });
+        }
+        Ok(collapse(lines, COLLAPSE_ABOVE))
+    }
+
+    /// What the stat answers the caller for each asked path: the entry, or `None` where it
+    /// answers an error about the path (not found, a file on the way). A path through a link
+    /// resolves hop by hop under the tenant, which is set for it first; a failure of the
+    /// database there fails the check.
+    async fn visible_entries(
+        &self,
+        state: &AppState,
+        conn: &mut PgConnection,
+        loaded: &StatRows,
+    ) -> AppResult<HashMap<FsPath, Option<EntryMeta>>> {
+        if loaded.has_link() {
+            // The tenant setting, and the hops; a path through a link counts as one.
+            telemetry::count_feed_statements(2);
+            scope_to_tenant(conn, self.tenant).await?;
+        }
+        let caller = self.group.caller;
+        let answers = answer_loaded(state, conn, self.tenant, caller, &self.asked, loaded).await?;
+        let mut shown = HashMap::with_capacity(answers.len());
+        for (path, answer) in answers {
+            let entry = match answer {
+                Ok(meta) => Some(meta),
+                Err(error) if error.status().is_client_error() => None,
+                Err(error) => return Err(error),
+            };
+            shown.insert(path, entry);
+        }
+        Ok(shown)
+    }
 }
 
 /// The `GET /v1/changes` rule (`store/history.rs`): the new path when the row's carrier and
@@ -185,31 +277,6 @@ fn carriers_pass(readable: &Readable, candidate: &Candidate) -> bool {
         }
         Side::Old => row.old_carrier.is_some_and(|old| readable.allows(old)),
     }
-}
-
-/// What the stat answers the caller for each path: the entry, or `None` where it answers an
-/// error about the path (not found, a file on the way). A failure of the database fails the
-/// check.
-async fn visible_entries(
-    state: &AppState,
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    caller: &Caller,
-    paths: &[FsPath],
-) -> AppResult<HashMap<FsPath, Option<EntryMeta>>> {
-    // One statement for paths with no link on their chain; a path through a link counts as one.
-    telemetry::count_feed_statements(usize::from(!paths.is_empty()));
-    let answers = stat_many(state, conn, tenant, caller, paths).await?;
-    let mut shown = HashMap::with_capacity(answers.len());
-    for (path, answer) in answers {
-        let entry = match answer {
-            Ok(meta) => Some(meta),
-            Err(error) if error.status().is_client_error() => None,
-            Err(error) => return Err(error),
-        };
-        shown.insert(path, entry);
-    }
-    Ok(shown)
 }
 
 /// The subscribed folder a line is for: an entry's or gone's parent, a relist's or an
