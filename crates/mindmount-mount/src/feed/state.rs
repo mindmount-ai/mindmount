@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use mindmount_proto::feed::{EndReason, Refused};
+use mindmount_proto::feed::{EndReason, RefuseReason, Refused};
 use mindmount_proto::path::FsPath;
 
 /// Folders subscribed at once, until `hello` names the server's `max_folders`.
@@ -12,6 +12,13 @@ pub const DEFAULT_MAX_FOLDERS: usize = 2_000;
 /// A subscription ends this long after its folder's last use, until `hello` names the server's
 /// `idle_secs`.
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(20);
+
+/// A folder refused `not_visible` is subscribed again at a use this long after the refusal,
+/// not sooner. A folder this mount just created may reach the server's subscribe before its
+/// create commits (the server confirms only folders the token's stat shows): it must not stay
+/// untrusted for good, yet a folder the token cannot see is asked about at most once per
+/// second, about one freshness window, at no more cost than the 1 s rule's own stats.
+pub const NOT_VISIBLE_RETRY: Duration = Duration::from_secs(1);
 
 /// One `subscribe` message: the cursor its catch-up starts from, and its folders.
 pub type Subscribe = (String, Vec<FsPath>);
@@ -27,6 +34,18 @@ pub enum FolderStatus {
     /// The server refused it; it stays on the 1 s rule until its use starts afresh (it went
     /// idle or was dropped, and is used again).
     Refused,
+    /// The server refused it `not_visible` at `since`: missing or unreadable for this token.
+    /// It stays on the 1 s rule, and a use `NOT_VISIBLE_RETRY` after `since` subscribes it
+    /// again.
+    NotVisible { since: Instant },
+}
+
+impl FolderStatus {
+    /// Refused either way: the server does not hold it, and it gets no `subscribe` until it
+    /// is used afresh (or, `NotVisible`, again after `NOT_VISIBLE_RETRY`).
+    fn is_refused(self) -> bool {
+        matches!(self, Self::Refused | Self::NotVisible { .. })
+    }
 }
 
 /// One folder's subscription.
@@ -155,8 +174,8 @@ impl FeedState {
     /// folder must be sent: its trust cursor is the cursor the mount holds now.
     pub fn subscribe_on_use(&mut self, folder: &FsPath, now: Instant) -> bool {
         if self.folders.contains_key(folder) {
-            self.touch(folder, now);
-            return false;
+            let cursor = self.cursor.clone();
+            return self.use_again(folder, cursor.as_ref(), now);
         }
         let Some(cursor) = self.cursor.clone() else {
             return self.unstarted.insert(folder.clone(), now).is_none();
@@ -207,7 +226,7 @@ impl FeedState {
             }
             let (_, path) = self.oldest_first.pop_first().expect("checked above");
             let folder = self.folders.remove(&path).expect("indexed folder");
-            if folder.sent && folder.feed.status != FolderStatus::Refused {
+            if folder.sent && !folder.feed.status.is_refused() {
                 dropped.push(path);
             }
         }
@@ -242,7 +261,7 @@ impl FeedState {
             let feed = &folder.feed;
             folder.unanswered = 0;
             match (feed.status, &last_cursor) {
-                (FolderStatus::Refused, _) => continue,
+                (FolderStatus::Refused | FolderStatus::NotVisible { .. }, _) => continue,
                 (FolderStatus::Confirmed { connection }, Some((previous, _)))
                     if connection == *previous =>
                 {
@@ -297,10 +316,16 @@ impl FeedState {
         self.hold(cursor, now);
     }
 
-    /// A `confirmed` message arrived on the current connection.
-    pub fn on_confirmed(&mut self, confirmed: &[FsPath], refused: &[Refused]) {
+    /// A `confirmed` message arrived on the current connection at `now`.
+    pub fn on_confirmed(&mut self, confirmed: &[FsPath], refused: &[Refused], now: Instant) {
         let Some(connection) = self.current.as_ref().map(|current| current.id) else {
             return;
+        };
+        let refusal = |refused: &Refused| match refused.reason {
+            RefuseReason::NotVisible => FolderStatus::NotVisible { since: now },
+            RefuseReason::Link | RefuseReason::OutsidePaths | RefuseReason::Limit => {
+                FolderStatus::Refused
+            }
         };
         let statuses = confirmed
             .iter()
@@ -308,7 +333,7 @@ impl FeedState {
             .chain(
                 refused
                     .iter()
-                    .map(|refused| (&refused.path, FolderStatus::Refused)),
+                    .map(|refused| (&refused.path, refusal(refused))),
             );
         for (path, status) in statuses {
             // A folder the mount dropped, or one with a later `subscribe` still unanswered
@@ -334,7 +359,7 @@ impl FeedState {
             current.last_cursor = Some(cursor.clone());
         }
         for folder in self.folders.values_mut() {
-            if folder.feed.status == FolderStatus::Refused {
+            if folder.feed.status.is_refused() {
                 continue;
             }
             folder.feed.trust_cursor = cursor.clone();
@@ -393,14 +418,13 @@ impl FeedState {
         let Some((cursor, received_at)) = held else {
             return self.subscribe_on_use(folder, now);
         };
-        if self.folders.contains_key(folder) {
-            self.touch(folder, now);
-            return false;
-        }
         let held = HeldCursor {
             cursor: cursor.clone(),
             received_at: *received_at,
         };
+        if self.folders.contains_key(folder) {
+            return self.use_again(folder, Some(&held), now);
+        }
         self.start(folder.clone(), &held, now);
         true
     }
@@ -442,6 +466,28 @@ impl FeedState {
                 unanswered: 0,
             },
         );
+    }
+
+    /// A use of a folder the mount has: true when it must be sent again, a folder refused
+    /// `not_visible` at least `NOT_VISIBLE_RETRY` ago. Its use starts afresh from `cursor`.
+    fn use_again(&mut self, path: &FsPath, cursor: Option<&HeldCursor>, now: Instant) -> bool {
+        self.touch(path, now);
+        let folder = self.folders.get_mut(path).expect("caller checked");
+        let FolderStatus::NotVisible { since } = folder.feed.status else {
+            return false;
+        };
+        let Some(cursor) = cursor else {
+            return false;
+        };
+        if now.saturating_duration_since(since) < NOT_VISIBLE_RETRY {
+            return false;
+        }
+        folder.feed.trust_cursor = cursor.cursor.clone();
+        folder.feed.trust_cursor_at = cursor.received_at;
+        folder.feed.status = FolderStatus::Requested;
+        folder.sent = false;
+        folder.unanswered = 0;
+        true
     }
 
     fn touch(&mut self, path: &FsPath, now: Instant) {
@@ -577,7 +623,7 @@ mod tests {
         let (a, b) = (path("/a"), path("/b"));
         feed.subscribe_on_use(&a, t0);
         feed.take_subscribes();
-        feed.on_confirmed(std::slice::from_ref(&a), &[]);
+        feed.on_confirmed(std::slice::from_ref(&a), &[], t0);
         feed.on_cursor("c1".into(), Duration::ZERO, t0 + ms(100));
         feed.subscribe_on_use(&b, t0 + ms(150));
 
@@ -604,7 +650,7 @@ mod tests {
         feed.subscribe_on_use(&c, t0 + ms(250));
         feed.subscribe_on_use(&a, t0 + ms(260));
         feed.take_subscribes();
-        feed.on_confirmed(std::slice::from_ref(&a), &[]);
+        feed.on_confirmed(std::slice::from_ref(&a), &[], t0);
         feed.on_cursor("c3".into(), Duration::ZERO, t0 + ms(300));
 
         assert_eq!(
@@ -616,5 +662,49 @@ mod tests {
             FolderStatus::Confirmed { connection: 1 }
         );
         assert!(feed.take_subscribes().is_empty());
+    }
+
+    /// A folder refused `not_visible` stays on the 1 s rule, is not resent on a use within
+    /// `NOT_VISIBLE_RETRY`, and a later use subscribes it again from the cursor held then.
+    #[test]
+    fn a_not_visible_folder_is_subscribed_again_at_a_use_a_second_later() {
+        let t0 = Instant::now();
+        let mut feed = started(2_000, t0);
+        let a = path("/a");
+        feed.subscribe_on_use(&a, t0);
+        assert_eq!(
+            feed.take_subscribes(),
+            vec![("hello".into(), vec![a.clone()])]
+        );
+        let refused = Refused {
+            path: a.clone(),
+            reason: RefuseReason::NotVisible,
+        };
+        feed.on_confirmed(&[], &[refused], t0 + ms(100));
+        assert_eq!(
+            feed.folder(&a).unwrap().status,
+            FolderStatus::NotVisible {
+                since: t0 + ms(100)
+            }
+        );
+        feed.on_cursor("c1".into(), Duration::ZERO, t0 + ms(200));
+
+        assert!(!feed.subscribe_on_use(&a, t0 + ms(1_099)));
+        assert!(
+            feed.take_subscribes().is_empty(),
+            "within a second: not again"
+        );
+        assert!(
+            feed.on_reconnect(2).is_empty(),
+            "not carried over a reconnect"
+        );
+        assert!(
+            feed.due_unsubscribes(t0 + ms(1_099)).is_empty(),
+            "the server holds none"
+        );
+
+        assert!(feed.subscribe_on_use(&a, t0 + ms(1_100)));
+        assert_eq!(feed.take_subscribes(), vec![("c1".into(), vec![a.clone()])]);
+        assert_eq!(feed.folder(&a).unwrap().trust_cursor_at, t0 + ms(200));
     }
 }

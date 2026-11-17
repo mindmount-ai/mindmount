@@ -104,7 +104,7 @@ mod tests {
         feed.on_hello("hello".into(), 2_000, 20, t0);
         feed.subscribe_on_use(&folder(), t0);
         feed.take_subscribes();
-        feed.on_confirmed(&[folder()], &[]);
+        feed.on_confirmed(&[folder()], &[], t0);
         feed.on_cursor("c".into(), Duration::ZERO, t0 + ms(2_000));
         feed
     }
@@ -187,7 +187,7 @@ mod tests {
             path: folder(),
             reason: RefuseReason::Link,
         };
-        feed.on_confirmed(&[], &[refused]);
+        feed.on_confirmed(&[], &[refused], t0);
         assert!(!valid(&answer(t0), &feed, t0 + ms(2_500)));
     }
 
@@ -210,7 +210,7 @@ mod tests {
         feed.on_cursor("c2".into(), Duration::ZERO, t0 + ms(3_000));
         assert!(!valid(&answer(t0), &feed, t0 + ms(3_100)));
 
-        feed.on_confirmed(&[folder()], &[]);
+        feed.on_confirmed(&[folder()], &[], t0);
         assert!(valid(&answer(t0), &feed, t0 + ms(3_100)));
     }
 

@@ -378,7 +378,7 @@ impl Runner {
                 calls
             }
             ServerMessage::Confirmed { folders, refused } => {
-                self.feed.state().on_confirmed(&folders, &refused);
+                self.feed.state().on_confirmed(&folders, &refused, now);
                 Vec::new()
             }
             ServerMessage::Cursor { cursor, age_ms } => {

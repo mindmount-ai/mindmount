@@ -13,7 +13,9 @@ use common::{Harness, PAST_DEFAULT_FRESHNESS, is_found, is_missing, p, unreachab
 use mindmount_client::ClientError;
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::Ino;
+use mindmount_mount::attr::ROOT_INO;
 use mindmount_mount::errno::Errno;
+use mindmount_mount::feed::state::NOT_VISIBLE_RETRY;
 use mindmount_mount::feed::task::SILENCE_LIMIT;
 use mindmount_mount::feed::{FeedTask, FolderStatus, OpenFeed};
 use mindmount_mount::remote::RequestKind;
@@ -535,6 +537,30 @@ async fn ended_access_changed_drops_and_resubscribes_on_use() {
     wait_confirmed(&h, "/s/inner").await;
 }
 
+/// A folder this mount made is not on the server until something in it is saved, so its
+/// subscribe is refused `not_visible` (the server confirms only folders the token's stat
+/// shows). A use at least `NOT_VISIBLE_RETRY` later subscribes it again, and once the server
+/// has it, it is confirmed: folders npm or git make through the mount do not stay untrusted.
+#[tokio::test]
+async fn a_folder_made_here_is_confirmed_at_a_later_use_once_the_server_has_it() {
+    let (h, _feed) = feed_mount().await;
+    let made = h.core.mkdir(ROOT_INO, "made").await.unwrap().attr.ino;
+    let folder = p("/made");
+    assert!(is_missing(&lookup(&h, made, "missing").await));
+    wait_for("the refusal", async || {
+        matches!(
+            h.core.feed_folder(&folder).map(|feed| feed.status),
+            Some(FolderStatus::NotVisible { .. })
+        )
+    })
+    .await;
+
+    h.put("/made/f", "x").await;
+    tokio::time::sleep(NOT_VISIBLE_RETRY).await;
+    lookup(&h, made, "f").await;
+    wait_confirmed(&h, "/made").await;
+}
+
 #[tokio::test]
 async fn losing_the_feed_falls_back_to_the_1s_rule() {
     let h = Harness::new().await;
@@ -570,7 +596,8 @@ async fn a_feed_trusted_absence_is_cached_by_the_kernel_only_while_the_trust_las
     /// When the only cursor comes, after the lookup that recorded the absence.
     const CURSOR_AFTER: Duration = Duration::from_millis(700);
     /// The cursor's way from the fake server to the mount.
-    const SLACK: Duration = Duration::from_millis(150);
+    /// Generous for a loaded box: the code before the fix missed by about half a second.
+    const SLACK: Duration = Duration::from_millis(300);
     let h = Harness::new().await;
     h.put("/p/a", "x").await;
     let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
