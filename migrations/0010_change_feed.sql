@@ -203,9 +203,9 @@ WITH chain AS (SELECT n.id, n.path, n.kind, n.target_id, t.path AS target_path, 
          ) perm ON true
          CROSS JOIN (
              SELECT ARRAY(
-                 SELECT CASE WHEN NOT EXISTS (
-                            SELECT 1 FROM nodes f
-                            WHERE f.tenant_id = g_tenant AND f.path = t.target AND f.kind <> 'dir' OFFSET 0)
+                 SELECT CASE WHEN NOT coalesce((
+                            SELECT jsonb_object_agg(c.path, true) FROM chain c
+                            WHERE c.kind <> 'dir') ? t.target, false)
                         THEN EXISTS (
                             SELECT 1 FROM nodes d
                             WHERE d.tenant_id = g_tenant AND d.path > t.lo AND d.path < t.hi

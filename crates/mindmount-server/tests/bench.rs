@@ -490,6 +490,15 @@ const BURST_MEASURED_CHECKS: usize = 10;
 /// A check of a 2,100-file burst, in release on a local Postgres. A stat that compared every
 /// path with every chain row took about 1 s for such a burst, past the 1 s statement timeout.
 const BURST_BUDGET: Duration = Duration::from_millis(100);
+/// Files the burst tenant holds before the burst, as a project with its packages installed.
+const BURST_PROJECT_FILES: i64 = 20_000;
+/// `$2` files of the burst tenant (`$1`) in 100 folders.
+const SEED_PROJECT_SQL: &str = "
+    INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash,
+                       size_bytes, created_by, modified_by)
+    SELECT $1, '/old/d' || (i % 100) || '/f' || i || '.js', 'file', $1, 'x',
+           sha256('x'::bytea), 1, 's', 's'
+    FROM generate_series(1, $2) i";
 /// One round's files and their `create` rows, written in one transaction: `$1` tenant, `$2`
 /// round, `$3` packages, `$4` lib files per package.
 const SEED_BURST_SQL: &str = "
@@ -898,6 +907,36 @@ async fn check_cost_gates(
     gates
 }
 
+/// One burst's files and `create` rows, named after `round`.
+async fn seed_burst(owner: &sqlx::PgPool, tenant: uuid::Uuid, round: usize) {
+    sqlx::query(SEED_BURST_SQL)
+        .bind(tenant)
+        .bind(i32::try_from(round).unwrap())
+        .bind(i32::try_from(BURST_PACKAGES).unwrap())
+        .bind(i32::try_from(BURST_LIB_FILES).unwrap())
+        .execute(owner)
+        .await
+        .unwrap();
+}
+
+/// Every pooled connection runs the group call once for `tenant`'s `paths`, so each has made
+/// its generic plans for the current statistics.
+async fn warm_group_reads(app: &TestApp, tenant: uuid::Uuid, paths: &[FsPath]) {
+    use mindmount_server::feed::groups::{GroupAsk, read_groups};
+    let caller = feed_reader(tenant);
+    let ask = GroupAsk {
+        tenant: mindmount_server::store::ids::TenantId::new(tenant),
+        caller: &caller,
+        paths: paths.to_vec(),
+    };
+    let connections = app.state.config.limits.database.db_max_connections as usize;
+    let mut opened = join_all((0..connections).map(|_| app.state.db.pool().acquire())).await;
+    for conn in &mut opened {
+        let conn = conn.as_mut().unwrap();
+        read_groups(conn, std::slice::from_ref(&ask)).await.unwrap();
+    }
+}
+
 /// A burst of new files in one tenant, every check: `BURST_MEASURED_CHECKS` checks after
 /// `BURST_WARM_UP_CHECKS` untimed ones. A failed check (the statement timeout) fails the gate.
 async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
@@ -914,33 +953,43 @@ async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
         feed_reader(tenant),
     );
     hub.subscribe(conn, &folders);
+    // The tenant's project as it was before the burst, the statistics as autovacuum takes
+    // them, and every pooled connection's plans made again for them. A tenant with a few rows
+    // among thousands of tiny ones gets generic plans that read all of its rows for one path:
+    // the known generic-plan tenant skew, not this gate's subject.
+    sqlx::query(SEED_PROJECT_SQL)
+        .bind(tenant)
+        .bind(BURST_PROJECT_FILES)
+        .execute(owner)
+        .await
+        .unwrap();
+    app.owner_raw("ANALYZE nodes;").await;
+    warm_group_reads(app, tenant, &folders).await;
     let mut since = check_snapshot(app).await;
     let mut samples = Vec::with_capacity(BURST_MEASURED_CHECKS);
     let mut failures = 0;
     let mut rows_before = 0.0;
     let mut statements_before = 0.0;
-    for round in 0..BURST_WARM_UP_CHECKS + BURST_MEASURED_CHECKS {
-        if round == BURST_WARM_UP_CHECKS {
+    for round in 1..=BURST_WARM_UP_CHECKS + BURST_MEASURED_CHECKS {
+        if round == BURST_WARM_UP_CHECKS + 1 {
             rows_before = metric_total(ROWS_READ_METRIC).await;
             statements_before = metric_total(STATEMENTS_METRIC).await;
         }
-        sqlx::query(SEED_BURST_SQL)
-            .bind(tenant)
-            .bind(i32::try_from(round).unwrap())
-            .bind(i32::try_from(BURST_PACKAGES).unwrap())
-            .bind(i32::try_from(BURST_LIB_FILES).unwrap())
-            .execute(owner)
-            .await
-            .unwrap();
+        seed_burst(owner, tenant, round).await;
         let started = Instant::now();
         let outcome =
             mindmount_server::feed::check::run_once(&app.state, &mut hub, &since, Vec::new()).await;
         let took = started.elapsed();
         match outcome {
             Ok(outcome) => since = outcome.snapshot,
-            Err(_) => failures += 1,
+            Err(error) => {
+                if failures == 0 {
+                    println!("  burst check {round} failed after {took:.2?}: {error:?}");
+                }
+                failures += 1;
+            }
         }
-        if round >= BURST_WARM_UP_CHECKS {
+        if round > BURST_WARM_UP_CHECKS {
             samples.push(took);
         }
     }
@@ -960,7 +1009,10 @@ async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
         statements,
     );
     gate.also = Some((
-        format!("no check failed ({failures} of {BURST_MEASURED_CHECKS} failed)"),
+        format!(
+            "no check failed ({failures} of {} failed)",
+            BURST_WARM_UP_CHECKS + BURST_MEASURED_CHECKS
+        ),
         failures == 0,
     ));
     gate

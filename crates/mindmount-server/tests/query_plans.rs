@@ -1933,12 +1933,6 @@ async fn feed_group_reads_probe_by_key_among_many_tenants(seeded: &Seeded) {
             !scans_a_cte_per_row(&generic),
             "{label} scans the chain once per path, quadratic in a burst:\n{generic:#}"
         );
-        assert!(
-            index_conditions(&generic)
-                .iter()
-                .any(|condition| condition.contains("(path = t") && condition.contains(".target)")),
-            "{label} does not probe the path index for each path's own row:\n{generic:#}"
-        );
     }
     // The node facts, under `mindmount_feed_nodes`'s settings (the same as the group call's).
     let [_, generic] = planner

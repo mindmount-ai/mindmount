@@ -25,11 +25,12 @@ use crate::store::ids::TenantId;
 /// answer ignores (an error, or a link to follow). The token's scopes are applied in Rust, as
 /// `carrier_perm` applies them.
 ///
-/// Linear in the paths, for a check's burst of thousands of new entries: each path's own row
-/// is one probe of the path index, never a scan of the whole chain per path, and the array is
-/// carried by one row only, never copied into every row. The probe's `OFFSET 0` keeps it a
-/// probe: without it, a custom plan for thousands of paths may hash all of the tenant's files
-/// instead.
+/// Linear in the paths, for a check's burst of thousands of new entries: the chain's files
+/// and links are gathered once into one JSON object (an uncorrelated subquery, so it runs
+/// once whatever the plan) and each path is a key lookup in it, never a scan of the chain per
+/// path; and the array is carried by one row only, never copied into every row. Neither a
+/// join nor an index probe per path stays linear under every estimate: a join became a nested
+/// loop over the chain, and a probe a scan of all of a large tenant's rows in a generic plan.
 pub static STAT_SQL: LazyLock<String> = LazyLock::new(|| stat_sql(&nodes_at_paths_sql()));
 
 /// `STAT_SQL` as the change feed runs it, a generic plan for many tenants in one call
@@ -55,9 +56,9 @@ fn stat_sql(chain: &str) -> String {
          ) perm ON true
          CROSS JOIN (
              SELECT ARRAY(
-                 SELECT CASE WHEN NOT EXISTS (
-                            SELECT 1 FROM nodes f
-                            WHERE f.tenant_id = $1 AND f.path = t.target AND f.kind <> 'dir' OFFSET 0)
+                 SELECT CASE WHEN NOT coalesce((
+                            SELECT jsonb_object_agg(c.path, true) FROM chain c
+                            WHERE c.kind <> 'dir') ? t.target, false)
                         THEN EXISTS (
                             SELECT 1 FROM nodes d
                             WHERE d.tenant_id = $1 AND d.path > t.lo AND d.path < t.hi
