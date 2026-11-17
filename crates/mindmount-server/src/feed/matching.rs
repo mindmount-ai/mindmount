@@ -293,11 +293,23 @@ mod tests {
     }
 
     /// A hub where connection `A` of `tenant` holds `folders`.
+    /// The carrier every folder of `hub_with` was confirmed through.
+    const SEEN: CarrierId = CarrierId::new(uuid::Uuid::from_u128(1));
+
+    /// A hub where connection `A` of `tenant` holds `folders`, each confirmed through `SEEN`.
     fn hub_with(tenant: TenantId, folders: &[&str]) -> Hub {
         let mut hub = Hub::new();
         hub.register(A, tenant, caller());
-        hub.subscribe(A, &folders.iter().map(|f| path(f)).collect::<Vec<_>>());
+        subscribe_seen(&mut hub, A, folders);
         hub
+    }
+
+    fn subscribe_seen(hub: &mut Hub, conn: ConnectionId, folders: &[&str]) {
+        let folders: Vec<FsPath> = folders.iter().map(|f| path(f)).collect();
+        hub.subscribe(conn, &folders);
+        for folder in &folders {
+            hub.record_seen(conn, folder, SEEN);
+        }
     }
 
     struct RowBuilder(FeedRow);
@@ -475,9 +487,12 @@ mod tests {
         let tenant = TenantId::new_v4();
         let mut hub = hub_with(tenant, &["/p", "/p/l", "/p/l/deep", "/p/lx", "/q/m"]);
         hub.register(B, tenant, caller());
-        hub.subscribe(B, &[path("/p/l")]);
+        subscribe_seen(&mut hub, B, &["/p/l"]);
 
-        let link = row(tenant, ChangeOp::Link, "/p/l").link().done();
+        let link = row(tenant, ChangeOp::Link, "/p/l")
+            .carrier(SEEN)
+            .link()
+            .done();
         let matched = match_rows(&hub, &[link]);
         let matches = only(&matched, tenant);
         assert_eq!(
@@ -490,12 +505,16 @@ mod tests {
         );
         assert_eq!(candidate_paths(matches), [("/p", "/p/l", Side::New)]);
 
-        let unlink = row(tenant, ChangeOp::Unlink, "/p/l").gone().done();
+        let unlink = row(tenant, ChangeOp::Unlink, "/p/l")
+            .carrier(SEEN)
+            .gone()
+            .done();
         let matched = match_rows(&hub, &[unlink]);
         assert_eq!(ended(only(&matched, tenant)).len(), 3);
 
         let moved_link = row(tenant, ChangeOp::Move, "/q/m/l")
             .from("/p/l")
+            .old_carrier(SEEN)
             .link()
             .done();
         let matched = match_rows(&hub, &[moved_link]);
@@ -515,6 +534,7 @@ mod tests {
 
         let moved_onto_subscription = row(tenant, ChangeOp::Move, "/q/m")
             .from("/elsewhere/l")
+            .carrier(SEEN)
             .link()
             .done();
         let matched = match_rows(&hub, &[moved_onto_subscription]);
@@ -529,9 +549,9 @@ mod tests {
         let tenant = TenantId::new_v4();
         let mut hub = hub_with(tenant, &["/", "/p", "/p/a", "/p/a/b", "/q"]);
         hub.register(B, tenant, caller());
-        hub.subscribe(B, &[path("/p/a/b")]);
+        subscribe_seen(&mut hub, B, &["/p/a/b"]);
 
-        let acl = row(tenant, ChangeOp::Acl, "/p/a").done();
+        let acl = row(tenant, ChangeOp::Acl, "/p/a").carrier(SEEN).done();
         let matched = match_rows(&hub, &[acl]);
         let matches = only(&matched, tenant);
         assert_eq!(
@@ -542,7 +562,8 @@ mod tests {
                 (B, "/p/a/b", EndReason::AccessChanged),
             ]
         );
-        assert_eq!(relisted(matches), ["/", "/p"]);
+        // `/p/a` too, its own path: the lines drop it for a connection whose `/p/a` ends.
+        assert_eq!(relisted(matches), ["/", "/p", "/p/a"]);
         assert!(matches.candidates.is_empty());
     }
 
@@ -551,7 +572,7 @@ mod tests {
      {
         let tenant = TenantId::new_v4();
         let hub = hub_with(tenant, &["/p", "/p/a/b"]);
-        let anchor = NodeId::new_v4().as_carrier();
+        let anchor = SEEN;
         let parent = NodeId::new_v4().as_carrier();
 
         let removed = row(tenant, ChangeOp::Policy, "/p/a")
@@ -669,19 +690,86 @@ mod tests {
         assert!(matched.per_tenant.is_empty(), "{matched:?}");
     }
 
+    /// An ending is one connection's: the folder keeps its candidates and relists, and
+    /// `feed::lines` gives the ended connection nothing else on it.
     #[test]
-    fn an_ended_folder_gets_no_candidates_or_relists_in_the_same_check() {
+    fn an_ending_folder_keeps_its_candidates_and_relists() {
         let tenant = TenantId::new_v4();
         let hub = hub_with(tenant, &["/p", "/p/a", "/p/a/b"]);
         let rows = [
             row(tenant, ChangeOp::Write, "/p/a/f").done(),
             row(tenant, ChangeOp::Create, "/p/a/b").done(),
-            row(tenant, ChangeOp::Acl, "/p/a").done(),
+            row(tenant, ChangeOp::Acl, "/p/a").carrier(SEEN).done(),
         ];
 
         let matched = match_rows(&hub, &rows);
         let matches = only(&matched, tenant);
-        assert_eq!(relisted(matches), ["/p"]);
-        assert_eq!(candidate_paths(matches), [("/p", "/p/a", Side::New)]);
+        assert_eq!(
+            ended(matches),
+            [
+                (A, "/p/a", EndReason::AccessChanged),
+                (A, "/p/a/b", EndReason::AccessChanged),
+            ]
+        );
+        assert_eq!(relisted(matches), ["/p", "/p/a/b", "/p/a"]);
+        assert_eq!(
+            candidate_paths(matches),
+            [
+                ("/p/a", "/p/a/f", Side::New),
+                ("/p", "/p/a", Side::New),
+                ("/p/a", "/p/a/b", Side::New),
+            ]
+        );
+    }
+
+    /// An access or link row ends a folder only for a connection whose folder was confirmed
+    /// through the row's carrier or old carrier: a folder governed by another carrier (a
+    /// deeper anchor) sees no change, and a folder confirmed through no known carrier is
+    /// never ended.
+    #[test]
+    fn a_row_ends_only_folders_confirmed_through_its_carrier_or_old_carrier() {
+        let tenant = TenantId::new_v4();
+        let mut hub = hub_with(tenant, &["/p/a"]);
+        let other = NodeId::new_v4().as_carrier();
+        hub.register(B, tenant, caller());
+        hub.subscribe(B, &[path("/p/a")]);
+        hub.record_seen(B, &path("/p/a"), other);
+
+        let in_place = row(tenant, ChangeOp::Acl, "/p")
+            .carrier(SEEN)
+            .old_carrier(SEEN)
+            .done();
+        assert_eq!(
+            ended(only(&match_rows(&hub, &[in_place]), tenant)),
+            [(A, "/p/a", EndReason::AccessChanged)]
+        );
+        let moved_from_other = row(tenant, ChangeOp::Acl, "/p")
+            .carrier(SEEN)
+            .old_carrier(other)
+            .done();
+        assert_eq!(
+            ended(only(&match_rows(&hub, &[moved_from_other]), tenant)),
+            [
+                (A, "/p/a", EndReason::AccessChanged),
+                (B, "/p/a", EndReason::AccessChanged),
+            ]
+        );
+        let unrelated = row(tenant, ChangeOp::Acl, "/p").done();
+        let matched = match_rows(&hub, &[unrelated]);
+        assert!(no_endings(&matched, tenant), "{matched:?}");
+
+        let mut unknown = Hub::new();
+        unknown.register(A, tenant, caller());
+        unknown.subscribe(A, &[path("/p/a")]);
+        let in_place = row(tenant, ChangeOp::Acl, "/p").carrier(SEEN).done();
+        let matched = match_rows(&unknown, &[in_place]);
+        assert!(no_endings(&matched, tenant), "{matched:?}");
+    }
+
+    fn no_endings(matched: &Matched, tenant: TenantId) -> bool {
+        matched
+            .per_tenant
+            .get(&tenant)
+            .is_none_or(|matches| matches.endings.is_empty())
     }
 }
