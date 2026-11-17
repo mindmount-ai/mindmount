@@ -42,7 +42,11 @@ use crate::api::{admin, batch, browse, feed, files, history, patch, search, tree
         history::restore_handler,
         history::purge_handler,
         feed::feed_handler,
-    )
+    ),
+    components(schemas(
+        mindmount_proto::types::Manifest,
+        mindmount_proto::types::WrittenWithManifest
+    ))
 )]
 pub struct ApiDoc;
 

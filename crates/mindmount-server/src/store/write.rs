@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use mindmount_proto::error::ErrorCode;
-use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
+use mindmount_proto::ids::{CarrierId, ChangeId, ETag, NodeId};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::{EntryMeta, NodeKind, VersionKind};
+use mindmount_proto::types::{EntryMeta, Manifest as WireManifest, NodeKind, VersionKind};
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 
 use super::access::{Readable, readable_carrier_ids};
@@ -24,7 +25,7 @@ use super::versions::{
 };
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::chunks::manifest::Manifest;
+use crate::chunks::manifest::{Manifest, wire_manifest};
 use crate::config::Config;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
@@ -51,6 +52,25 @@ pub struct WriteRequest<'a> {
     /// A new file is inserted with this id: a restore that brings a deleted file back
     /// (an undelete), so its versions continue. Ignored when the path holds a file.
     pub reinsert_node: Option<NodeId>,
+    /// The answer carries the written file's manifest (`?manifest` on a `PUT`, a `PATCH` or
+    /// a copy), and so does the answer recorded under the request's key.
+    pub with_manifest: bool,
+}
+
+impl WriteRequest<'_> {
+    /// The operation a key the write carries is recorded under.
+    fn keyed_operation(&self) -> KeyedOperation<'_> {
+        match self.content {
+            WriteContent::Copied(copied) => KeyedOperation::Copy {
+                from: copied.source,
+                to: self.path,
+                source_tag: copied.source_tag,
+            },
+            WriteContent::Ingested(_) | WriteContent::FromVersion(_) => {
+                self.kind.keyed_operation(self.path)
+            }
+        }
+    }
 }
 
 /// Where a write's content comes from.
@@ -63,6 +83,18 @@ pub enum WriteContent<'a> {
     /// `not_found`), and its manifest is copied or its inline bytes are, whatever the current
     /// inline limit. No pending upload and no S3 call.
     FromVersion(ChangeId),
+    /// A copy's source content, read from the source file's row, which the copy holds locked
+    /// until it commits (`store::copy`). No pending upload and no S3 call.
+    Copied(&'a CopiedContent<'a>),
+}
+
+/// What a copy writes: the source file's content, and the source as the copy named it.
+#[derive(Debug)]
+pub struct CopiedContent<'a> {
+    pub source: &'a FsPath,
+    /// The source's tag the copy was conditional on, if any.
+    pub source_tag: Option<&'a ETag>,
+    pub held: HeldContent,
 }
 
 /// What a write does to a file, which decides its audit op and the operation a key it
@@ -105,6 +137,18 @@ pub struct WriteOutcome {
     pub created: bool,
     /// The write's change.
     pub change_id: ChangeId,
+    /// The written file's manifest, when the write asked for it (`with_manifest`).
+    pub manifest: Option<WireManifest>,
+}
+
+/// A write's answer: its entry, and the written file's manifest when the request asked for
+/// it. The handler answers it and a key records it, so a replay answers the same.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WrittenAnswer {
+    #[serde(flatten)]
+    pub meta: EntryMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<WireManifest>,
 }
 
 /// Who takes a write's folder locks, starts or ends its folders' rows and queues the chunk
@@ -132,6 +176,14 @@ impl WriteOutcome {
     /// The entry `PUT` answers, shown at the requested path.
     pub fn entry(&self, requested: &FsPath) -> EntryMeta {
         self.node.to_entry_after_change(requested)
+    }
+
+    /// The answer `PUT` gives: the entry at the requested path, and the manifest if asked.
+    pub fn answer(&self, requested: &FsPath) -> WrittenAnswer {
+        WrittenAnswer {
+            meta: self.entry(requested),
+            manifest: self.manifest.clone(),
+        }
     }
 }
 
@@ -272,21 +324,20 @@ pub fn reject_nodes_below(
 }
 
 /// Records, for a keyed request, the answer `PUT` gives (`WriteOutcome::keyed_outcome` and
-/// `WriteOutcome::entry`, as the handler answers it).
+/// `WriteOutcome::answer`, as the handler answers it).
 async fn remember_write(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
     outcome: &WriteOutcome,
-    requested: &FsPath,
-    kind: WriteKind,
+    write: &WriteRequest<'_>,
     retention: Duration,
 ) -> AppResult<()> {
     if request.idempotency_key.is_none() {
         return Ok(());
     }
-    let body = to_json(&outcome.entry(requested))?;
-    let operation = kind.keyed_operation(requested);
+    let body = to_json(&outcome.answer(write.path))?;
+    let operation = write.keyed_operation();
     remember(
         conn,
         tenant,
@@ -416,8 +467,7 @@ pub(crate) async fn write_and_remember(
         op.tenant,
         &op.ctx,
         &outcome,
-        write.path,
-        write.kind,
+        write,
         settings.idempotency_retention,
     )
     .await?;
@@ -483,15 +533,22 @@ fn columns(stored: &Stored, hash: ContentHash, size: i64) -> StoredContent<'_> {
     }
 }
 
-/// A version's content as a restore writes it back: its manifest, or its inline bytes stored
-/// as the upload rule stores them (text or binary), whatever the current inline limit.
-struct RestoredContent {
-    stored: Stored,
-    hash: ContentHash,
-    size: i64,
+/// Content read from a row the write's transaction holds locked: a restore's source version
+/// (its manifest, or its inline bytes stored as the upload rule stores them, text or binary,
+/// whatever the current inline limit), or a copy's source file (its manifest, bytes or text,
+/// as that row stores them).
+#[derive(Debug)]
+pub struct HeldContent {
+    pub stored: Stored,
+    pub hash: ContentHash,
+    pub size: i64,
 }
 
-impl RestoredContent {
+impl HeldContent {
+    fn columns(&self) -> StoredContent<'_> {
+        columns(&self.stored, self.hash, self.size)
+    }
+
     /// Locks the version `change_id` `FOR SHARE` and reads its content (`versions::lock_source`):
     /// the row its chunk ids are copied from stays locked until the write commits.
     async fn lock(
@@ -513,17 +570,19 @@ impl RestoredContent {
     }
 }
 
-/// A write's content once it is known: the request's, or a locked version's.
+/// A write's content once it is known: the request's, a locked version's, or a copy's.
 enum Content<'a> {
     Ingested(&'a Ingested),
-    Restored(RestoredContent),
+    Restored(HeldContent),
+    Copied(&'a HeldContent),
 }
 
 impl Content<'_> {
     fn columns(&self) -> AppResult<StoredContent<'_>> {
         match self {
             Self::Ingested(ingested) => stored_content(ingested),
-            Self::Restored(restored) => Ok(columns(&restored.stored, restored.hash, restored.size)),
+            Self::Restored(held) => Ok(held.columns()),
+            Self::Copied(held) => Ok(held.columns()),
         }
     }
 }
@@ -680,9 +739,10 @@ async fn insert_restored(
 }
 
 /// Writes the file under the locks the caller holds. New content in S3 is this request's own
-/// chunks, whose pending uploads are adopted before the node write, or, for a restore, the
+/// chunks, whose pending uploads are adopted before the node write; for a restore, the
 /// manifest of its source version, which the write locks `FOR SHARE` after the node row (the
-/// lock order: node row, version rows, folder locks) and holds until it commits. The chunk
+/// lock order: node row, version rows, folder locks) and holds until it commits; or, for a
+/// copy, the manifest of its source file, whose row the copy already holds. The chunk
 /// ids the write takes out of the file's row (and out of a version a save merges into) go to
 /// `dropped`, which the caller queues at the end of its transaction.
 pub(crate) async fn write_locked(
@@ -713,10 +773,15 @@ pub(crate) async fn write_locked(
     let source = match write.content {
         WriteContent::Ingested(ingested) => Content::Ingested(ingested),
         WriteContent::FromVersion(change_id) => {
-            Content::Restored(RestoredContent::lock(conn, op.tenant, change_id).await?)
+            Content::Restored(HeldContent::lock(conn, op.tenant, change_id).await?)
         }
+        WriteContent::Copied(copied) => Content::Copied(&copied.held),
     };
     let content = source.columns()?;
+    let manifest = write
+        .with_manifest
+        .then(|| written_manifest(&content))
+        .transpose()?;
     if let Content::Ingested(ingested) = &source
         && let Some(upload) = &ingested.upload
     {
@@ -767,7 +832,15 @@ pub(crate) async fn write_locked(
         node,
         created: existing.is_none(),
         change_id,
+        manifest,
     })
+}
+
+/// The manifest of the content a write stores: its chunks, or none for inline content.
+fn written_manifest(content: &StoredContent<'_>) -> AppResult<WireManifest> {
+    let size = u64::try_from(content.size)
+        .map_err(|_| AppError::internal("a written file has a negative size"))?;
+    Ok(wire_manifest(content.chunks, size))
 }
 
 /// A file write as its history step needs it, once the node row and its change are written.

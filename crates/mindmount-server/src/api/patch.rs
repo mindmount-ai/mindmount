@@ -16,8 +16,8 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::path::FsPath;
 
-use super::extract::{FsPathParam, IdempotencyKey, Mutation};
-use super::files::{WriteFields, commit_ingested, resolve_in_read_tx};
+use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation};
+use super::files::{WriteFields, WriteQuery, commit_ingested, manifest_flag, resolve_in_read_tx};
 use super::headers::{content_digest, content_hash, precondition};
 use super::idempotency::or_replay;
 use crate::app::AppState;
@@ -122,20 +122,21 @@ async fn write_delta(
     if_match: (NodeId, Version),
     delta: BoxStream<'static, AppResult<Bytes>>,
     expected: ExpectedContent,
+    with_manifest: bool,
 ) -> AppResult<Response> {
     let (base, settings) = load_base(state, op, path, if_match).await?;
     let limits = IngestLimits::new(&state.config, settings.inline_max_bytes);
     let ingested = apply_delta(state, op.tenant, &base, delta, &limits, expected).await?;
     let (node_id, version) = if_match;
-    let fields = WriteFields::for_patch(node_id, version);
+    let fields = WriteFields::for_patch(node_id, version).answering_manifest(with_manifest);
     commit_ingested(state, op, path, ingested, fields).await
 }
 
 #[utoipa::path(
     patch, path = "/v1/files/{path}",
-    params(FilePath, ("if-match" = String, Header, description = "Required: the version the delta applies to"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the result must have (lowercase hex); `422 content_mismatch` otherwise"), ("content-digest" = Option<String>, Header, description = "RFC 9530 `sha-256` of the request body (the delta)"), IdempotencyHeader, ContextHeader),
+    params(FilePath, ("if-match" = String, Header, description = "Required: the version the delta applies to"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`)"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the result must have (lowercase hex); `422 content_mismatch` otherwise"), ("content-digest" = Option<String>, Header, description = "RFC 9530 `sha-256` of the request body (the delta)"), IdempotencyHeader, ContextHeader),
     request_body(content = Vec<u8>, description = "A librsync delta against the `If-Match` version", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Written", body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
+    responses((status = 200, description = "Written; with `?manifest`, a `WrittenWithManifest`", body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
     tag = "files"
 )]
 pub async fn patch_file(
@@ -143,11 +144,13 @@ pub async fn patch_file(
     Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
+    ApiQuery(query): ApiQuery<WriteQuery>,
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Response> {
     let body = SharedBody::new(body);
     let answer = async {
+        let with_manifest = manifest_flag(query.manifest.as_deref())?;
         let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
             return Err(AppError::invalid_request("PATCH needs If-Match"));
         };
@@ -157,7 +160,9 @@ pub async fn patch_file(
         };
         let op = op.with_idempotency_key(key);
         let delta = body.delta_stream();
-        let written = write_delta(&state, &op, &path, (node_id, version), delta, expected).await;
+        let if_match = (node_id, version);
+        let written =
+            write_delta(&state, &op, &path, if_match, delta, expected, with_manifest).await;
         or_replay(&state, &op, KeyedOperation::Patch(&path), written).await
     }
     .await;

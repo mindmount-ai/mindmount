@@ -422,6 +422,7 @@ async fn restore_one(
         precondition: Precondition::None,
         kind: WriteKind::Restore,
         reinsert_node,
+        with_manifest: false,
     };
     let outcome = write_locked(conn, &op, &write, resolved, Locks::Held, dropped).await?;
     Ok(outcome.change_id)

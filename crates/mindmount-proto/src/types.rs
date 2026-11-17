@@ -229,3 +229,12 @@ pub struct ManifestChunk {
     pub id: uuid::Uuid,
     pub hash: String,
 }
+
+/// A write's answer with `?manifest`: the entry, and the manifest of the content written.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WrittenWithManifest {
+    #[serde(flatten)]
+    pub meta: EntryMeta,
+    pub manifest: Manifest,
+}

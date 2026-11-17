@@ -6,10 +6,13 @@ use mindmount_proto::api::EditRequest;
 use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::EntryMeta;
-use mindmount_proto::wire::{CONTENT_HASH_HEADER, routes};
+use mindmount_proto::types::{EntryMeta, Manifest, WrittenWithManifest};
+use mindmount_proto::wire::{
+    CONTENT_HASH_HEADER, COPY_SOURCE_HEADER, COPY_SOURCE_IF_MATCH_HEADER, MANIFEST_QUERY, routes,
+};
 use reqwest::header::HeaderMap;
 use reqwest::{Method, Response, StatusCode};
+use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::body_end::BodyEnd;
@@ -115,6 +118,16 @@ fn file_url(path: &FsPath) -> String {
     format!("{}{}", routes::FILES_PREFIX, path.to_url_tail())
 }
 
+/// The file's URL with `?manifest`: a read answers the manifest, a write adds it to its answer.
+fn manifest_url(path: &FsPath) -> String {
+    format!("{}?{MANIFEST_QUERY}", file_url(path))
+}
+
+/// The copy-source header's value: the path percent-encoded as in a file URL, with its `/`.
+fn copy_source_value(path: &FsPath) -> String {
+    format!("/{}", path.to_url_tail())
+}
+
 /// The `Range` header value for the non-empty `range`; HTTP byte ranges end inclusively.
 fn range_header(range: &Range<u64>) -> String {
     format!("bytes={}-{}", range.start, range.end - 1)
@@ -146,10 +159,29 @@ impl Client {
         body: reqwest::Body,
         opts: &WriteOptions,
     ) -> Result<EntryMeta> {
+        self.put_to(&file_url(path), body, opts).await
+    }
+
+    /// `put_with`, answering the written file's manifest beside its entry (`?manifest`).
+    pub async fn put_with_manifest(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        opts: &WriteOptions,
+    ) -> Result<WrittenWithManifest> {
+        self.put_to(&manifest_url(path), body, opts).await
+    }
+
+    async fn put_to<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: reqwest::Body,
+        opts: &WriteOptions,
+    ) -> Result<T> {
         let length = opts
             .content_length
             .or_else(|| body.as_bytes().map(|bytes| bytes.len() as u64));
-        let request = self.request(Method::PUT, &file_url(path));
+        let request = self.request(Method::PUT, url);
         if length.is_none() {
             let (body, ended) = BodyEnd::new(body);
             let builder = opts.apply(request.body(reqwest::Body::wrap(body)));
@@ -174,8 +206,46 @@ impl Client {
         expected_hash: Option<ContentHash>,
         key: Uuid,
     ) -> Result<EntryMeta> {
+        let delta = Delta {
+            body,
+            result_len,
+            if_match,
+            expected_hash,
+            key,
+        };
+        self.patch_to(&file_url(path), delta).await
+    }
+
+    /// `patch`, answering the written file's manifest beside its entry (`?manifest`).
+    pub async fn patch_with_manifest(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        result_len: u64,
+        if_match: &ETag,
+        expected_hash: Option<ContentHash>,
+        key: Uuid,
+    ) -> Result<WrittenWithManifest> {
+        let delta = Delta {
+            body,
+            result_len,
+            if_match,
+            expected_hash,
+            key,
+        };
+        self.patch_to(&manifest_url(path), delta).await
+    }
+
+    async fn patch_to<T: DeserializeOwned>(&self, url: &str, delta: Delta<'_>) -> Result<T> {
+        let Delta {
+            body,
+            result_len,
+            if_match,
+            expected_hash,
+            key,
+        } = delta;
         let mut builder = self
-            .request(Method::PATCH, &file_url(path))
+            .request(Method::PATCH, url)
             .header(reqwest::header::IF_MATCH, if_match.as_str())
             .idempotent(Some(key))
             .body(body);
@@ -184,6 +254,37 @@ impl Client {
         }
         let call = Call::upload(Retry::Yes, Some(result_len));
         self.json(builder, call).await
+    }
+
+    /// The manifest of the version `if_match` names: its chunks in order, or none for a file
+    /// within the inline limit. `VersionConflict` once the file changed.
+    pub async fn manifest(&self, path: &FsPath, if_match: &ETag) -> Result<Manifest> {
+        let builder = self
+            .request(Method::GET, &manifest_url(path))
+            .header(reqwest::header::IF_MATCH, if_match.as_str());
+        self.json(builder, Call::stall(Retry::Yes)).await
+    }
+
+    /// Copies the file at `source` to `dest` by reference, with no body: the server copies the
+    /// source's manifest, or its inline content, and answers the entry and manifest of `dest`.
+    /// `opts.condition` guards `dest`; `source_if_match` guards the source
+    /// (`VersionConflict` once it changed). `NotFound` when the source is missing or not
+    /// readable. Retried on transient failures only with `opts.idempotency_key`.
+    pub async fn copy(
+        &self,
+        source: &FsPath,
+        source_if_match: Option<&ETag>,
+        dest: &FsPath,
+        opts: &WriteOptions,
+    ) -> Result<WrittenWithManifest> {
+        let mut builder = opts.apply(
+            self.request(Method::PUT, &manifest_url(dest))
+                .header(COPY_SOURCE_HEADER, copy_source_value(source)),
+        );
+        if let Some(tag) = source_if_match {
+            builder = builder.header(COPY_SOURCE_IF_MATCH_HEADER, tag.as_str());
+        }
+        self.json(builder, Call::metadata(opts.retry())).await
     }
 
     /// Deletes the file under `opts.condition`. Retried on transient failures only with
@@ -300,6 +401,15 @@ impl Client {
     }
 }
 
+/// A delta write's request, apart from where it goes.
+struct Delta<'a> {
+    body: reqwest::Body,
+    result_len: u64,
+    if_match: &'a ETag,
+    expected_hash: Option<ContentHash>,
+    key: Uuid,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +417,17 @@ mod tests {
     #[test]
     fn range_header_names_the_last_byte_inclusively() {
         assert_eq!(range_header(&(0..10)), "bytes=0-9");
+    }
+
+    #[test]
+    fn the_manifest_url_adds_the_flag_to_the_encoded_path() {
+        let path = FsPath::parse("/a b/c.bin").unwrap();
+        assert_eq!(manifest_url(&path), "/v1/files/a%20b/c.bin?manifest");
+    }
+
+    #[test]
+    fn the_copy_source_is_encoded_as_in_a_file_url() {
+        let path = FsPath::parse("/a b/c%.bin").unwrap();
+        assert_eq!(copy_source_value(&path), "/a%20b/c%25.bin");
     }
 }

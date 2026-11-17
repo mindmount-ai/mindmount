@@ -192,6 +192,7 @@ fn edited_write<'a>(
         precondition,
         kind: WriteKind::Edit,
         reinsert_node: None,
+        with_manifest: false,
     }
 }
 

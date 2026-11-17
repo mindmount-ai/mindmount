@@ -164,7 +164,7 @@ impl BlobStore for RegistrationCheck {
 }
 
 /// An app whose blob store is a `RegistrationCheck`, with its records.
-async fn checked_app() -> (TestApp, Arc<Mutex<Vec<(Uuid, bool)>>>, Arc<AtomicUsize>) {
+pub(crate) async fn checked_app() -> (TestApp, Arc<Mutex<Vec<(Uuid, bool)>>>, Arc<AtomicUsize>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let puts = Arc::new(AtomicUsize::new(0));
     let (store_seen, store_puts) = (seen.clone(), puts.clone());

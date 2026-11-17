@@ -3,7 +3,10 @@
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
 
-use mindmount_proto::wire::{NOT_STARTED_HEADER, TENANT_HEADER};
+use mindmount_proto::wire::{
+    COPY_SOURCE_HEADER, COPY_SOURCE_IF_MATCH_HEADER, MANIFEST_QUERY, NOT_STARTED_HEADER,
+    TENANT_HEADER,
+};
 use std::sync::{Mutex, OnceLock};
 
 use reqwest::Method;
@@ -566,5 +569,48 @@ async fn the_buffered_body_cap_documents_its_not_started_header() {
             unavailable["headers"].get(NOT_STARTED_HEADER).is_some(),
             "{path}: {unavailable}"
         );
+    }
+}
+
+/// The parameters an operation documents, as `(in, name)`.
+fn documented_parameters(operation: &serde_json::Value) -> Vec<(String, String)> {
+    operation["parameters"]
+        .as_array()
+        .map(|parameters| {
+            parameters
+                .iter()
+                .map(|parameter| {
+                    (
+                        parameter["in"].as_str().unwrap_or_default().to_owned(),
+                        parameter["name"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Chunked storage: `?manifest` on a read and on the writes, the copy headers on `PUT`, and
+/// no presigned redirect any more.
+#[tokio::test]
+async fn file_operations_document_the_manifest_and_the_copy_headers() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let file = &document["paths"]["/v1/files/{path}"];
+    let has = |method: &str, place: &str, name: &str| {
+        documented_parameters(&file[method]).contains(&(place.to_owned(), name.to_owned()))
+    };
+    for method in ["get", "put", "patch"] {
+        assert!(has(method, "query", MANIFEST_QUERY), "{method} ?manifest");
+    }
+    for header in [COPY_SOURCE_HEADER, COPY_SOURCE_IF_MATCH_HEADER] {
+        assert!(has("put", "header", header), "put {header}");
+    }
+    for method in ["get", "head"] {
+        assert!(!has(method, "query", "redirect"), "{method} ?redirect");
+    }
+    let schemas = &document["components"]["schemas"];
+    for name in ["Manifest", "WrittenWithManifest"] {
+        assert!(schemas.get(name).is_some(), "{name} is documented");
     }
 }

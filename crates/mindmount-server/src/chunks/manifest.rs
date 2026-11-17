@@ -83,6 +83,19 @@ impl Manifest {
     }
 }
 
+/// The wire form of a file's manifest (`GET ?manifest`, a write's `manifest`): its chunks, or
+/// none for inline content, whose `size` is the file's.
+pub fn wire_manifest(manifest: Option<&Manifest>, size: u64) -> WireManifest {
+    match manifest {
+        Some(manifest) => manifest.to_wire(),
+        None => WireManifest {
+            chunk_bytes: CHUNK_BYTES,
+            size,
+            chunks: Vec::new(),
+        },
+    }
+}
+
 /// The manifest of the file `node`, by primary key; `None` for inline content or no row.
 pub async fn load_node_manifest(
     conn: &mut PgConnection,

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
@@ -55,6 +56,14 @@ pub enum KeyedOperation<'a> {
         from: &'a FsPath,
         to: &'a FsPath,
     },
+    /// A copy by reference to `to`. Its body is empty, so what it copies is part of the
+    /// operation: the source and the source's tag (`x-mindmount-copy-source-if-match`), both
+    /// recorded with the paths. Another source under the same key is another operation.
+    Copy {
+        from: &'a FsPath,
+        to: &'a FsPath,
+        source_tag: Option<&'a ETag>,
+    },
 }
 
 impl KeyedOperation<'_> {
@@ -64,13 +73,23 @@ impl KeyedOperation<'_> {
             Self::Patch(_) => "patch",
             Self::Delete(_) => "delete",
             Self::Move { .. } => "move",
+            Self::Copy { .. } => "copy",
         }
     }
 
     pub fn paths(&self) -> Vec<&FsPath> {
         match *self {
             Self::Put(path) | Self::Patch(path) | Self::Delete(path) => vec![path],
-            Self::Move { from, to } => vec![from, to],
+            Self::Move { from, to } | Self::Copy { from, to, .. } => vec![from, to],
+        }
+    }
+
+    /// The paths the operation writes, which a replay needs write access to: a copy only
+    /// reads its source.
+    fn written_paths(&self) -> Vec<&FsPath> {
+        match *self {
+            Self::Copy { to, .. } => vec![to],
+            _ => self.paths(),
         }
     }
 
@@ -78,7 +97,9 @@ impl KeyedOperation<'_> {
     fn single_path(&self) -> AppResult<&FsPath> {
         match *self {
             Self::Put(path) | Self::Patch(path) | Self::Delete(path) => Ok(path),
-            Self::Move { .. } => Err(AppError::internal("a move names two paths")),
+            Self::Move { .. } | Self::Copy { .. } => {
+                Err(AppError::internal("a move or a copy names two paths"))
+            }
         }
     }
 
@@ -86,16 +107,23 @@ impl KeyedOperation<'_> {
     /// link itself.
     fn follow_final(&self) -> FollowFinal {
         match self {
-            Self::Put(_) | Self::Patch(_) => FollowFinal::Yes,
+            Self::Put(_) | Self::Patch(_) | Self::Copy { .. } => FollowFinal::Yes,
             Self::Delete(_) | Self::Move { .. } => FollowFinal::No,
         }
     }
 
+    /// The `paths` column: the paths the operation names, and for a copy its source's tag
+    /// after them, so that a replay answers only the same copy.
     fn stored_paths(&self) -> Vec<String> {
-        self.paths()
+        let paths = self
+            .paths()
             .into_iter()
-            .map(|path| path.as_str().to_owned())
-            .collect()
+            .map(|path| path.as_str().to_owned());
+        let source_tag = match self {
+            Self::Copy { source_tag, .. } => source_tag.map(|tag| tag.as_str().to_owned()),
+            _ => None,
+        };
+        paths.chain(source_tag).collect()
     }
 }
 
@@ -334,7 +362,7 @@ async fn still_writable(
 ) -> AppResult<bool> {
     let max_hops = state.config.limits.links.max_link_hops;
     let mut access = Access::new(tenant, caller);
-    for path in keyed.paths() {
+    for path in keyed.written_paths() {
         match check_writable(conn, &mut access, path, keyed.follow_final(), max_hops).await {
             Ok(()) => {}
             Err(error) if error.is_system_failure() => return Err(error),

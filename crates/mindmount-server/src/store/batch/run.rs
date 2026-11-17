@@ -476,6 +476,7 @@ async fn run_put(
         precondition,
         kind: WriteKind::Replace,
         reinsert_node: None,
+        with_manifest: false,
     };
     let settings = WriteSettings::from_config(&state.config);
     let outcome = write_and_remember(conn, op, &write, resolved, &settings, dropped).await?;

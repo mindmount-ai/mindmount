@@ -7,7 +7,10 @@ use futures::stream;
 use futures::{Stream, TryStreamExt};
 use mindmount_proto::ids::{ChangeId, ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::wire::{At, EXTERNAL_KEY_HEADER, METADATA_HEADER};
+use mindmount_proto::types::Manifest as WireManifest;
+use mindmount_proto::wire::{
+    At, COPY_SOURCE_HEADER, COPY_SOURCE_IF_MATCH_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER,
+};
 use serde::Deserialize;
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -17,11 +20,11 @@ use super::headers::{
     json_object_header, media_type_for, precondition,
 };
 use super::idempotency::{or_replay, success_status};
-use super::responses::{entry_response, not_modified_response};
+use super::responses::{manifest_response, not_modified_response, written_answer_response};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::ByteRange;
-use crate::chunks::manifest::{Manifest, load_version_manifest};
+use crate::chunks::manifest::{Manifest, load_node_manifest, load_version_manifest, wire_manifest};
 use crate::chunks::read::stream_range;
 use crate::config::Limits;
 use crate::delta::BaseStored;
@@ -35,6 +38,7 @@ use crate::openapi::error_responses::{
 use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
 use crate::store::at::{self as past, VersionRow};
+use crate::store::copy::{CopyRequest, commit_copy};
 use crate::store::external_key::validate_external_key;
 use crate::store::files::{delete_file, read_base};
 use crate::store::idempotency::KeyedOperation;
@@ -108,6 +112,8 @@ pub(super) struct WriteFields {
     metadata: Option<serde_json::Value>,
     external_key: Option<String>,
     expected: ExpectedContent,
+    /// The answer carries the written file's manifest (`?manifest`).
+    with_manifest: bool,
 }
 
 impl WriteFields {
@@ -134,6 +140,41 @@ impl WriteFields {
             metadata,
             external_key,
             expected,
+            with_manifest: false,
+        })
+    }
+
+    /// These fields, answering with the written file's manifest when `with_manifest`.
+    pub(super) fn answering_manifest(self, with_manifest: bool) -> Self {
+        Self {
+            with_manifest,
+            ..self
+        }
+    }
+
+    /// The copy of `source` to `destination` with these fields. The content hash, if sent, is
+    /// the source's; a `Content-Digest` describes a body, which a copy has none of.
+    fn into_copy<'a>(
+        self,
+        source: &'a FsPath,
+        source_if_match: Option<ETag>,
+        destination: &'a FsPath,
+    ) -> AppResult<CopyRequest<'a>> {
+        if self.expected.digest.is_some() {
+            return Err(AppError::invalid_request(
+                "a copy has no body for Content-Digest to describe",
+            ));
+        }
+        Ok(CopyRequest {
+            source,
+            source_if_match,
+            expected_hash: self.expected.hash,
+            destination,
+            media_type: self.media_type,
+            metadata: self.metadata,
+            external_key: self.external_key,
+            precondition: self.precondition,
+            with_manifest: self.with_manifest,
         })
     }
 
@@ -148,6 +189,7 @@ impl WriteFields {
             precondition: self.precondition,
             kind: self.kind,
             reinsert_node: None,
+            with_manifest: self.with_manifest,
         }
     }
 
@@ -161,6 +203,7 @@ impl WriteFields {
             metadata: write.metadata,
             external_key: write.external_key,
             expected: ExpectedContent::default(),
+            with_manifest: write.with_manifest,
         }
     }
 
@@ -174,6 +217,7 @@ impl WriteFields {
             metadata: None,
             external_key: None,
             expected: ExpectedContent::default(),
+            with_manifest: false,
         }
     }
 }
@@ -269,14 +313,87 @@ where
 
 /// The answer to a committed write.
 pub(super) fn written_response(path: &FsPath, outcome: WriteOutcome) -> Response {
-    entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path))
+    written_answer_response(
+        success_status(outcome.keyed_outcome()),
+        &outcome.answer(path),
+    )
+}
+
+/// The query of a write: `?manifest` asks for the written file's manifest in the answer.
+#[derive(Deserialize, Default)]
+pub struct WriteQuery {
+    pub manifest: Option<String>,
+}
+
+/// Whether a `?manifest` flag is set: present with no value or `true`. `false` unsets it;
+/// anything else is `invalid_request`.
+pub(super) fn manifest_flag(raw: Option<&str>) -> AppResult<bool> {
+    match raw {
+        None | Some("false") => Ok(false),
+        Some("" | "true") => Ok(true),
+        Some(_) => Err(AppError::invalid_request(
+            "manifest takes no value, or true or false",
+        )),
+    }
+}
+
+/// The copy's source (`x-mindmount-copy-source`): a path percent-encoded as in a file URL,
+/// with its leading `/`, decoded once per segment as the URL path is.
+fn copy_source(headers: &HeaderMap) -> AppResult<Option<FsPath>> {
+    let Some(raw) = text_header(headers, COPY_SOURCE_HEADER)? else {
+        return Ok(None);
+    };
+    let tail = raw.trim().strip_prefix('/').ok_or_else(|| {
+        AppError::invalid_request(format!("{COPY_SOURCE_HEADER} must start with /"))
+    })?;
+    FsPath::from_url_tail(tail)
+        .map(Some)
+        .map_err(AppError::invalid_path)
+}
+
+/// The source's tag (`x-mindmount-copy-source-if-match`): one current-version tag, as a
+/// write's `If-Match` is.
+fn copy_source_if_match(headers: &HeaderMap) -> AppResult<Option<ETag>> {
+    let Some(raw) = text_header(headers, COPY_SOURCE_IF_MATCH_HEADER)? else {
+        return Ok(None);
+    };
+    let (node_id, version) = ETag::from(raw.trim()).current_version().ok_or_else(|| {
+        AppError::invalid_request(format!("malformed {COPY_SOURCE_IF_MATCH_HEADER}"))
+    })?;
+    Ok(Some(ETag::current(node_id, version)))
+}
+
+/// A copy takes no body: a declared length or any byte of one is `invalid_request`.
+async fn reject_copy_body(headers: &HeaderMap, body: Body) -> AppResult<()> {
+    let refused = || AppError::invalid_request("a copy takes no body");
+    if content_length(headers).is_some_and(|length| length > 0) {
+        return Err(refused());
+    }
+    axum::body::to_bytes(body, 0).await.map_err(|_| refused())?;
+    Ok(())
+}
+
+/// Copies `source` to `destination` by reference (`commit_copy`) and answers as a `PUT` does.
+async fn copy_file(
+    state: &AppState,
+    op: &Operation,
+    destination: &FsPath,
+    source: &FsPath,
+    headers: &HeaderMap,
+    fields: WriteFields,
+) -> AppResult<Response> {
+    let copy = fields.into_copy(source, copy_source_if_match(headers)?, destination)?;
+    let written = commit_copy(state, op, &copy)
+        .await
+        .map(|outcome| written_response(destination, outcome));
+    or_replay(state, op, copy.keyed_operation(), written).await
 }
 
 #[utoipa::path(
     put, path = "/v1/files/{path}",
-    params(FilePath, ContextHeader, ("x-mindmount-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-mindmount-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the file must have (lowercase hex); `422 content_mismatch` otherwise")),
-    request_body(content = Vec<u8>, description = "File content", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Replaced", body = mindmount_proto::types::EntryMeta), (status = 201, description = "Created", body = mindmount_proto::types::EntryMeta), BadRequest, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
+    params(FilePath, ContextHeader, ("x-mindmount-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-mindmount-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the file must have (lowercase hex); `422 content_mismatch` otherwise"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`): the entry's fields plus `manifest`"), ("x-mindmount-copy-source" = Option<String>, Header, description = "Copy the file at this path (percent-encoded, with its leading `/`) by reference, with no body; `404` when it is missing or not readable"), ("x-mindmount-copy-source-if-match" = Option<String>, Header, description = "With `x-mindmount-copy-source`: the source's ETag; `412` once the source changed")),
+    request_body(content = Vec<u8>, description = "File content; empty for a copy", content_type = "application/octet-stream"),
+    responses((status = 200, description = "Replaced; with `?manifest`, a `WrittenWithManifest`", body = mindmount_proto::types::EntryMeta), (status = 201, description = "Created; with `?manifest`, a `WrittenWithManifest`", body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
     tag = "files"
 )]
 pub async fn put_file(
@@ -284,6 +401,7 @@ pub async fn put_file(
     Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
+    ApiQuery(query): ApiQuery<WriteQuery>,
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Response> {
@@ -292,8 +410,18 @@ pub async fn put_file(
     }
     let limits = &state.config.limits;
     reject_oversize(content_length(&headers), limits.upload.max_file_bytes)?;
-    let fields = WriteFields::for_put(&headers, &path, limits)?;
+    let with_manifest = manifest_flag(query.manifest.as_deref())?;
+    let fields = WriteFields::for_put(&headers, &path, limits)?.answering_manifest(with_manifest);
     let op = op.with_idempotency_key(key);
+    if let Some(source) = copy_source(&headers)? {
+        reject_copy_body(&headers, body).await?;
+        return copy_file(&state, &op, &path, &source, &headers, fields).await;
+    }
+    if headers.contains_key(COPY_SOURCE_IF_MATCH_HEADER) {
+        return Err(AppError::invalid_request(format!(
+            "{COPY_SOURCE_IF_MATCH_HEADER} needs {COPY_SOURCE_HEADER}"
+        )));
+    }
     let fits_in_memory = content_length(&headers)
         .is_some_and(|length| length <= limits.tenant_defaults.max_inline_setting as u64);
     let written = async {
@@ -320,16 +448,29 @@ fn ingest_limits(state: &AppState, inline_max: usize) -> IngestLimits {
     IngestLimits::new(&state.config, inline_max)
 }
 
-/// The query of a file read: the moment to read it at.
+/// The query of a file read: the moment to read it at, and `?manifest` for the file's
+/// manifest instead of its bytes.
 #[derive(Deserialize, Default)]
 pub struct ReadQuery {
     pub at: Option<At>,
+    pub manifest: Option<String>,
+}
+
+/// What a read answers with, once its conditions pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// The bytes (`GET`).
+    Body,
+    /// The headers only (`HEAD`).
+    Headers,
+    /// The manifest, as JSON (`GET ?manifest`).
+    Manifest,
 }
 
 /// How a read is asked for, apart from what it reads.
 struct ReadOptions<'a> {
     headers: &'a HeaderMap,
-    want_body: bool,
+    want: Want,
     at: Option<At>,
 }
 
@@ -345,6 +486,11 @@ enum Payload {
 
 enum FileRead {
     Content(Box<FileContent>),
+    /// The manifest of the version read, with that version's tag.
+    Manifest {
+        manifest: WireManifest,
+        etag: ETag,
+    },
     /// The client already holds the representation with this ETag.
     NotModified {
         etag: ETag,
@@ -465,10 +611,13 @@ async fn build_read(
     if client_holds(options.headers, &etag) {
         return Ok(FileRead::NotModified { etag });
     }
-    let (payload, size) = if options.want_body {
-        load_payload(conn, tenant, body).await?
-    } else {
-        (Payload::Headers, recorded_size)
+    let (payload, size) = match options.want {
+        Want::Body => load_payload(conn, tenant, body).await?,
+        Want::Headers => (Payload::Headers, recorded_size),
+        Want::Manifest => {
+            let manifest = load_manifest(conn, tenant, body, recorded_size).await?;
+            return Ok(FileRead::Manifest { manifest, etag });
+        }
     };
     let range = byte_range(options.headers, size);
     Ok(FileRead::Content(Box::new(FileContent {
@@ -502,6 +651,21 @@ async fn load_payload(
     };
     let size = bytes.len() as u64;
     Ok((Payload::Inline(bytes), size))
+}
+
+/// The manifest of `body`, read in the read's snapshot with a primary-key probe: its chunks,
+/// or none for inline content, whose size is the one the row records.
+async fn load_manifest(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    body: StoredBody,
+    recorded_size: u64,
+) -> AppResult<WireManifest> {
+    let manifest = match body {
+        StoredBody::Node(node_id) => load_node_manifest(conn, tenant, node_id).await?,
+        StoredBody::Version(change_id) => load_version_manifest(conn, tenant, change_id).await?,
+    };
+    Ok(wire_manifest(manifest.as_ref(), recorded_size))
 }
 
 fn chunks_payload(tenant: TenantId, manifest: Manifest) -> (Payload, u64) {
@@ -593,8 +757,8 @@ fn headers_response(mut content: FileContent) -> Response {
 
 #[utoipa::path(
     get, path = "/v1/files/{path}",
-    params(FilePath, ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: read the file that was at the path then (needs fs:versions)"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
-    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 304, description = "Not modified"), BadRequest, Forbidden, PreconditionFailed, NotFound),
+    params(FilePath, ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: read the file that was at the path then (needs fs:versions)"), ("manifest" = Option<bool>, Query, description = "Answer the file's manifest (JSON `Manifest`) instead of its bytes; a file within the inline limit has no chunks"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    responses((status = 200, description = "File content; with `?manifest`, the file's manifest", content((Vec<u8> = "application/octet-stream"), (mindmount_proto::types::Manifest = "application/json"))), (status = 206, description = "The requested range"), (status = 304, description = "Not modified"), BadRequest, Forbidden, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn get_file(
@@ -604,13 +768,19 @@ pub async fn get_file(
     ApiQuery(query): ApiQuery<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    let want = if manifest_flag(query.manifest.as_deref())? {
+        Want::Manifest
+    } else {
+        Want::Body
+    };
     let options = ReadOptions {
         headers: &headers,
-        want_body: true,
+        want,
         at: query.at,
     };
     match read_file(&state, &tenant, &path, &options).await? {
         FileRead::Content(content) => body_response(&state, *content).await,
+        FileRead::Manifest { manifest, etag } => Ok(manifest_response(&manifest, &etag)),
         FileRead::NotModified { etag } => Ok(not_modified_response(&etag)),
     }
 }
@@ -630,11 +800,12 @@ pub async fn head_file(
 ) -> AppResult<Response> {
     let options = ReadOptions {
         headers: &headers,
-        want_body: false,
+        want: Want::Headers,
         at: query.at,
     };
     match read_file(&state, &tenant, &path, &options).await? {
         FileRead::Content(content) => Ok(headers_response(*content)),
+        FileRead::Manifest { .. } => Err(AppError::internal("a HEAD read a manifest")),
         FileRead::NotModified { etag } => Ok(not_modified_response(&etag)),
     }
 }

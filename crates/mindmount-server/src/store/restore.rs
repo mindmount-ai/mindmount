@@ -159,6 +159,7 @@ pub async fn restore_file(
                     precondition,
                     kind: WriteKind::Restore,
                     reinsert_node: undelete.then_some(source.node_id),
+                    with_manifest: false,
                 };
                 let mut dropped = Vec::new();
                 write_and_remember(tx, op, &write, resolved, &settings, &mut dropped).await?;
