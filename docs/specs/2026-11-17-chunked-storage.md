@@ -220,48 +220,68 @@ between:
     `versions_content_blocks_follow_object_key`.
   `chunk_ids` holds no NULL element and has at least one element (a file over the inline
   limit has at least one chunk).
-- **Indexes.** `CREATE INDEX nodes_chunk_ids ON nodes USING gin (chunk_ids)` and
-  `versions_chunk_ids ON versions USING gin (chunk_ids)` (one per partition). The btree indexes
-  `nodes_object_key` and `versions_object_key` go. `fastupdate` keeps Postgres's default; the
-  SQLite run reports the pending list and save times, and the plan turns it off if saves stall
-  on pending-list cleanup.
+- **Indexes.** `CREATE INDEX nodes_chunk_ids ON nodes USING gin (chunk_ids) WITH (fastupdate =
+  off)` and `versions_chunk_ids` the same (one per partition). The btree indexes
+  `nodes_object_key` and `versions_object_key` go. `fastupdate` is off, decided on read
+  numbers in the first task: every probe scans the partition's whole pending list (up to
+  `gin_pending_list_limit`, 4 MB), and a 1,000-id check of a large tenant took about 1.4 s
+  with a full one, about 6–8 ms without. A write then adds its entries to the index itself;
+  the SQLite run reports save times to confirm that costs saves nothing that matters.
 - **Queues.** `object_uploads` and `object_deletes` replace `object_key text` with
   `chunk_id uuid`, primary key `(tenant_id, chunk_id)`. The key is derived:
   `ChunkKey::new(prefix, tenant, chunk_id)` replaces `BlobKey`.
 - **Clean break.** No conversion. A database that still has an `object_key` row fails the
   migration on the new checks (a row with `content_blocks` and no `chunk_ids`); one comment
   line in the migration says to recreate the database (no live installs).
-- **`mindmount_unused_chunks(chunk_ids uuid[]) RETURNS SETOF uuid`.** Of the ids given, the ones
+- **`mindmount_unused_chunks(ids uuid[]) RETURNS SETOF uuid`.** Of the ids given, the ones
   no node and no version of the current tenant holds. Rules, as `mindmount_feed_rows` (0010):
   `SECURITY DEFINER`, owned by the migration role, `LANGUAGE plpgsql STABLE STRICT`,
-  `search_path = pg_catalog, pg_temp`, every name schema-qualified, static SQL only, `SET jit =
+  `search_path = pg_catalog, pg_temp`, every name schema-qualified, `SET jit =
   off`, `SET max_parallel_workers_per_gather = 0`, `SET enable_seqscan = off`, `SET
-  plan_cache_mode = force_generic_plan` (so the plan test checks the one plan that runs), `REVOKE ALL ...
+  plan_cache_mode = force_generic_plan`, `REVOKE ALL ...
   FROM PUBLIC`, `GRANT EXECUTE ... TO mindmount_app`. The tenant comes from
   `current_setting('mindmount.tenant', true)`, never from a parameter; unset or empty, it
-  returns nothing. The query, per distinct id:
+  returns nothing before any read. It finds the tenant's partition of each table once, from
+  one of its rows (`SELECT tableoid::regclass … WHERE tenant_id = t LIMIT 1`; a table with no
+  row of the tenant holds nothing, and an empty relation stands in), and runs the query on
+  those partitions with `EXECUTE format(…) USING ids, t`. The query, per distinct id
+  (`chunks::release::UNUSED_CHUNKS_QUERY`, verbatim in the migration):
 
   ```sql
-  SELECT c.id FROM (SELECT DISTINCT u.id FROM unnest($1) AS u(id)) c
-  WHERE NOT EXISTS (SELECT 1 FROM public.nodes n
-                    WHERE n.tenant_id = t AND n.chunk_ids @> ARRAY[c.id])
-    AND NOT EXISTS (SELECT 1 FROM public.versions v
-                    WHERE v.tenant_id = t AND v.chunk_ids @> ARRAY[c.id])
+  SELECT c.id FROM (SELECT DISTINCT u.id FROM pg_catalog.unnest($1::uuid[]) AS u(id)) c
+  WHERE NOT EXISTS (SELECT 1 FROM %1$s n
+                    WHERE n.chunk_ids @> ARRAY[c.id] AND n.tenant_id IS NOT DISTINCT FROM $2)
+    AND NOT EXISTS (SELECT 1 FROM %2$s v
+                    WHERE v.chunk_ids @> ARRAY[c.id] AND v.tenant_id IS NOT DISTINCT FROM $2)
   ```
 
-  `t` is a PL/pgSQL variable, so each table is pruned to the tenant's partition at executor
-  start, and each `EXISTS` stops at the first holder. Why a function: under row-level security
+  Each id is one probe of the partition's GIN index, and each `EXISTS` stops at the first
+  holder. The tenant is a recheck that no index can use. This is the one exception to the
+  definer rules' "static SQL only": only the partition names are text, from `regclass`, which
+  quotes them; the ids and the tenant are `USING` parameters. Why, measured with 1,000 ids
+  (the first task):
+  - `tenant_id = t` (the first design, pruned at executor start) let a generic plan estimate a
+    tenant at its partition's rows per tenant, a few rows among thousands of small tenants, and
+    pick a tenant btree: it then read all of the tenant's rows once per id. A `btree_gin` index
+    on `(tenant_id, chunk_ids)` (the planned fallback) was tried and rejected: the same skew
+    still picked a tenant btree for a small tenant that grew after `ANALYZE`.
+  - The recheck on the parent table, with nothing pruned, probed all 32 partitions of both
+    tables: about 3.9 s a check.
+  - The partition named, with `fastupdate` off: about 6–8 ms in the database, under 100 ms a
+    call, for a large tenant and for a small one.
+
+  Why a function: under row-level security
   Postgres uses an index only for leakproof operators, and `@>` is not (measured: the GIN index
   is never used under row-level security). Why it is safe: it reads only `nodes` and `versions`
   of the caller's tenant and returns only ids the caller passed. An id of another tenant
   passed by mistake is answered "unused" from the caller's rows only; its key is built under
   the caller's tenant prefix, so no other tenant's object can be deleted through it.
-  **Plan guard:** the generic-plan tenant skew (change feed, "Cost of a check") would let the
-  planner prefer the tenant's btree over the GIN index for a tenant estimated small. The plan
-  test seeds thousands of small tenants in every partition plus one large tenant, with stale
-  statistics, and requires the GIN index in both arms. If the planner still prefers the btree,
-  the measured fallback is a `btree_gin` index on `(tenant_id, chunk_ids)` (`btree_gin` is a
-  trusted extension since Postgres 13).
+  **Plan guard:** the generic-plan tenant skew (change feed, "Cost of a check") is the reason
+  for the form above. The plan test seeds thousands of small tenants in every partition plus
+  one large tenant, and a small tenant that grows after `ANALYZE`, and plans the dynamic
+  statement on each arm's partitions as `EXECUTE` runs it: every scan of `nodes` and
+  `versions` must be on that partition's `_chunk_ids_idx` index, no `Seq Scan`, no tenant
+  btree.
 - **`mindmount_feed_groups` (0010) is replaced.** It selects `n.object_key` and returns an
   `object_key text` column (`0010_change_feed.sql:154,203,237`). Dropping the column would
   succeed (a PL/pgSQL body records no dependency) and every feed check would then fail. 0011
@@ -605,9 +625,10 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
     under one idempotency key);
   - the check command: an orphan, a missing chunk, `--queue-orphans`, the exit code.
 - **Query plans** (`tests/query_plans.rs`): the function's query, kept as a Rust constant the
-  test also finds in the migration text, planned as the owner with the function's settings, on
-  a seed of thousands of small tenants per partition plus one large tenant with stale
-  statistics: the GIN index in both arms, no `Seq Scan`; a 1,000-id batch.
+  test also finds in the migration text, planned as the owner with the function's settings on
+  the tenant's partitions, on a seed of thousands of small tenants per partition plus one large
+  tenant and a small tenant that grew after `ANALYZE`: every scan on a `_chunk_ids_idx` index,
+  no `Seq Scan`; a 1,000-id batch.
 - **Mount core** (`crates/mindmount-mount/tests/it/`): a second open after a small save by
   another mount fetches only the changed ranges; own save warms the cache (no request on the
   next read of a written range); an `r+` open fetches nothing and its first hole read fetches
@@ -644,4 +665,5 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
 - `upload_chunks_in_flight`'s default (2 today for parts), from the benchmark.
 - The bounded map of manifests in the mount (size, eviction).
 - The SQLite step's commit count for a "long history".
-- Whether `fastupdate` stays on, from the SQLite run.
+- `fastupdate` is off (decided on read numbers in the first task); the SQLite run reports
+  save times to confirm it.

@@ -54,8 +54,10 @@ Branch `feat/chunked-storage` (worktree `.worktrees/chunked-storage`), on main a
   `OBJECT_DELETE_GRACE` 1 h fixed; delete batch 1,000; copy headers `x-mindmount-copy-source`,
   `x-mindmount-copy-source-if-match`; manifest JSON
   `{"chunk_bytes", "size", "chunks": [{"id", "hash"}]}`.
-- **Security:** `mindmount_unused_chunks` follows 0010's definer rules exactly (spec §1 list,
-  including `plan_cache_mode = force_generic_plan`). It takes the tenant only from
+- **Security:** `mindmount_unused_chunks` follows 0010's definer rules (spec §1 list,
+  including `plan_cache_mode = force_generic_plan`), with one exception spec §1 explains: its
+  statement runs on the tenant's partitions, named in text, with the values passed by
+  `USING`. It takes the tenant only from
   `mindmount.tenant`. No route takes a chunk id. Errors never name the bucket endpoint.
 - **SQL over many ids:** every statement that takes an array of ids or paths gets a
   `query_plans` case with the plan that actually runs (generic where it runs generic), no
@@ -145,9 +147,10 @@ under `timeout 45m`, alone on the box, with the default 3 SQLite commits and his
 **Interfaces:**
 - Produces:
   - `pub const UNUSED_CHUNKS_QUERY: &str` in `chunks::release`: the function's statement with
-    `$1` (the ids) and `$2` (the tenant), in the `feed::groups::with_variables` style
-    (`feed/groups.rs:48-77`): the migration contains `with_variables(UNUSED_CHUNKS_QUERY, …)`,
-    with the parameter and the variable `t` in place of `$1` and `$2`, and a test checks it.
+    `$1` (the ids), `$2` (the tenant) and `%1$s`/`%2$s` (the tenant's partitions of `nodes`
+    and `versions`). As built, the migration contains it verbatim, not through
+    `with_variables`: the function runs it with `EXECUTE format(…) USING ids, t`, so `$1` and
+    `$2` are real parameters. A test checks the migration contains it.
   - `pub async fn unused_chunks(conn: &mut PgConnection, ids: &[Uuid]) -> AppResult<Vec<Uuid>>`:
     `SELECT id FROM mindmount_unused_chunks($1::uuid[]) AS id`.
 
@@ -551,9 +554,9 @@ reversed), README API list.
   each under `timeout 45m`, alone; `run.sh compare` against Task 0's runs. Record the goal
   numbers (spec "Done when") and `chunks check` = 0. The random-writes miss is accepted by the
   owner (#61): report its number against #58's 13.8 s, no issue draft. Every other miss gets an
-  issue draft in `target/issue-drafts/` with its numbers. If the long-history SQLite step shows
-  saves stalling on GIN pending-list cleanup (save time spikes while pending pages drop), set
-  `fastupdate = off` on both GIN indexes in 0011, rerun the cloud-like run, and record both. If
+  issue draft in `target/issue-drafts/` with its numbers. `fastupdate` is already off on both
+  GIN indexes (Task 1, read numbers): record the long-history SQLite step's save times to
+  confirm that adding GIN entries directly does not slow saves. If
   the numbers favour another `upload_chunks_in_flight`, change the default and record why.
 - [ ] **Step 4:** Restore the `Dockerfile` cache id; commit the docs:
   `docs: chunked storage in the server, mount and file-history specs`.

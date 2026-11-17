@@ -27,7 +27,8 @@ ALTER TABLE versions
 -- Whether any row still holds a chunk id, when the delete worker checks it. No pending list
 -- (`fastupdate`): every probe scans a partition's whole pending list, up to
 -- `gin_pending_list_limit` (4 MB), and a 1,000-id check of a large tenant took about 1.4 s with
--- one, 13-40 ms without. A write then adds its entries to the index itself.
+-- a full one; without, about 6-8 ms in the database, under 100 ms a call. A write then adds its
+-- entries to the index itself.
 CREATE INDEX nodes_chunk_ids ON nodes USING gin (chunk_ids) WITH (fastupdate = off);
 CREATE INDEX versions_chunk_ids ON versions USING gin (chunk_ids) WITH (fastupdate = off);
 
@@ -62,7 +63,7 @@ CREATE INDEX versions_chunk_ids ON versions USING gin (chunk_ids) WITH (fastupda
 --   which quotes them; the ids and the tenant are passed with `USING`.
 -- No parallel workers, no JIT, and no sequential scans, as `mindmount_feed_rows`; the partition
 -- lookups are one generic plan per connection (`plan_cache_mode`).
-CREATE FUNCTION mindmount_unused_chunks(chunk_ids uuid[])
+CREATE FUNCTION mindmount_unused_chunks(ids uuid[])
 RETURNS SETOF uuid
 LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
@@ -88,7 +89,7 @@ WHERE NOT EXISTS (SELECT 1 FROM %1$s n
   AND NOT EXISTS (SELECT 1 FROM %2$s v
                   WHERE v.chunk_ids @> ARRAY[c.id] AND v.tenant_id IS NOT DISTINCT FROM $2)$unused$,
         coalesce(nodes_partition::text, no_rows), coalesce(versions_partition::text, no_rows))
-        USING chunk_ids, t;
+        USING ids, t;
 END
 $$;
 REVOKE ALL ON FUNCTION mindmount_unused_chunks(uuid[]) FROM PUBLIC;

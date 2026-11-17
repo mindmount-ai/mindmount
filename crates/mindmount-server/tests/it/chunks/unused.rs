@@ -198,3 +198,36 @@ async fn public_cannot_execute_unused_chunks() {
     assert!(!public, "PUBLIC must not execute the definer function");
     assert!(app, "the app role executes it");
 }
+
+/// The chunk-id indexes keep no pending list: every probe would scan a partition's whole
+/// pending list (migration 0011 has the numbers). A partition's index takes its options from
+/// the parent's when it is created, so each one is checked.
+#[tokio::test]
+async fn chunk_id_indexes_have_no_pending_list() {
+    const PARENTS: [&str; 2] = ["nodes_chunk_ids", "versions_chunk_ids"];
+    const PARTITIONS_EACH: usize = 32;
+    let owner = owner_pool().await;
+    let indexes: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT c.relname::text, coalesce(c.reloptions, '{}')
+         FROM pg_class c
+         WHERE c.relname = ANY($1)
+            OR c.oid IN (SELECT i.inhrelid FROM pg_inherits i
+                         JOIN pg_class p ON p.oid = i.inhparent
+                         WHERE p.relname = ANY($1))",
+    )
+    .bind(PARENTS)
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        indexes.len(),
+        PARENTS.len() * (1 + PARTITIONS_EACH),
+        "each index and its partitions: {indexes:?}"
+    );
+    for (index, options) in &indexes {
+        assert!(
+            options.iter().any(|option| option == "fastupdate=off"),
+            "{index} has a pending list: {options:?}"
+        );
+    }
+}
