@@ -31,6 +31,8 @@ pub struct FeedConnection {
     ended: bool,
     /// When `next` last read a frame of any kind, a pong included.
     last_heard: tokio::time::Instant,
+    /// When `next` read the frame of the last message it returned.
+    message_read_at: tokio::time::Instant,
     /// From sending the upgrade request (TCP, TLS and the upgrade itself) to its answer.
     connect_round_trip: Duration,
     /// The payload of the last ping sent, and when it was sent: its pong ends a round trip.
@@ -73,6 +75,7 @@ impl Client {
                 socket,
                 ended: false,
                 last_heard: tokio::time::Instant::now(),
+                message_read_at: tokio::time::Instant::now(),
                 connect_round_trip: started.elapsed(),
                 ping_in_flight: None,
                 pings_sent: 0,
@@ -134,6 +137,18 @@ impl FeedConnection {
         self.connect_round_trip
     }
 
+    /// When the last ping not yet answered was sent: a round trip at least this long is
+    /// under way. `None` when every ping sent was answered (or replaced by a later one that was).
+    pub fn ping_in_flight_since(&self) -> Option<std::time::Instant> {
+        self.ping_in_flight.map(|(_, sent_at)| sent_at.into_std())
+    }
+
+    /// When `next` read the frame of the last message it returned: the message's arrival, before
+    /// any time the caller spent on earlier messages.
+    pub fn message_read_at(&self) -> std::time::Instant {
+        self.message_read_at.into_std()
+    }
+
     /// The round trips, from sending a ping to reading its pong, of the pongs `next` read
     /// since the last call, oldest first.
     pub fn take_ping_round_trips(&mut self) -> Vec<Duration> {
@@ -181,6 +196,7 @@ impl FeedConnection {
             self.last_heard = tokio::time::Instant::now();
             match frame {
                 Message::Text(text) => {
+                    self.message_read_at = self.last_heard;
                     return Some(
                         serde_json::from_str(text.as_str()).map_err(decode_error::<ServerMessage>),
                     );
