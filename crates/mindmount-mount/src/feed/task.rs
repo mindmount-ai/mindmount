@@ -341,8 +341,11 @@ impl Runner {
                     drop(core);
                     self.call_kernel(calls).await;
                     if start_over {
-                        // Every folder is subscribed again from the new cursor, at once.
-                        next_flush = tokio::time::Instant::now();
+                        // Every folder is subscribed again from the new cursor, after a random
+                        // 0–1 s: an instance that starts every connection over is not met by
+                        // all its mounts at once. Nothing is listed here; a folder is listed
+                        // when it is used.
+                        next_flush = tokio::time::Instant::now() + spread();
                     }
                 }
             }

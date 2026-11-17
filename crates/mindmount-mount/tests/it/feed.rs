@@ -715,6 +715,55 @@ async fn requested_folders_resubscribe_from_their_own_trust_cursor() {
     );
 }
 
+/// `start_over` drops the mount's trust but sends no listing by itself: answers fall back to
+/// the 1 s rule, the folders are subscribed again after a random 0–1 s, and a folder is listed
+/// only when it is used.
+#[tokio::test]
+async fn start_over_lists_nothing_by_itself_and_resubscribes_within_a_second() {
+    /// The random delay is at most 1 s.
+    const SPREAD_AND_MARGIN: Duration = Duration::from_millis(1_300);
+    let h = Harness::new().await;
+    h.put("/p/a", "x").await;
+    let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
+    let _feed = h.core.start_feed_with(fake.opener());
+    let mut connection = fake.next_connection().await;
+    connection.send(fake::hello("c1"));
+    wait_connected(&h).await;
+    let folder = h.ino("/p").await;
+    let listed = h.names_in(folder).await;
+    connection.subscribed_until(&[p("/"), p("/p")]).await;
+    connection.send(ServerMessage::Confirmed {
+        folders: vec![p("/"), p("/p")],
+        refused: vec![],
+    });
+    connection.send(fake::cursor("c2"));
+    wait_confirmed(&h, "/p").await;
+
+    let before = h.counts();
+    connection.send(ServerMessage::StartOver {
+        cursor: "c3".to_owned(),
+    });
+    let sent_at = Instant::now();
+    let mut resubscribed = connection.subscribed_until(&[p("/"), p("/p")]).await;
+    let gap = sent_at.elapsed();
+    resubscribed.sort();
+    assert_eq!(resubscribed, vec![("c3".to_owned(), vec![p("/"), p("/p")])]);
+    assert!(gap < SPREAD_AND_MARGIN, "resubscribed after {gap:?}");
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::List],
+        0,
+        "no listing until a use"
+    );
+
+    assert_eq!(h.names_in(folder).await, listed);
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::List],
+        1,
+        "the use lists the folder: its listing is no longer trusted"
+    );
+}
+
 #[tokio::test]
 async fn going_away_age_reconnects_at_once_and_drain_after_a_random_delay() {
     /// Reconnecting "at once" still takes a connection: generous for a loaded box.
