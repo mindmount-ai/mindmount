@@ -425,7 +425,7 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   per version, at the first range read or hole read of a larger file, whatever the open mode
   (the mount keeps the manifests of open files and of its last saves, in a bounded map). Opens
   stay free: the append, random-write and SQLite scenarios open `r+`, and a manifest fetched at
-  open would pass the benchmark's 64 KiB open gate for a 5 GiB file (about 140 KB). This
+  open would exceed the benchmark's 64 KiB open gate for a 5 GiB file (about 140 KB). This
   refines decision 5's "at open" (listed for the owner). A manifest whose `chunk_bytes` is not
   4 MiB is an error: `EIO` and one log line (the mount and the server ship together; no
   second read path).
