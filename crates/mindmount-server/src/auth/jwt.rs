@@ -1,5 +1,5 @@
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::http::{HeaderMap, header};
@@ -17,6 +17,8 @@ use crate::config::{AuthConfig, AuthMode, IssuerConfig, IssuerKeys};
 use crate::error::{AppError, AppResult};
 
 const CLOCK_SKEW_SECS: u64 = 60;
+/// What a refused token is told, whether it is invalid or past its `exp`.
+pub const INVALID_OR_EXPIRED: &str = "invalid or expired token";
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_HS256_SECRET_BYTES: usize = 32;
 const JWKS_REFRESH: Duration = Duration::from_secs(600);
@@ -32,6 +34,8 @@ const P256_CURVE_OID_DER: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 
 #[derive(Deserialize)]
 struct Claims {
     sub: String,
+    /// Seconds since the Unix epoch; the validation requires it.
+    exp: u64,
     tenant: String,
     #[serde(default)]
     groups: Vec<String>,
@@ -497,7 +501,7 @@ impl Authenticate for JwtAuthenticator {
         let claims = self.verify_with_refresh(token).await.map_err(|rejection| {
             // The reason and the algorithm only: never the token, which is a credential.
             tracing::debug!(reason = ?rejection, "token rejected");
-            AppError::unauthenticated("invalid or expired token")
+            AppError::unauthenticated(INVALID_OR_EXPIRED)
         })?;
         if !is_valid_tenant_id(&claims.tenant) {
             return Err(AppError::unauthenticated(
@@ -513,6 +517,10 @@ impl Authenticate for JwtAuthenticator {
             })
             .transpose()
             .map_err(|_| AppError::unauthenticated("token has an invalid paths claim"))?;
+        // An `exp` past what the clock can hold is refused, never a panic on every route.
+        let expires_at = UNIX_EPOCH
+            .checked_add(Duration::from_secs(claims.exp))
+            .ok_or_else(|| AppError::unauthenticated(INVALID_OR_EXPIRED))?;
         Ok(Identity {
             tenant_external_id: claims.tenant,
             caller: Caller {
@@ -521,6 +529,7 @@ impl Authenticate for JwtAuthenticator {
                 scopes: Scopes::parse(&claims.scope),
                 paths,
             },
+            expires_at: Some(expires_at),
         })
     }
 
@@ -740,6 +749,21 @@ mod tests {
         });
         let key = jsonwebtoken::EncodingKey::from_ed_pem(private_pem.as_bytes()).unwrap();
         jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::EdDSA), &claims, &key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_exp_past_the_clock_is_refused_like_an_invalid_token() {
+        let keys = generate_keypair();
+        let claims = serde_json::json!({
+            "iss": ISSUER, "aud": AUDIENCE, "exp": u64::MAX,
+            "sub": "user_1", "tenant": "acme", "scope": "fs:read",
+        });
+        let key = jsonwebtoken::EncodingKey::from_ed_pem(keys.private_pem.as_bytes()).unwrap();
+        let token =
+            jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::EdDSA), &claims, &key)
+                .unwrap();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        assert_eq!(rejection(&auth, &bearer(&token)).await, INVALID_TOKEN);
     }
 
     #[tokio::test]

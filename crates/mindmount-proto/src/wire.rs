@@ -42,6 +42,8 @@ pub mod routes {
     pub const GREP: &str = "/v1/grep";
     pub const TREE: &str = "/v1/tree";
     pub const CHANGES: &str = "/v1/changes";
+    /// The change feed: a websocket upgrade. Its messages are in [`crate::feed`].
+    pub const FEED: &str = "/v1/feed";
     pub const VERSIONS: &str = "/v1/versions";
     pub const RESTORE: &str = "/v1/restore";
     pub const HISTORY_PURGE: &str = "/v1/history/purge";

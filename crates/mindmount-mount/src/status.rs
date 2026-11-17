@@ -9,6 +9,7 @@ use mindmount_proto::path::FsPath;
 use serde::Deserialize;
 
 use crate::errno::{Errno, LoggedOp};
+use crate::feed::FeedReport;
 
 /// A line repeating the previous one's operation, path, error and detail within this window is
 /// dropped (several readers joined to one failed request each report it).
@@ -81,6 +82,26 @@ impl ErrorLog {
             .map(|line| format!("{line}\n"))
             .collect()
     }
+}
+
+/// The status file's feed lines (spec "Status file"; the benchmark reads them):
+/// `feed: connected|reconnecting|refused`, `feed folders: N`, `feed cursor age: N ms` (since the
+/// last cursor's snapshot as trust counts it, the longest network time included; `none` before
+/// the first cursor), `answers trusted by feed: N` and
+/// `repeat requests in subscribed folders: N`.
+pub fn feed_lines(report: &FeedReport) -> String {
+    let cursor_age = report.cursor_age.map_or_else(
+        || "none".to_owned(),
+        |age| format!("{} ms", age.as_millis()),
+    );
+    format!(
+        "feed: {}\nfeed folders: {}\nfeed cursor age: {cursor_age}\nanswers trusted by feed: {}\n\
+         repeat requests in subscribed folders: {}\n",
+        report.link.label(),
+        report.folders,
+        report.trusted_answers,
+        report.repeat_requests,
+    )
 }
 
 /// The one JWT claim the status file shows.
@@ -166,6 +187,30 @@ mod tests {
         log.record(Op::Save.into(), &path, Errno::EIO, "first\nsecond\r\nthird");
         assert_eq!(log.render().lines().count(), 1);
         assert!(log.render().contains("first second  third"));
+    }
+
+    #[test]
+    fn the_feed_lines_have_their_fixed_text() {
+        use crate::feed::Link;
+        let report = FeedReport {
+            link: Link::Connected,
+            folders: 3,
+            cursor_age: Some(Duration::from_millis(120)),
+            trusted_answers: 7,
+            repeat_requests: 1,
+        };
+        assert_eq!(
+            feed_lines(&report),
+            "feed: connected\nfeed folders: 3\nfeed cursor age: 120 ms\n\
+             answers trusted by feed: 7\nrepeat requests in subscribed folders: 1\n"
+        );
+        let before = FeedReport {
+            link: Link::Refused,
+            cursor_age: None,
+            ..report
+        };
+        assert!(feed_lines(&before).starts_with("feed: refused\n"));
+        assert!(feed_lines(&before).contains("feed cursor age: none\n"));
     }
 
     #[test]

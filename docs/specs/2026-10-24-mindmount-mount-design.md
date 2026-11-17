@@ -72,7 +72,6 @@ until close, every error as `EIO`, no client timeout. This design avoids each.
 - Conflict copies or merging. A losing save is rejected.
 - Executable bits, `chmod`, owners, hard links, symlink creation, extended attributes,
   special files.
-- Push notifications of remote changes. Freshness comes from short TTLs.
 - The sandbox pod spec, token issuing and rotation. The mount reads a token file; who
   writes it is the integration's job.
 - Offline operation. Saves wait in a short in-memory queue (see "When uploads happen"); it is
@@ -152,6 +151,9 @@ save-report lines.
 | Group commit window (`group_commit_window_ms`) | 10 ms; 0 sends as soon as no batch is in flight |
 | Immediate-claim names (`immediate_claim_names`) | `["*.lock"]` (see "Creating") |
 | Rejected names | see "Rejected names" |
+| Change feed | always on, no setting (see "Change feed"); a server that refuses feeds leaves every answer on the 1 s freshness |
+| Folders subscribed | at most the server's `max_folders` (2,000), each until 20 s (`idle_secs`) after its last use |
+| Feed reconnect | none after the connection's age limit; a random 0–1 s after a drain or a lost connection; 1 s doubling to 30 s while attempts fail; after a silent connection (10 s with nothing heard, or a frame or ping not sent within 10 s; pings every 5 s), a 1011 close or a 1008 close (token expired) the backoff keeps doubling instead of starting over, plus the random 0–1 s |
 
 **The mount's own folder.** `--cache-dir` (default `/var/cache/mindmount`) is a parent
 folder that several mounts may share. Each mount creates its own `mount-<random>/`
@@ -191,9 +193,12 @@ removes its own folder.
   the server's answer counts. A file another machine writes inside shows within about 1 s.
 - Every stat, list and subtree-read result fills a per-inode **metadata record**: kind,
   size, mtime, ETag, version, `can_write`, node id, link target. Records are fresh for
-  1 s, counted from when their request was sent. Records whose request was sent more
-  than 120 s ago (or the freshness window, if longer) are dropped from memory, whether
-  used since or not; the mount root's never is.
+  1 s, counted from when their request was sent, and longer while the change feed keeps
+  their folder (see "Change feed"). Records whose request was sent more than 120 s ago (or
+  the freshness window, if longer) are dropped from memory, whether used since or not; the
+  mount root's never is, nor is a record in a subscribed folder. Those are bounded by the
+  folders: at most `max_folders` (2,000) are subscribed, each until `idle_secs` (20 s) after
+  its last use; the records in one folder are not bounded.
 - **Newest answer wins.** An answer is dropped when the record already held was asked for
   later, or when this mount changed the path (a save, create, unlink or rename, or a
   rename of a folder above it) after the request was sent. Otherwise a listing generated
@@ -256,7 +261,108 @@ removes its own folder.
     server a stat would only wait for the same timeout again. After any other error
     status the lookups stat. A rename of the folder or its `rmdir` forgets its listing.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
-  at once.
+  at once, except in a folder the change feed confirmed: there `readdir` answers from the
+  kept listing (see "Change feed").
+
+### Change feed
+
+The mount keeps one websocket to the server, `GET /v1/feed` (spec
+`2026-11-16-change-feed.md`). Over it the mount names the folders whose answers it holds
+(**folder subscriptions**), and the server sends a line for each change in them, plus a
+**feed cursor** about every 250 ms. No setting turns it off; a server that refuses feeds
+(`503`) leaves every answer on the 1 s freshness, on the same code path.
+
+- **Subscribing.** A lookup, `stat`, open, read or write uses the folder that holds the path;
+  a listing uses the folder itself; a path walk uses every folder on it; a recursive read
+  uses every folder it found. A folder's first use subscribes it, and records the cursor the
+  mount holds then (its trust cursor). Subscribes go out batched, at most every 250 ms, each
+  batch carrying the oldest trust cursor in it; the server catches the folders up from there
+  and confirms them. It confirms only folders the token's stat shows: a missing folder and
+  one the token cannot read are both refused `not_visible`. Such a folder stays on the 1 s
+  rule and is subscribed again at a use at least 1 s after the refusal
+  (`NOT_VISIBLE_RETRY`): a folder this mount created reaches the server only when something
+  in it is saved, and must not stay untrusted after that. A subscription ends 20 s after the
+  folder's last use, or least recently used first past 2,000 folders, with an
+  `unsubscribe`.
+- **One trust check** decides for records, absences, kept listings and recursive reads. An
+  answer is valid when its request was sent less than `metadata_freshness` ago; or when it is
+  not a link's entry, its request was sent after the mount received the folder's trust
+  cursor, no line covering the path arrived while it was in flight, and the folder is
+  confirmed on a connection whose last cursor's snapshot is less than `metadata_freshness`
+  old. The snapshot is taken as the cursor's arrival (when the first frame of its check was
+  read, before the mount handled it) − its `age_ms` (counted by the server up to the write,
+  its send queue included) − the longest time it may have spent on the network: the largest
+  round trip of the connection's last 4 pings (the connect round trip before the first pong),
+  or how long the oldest unanswered ping has been out, if longer. So neither a slow check, a
+  server queue nor a slow network stretches trust. While
+  the cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not found" and
+  listings with no request. A link's entry stays on the 1 s rule: a change of its
+  target writes nothing at the link's path. Folders at or below a link are refused by the
+  server and stay on the 1 s rule too.
+- **Requests in flight.** Each `stat`, listing (counted from its first page) and recursive
+  read is registered while in flight. A line for its path, for a name in the listed folder,
+  or a `gone`, `relist` or `ended` for a folder above, marks it raced: its answer is stored
+  but stays valid for 1 s only.
+- **A line never replaces newer state.** A line that matches what the mount holds (same
+  node, version, kind and size; a `gone` where an absence or a listing without the name is
+  held) is ignored: this covers the mount's own saves. An `entry` for the held node at a
+  lower or equal version is ignored. A newer version of the held node, or a line for a path
+  the mount holds nothing about, is applied. Any other line (another node, a `gone` where an
+  entry is held, an `entry` where an absence or a listing without the name is held) drops
+  the record and the name's place in the folder's listing: the next use asks the server. A
+  line for a path this mount changed within the last 120 s and holds no record of only drops,
+  so a line built before an own delete never brings the file back.
+- **What each line does.**
+  - `entry`: the record is replaced (as of the line's arrival), the folder's kept listing
+    names it, and the recursive read stops answering for the folder.
+  - `gone`: the path is kept as absent, its name leaves the folder's listing, and every
+    record, listing and recursive read below it goes.
+  - `relist` (more than 100 lines for the folder in one check, an access change at or below
+    it, or a change at the folder's own path): every answer in the folder sent before the
+    line falls back to the 1 s rule, its listing goes, and the next lookup miss there lists
+    the folder at once; that listing answers for every name again.
+  - `ended`: everything cached at and below the folder goes. The server sends it for every
+    access change or link change at or above the folder, and when the token's stat no
+    longer shows a folder it holds. After `link` the folder is not subscribed again until
+    its use starts afresh (after it went idle), and an answer to a subscribe still in flight
+    does not confirm it; after `access_changed` its next use subscribes it again.
+  - A line for a folder the mount no longer subscribes is ignored.
+  A file's content is not touched: the content cache is keyed by version, so the next open
+  fetches the new one.
+- **Kernel.** For a line that changes what the mount holds, the feed task drops the kernel's
+  name (`inval_entry` on the parent's inode) and the inode's attributes (`inval_inode`), when
+  the mount has those inodes. It holds no mount lock and runs the calls on a blocking thread:
+  the kernel takes the folder's lock for `inval_entry`. The kernel's own timeouts stay 1 s.
+- **Listings.** A complete listing of a confirmed folder is kept while the folder is
+  subscribed and is updated by lines; `readdir` answers from it with no request while every
+  name in it has a valid record. A name a line left unknown, a `relist`, or an entry this
+  mount saved, created or moved into the folder after the listing was sent (its line matches
+  the record the change left, so no line adds it), makes the next `opendir` list the folder
+  again.
+- **Losing the feed.** Nothing is cleaned up: trust ends 1 s after the last cursor's
+  snapshot, and every answer falls back to the 1 s rule. A "not found" the feed keeps valid
+  goes to the kernel only for the trust it has left, so no negative entry outlives it; a
+  found entry still gets the whole `attr_ttl`, as without the feed. A connection that ends
+  (a drain, a full queue, a lost socket) is opened again: at once after the age limit
+  (`going_away {age}`), after a random 0–1 s otherwise, then with backoff from 1 s to 30 s
+  while attempts fail. The mount pings the server every 5 s; an instance with no subscription
+  sends no cursor, and its pong keeps an idle connection alive. A connection from which
+  nothing arrives for 10 s (two missed pongs, and 40 times the 250 ms cursor interval) is
+  given up, and so is one that cannot take a frame or a ping within 10 s: a cut with no
+  close ends there (a socket error is a lost connection). A silent end does not start the
+  backoff over: the mount waits the current backoff (1 s the first time) plus a random
+  0–1 s, and doubles the backoff, up to 30 s, so a path that keeps going silent is retried
+  less and less often. A close with 1011 (the server failed to build this token's lines three
+  checks in a row, or could not read a subscribe's cursor) and a close with 1008 (the token
+  expired; the server then refuses it with `401` until the mount has a new one) back off the
+  same way, so such a token reconnects at most about every 30 s. The mount sends its set again: folders confirmed on the old connection
+  from its last cursor, the others from their oldest trust cursor. They stay trusted through
+  the old connection's last cursor until the new one confirms them. On `start_over` (the
+  server lost its place: a catch-up too long, a cursor it cannot use, a failed group, a check
+  over its row limit, or repeated failed checks) every trust cursor becomes the new cursor, so answers fall back to
+  the 1 s rule, and every folder is subscribed again after a random 0–1 s; a folder is listed
+  again only when it is used. A message the
+  mount cannot read closes the feed with 1002 and reconnects.
 
 ### Content
 
@@ -307,7 +413,13 @@ When the access pattern looks recursive (several `opendir` calls under one subtr
 within a short window), the mount reads that subtree with the resumable `read-batch`
 prefix mode (see "Server and client changes"): metadata for everything below, plus
 inline content for small text files. `find` and the first `grep -r` then cost a few
-calls instead of one per folder and one per file. A plain `ls` never prefetches. The read is
+calls instead of one per folder and one per file. Every `opendir` of a server folder counts,
+also one that a kept listing answers (a folder the change feed confirmed). Such an opendir
+starts the read only when this mount added something under a listed folder at or below the
+walk's root since that listing: a walk whose upper folders answer from kept listings and whose
+lower ones do not (this mount saved into them, say a `git checkout` before `rm -r`) is still
+one walk, read in one go, and a walk over an unchanged kept tree sends no request. A plain `ls`
+never prefetches. The read is
 not started while this mount has a delete queued or in flight at or below its root: a delete
 walk (`rm -r`) never reads the content, and the walk lists folder by folder instead. A read
 that is running goes on.
@@ -319,14 +431,20 @@ is used: the folders they touch are listed again, the rest of the read stays usa
 
 ### Freshness across mounts
 
-- New and deleted names: **within 1 s** for a lookup (`stat`, `open`, `test -e`): a mount
-  that listed a folder recently (a folder prefetch, or a subtree read) answers from that
-  listing for up to 1 s, so a name another mount or an API client creates there can stay
-  "not found", and a deleted one found, for that long. A listing (`ls`, each `opendir`)
-  re-lists the folder and shows them at once, except inside a subtree being read
-  recursively, where the snapshot's names may be up to 1 s old.
-- Changed content and attributes: within 1 s. A reader sees either the old or the new
-  version, never a mix.
+- New and deleted names: **within about 1 s** for a lookup (`stat`, `open`, `test -e`). In a
+  subscribed folder, the change feed's line (about every 250 ms) drops or updates what the
+  mount holds, and the kernel's name for it. Without the feed, a mount that listed a folder
+  recently (a folder prefetch, or a subtree read) answers from that listing for up to 1 s,
+  so a name another mount or an API client creates there can stay "not found", and a
+  deleted one found, for that long. A listing (`ls`, each `opendir`) re-lists the folder
+  and shows them at once, except inside a subtree being read recursively, where the
+  snapshot's names may be up to 1 s old, and in a folder the feed confirmed, whose kept
+  listing the lines keep up to date.
+- An access change (a grant, a revoke, an anchor added or removed) ends the subscriptions at
+  or below it and relists the folders above, so a file that becomes readable shows within
+  about 1 s too.
+- Changed content and attributes: within about 1 s. A reader sees either the old or the
+  new version, never a mix.
 - **Within one mount, a reader sees unsaved writes.** While a file has a write buffer in
   this mount (a new file not uploaded yet, or a file open for writing), every open of it
   — including a read-only open from another descriptor — reads that buffer, not the
@@ -789,7 +907,14 @@ mount root is hidden from the mount and cannot be created through it.
   repeats the previous one's operation, path and error within 1 s is dropped.
 - `status`: server reachable, time of last successful request, token expiry, dirty
   buffer count, `queued: <entries>` (saves and deletes waiting in the queue),
-  `batch in flight: <items or 0>`, cache usage. Health checks read it; if the mount process is dead,
+  `batch in flight: <items or 0>`, cache usage, and the change feed's lines:
+  `feed: connected|reconnecting|refused` (`refused`: the server answered the last attempt
+  `503`), `feed folders: N` (folders subscribed), `feed cursor age: N ms` (since the last
+  cursor's snapshot as trust counts it, the longest network time included; `none` before the
+  first), `answers trusted by feed: N` (answers used past
+  the 1 s freshness because the feed kept them) and `repeat requests in subscribed folders: N`
+  (`stat`s and listings for a path whose answer the mount held, in a confirmed folder: the
+  repeats the feed did not save). Health checks read it; if the mount process is dead,
   reading it fails, unlike an empty folder.
 
 `statfs` (`df`, free-space checks) is answered from memory with a synthetic capacity:
@@ -983,6 +1108,10 @@ database, never on a developer's machine.
    - Two mounts: changes visible within 1 s with no torn reads; a lost save returns
      `ESTALE` and is logged; a remote save between two chunk reads of a large file
      returns `ESTALE` rather than mixed bytes.
+   - Change feed across two mounts: a polling loop, a folder quiet for 60 s and a
+     read-then-write script each see the other mount's change within 1 s (no refused save);
+     a drained server, a killed server and a connection cut with no close lose no change,
+     and no answer lags the other mount's latest save by more than 1.1 s.
    - Failures through toxiproxy: latency, server stopped, server hung, Ctrl-C on a hung
      read (ends at its timeout); recovery without remount.
    - Sidecar layout: shared named volume to an unprivileged workload running as a
@@ -1018,7 +1147,6 @@ Ubuntu runners provide `/dev/fuse` and privileged containers).
 
 - A local layer for dependency folders and scratch files, if rejecting proves too
   strict.
-- Change notifications (long-poll on `changes.id`) for sub-second freshness.
 - FUSE passthrough (Linux 6.9+) for cached content.
 - macOS support (FUSE-T or NFS) for local development.
 - Keeping the opened version readable for open handles after a remote save (needs

@@ -7,6 +7,7 @@ pub mod db;
 pub mod delta;
 pub mod error;
 pub mod expiry;
+pub mod feed;
 pub mod header_text;
 pub mod ingest;
 pub mod jobs;

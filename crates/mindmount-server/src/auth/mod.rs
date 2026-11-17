@@ -3,6 +3,7 @@ pub mod jwt;
 pub mod open;
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::http::HeaderMap;
 use mindmount_proto::path::FsPath;
@@ -18,7 +19,7 @@ const SCOPE_ADMIN: &str = "fs:admin";
 const SCOPE_HISTORY: &str = "fs:history";
 const SCOPE_VERSIONS: &str = "fs:versions";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Scopes {
     pub read: bool,
     pub write: bool,
@@ -64,9 +65,13 @@ impl Scopes {
 pub struct Identity {
     pub tenant_external_id: String,
     pub caller: Caller,
+    /// The token's `exp`; `None` in open mode. A request is checked once, but a feed
+    /// websocket outlives it and is closed at this time.
+    pub expires_at: Option<SystemTime>,
 }
 
-#[derive(Debug, Clone)]
+/// Equal callers get equal answers: the change feed builds lines once per caller.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Caller {
     pub principal: String,
     pub groups: Vec<String>,

@@ -26,7 +26,7 @@ cargo test --workspace                       # needs Docker (testcontainers)
 docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the Linux-only lint and tests, in a Linux container
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min)
 docker/mount-bench/run.sh [--smoke] | compare BEFORE AFTER   # agent work through the mount against local disk, three benchmark profiles (long)
-cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # server benchmark
+cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
 ```
 

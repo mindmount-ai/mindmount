@@ -35,6 +35,7 @@ test-seams = []
 mindmount-mount = { path = ".", features = ["test-seams"] }
 mindmount-testkit = { path = "../mindmount-testkit" }
 tokio = { workspace = true, features = ["full", "test-util"] }
+tokio-tungstenite = "0.29.0"
 toml.workspace = true
 
 [lints]

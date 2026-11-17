@@ -125,6 +125,45 @@ def requests_of(mount):
         return request_counts(status.read())
 
 
+# Bounds the status read, so a status read stuck in a mount fails the test instead of hanging it.
+STATUS_DEADLINE_SECONDS = 30
+_status_folders = {}
+
+
+def status_text(mount):
+    """The mount's status file, read relative to its status folder opened once beforehand.
+
+    A workaround, not a promise: a path walk from the mount root blocks about 30 s while the
+    server hangs, because the root's getattr goes to the server (also on main; issue draft,
+    not opened: root getattr blocks on a hung server). Through the handle, the walk never
+    reaches the root."""
+    if mount not in _status_folders:
+        _status_folders[mount] = os.open(f"{mount}/.mindmount", os.O_RDONLY | os.O_DIRECTORY)
+    folder = _status_folders[mount]
+    try:
+        done = subprocess.run(["cat", "status"], preexec_fn=lambda: os.fchdir(folder),
+                              pass_fds=(folder,), capture_output=True, text=True,
+                              timeout=STATUS_DEADLINE_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"reading {mount}'s status passed {STATUS_DEADLINE_SECONDS} s") from None
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    return done.stdout
+
+
+def status_value(mount, label):
+    """The value of the `label: value` line of the mount's status file."""
+    text = status_text(mount)
+    prefix = f"{label}:"
+    line = next((line for line in text.splitlines() if line.startswith(prefix)), None)
+    assert line is not None, f"no {label!r} line in the status:\n{text}"
+    return line[len(prefix):].strip()
+
+
+def answers_trusted_by_feed(mount):
+    """Answers the mount used past the 1 s rule because its change feed kept them valid."""
+    return int(status_value(mount, "answers trusted by feed"))
+
+
 def editor_save(path, content="v2"):
     """Editor-style save: write a temp file next to the target, then rename it over."""
     with open(f"{path}.tmp", "w") as temp:

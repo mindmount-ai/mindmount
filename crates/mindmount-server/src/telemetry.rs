@@ -21,6 +21,24 @@ const OBJECT_DELETE_FAILURES: &str = "mindmount_object_delete_failures_total";
 const OBJECT_BYTES_WRITTEN: &str = "mindmount_object_bytes_written_total";
 const HISTORY_VERSIONS: &str = "mindmount_history_versions";
 const HISTORY_BYTES: &str = "mindmount_history_bytes";
+const FEED_CONNECTIONS: &str = "mindmount_feed_connections";
+const FEED_FOLDERS: &str = "mindmount_feed_folders";
+const FEED_LINES: &str = "mindmount_feed_lines_total";
+const FEED_FRAMES: &str = "mindmount_feed_frames_total";
+const FEED_START_OVERS: &str = "mindmount_feed_start_overs_total";
+const FEED_CHECK_DURATION: &str = "mindmount_feed_check_seconds";
+const FEED_CHECK_FAILURES: &str = "mindmount_feed_check_failures_total";
+const FEED_GROUP_FAILURES: &str = "mindmount_feed_group_failures_total";
+const FEED_ROWS_READ: &str = "mindmount_feed_rows_read_total";
+const FEED_STATEMENTS: &str = "mindmount_feed_statements_total";
+const FEED_CATCH_UPS: &str = "mindmount_feed_catch_ups_total";
+/// A check with no changes takes about a millisecond and one past the interval (250 ms) is
+/// late, so the buckets are finer at the low end than the request buckets: fine enough
+/// around the 2 ms and 20 ms budgets that the benchmark's median and p99 read close to them.
+const FEED_CHECK_BUCKETS: [f64; 20] = [
+    0.000_25, 0.000_5, 0.000_75, 0.001, 0.001_5, 0.002, 0.003, 0.004, 0.005, 0.007_5, 0.01, 0.015,
+    0.02, 0.03, 0.05, 0.075, 0.1, 0.25, 0.5, 1.0,
+];
 const DURATION_BUCKETS: [f64; 11] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0,
 ];
@@ -39,6 +57,11 @@ pub fn metrics_handle() -> &'static PrometheusHandle {
     METRICS.get_or_init(|| {
         PrometheusBuilder::new()
             .set_buckets_for_metric(Matcher::Full(REQUEST_DURATION.into()), &DURATION_BUCKETS)
+            .expect("valid buckets")
+            .set_buckets_for_metric(
+                Matcher::Full(FEED_CHECK_DURATION.into()),
+                &FEED_CHECK_BUCKETS,
+            )
             .expect("valid buckets")
             .install_recorder()
             .expect("install metrics recorder")
@@ -117,6 +140,79 @@ pub fn set_history_size(tenant: TenantId, versions: i64, bytes: i64) {
     metrics::gauge!(HISTORY_BYTES, &labels).set(bytes as f64);
 }
 
+/// The feeds this instance serves and the folders they subscribe.
+pub fn set_feed_size(connections: usize, folders: usize) {
+    metrics::gauge!(FEED_CONNECTIONS).set(connections as f64);
+    metrics::gauge!(FEED_FOLDERS).set(folders as f64);
+}
+
+/// One finished feed check: its duration and the `changes` rows it read, the catch-ups'
+/// included.
+pub fn record_feed_check(seconds: f64, rows_read: usize) {
+    metrics::histogram!(FEED_CHECK_DURATION, "outcome" => "ok").record(seconds);
+    metrics::counter!(FEED_ROWS_READ).increment(rows_read as u64);
+}
+
+/// Why a feed check failed: its statement ran past the check's statement timeout, or another
+/// error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedCheckFailure {
+    Timeout,
+    Error,
+}
+
+impl FeedCheckFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One (tenant, Caller) group whose reads failed in a check that went on: its connections
+/// start over, the other groups get their lines.
+pub fn count_feed_group_failure(failure: FeedCheckFailure) {
+    metrics::counter!(FEED_GROUP_FAILURES, "reason" => failure.label()).increment(1);
+}
+
+/// One failed feed check: counted by reason, and its duration in the same histogram as the
+/// finished checks (`outcome="failed"`), so the check times and the check rate count every
+/// check. A failed check that is left out reads as fast checks and a lower rate.
+pub fn record_failed_feed_check(seconds: f64, failure: FeedCheckFailure) {
+    metrics::histogram!(FEED_CHECK_DURATION, "outcome" => "failed").record(seconds);
+    metrics::counter!(FEED_CHECK_FAILURES, "reason" => failure.label()).increment(1);
+}
+
+/// Statements the feed sent to Postgres: a check's, its catch-ups' and a feed's opening
+/// snapshot. A stat through a link counts as one statement.
+pub fn count_feed_statements(statements: usize) {
+    metrics::counter!(FEED_STATEMENTS).increment(statements as u64);
+}
+
+/// One catch-up read: a subscribe's rows from its cursor, inside a check.
+pub fn count_feed_catch_up() {
+    metrics::counter!(FEED_CATCH_UPS).increment(1);
+}
+
+/// Lines queued for mounts, by kind (`entry`, `gone`, `relist`, `ended`).
+pub fn count_feed_lines(kind: &'static str, lines: usize) {
+    if lines > 0 {
+        metrics::counter!(FEED_LINES, "kind" => kind).increment(lines as u64);
+    }
+}
+
+/// Frames sent to mounts.
+pub fn count_feed_frames(frames: usize) {
+    metrics::counter!(FEED_FRAMES).increment(frames as u64);
+}
+
+pub fn count_feed_start_overs(start_overs: usize) {
+    if start_overs > 0 {
+        metrics::counter!(FEED_START_OVERS).increment(start_overs as u64);
+    }
+}
+
 pub async fn render_metrics() -> String {
     metrics_handle().render()
 }
@@ -154,4 +250,26 @@ fn otlp_tracer_provider() -> anyhow::Result<SdkTracerProvider> {
         .with_batch_exporter(exporter)
         .with_resource(Resource::builder().with_service_name(SERVICE_NAME).build())
         .build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_check_is_counted_by_reason_and_timed_with_the_finished_ones() {
+        let handle = metrics_handle();
+        record_failed_feed_check(1.2, FeedCheckFailure::Timeout);
+        record_failed_feed_check(0.01, FeedCheckFailure::Error);
+        record_feed_check(0.01, 0);
+        let text = handle.render();
+        for expected in [
+            "mindmount_feed_check_failures_total{reason=\"timeout\"} ",
+            "mindmount_feed_check_failures_total{reason=\"error\"} ",
+            "mindmount_feed_check_seconds_bucket{outcome=\"failed\",le=\"+Inf\"} ",
+            "mindmount_feed_check_seconds_bucket{outcome=\"ok\",le=\"+Inf\"} ",
+        ] {
+            assert!(text.contains(expected), "{expected} missing from:\n{text}");
+        }
+    }
 }

@@ -3,6 +3,7 @@ pub mod batch;
 pub mod browse;
 pub mod buffered;
 pub mod extract;
+pub mod feed;
 pub mod files;
 pub mod headers;
 pub mod history;
@@ -65,6 +66,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route(routes::GREP, post(search::grep_handler))
         .route(routes::TREE, get(search::tree_handler))
         .route(routes::CHANGES, get(history::changes_handler))
+        .route(routes::FEED, get(feed::feed_handler))
         .route(routes::VERSIONS, get(history::versions_handler))
         .route(routes::RESTORE, post(history::restore_handler))
         .route(routes::HISTORY_PURGE, post(history::purge_handler))

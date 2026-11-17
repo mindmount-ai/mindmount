@@ -101,6 +101,10 @@ services:
         target: /share
         bind: { propagation: rslave, create_host_path: true }
       - ./tests:/tests:ro
+      # Requests to stop and start the server, run by run.sh's control loop on the host.
+      - type: bind
+        source: ${MINDMOUNT_E2E_CONTROL_DIR:?run.sh sets the control folder}
+        target: /control
       - ./known-pjdfstest-failures.txt:/known-pjdfstest-failures.txt:ro
     depends_on:
       mount-a: { condition: service_healthy }

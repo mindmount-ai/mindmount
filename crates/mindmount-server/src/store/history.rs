@@ -272,12 +272,18 @@ pub const VERSION_PATHS_SQL: &str =
 
 /// One page of a file's versions, newest first, at the paths in `$3` only (`NULL`: every
 /// path): the filter is in the query, so a page never comes back short. Op, actor and start
-/// time come from the start change.
+/// time come from the start change, one primary-key probe per version. As a join, a generic
+/// plan that estimates the tenant at a few rows (partitions shared with many small tenants)
+/// reads all of the tenant's changes; `OFFSET 0` keeps the subquery a probe.
 pub const VERSIONS_SQL: &str = r#"
 SELECT v.change_id, v.kind, c.op, v.path, c.created_at, v.updated_at, c.actor, v.size_bytes,
        v.content_hash, (v.content IS NOT NULL OR v.object_key IS NOT NULL) AS has_content
 FROM versions v
-JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
+CROSS JOIN LATERAL (
+    SELECT c.op, c.created_at, c.actor FROM changes c
+    WHERE c.tenant_id = $1 AND c.id = v.change_id
+    OFFSET 0
+) c
 WHERE v.tenant_id = $1 AND v.node_id = $2
   AND ($3::text[] IS NULL OR v.path = ANY($3))
   AND ($4::bigint IS NULL OR v.change_id < $4)

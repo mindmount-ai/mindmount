@@ -22,6 +22,17 @@ pub enum ConfigError {
     /// A zero period makes the job due at every check, so it would run back to back.
     #[error("jobs.{0} must be at least 1")]
     ZeroJobInterval(&'static str),
+    /// A zero interval would run the feed's checks back to back.
+    #[error("feed.check_interval_ms must be at least 1")]
+    ZeroFeedCheckInterval,
+    #[error("feed.connection_age_min_secs must not exceed feed.connection_age_max_secs")]
+    FeedConnectionAgeRange,
+    /// A zero limit would start every feed over at every check with a row.
+    #[error("feed.check_row_limit must be at least 1")]
+    ZeroFeedCheckRowLimit,
+    /// A zero timeout would turn the timeout off: Postgres reads 0 as "no limit".
+    #[error("feed.check_statement_timeout_ms must be at least 1")]
+    ZeroFeedCheckStatementTimeout,
     /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
     /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
     /// and every `PUT` body read into memory.
@@ -73,6 +84,8 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub jobs: JobsConfig,
+    #[serde(default)]
+    pub feed: FeedConfig,
     /// How long the server keeps serving after a shutdown signal. `/ready` answers 503 from the
     /// signal on, so a load balancer stops sending new requests before the listener closes.
     #[serde(
@@ -94,6 +107,7 @@ impl fmt::Debug for Config {
             .field("blobs", &self.blobs)
             .field("limits", &self.limits)
             .field("jobs", &self.jobs)
+            .field("feed", &self.feed)
             .field("shutdown_drain", &self.shutdown_drain)
             .finish()
     }
@@ -706,6 +720,88 @@ impl JobsConfig {
     }
 }
 
+/// The change feed (spec `docs/specs/2026-11-16-change-feed.md`, "Settings"). Env vars are
+/// `MINDMOUNT_FEED__<KEY>`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct FeedConfig {
+    /// Feeds one instance serves; one more is answered `503 unavailable`. 0 refuses every
+    /// feed.
+    pub max_connections: usize,
+    /// Folders one feed may subscribe; one more is refused with `limit`.
+    pub max_folders: usize,
+    /// The time from the start of one check to the start of the next.
+    #[serde(
+        rename = "check_interval_ms",
+        deserialize_with = "duration_from_millis"
+    )]
+    pub check_interval: Duration,
+    /// Sent to the mount in `hello`: how long it keeps an unused folder subscribed.
+    #[serde(rename = "idle_secs", deserialize_with = "duration_from_secs")]
+    pub idle: Duration,
+    /// Each feed lives a random time between these two, then reconnects, so feeds spread over
+    /// instances again after a scale-out.
+    #[serde(
+        rename = "connection_age_min_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub connection_age_min: Duration,
+    #[serde(
+        rename = "connection_age_max_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub connection_age_max: Duration,
+    /// The most rows one check reads (`DEFAULT_CHECK_ROW_LIMIT`). A check that would read more
+    /// takes a fresh snapshot and every connection starts over instead.
+    pub check_row_limit: usize,
+    /// How long one statement of a check may run. A check stuck on a lock fails, sends no
+    /// cursor, and the next one retries from the same snapshot.
+    #[serde(
+        rename = "check_statement_timeout_ms",
+        deserialize_with = "duration_from_millis"
+    )]
+    pub check_statement_timeout: Duration,
+}
+
+/// A check this far behind (about 50 s of 1,000 changes a second) would read its backlog in one
+/// statement, which can pass the check's 1 s statement timeout; the failed check would retry
+/// from the same snapshot with more rows each time. Starting every connection over from a fresh
+/// snapshot costs each mount a few listings, on use, instead.
+pub const DEFAULT_CHECK_ROW_LIMIT: usize = 50_000;
+
+impl Default for FeedConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 10_000,
+            max_folders: 2_000,
+            check_interval: Duration::from_millis(250),
+            idle: Duration::from_secs(20),
+            connection_age_min: Duration::from_secs(600),
+            connection_age_max: Duration::from_secs(900),
+            check_row_limit: DEFAULT_CHECK_ROW_LIMIT,
+            check_statement_timeout: Duration::from_secs(1),
+        }
+    }
+}
+
+impl FeedConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.check_interval.is_zero() {
+            return Err(ConfigError::ZeroFeedCheckInterval);
+        }
+        if self.connection_age_min > self.connection_age_max {
+            return Err(ConfigError::FeedConnectionAgeRange);
+        }
+        if self.check_row_limit == 0 {
+            return Err(ConfigError::ZeroFeedCheckRowLimit);
+        }
+        if self.check_statement_timeout.is_zero() {
+            return Err(ConfigError::ZeroFeedCheckStatementTimeout);
+        }
+        Ok(())
+    }
+}
+
 fn default_shutdown_drain() -> Duration {
     Duration::from_secs(5)
 }
@@ -754,6 +850,7 @@ impl Config {
         self.blobs.validate()?;
         self.limits.validate()?;
         self.jobs.validate()?;
+        self.feed.validate()?;
         if self.jobs.enabled
             && self.limits.database.db_max_connections < MIN_DB_CONNECTIONS_WITH_JOBS
         {
@@ -1136,6 +1233,72 @@ mod tests {
             });
         }
         assert!(JobsConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn feed_settings_default_to_the_spec_and_read_their_env_vars() {
+        Jail::expect_with(|jail| {
+            jail.create_file("mindmount.toml", MINIMAL)?;
+            let feed = Config::load(Some(Path::new("mindmount.toml")))?.feed;
+            assert_eq!(feed.max_connections, 10_000);
+            assert_eq!(feed.max_folders, 2_000);
+            assert_eq!(feed.check_interval, Duration::from_millis(250));
+            assert_eq!(feed.idle, Duration::from_secs(20));
+            assert_eq!(feed.connection_age_min, Duration::from_secs(600));
+            assert_eq!(feed.connection_age_max, Duration::from_secs(900));
+            assert_eq!(feed.check_row_limit, 50_000);
+            assert_eq!(feed.check_statement_timeout, Duration::from_secs(1));
+
+            for (key, value) in [
+                ("MAX_CONNECTIONS", "0"),
+                ("MAX_FOLDERS", "7"),
+                ("CHECK_INTERVAL_MS", "50"),
+                ("IDLE_SECS", "3"),
+                ("CONNECTION_AGE_MIN_SECS", "1"),
+                ("CONNECTION_AGE_MAX_SECS", "2"),
+                ("CHECK_ROW_LIMIT", "9"),
+                ("CHECK_STATEMENT_TIMEOUT_MS", "100"),
+            ] {
+                jail.set_env(format!("MINDMOUNT_FEED__{key}"), value);
+            }
+            let feed = Config::load(Some(Path::new("mindmount.toml")))?.feed;
+            assert_eq!(feed.max_connections, 0);
+            assert_eq!(feed.max_folders, 7);
+            assert_eq!(feed.check_interval, Duration::from_millis(50));
+            assert_eq!(feed.idle, Duration::from_secs(3));
+            assert_eq!(feed.connection_age_min, Duration::from_secs(1));
+            assert_eq!(feed.connection_age_max, Duration::from_secs(2));
+            assert_eq!(feed.check_row_limit, 9);
+            assert_eq!(feed.check_statement_timeout, Duration::from_millis(100));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_zero_feed_interval_or_row_limit_or_an_inverted_age_range_is_rejected() {
+        for (key, value, expected) in [
+            ("CHECK_INTERVAL_MS", "0", "feed.check_interval_ms"),
+            ("CHECK_ROW_LIMIT", "0", "feed.check_row_limit"),
+            (
+                "CHECK_STATEMENT_TIMEOUT_MS",
+                "0",
+                "feed.check_statement_timeout_ms",
+            ),
+            (
+                "CONNECTION_AGE_MIN_SECS",
+                "901",
+                "feed.connection_age_min_secs",
+            ),
+        ] {
+            Jail::expect_with(|jail| {
+                jail.create_file("mindmount.toml", MINIMAL)?;
+                jail.set_env(format!("MINDMOUNT_FEED__{key}"), value);
+                let error = Config::load(Some(Path::new("mindmount.toml")))
+                    .expect_err("the setting is rejected");
+                assert!(error.to_string().contains(expected), "{error}");
+                Ok(())
+            });
+        }
     }
 
     #[test]

@@ -98,7 +98,9 @@ apps/mindmount/
 
 ### Server properties
 
-- Stateless; scales horizontally. State lives in Postgres and object storage. Several instances may
+- Stateless; scales horizontally. State lives in Postgres and object storage; the only state
+  in memory is the change feed's folder subscriptions, which a mount sends again to whichever
+  instance it reconnects to. Several instances may
   share one database and one bucket (see "Background jobs" and the README's "Several instances").
 - `/health` is liveness. `/ready` answers `200 {"status":"ready"}`, or
   `503 {"status":"shutting_down"}` once shutdown starts; it reads only the shutdown flag. On shutdown
@@ -397,6 +399,7 @@ CREATE TABLE changes (
     actor          TEXT NOT NULL,
     context        JSONB,              -- from X-Mindmount-Context
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    xid            XID8 NOT NULL DEFAULT pg_current_xact_id(),   -- 0010: the change feed's cursor
     PRIMARY KEY (tenant_id, id)
 ) PARTITION BY HASH (tenant_id);
 
@@ -404,13 +407,63 @@ CREATE INDEX ON changes (tenant_id, path, id DESC);
 CREATE INDEX ON changes (tenant_id, old_path, id DESC) WHERE old_path IS NOT NULL;
 CREATE INDEX ON changes (tenant_id, node_id, id DESC);
 CREATE INDEX changes_created ON changes (tenant_id, created_at, id);   -- `at=<time>` in one probe
+CREATE INDEX changes_xid ON changes (xid);                     -- the feed check, all tenants
+CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);   -- a feed catch-up, one tenant
 ```
+
+`xid` is the top-level transaction that wrote the row, so every row of one transaction has the
+same value, savepoints included. The change feed reads by it, as PgQ does: the rows that became
+visible between two snapshots (`pg_snapshot`) are those whose `xid` is at or above the first
+snapshot's xmax, or was in progress at it. A long transaction that commits late is read once,
+by the first check that sees it committed; change ids, taken at insert, cannot do that. Both
+indexes are partitioned (one per hash partition). `changes_xid` serves the check across
+tenants; `changes_tenant_xid` serves a catch-up, which through `changes_xid` would count other
+tenants' rows against its rows-read limit.
 
 `operation_id` is for display only. Every row stands alone, so a future undo never
 depends on grouping. TigerFS (ADR-017) dropped batch grouping for exactly this reason.
 
 The recorded carriers are not foreign keys: history outlives the nodes and anchors it
 describes. "History access" defines how they are used.
+
+### The change feed's functions
+
+Migration `0010_change_feed.sql` adds three functions. Each holds no business rule, only
+reads, and the feed's check task is their one caller.
+
+- **`mindmount_feed_rows(since pg_snapshot, max_rows bigint)`**, `SECURITY DEFINER`: a definer
+  function for the feed check; it reads `changes` only and returns seven routing columns
+  (`tenant_id`, `op`, `path`, `old_path`, `node_id`, `acl_node_id`, `old_acl_node_id`) of the
+  rows of every tenant that became visible since `since`, and reads nothing else: no `nodes`,
+  no content, no actor, no context. Owned by the migration role, which owns the tables and so
+  skips row-level security that is not forced; the app role is separate (`RoleIsolation`).
+  Static PL/pgSQL: no SQL is built from text. `STRICT` (a `NULL` limit reads nothing).
+  `search_path = pg_catalog, pg_temp` and every name schema-qualified. Two statements, each
+  reading at most `max_rows`: the new range, and, only when the snapshot had transactions in
+  progress, one lookup per such transaction. Each runs as a generic plan
+  (`plan_cache_mode = force_generic_plan`), with `jit = off`, `enable_seqscan = off` and no
+  parallel workers; the migration's comments give the measured reason for each.
+- **`mindmount_feed_nodes(tenants text[])`**: per tenant, the facts of the rows' nodes (the
+  carrier now, whether it is a link). Called only for tenants with subscriptions on the
+  instance and rows in the check.
+- **`mindmount_feed_groups(groups text[])`**: per (tenant, caller) group, its readable carriers
+  and the stat of its paths, the statements the per-tenant routes run, in one round trip. A
+  group whose statements fail answers one `failed` row with the error's SQLSTATE, and the
+  other groups are read as usual.
+
+The last two run with the caller's rights (not `SECURITY DEFINER`): for each tenant they set
+`mindmount.tenant` transaction-locally, as a tenant transaction does, read under row-level
+security, and put back the setting they found. `search_path = public, pg_catalog, pg_temp`.
+`EXECUTE` on all three is revoked from `PUBLIC` and granted to `mindmount_app` only.
+
+**Security posture.** The app role can already set any tenant, so SQL injection under it can
+already read every tenant's data; `mindmount_feed_rows` adds the routing columns of recent
+changes to what such an attacker sees, nothing beyond. Row-level security guards against bugs
+in the application's logic, and the feed does not weaken that: a line's content and its access
+filter run under the subscriber's row-level security, so a routing bug gives at most a spurious
+line about the subscriber's own path. The two caller's-rights functions have the same rights as
+today's per-tenant calls and open no new way past row-level security. The change feed spec
+(`2026-11-16-change-feed.md`, "Reading across tenants") weighs the alternatives.
 
 ### Invariants
 
@@ -507,6 +560,19 @@ history. A change id or an RFC 3339 timestamp is accepted wherever a moment (`at
 | `GET /v1/versions?path=` or `?node_id=` | `fs:history`. One file's versions, newest first, following renames: start change, start time, `updated_at`, actor, op, path then, size, hash, whether it has content. `path` is the file now there; `node_id` reaches a deleted file. Versions of a file whose current access the caller lacks are never returned: by `node_id` the answer is the same as for an unknown id (404). Paged: `limit` (default 100, at most 1000) and `cursor` (versions older than that change id); `next_cursor` continues. |
 | `GET /v1/files`, `/v1/stat`, `/v1/list` with `at` | `fs:versions`. See "Files" above. |
 | `POST /v1/restore` | `{path, at, to?, overwrite?, if_match? \| if_unchanged_since?}` (`fs:versions` and `fs:write`): writes what was at `path` at `at` back, as new versions (`op = restore`). A file, or a whole folder (see "Restore"). |
+
+### Change feed (`fs:read`)
+
+| Endpoint | Behaviour |
+|---|---|
+| `GET /v1/feed` | A websocket upgrade (RFC 6455) with the bearer token, for any token that can read (else `403` before the upgrade). `503 unavailable` when the instance is draining or serves `feed.max_connections` feeds. JSON text frames with a `type` field (`mindmount-proto`, module `feed`): the server sends `hello`, `lines`, `confirmed`, `cursor`, `start_over` and `going_away`; the mount sends `subscribe` and `unsubscribe`. See "Change feed" below and the change feed spec (`2026-11-16-change-feed.md`, "The wire"). |
+
+Close codes: 1000 when the mount unmounts; 1001 after `going_away` at a drain or at the
+connection's age limit; 1002 for a message from the mount the server cannot parse; 1008 after
+`going_away {token}` at the token's `exp`; 1011 (internal error) when a database error stops
+the instance answering a subscribe (it cannot read the cursor), or when the connection's
+(tenant, caller) group failed three checks in a row; 1013 after `going_away {slow}` when the
+connection's send queue is full.
 
 ### Admin (`fs:admin`)
 
@@ -1016,6 +1082,58 @@ Design and rules of every step: `docs/specs/2026-11-13-file-history.md`.
   - Never use `IN (SELECT …)` for the ACL filter.
   - `tenant_id` leads every predicate.
 
+### Change feed
+
+The change feed (spec `2026-11-16-change-feed.md`) tells a mount of the changes in the folders
+it subscribed, so it can answer from its cache past 1 s.
+
+- **Hub.** Each instance holds its feeds' folder subscriptions in memory: tenant → folder path
+  → connections, and per connection its tenant, caller and folders. Nothing is stored in
+  Postgres and no sticky routing is needed: a mount that reconnects to another instance
+  subscribes there again, from its cursor.
+- **Check task.** One per instance, every `feed.check_interval_ms`, only while some connection
+  has a subscription or a subscribe waits. It owns the hub alone: a connection's task sends it
+  commands (register, subscribe, unsubscribe, drop, start over) through an inbox drained in
+  order at the start of each check, and it sends each connection its frames through that
+  connection's bounded queue (1,000 messages). A check runs in one read-only `REPEATABLE READ`
+  transaction with a statement timeout (`feed.check_statement_timeout_ms`, 1 s) and a savepoint: it takes the check's snapshot, catches up the waiting
+  subscribes from their cursors (once per `subscribe` message, at most 10,000 rows read of the
+  tenant, else `start_over`), reads every tenant's new rows through `mindmount_feed_rows`
+  (at most `feed.check_row_limit` + 1), drops the rows of tenants it does not serve, reads the
+  rest's node facts, matches rows to subscriptions, then reads every group's carriers and stat
+  in one call of `mindmount_feed_groups` and builds the lines. It queues each connection's
+  `lines`, `confirmed`, any `start_over`, then the `cursor` (the check's snapshot), which becomes the
+  instance's last finished snapshot. A `lines` frame is serialized once per caller and list
+  of lines; the `cursor` per connection when it is written, so its `age_ms` includes the wait
+  in the connection's send queue. `hello` takes its cursor from a cell that holds
+  that snapshot, without the hub; an instance with none takes `pg_current_snapshot()`.
+- **Failures.** A group whose reads fail gets no lines and its connections `start_over`; the
+  other groups' lines and the cursor go out. After 3 failures of a group in a row its
+  connections close with 1011. A failure that aborts the whole group call (a statement
+  timeout) rolls back to the savepoint (same snapshot) and reads each group again in its own
+  call, so only the groups that fail again fail; more than 3 such groups, or more than 3 s,
+  and the whole check fails. Any other error fails the whole check: no cursor, and the next
+  check retries from the same snapshot. After 2 failed checks in a row, or a read over
+  `feed.check_row_limit`, the instance takes a fresh snapshot and sends every connection
+  `start_over`, once per streak of failures.
+- **Connection lifetime.** A random age between `feed.connection_age_min_secs` and
+  `feed.connection_age_max_secs`, then `going_away {age}` and 1001. At a drain every feed gets
+  `going_away {drain}` and 1001 at once. The server answers the mount's pings.
+- **Settings** (`[feed]`, env `MINDMOUNT_FEED__<KEY>`): `max_connections` (10,000 per instance;
+  0 refuses every feed), `max_folders` (2,000 per feed), `check_interval_ms` (250, at least 1),
+  `idle_secs` (20, sent in `hello`), `connection_age_min_secs` (600) and
+  `connection_age_max_secs` (900; min at most max), `check_row_limit` (50,000, at least 1),
+  `check_statement_timeout_ms` (1,000, at least 1: how long one statement of a check may run).
+- **Metrics** (`/metrics`): `mindmount_feed_connections` and `mindmount_feed_folders`
+  (gauges), `mindmount_feed_lines_total{kind}` (`entry`, `gone`, `relist`, `ended`),
+  `mindmount_feed_frames_total`, `mindmount_feed_start_overs_total`,
+  `mindmount_feed_check_seconds` (histogram, per check, labelled `outcome`: `ok` or `failed`),
+  `mindmount_feed_check_failures_total{reason}` (failed checks: `timeout` or `error`),
+  `mindmount_feed_group_failures_total{reason}` (groups whose reads failed in a check that
+  went on), `mindmount_feed_rows_read_total`,
+  `mindmount_feed_statements_total` (statements sent to Postgres: the checks', the catch-ups'
+  and the feeds' opening snapshots) and `mindmount_feed_catch_ups_total`.
+
 ### Reads
 
 - Resolve the path, check access, then serve.
@@ -1040,7 +1158,7 @@ Design and rules of every step: `docs/specs/2026-11-13-file-history.md`.
 | 412 | `version_conflict` | `If-Match`, `if_version` or `if_unchanged_since` mismatch; a delta write's base gone |
 | 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit and a delta's result over `max_file_bytes` |
 | 422 | `content_mismatch` | The result's content hash differs from `x-mindmount-content-hash` (`PUT`, `PATCH`); nothing is stored |
-| 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-mindmount-not-started: true` |
+| 503 | `unavailable` | Postgres or S3 unreachable, a draining instance or one at `feed.max_connections` (`GET /v1/feed`), no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-mindmount-not-started: true` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
 - A batch refused whole because of one item (the same path twice, a path above another
@@ -1077,6 +1195,9 @@ All limits except the batch caps are configurable, and all apply per instance. D
 | Path / segment | 4,096 / 255 bytes |
 | Metadata header / context header | 4 KB / 1 KB |
 | Concurrent large uploads per instance | 32 |
+| Change feeds per instance / folders per feed (`feed.max_connections` / `feed.max_folders`) | 10,000 / 2,000 |
+| Rows one feed check reads / one feed catch-up reads (`feed.check_row_limit` / fixed) | 50,000 / 10,000 |
+| Messages queued per feed connection (fixed) | 1,000 |
 
 ## Background jobs
 
@@ -1174,8 +1295,18 @@ tests can assert that presigned URLs are produced, not that they expire.
     files' versions by `node_id`; `acl`, `policy` and `purge` rows admin only; the scopes
     `fs:history` and `fs:versions`; a `paths`-restricted token (also `fs:admin`) cannot read,
     list or restore history from outside its paths.
+  - **Change feed:** lines for each change in a subscribed folder and its ancestors; an
+    out-of-order commit read once; catch-up and `start_over`; access changes and `policy` rows;
+    links; failed checks and failed groups (1011); the limits and close codes; two instances
+    on one database.
+  - **Tenant isolation through the feed functions:** each row comes back with its own tenant;
+    after a check no tenant is set on the connection; the app role still cannot read `changes`
+    across tenants without `mindmount_feed_rows`; `PUBLIC` cannot execute any of the three; the
+    two caller's-rights functions are not `SECURITY DEFINER`.
 - **Query-plan tests:** `EXPLAIN` as the row-level-security role. Fail if stat, read,
-  list, resolve or the change-log queries plan a full scan of `nodes` or `changes`.
+  list, resolve or the change-log queries plan a full scan of `nodes` or `changes`. The feed's
+  statements (the check's two, kept as Rust constants a test finds in the migration, and the
+  catch-up) use `changes_xid` and `changes_tenant_xid` in every partition, with no `Seq Scan`.
 - **Benchmark harness** (manual or scheduled, not CI): one tenant with 110k nodes plus
   noise tenants. Server-side targets:
 
@@ -1206,7 +1337,8 @@ tests can assert that presigned URLs are produced, not that they expire.
 ## Future work
 
 - Spec 3: the FUSE mount (`mindmount mount`) on `mindmount-client`.
-- Change subscriptions or webhooks, using `changes.id` as the cursor.
+- Webhooks over the change log (the change feed, `GET /v1/feed`, serves mounts, with a
+  snapshot as its cursor).
 - Grep inside blob-stored text, with a size cap.
 - Presigned and resumable (tus) uploads.
 - GCS and Azure `BlobStore` implementations.

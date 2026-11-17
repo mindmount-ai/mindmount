@@ -85,6 +85,7 @@ impl Tenant {
         let Identity {
             tenant_external_id,
             caller,
+            ..
         } = Identity::from_request_parts(parts, state).await?;
         require(&caller)?;
         let id = state.tenant_id(&tenant_external_id).await?;

@@ -44,6 +44,8 @@ impl MountCore {
             });
         }
         let path = self.child_path(parent, name)?;
+        // A lookup uses the folder it looks in (spec "Subscribing").
+        self.inner.feed.use_parent(&path);
         if let Some(entry) = self.local_entry(&path) {
             return Ok(Lookup::Found(entry));
         }
@@ -356,10 +358,11 @@ impl MountCore {
             .token_file
             .as_deref()
             .and_then(crate::status::token_expiry);
+        let feed = crate::status::feed_lines(&self.inner.feed.report(Instant::now()));
         format!(
             "server: {}\nroot: {}\nread_only: {}\nreachable: {}\nlast_success: {}\nlast_error: {}\n\
              token_expires: {}\ndirty_buffers: {}\nqueued: {}\nbatch in flight: {}\n\
-             cache_bytes: {}/{}\nrequests: {}\n",
+             cache_bytes: {}/{}\nrequests: {}\n{feed}",
             config.server_label,
             config.root,
             config.read_only,

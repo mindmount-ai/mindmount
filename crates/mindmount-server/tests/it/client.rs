@@ -10,11 +10,11 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::IntoResponse;
 use bytes::Bytes;
-use common::{ADMIN_SCOPES, TestApp, p};
+use common::{ADMIN_SCOPES, READ_WRITE_SCOPES, TestApp, p};
 
 use crate::history::invariant;
 use mindmount_client::{
-    Auth, BatchRequest, Client, ClientConfig, ClientError, Fetched, RetryPolicy,
+    Auth, BatchRequest, Client, ClientConfig, ClientError, FeedConnection, Fetched, RetryPolicy,
     SETTINGS_UPDATE_ATTEMPTS, Uuid, VersionsTarget, WriteCondition, WriteOptions,
 };
 use mindmount_proto::api::{
@@ -24,6 +24,7 @@ use mindmount_proto::api::{
 use mindmount_proto::content_hash::ContentHasher;
 use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_header};
 use mindmount_proto::error::ErrorCode;
+use mindmount_proto::feed::{MountMessage, ServerMessage, close_code};
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
 use mindmount_proto::wire::At;
@@ -1593,4 +1594,223 @@ async fn update_tenant_settings_gives_up_after_its_attempts() {
     let rounds = SETTINGS_UPDATE_ATTEMPTS as usize;
     assert_eq!(count(Method::GET), rounds, "{methods:?}");
     assert_eq!(count(Method::PUT), rounds, "{methods:?}");
+}
+
+async fn hello_of(feed: &mut FeedConnection) -> ServerMessage {
+    tokio::time::timeout(Duration::from_secs(30), feed.next())
+        .await
+        .expect("waited for hello")
+        .expect("the feed has a first message")
+        .expect("the first message parses")
+}
+
+fn assert_hello(message: &ServerMessage) {
+    assert!(
+        matches!(message, ServerMessage::Hello { cursor, .. } if !cursor.is_empty()),
+        "{message:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_client_opens_a_feed_and_gets_hello_with_each_auth_mode() {
+    // Open mode.
+    let app = TestApp::spawn().await;
+    let mut feed = client(&app).open_feed().await.unwrap();
+    assert_hello(&hello_of(&mut feed).await);
+    feed.send(MountMessage::Unsubscribe { folders: vec![] })
+        .await
+        .unwrap();
+    feed.close(close_code::NORMAL).await;
+
+    // A bearer token, and a token file.
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, None);
+    let fs = Client::new(app.base_url.clone(), Auth::Bearer(token.clone())).unwrap();
+    assert_hello(&hello_of(&mut fs.open_feed().await.unwrap()).await);
+
+    let token_file = TokenFile::new();
+    std::fs::write(&token_file.0, format!("{token}\n")).unwrap();
+    let fs = Client::new(app.base_url.clone(), Auth::TokenFile(token_file.0.clone())).unwrap();
+    assert_hello(&hello_of(&mut fs.open_feed().await.unwrap()).await);
+
+    // A bad token is a 401 before the upgrade.
+    let fs = Client::new(app.base_url.clone(), Auth::Bearer("nope".into())).unwrap();
+    assert_eq!(fs.open_feed().await.err().unwrap().status(), Some(401));
+}
+
+#[tokio::test]
+async fn a_refused_feed_is_a_503_unavailable() {
+    let closed = TestApp::spawn_with(|config| config.feed.max_connections = 0).await;
+    let error = client(&closed).open_feed().await.err().unwrap();
+    assert_eq!(error.status(), Some(503), "{error:?}");
+    assert_eq!(error.code(), Some(ErrorCode::Unavailable));
+}
+
+/// A ping is answered by the server's pong, which `next` reads without returning it and which
+/// refreshes `last_heard`: a mount with no subscriptions (and so no cursors) still hears its
+/// server.
+#[tokio::test]
+async fn a_ping_is_answered_and_the_pong_refreshes_last_heard() {
+    const QUIET: Duration = Duration::from_millis(500);
+    let app = TestApp::spawn().await;
+    let mut feed = client(&app).open_feed().await.unwrap();
+    let hello = tokio::time::timeout(QUIET * 10, feed.next())
+        .await
+        .expect("hello arrives");
+    assert!(matches!(hello, Some(Ok(ServerMessage::Hello { .. }))));
+    let after_hello = feed.last_heard();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    feed.ping().await.unwrap();
+    // No subscription, so no message comes: `next` reads the pong and keeps waiting.
+    assert!(
+        tokio::time::timeout(QUIET, feed.next()).await.is_err(),
+        "a pong is not a message"
+    );
+    assert!(feed.last_heard() > after_hello, "the pong was heard");
+}
+
+/// The feed exposes the network's round trip: the connect's (TCP and the upgrade) and each
+/// ping's, from the ping sent to its pong read. A server that answers the upgrade and the ping
+/// late shows both delays.
+#[tokio::test]
+async fn the_feed_measures_the_connect_and_ping_round_trips() {
+    use futures::StreamExt;
+
+    const UPGRADE_DELAY: Duration = Duration::from_millis(150);
+    const PONG_DELAY: Duration = Duration::from_millis(200);
+    const QUIET: Duration = Duration::from_millis(600);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(UPGRADE_DELAY).await;
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // The ping waits unread; reading it sends tungstenite's pong with its payload.
+        tokio::time::sleep(PONG_DELAY).await;
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    let fs = Client::new(format!("http://{addr}"), Auth::open("t")).unwrap();
+    let mut feed = fs.open_feed().await.unwrap();
+    assert!(
+        feed.connect_round_trip() >= UPGRADE_DELAY,
+        "{:?}",
+        feed.connect_round_trip()
+    );
+    assert!(feed.take_ping_round_trips().is_empty(), "no ping yet");
+
+    feed.ping().await.unwrap();
+    assert!(
+        tokio::time::timeout(QUIET, feed.next()).await.is_err(),
+        "a pong is not a message"
+    );
+    let round_trips = feed.take_ping_round_trips();
+    assert_eq!(round_trips.len(), 1, "{round_trips:?}");
+    assert!(round_trips[0] >= PONG_DELAY, "{round_trips:?}");
+    assert!(
+        feed.take_ping_round_trips().is_empty(),
+        "each is taken once"
+    );
+}
+
+/// A message's arrival is when its check's first frame was read: a cursor read 2 s after the
+/// `lines` frame before it (the mount was busy with the lines) arrived when the lines did. A
+/// cursor ends the check's burst; the next frame starts another.
+#[tokio::test]
+async fn a_cursor_arrives_when_its_checks_first_frame_was_read() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const BUSY: Duration = Duration::from_secs(2);
+    let lines = r#"{"type":"lines","lines":[]}"#;
+    let cursor = r#"{"type":"cursor","cursor":"c","age_ms":0}"#;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for text in [lines, cursor, lines, cursor] {
+            socket.send(Message::text(text)).await.unwrap();
+        }
+        // Kept open until the client is done.
+        tokio::time::sleep(BUSY * 3).await;
+    });
+    let fs = Client::new(format!("http://{addr}"), Auth::open("t")).unwrap();
+    let mut feed = fs.open_feed().await.unwrap();
+
+    feed.next().await.unwrap().unwrap();
+    let first_burst = feed.message_arrived_at();
+    tokio::time::sleep(BUSY).await;
+    let read = feed.next().await.unwrap().unwrap();
+    assert!(matches!(read, ServerMessage::Cursor { .. }), "{read:?}");
+    assert_eq!(feed.message_arrived_at(), first_burst);
+
+    feed.next().await.unwrap().unwrap();
+    let second_burst = feed.message_arrived_at();
+    assert!(
+        second_burst >= first_burst + BUSY,
+        "a new burst after the cursor"
+    );
+    feed.next().await.unwrap().unwrap();
+    assert_eq!(feed.message_arrived_at(), second_burst);
+}
+
+/// Pings the server never answers: the round trip under way counts from the oldest of them,
+/// so a later ping does not make a slow network look fast.
+#[tokio::test]
+async fn an_unanswered_ping_counts_from_the_oldest() {
+    const BETWEEN: Duration = Duration::from_millis(100);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Never reads, so no pong is sent.
+        let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let fs = Client::new(format!("http://{addr}"), Auth::open("t")).unwrap();
+    let mut feed = fs.open_feed().await.unwrap();
+    assert_eq!(feed.ping_in_flight_since(), None);
+
+    let before_first = std::time::Instant::now();
+    feed.ping().await.unwrap();
+    tokio::time::sleep(BETWEEN).await;
+    let before_second = std::time::Instant::now();
+    feed.ping().await.unwrap();
+    let since = feed.ping_in_flight_since().expect("a ping is unanswered");
+    assert!(since >= before_first && since < before_second, "{since:?}");
+}
+
+/// A server that says hello, then closes with 1013 and a frame that is not a message.
+#[tokio::test]
+async fn a_close_frame_ends_the_feed_with_its_code_and_a_bad_frame_is_an_error() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        socket
+            .send(Message::text("{\"type\":\"nonsense\"}"))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::TRY_AGAIN_LATER.into(),
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+        let _ = socket.flush().await;
+    });
+    let fs = Client::new(format!("http://{addr}"), Auth::open("t")).unwrap();
+    let mut feed = fs.open_feed().await.unwrap();
+
+    let bad = feed.next().await.unwrap().unwrap_err();
+    assert!(matches!(bad, ClientError::Decode { .. }), "{bad:?}");
+    let closed = feed.next().await.unwrap().unwrap_err();
+    assert_eq!(closed.feed_close_code(), Some(close_code::TRY_AGAIN_LATER));
+    assert!(feed.next().await.is_none());
 }

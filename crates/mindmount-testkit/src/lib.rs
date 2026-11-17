@@ -14,8 +14,8 @@ use mindmount_proto::path::FsPath;
 use mindmount_server::app::{AppState, build_state, serve_metrics_on, serve_on};
 use mindmount_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use mindmount_server::config::{
-    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, IssuerConfig,
-    IssuerKeys, JobsConfig, Limits,
+    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, FeedConfig,
+    IssuerConfig, IssuerKeys, JobsConfig, Limits,
 };
 use sqlx::PgPool;
 use testcontainers_modules::postgres::Postgres;
@@ -380,6 +380,7 @@ pub fn test_config() -> Config {
             enabled: false,
             ..JobsConfig::default()
         },
+        feed: FeedConfig::default(),
         shutdown_drain: Duration::ZERO,
     }
 }
@@ -548,6 +549,11 @@ impl JwtIssuer {
     /// A token that expired an hour ago, signed like a valid one.
     pub fn expired_token(&self, tenant: &str, subject: &str, scope: &str) -> String {
         self.token_expiring_at(tenant, subject, scope, None, unix_now() - JWT_TTL_SECS)
+    }
+
+    /// A token whose `exp` is `secs` from now, for what a server does when it runs out.
+    pub fn token_expiring_in(&self, tenant: &str, subject: &str, scope: &str, secs: i64) -> String {
+        self.token_expiring_at(tenant, subject, scope, None, unix_now() + secs)
     }
 
     /// An unrestricted admin token, for setting data up in JWT mode.

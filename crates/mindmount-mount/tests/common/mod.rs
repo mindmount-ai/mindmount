@@ -160,7 +160,12 @@ impl Harness {
         (Self::over(server, client, customize), proxy)
     }
 
-    fn over(server: TestServer, client: Client, customize: impl FnOnce(&mut MountConfig)) -> Self {
+    /// A mount over `server` through `client`, its config adjusted by `customize`.
+    pub fn over(
+        server: TestServer,
+        client: Client,
+        customize: impl FnOnce(&mut MountConfig),
+    ) -> Self {
         let cache = tempfile::tempdir().unwrap();
         let mut config = MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER);
         customize(&mut config);

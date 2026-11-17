@@ -5,7 +5,7 @@ use std::collections::HashSet;
 #[cfg(any(test, feature = "test-seams"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use mindmount_proto::api::ReadBatchItem;
 use mindmount_proto::path::FsPath;
@@ -13,13 +13,15 @@ use mindmount_proto::path::FsPath;
 use super::MountCore;
 use super::tables::Metadata;
 use crate::content::ContentKey;
+use crate::feed::{Asks, Feed, InFlightGuard};
 use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
 
-/// The prefetch state, behind one lock. Lock order: this, then `meta` (`install`) or a
-/// snapshot's `stale` lock; never the reverse, and nothing else while held.
+/// The prefetch state, behind one lock. Lock order: this, then `meta` (`install`), a
+/// snapshot's `stale` lock or the feed's state; never the reverse, and nothing else while held.
 pub(crate) struct SubtreePrefetcher {
-    /// A subtree read older than this is expired.
-    freshness: Duration,
+    /// Whether a subtree read is still valid, per folder: the trust check, with the read's
+    /// `taken` time as its request time.
+    feed: Arc<Feed>,
     state: Mutex<PrefetchState>,
     /// Subtree pages requested without content (a test seam for repeat walks).
     #[cfg(any(test, feature = "test-seams"))]
@@ -62,9 +64,9 @@ impl Drop for ReadingSubtree<'_> {
 }
 
 impl SubtreePrefetcher {
-    pub fn new(freshness: Duration, detector: RecursiveDetector) -> Self {
+    pub fn new(feed: Arc<Feed>, detector: RecursiveDetector) -> Self {
         Self {
-            freshness,
+            feed,
             state: Mutex::new(PrefetchState {
                 detector,
                 published: Vec::new(),
@@ -86,17 +88,39 @@ impl SubtreePrefetcher {
         self.lock().detector.observe(path, Instant::now())
     }
 
-    /// The fresh subtree read that covers `path`, if any. Expired reads are dropped here.
+    /// The subtree read that covers the folder `path` and is valid for it, if any. Reads no
+    /// longer valid for their root are dropped here.
     pub fn fresh_snapshot(&self, path: &FsPath) -> Option<Arc<SubtreeSnapshot>> {
         let mut state = self.lock();
+        let now = Instant::now();
         state
             .published
-            .retain(|snapshot| snapshot.is_fresh(self.freshness));
+            .retain(|snapshot| self.is_valid_for(snapshot, &snapshot.root, now));
         state
             .published
             .iter()
-            .find(|snapshot| snapshot.covers(path))
+            .find(|snapshot| snapshot.covers(path) && self.is_valid_for(snapshot, path, now))
             .cloned()
+    }
+
+    /// Whether `snapshot` still answers for `folder`'s entries.
+    fn is_valid_for(&self, snapshot: &SubtreeSnapshot, folder: &FsPath, now: Instant) -> bool {
+        self.feed
+            .validity(&snapshot.facts(), Some(folder), now)
+            .is_valid()
+    }
+
+    /// A feed line arrived for `folder` (with `below`, about the folder as a whole): published
+    /// reads stop answering for it.
+    pub fn drop_folder(&self, folder: &FsPath, below: bool) {
+        let state = self.lock();
+        for snapshot in state
+            .published
+            .iter()
+            .filter(|snapshot| snapshot.covers(folder))
+        {
+            snapshot.drop_folder(folder, below);
+        }
     }
 
     pub fn recently_abandoned(&self, root: &FsPath) -> bool {
@@ -164,9 +188,16 @@ impl SubtreePrefetcher {
 
     /// Publishes a subtree read. Every change this mount made since the read was sent is
     /// applied to it first (per path, so the rest stays usable); one at or above its root
-    /// makes it useless.
-    pub fn install(&self, snapshot: SubtreeSnapshot, meta: &Metadata) {
+    /// makes it useless. Whether a feed line raced the read (`in_flight`) is read under the
+    /// prefetch lock: a line marked later finds the read published (`drop_folder`).
+    pub fn install(
+        &self,
+        mut snapshot: SubtreeSnapshot,
+        meta: &Metadata,
+        in_flight: Option<&InFlightGuard>,
+    ) {
         let mut state = self.lock();
+        snapshot.raced = in_flight.is_some_and(InFlightGuard::raced);
         // Read under the prefetch lock: a change logged after this invalidates the read
         // once it is published (`apply_own_change`).
         let changes_since: Vec<FsPath> = meta
@@ -184,8 +215,10 @@ impl SubtreePrefetcher {
         for path in changes_since.iter().filter(|path| snapshot.covers(path)) {
             snapshot.invalidate(path);
         }
+        let now = Instant::now();
         state.published.retain(|old| {
-            old.is_fresh(self.freshness) && !old.root.is_same_or_descendant_of(&snapshot.root)
+            self.is_valid_for(old, &old.root, now)
+                && !old.root.is_same_or_descendant_of(&snapshot.root)
         });
         state.published.push(Arc::new(snapshot));
     }
@@ -208,17 +241,34 @@ impl SubtreePrefetcher {
     }
 }
 
+/// How the `opendir` that `prefetch_for_walk` observes was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkStep {
+    /// From a kept listing, with no request.
+    KeptListing,
+    /// By a request (or a subtree read).
+    Listed,
+}
+
 impl MountCore {
     /// `opendir` of `path` just happened: when it completes a recursive walk, reads the
     /// walk's root in one go (unless that read is already fresh or recently failed). It reads
     /// nothing while this mount has a delete queued or in flight at or below the root: a delete
     /// walk (`rm -r`) never uses the content, and its folders are gone a moment later, so each
     /// opendir would start the whole read again and wait for it. A read already running goes on.
-    pub(crate) async fn prefetch_for_walk(&self, path: &FsPath) {
+    ///
+    /// An opendir a kept listing answered counts toward the walk too, but starts the read only
+    /// when this mount added something under a listed folder at or below the root since that
+    /// listing (`RecentListings::added_at_or_below`): those folders would each be listed again.
+    /// A walk over an unchanged kept tree sends nothing.
+    pub(crate) async fn prefetch_for_walk(&self, path: &FsPath, step: WalkStep) {
         let prefetcher = &self.inner.prefetcher;
         let Some(root) = prefetcher.observe_opendir(path) else {
             return;
         };
+        if step == WalkStep::KeptListing && !self.inner.recent_listings.added_at_or_below(&root) {
+            return;
+        }
         if prefetcher.fresh_snapshot(path).is_some() || prefetcher.recently_abandoned(&root) {
             return;
         }
@@ -237,6 +287,10 @@ impl MountCore {
     /// from before the first request, so its names are never younger than they claim.
     async fn read_subtree(&self, root: &FsPath) {
         let prefetcher = &self.inner.prefetcher;
+        let feed = &self.inner.feed;
+        // The read is one use of every folder it finds, begun now (spec "Subscribing").
+        let held_cursor = feed.state().held_cursor();
+        let in_flight = feed.track(Asks::Subtree(root.clone()));
         let taken = Instant::now();
         let evictions_before = self.inner.content.evictions();
         let with_content = !prefetcher.content_is_cached(root, self.inner.content.evictions());
@@ -279,7 +333,14 @@ impl MountCore {
                     prefetcher.remember_content(root, evictions_before);
                 }
                 let snapshot = SubtreeSnapshot::build(root.clone(), root_can_write, items, taken);
-                prefetcher.install(snapshot, &self.inner.meta);
+                {
+                    let mut state = feed.state();
+                    let now = Instant::now();
+                    for folder in snapshot.folders() {
+                        state.subscribe_since(folder, held_cursor.as_ref(), now);
+                    }
+                }
+                prefetcher.install(snapshot, &self.inner.meta, Some(&in_flight));
                 return;
             };
             cursor = Some(next);
@@ -317,7 +378,9 @@ mod tests {
     }
 
     fn install(core: &MountCore, snapshot: SubtreeSnapshot) {
-        core.inner.prefetcher.install(snapshot, &core.inner.meta);
+        core.inner
+            .prefetcher
+            .install(snapshot, &core.inner.meta, None);
     }
 
     #[tokio::test]

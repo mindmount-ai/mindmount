@@ -359,6 +359,7 @@ with `MINDMOUNT_*` env vars, `__` separating nested keys:
 | `MINDMOUNT_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
 | `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. All are per instance, `db_max_connections` (32) included. `[limits.history]` `max_restore_files` (1,000) caps a folder restore. |
 | `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `MAINTENANCE_INTERVAL_SECS` (300), `OBJECT_DELETE_INTERVAL_SECS` (60), `IDEMPOTENCY_RETENTION_SECS` (86400). |
+| `MINDMOUNT_FEED__*` | `feed.*` | The change feed, per instance: `MAX_CONNECTIONS` (10000; 0 refuses every feed), `MAX_FOLDERS` (2000 per feed), `CHECK_INTERVAL_MS` (250), `IDLE_SECS` (20), `CONNECTION_AGE_MIN_SECS` (600), `CONNECTION_AGE_MAX_SECS` (900), `CHECK_ROW_LIMIT` (50000: a check that would read more rows starts every feed over from a fresh snapshot) and `CHECK_STATEMENT_TIMEOUT_MS` (1000: how long one statement of a check may run). |
 | `MINDMOUNT_SHUTDOWN_DRAIN_SECS` | `shutdown_drain_secs` | Default 5, may be 0. After SIGTERM the instance keeps serving this long with `/ready` at 503, then stops. |
 | `MINDMOUNT_MIGRATE_DATABASE_URL` | — | Owner role for `mindmount-server migrate`. |
 | `MINDMOUNT_LOG_FORMAT` | — | `json` for JSON logs. |
@@ -480,7 +481,9 @@ compresses full-page images in the write-ahead log.
 
 ## Performance
 
-`cargo test --release -p mindmount-server --test bench -- --ignored --nocapture` seeds one
+`cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1`
+(one benchmark at a time, so none times the other's load; add `feed_check_cost` for the change
+feed's check-cost gates alone) seeds one
 tenant with 110,000 files (22,000 folders) and 20 neighbour tenants in the same partition,
 then times requests over loopback HTTP. The targets are steady-state: before sampling, the
 benchmark opens every pooled database connection and sends each kind of request across all
@@ -552,8 +555,38 @@ The mount runs in the foreground.
 
 How it behaves:
 
-- Names and attributes are cached for 1 s, folder listings are fetched on every
-  `opendir`, and file content is cached on disk, validated by the file's ETag. Files
+- Change feed: the mount keeps one websocket to the server (`GET /v1/feed`) and subscribes
+  the folders it uses (a lookup, `stat`, open, read or write uses the folder that holds the
+  path; a listing uses the folder itself), at most 2,000, each until 20 s after its last use.
+  The server takes only folders the token can see; a missing or unreadable folder stays on
+  the 1 s rule and is tried again at a use a second or more later (a folder made through the
+  mount reaches the server when something in it is saved).
+  The server sends a line for each change in them and a cursor about every 250 ms. The
+  cursor says how old its snapshot is when it is written, after any wait on the server; the
+  mount adds the longest time it may have spent on the network (its largest recent ping
+  round trip, or a ping still unanswered), so a trusted answer is at most about 1 s old. While
+  the cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not found" and `ls`
+  from the mount's cache with no request, and a change made by another mount or an API
+  client still shows within about 1 s: its line updates or drops what the mount holds and the
+  kernel's cached name. An access change (a grant, a revoke, an anchor added or removed) or a
+  link change ends every subscription below it (the server confirms only folders a token can
+  see, so it names only paths the token knows), so newly readable files show within about
+  1 s too. A token learns when such a change happens above a folder it can see, never what
+  it hides; an access edit high up makes the mounts below list again on their next use. A link's
+  entry, and folders at or below a link, stay on the 1 s rule. Without a feed (the server
+  refuses it, or the connection is lost) every answer falls back to the 1 s rule within 1 s;
+  the mount reconnects (a random 0–1 s, then 1 s doubling to 30 s) and catches up. The mount
+  pings the server every 5 s; a connection silent for 10 s (a cut with no close) is given up.
+  After a silent end, a 1011 close (the server keeps failing on this token's lines) or a 1008
+  close (the token expired) the backoff keeps doubling, plus a random 0–1 s, instead of
+  starting over. A "not found" the feed keeps is cached by the kernel only while the feed's
+  trust lasts. When the
+  server sends `start_over` (it lost its place, for example after repeated failed checks),
+  the mount drops its trust and subscribes again after a random 0–1 s; folders are listed
+  again only when used. No setting turns the feed off.
+- Names and attributes are cached for 1 s (longer in a subscribed folder, see above), folder
+  listings are fetched on every `opendir` (except in a subscribed folder the feed keeps up to
+  date), and file content is cached on disk, validated by the file's ETag. Files
   larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
   fetched whole; a sequential reader keeps four chunks fetched ahead
   (`read_ahead_chunks`). A file that grows past 8 MiB just before it is opened is still
@@ -592,6 +625,10 @@ How it behaves:
 - A `404` from `stat` is kept for 1 s like a found record, so the checks right after a lookup send no second `stat`; a lookup it answers is cached by the kernel only for the time it has left.
 - During `rm -r`, a folder's attributes come from its record (less than 1 s old) through this mount's deletes below it: about one `stat` per folder per second.
 - A recursive read does not start while this mount has a delete queued or in flight at or below its root.
+  Every `opendir` counts toward the walk, also one a kept listing answers, so a walk is
+  recognised before its first delete even when its upper folders answer from kept listings.
+  A walk over an unchanged kept tree sends no request: a kept listing starts the read only
+  after this mount added something below the walk's root.
 - Saves are grouped. Written data is queued on `close`, and `close()` of a queued new file returns
   before the save, while `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; a file saved directly (see below: over the inline limit, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see
@@ -684,7 +721,17 @@ How it behaves:
   error, token expiry, dirty buffers, `queued: <entries>` (saves and deletes waiting for the
   next batch), `batch in flight: <items or 0>`, cache usage and request counts. `reachable` is
   `unknown` before the first request, then `yes` or `no`. Reading the file fails if the
-  mount process is gone, so it works as a health check (an empty folder does not).
+  mount process is gone, so it works as a health check (an empty folder does not). The
+  change feed adds five lines:
+  - `feed: connected`, `reconnecting` or `refused` (the server answered the last attempt
+    `503`: draining, full, or serving no feeds);
+  - `feed folders: N`, the folders subscribed;
+  - `feed cursor age: N ms`, since the last cursor's snapshot as trust counts it, the
+    longest network time included (`none` before the first);
+  - `answers trusted by feed: N`, answers used past the 1 s freshness because the feed kept
+    them;
+  - `repeat requests in subscribed folders: N`, `stat`s and listings for a path whose answer
+    the mount held, in a confirmed folder.
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
   such as saves lost to `ESTALE`. The same lines go to the mount's log (standard
   output). A line repeating the previous one's operation, path and error within 1 s is
@@ -715,7 +762,7 @@ Unknown keys are an error.
 |---|---|---|
 | `attr_ttl_ms` | `1000` | How long the kernel caches attributes and names (must be above 0) |
 | `negative_ttl_ms` | `1000` | How long the kernel caches "not found" after a real `404`, and how long a new folder answers "not found" itself |
-| `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted (must be above 0) |
+| `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted without the change feed, and how long after the feed's last cursor it stays trusted with it (must be above 0) |
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
 | `range_chunk_bytes` | `1048576` | Size of a ranged read (above 0, at most 67108864) |
@@ -913,7 +960,7 @@ estimate from those numbers, not a profile.) Going faster needs the kernel side:
 
 ```bash
 cargo test                                                     # needs Docker (testcontainers)
-cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # benchmark
+cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1   # benchmark
 ```
 
 Without `--release` the benchmark measures a debug server, which is slower and misses the

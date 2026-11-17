@@ -17,7 +17,7 @@ aws-config = "1.13.0"
 # Its defaults minus `rustls`, which adds a legacy hyper 0.14 / rustls 0.21 client next to
 # the hyper 1 / rustls 0.23 one (`default-https-client`) everything else uses.
 aws-sdk-s3 = { version = "1.155.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
-axum = { version = "0.8.9", features = ["multipart"] }
+axum = { version = "0.8.9", features = ["multipart", "ws"] }
 base64.workspace = true
 bytes.workspace = true
 chrono = { workspace = true, features = ["serde"] }
@@ -61,6 +61,7 @@ figment = { version = "0.10.19", features = ["toml", "env", "test"] }
 memory-stats = "1.2.0"
 reqwest = { workspace = true, features = ["json", "multipart", "query", "stream"] }
 tempfile.workspace = true
+tokio-tungstenite = "0.29.0"
 
 [lints]
 workspace = true

@@ -31,6 +31,16 @@ pub enum ClientError {
     TokenFile(#[source] std::io::Error),
     #[error("the token file does not hold a valid header value")]
     InvalidToken,
+    /// The change feed socket failed: it could not connect, or was lost without a close frame.
+    #[error("the change feed connection failed: {0}")]
+    Feed(#[source] Box<tokio_tungstenite::tungstenite::Error>),
+    /// The server ended the change feed with a close frame; `code` is its close code, absent
+    /// when the frame carried none.
+    #[error("the change feed was closed by the server (code {})", code.map_or("none".to_owned(), |code| code.to_string()))]
+    FeedClosed { code: Option<u16> },
+    /// The server sent a frame the feed protocol does not allow, such as a binary one.
+    #[error("the change feed sent an unexpected frame")]
+    FeedProtocol,
     #[error("the response has no {0} header")]
     MissingHeader(&'static str),
 }
@@ -105,6 +115,14 @@ impl ClientError {
             Self::Api {
                 error: Some(error), ..
             } => Some(error.code),
+            _ => None,
+        }
+    }
+
+    /// The close code of a feed the server closed.
+    pub fn feed_close_code(&self) -> Option<u16> {
+        match self {
+            Self::FeedClosed { code } => *code,
             _ => None,
         }
     }

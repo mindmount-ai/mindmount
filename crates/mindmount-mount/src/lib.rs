@@ -9,6 +9,7 @@ pub(crate) mod config;
 pub(crate) mod content;
 pub mod core;
 pub mod errno;
+pub mod feed;
 pub(crate) mod inodes;
 pub(crate) mod locks;
 pub(crate) mod meta;

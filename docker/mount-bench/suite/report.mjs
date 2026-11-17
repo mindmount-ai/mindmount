@@ -171,6 +171,7 @@ function profileEntry(steps, profile, group, step) {
     settled: line?.settled ?? null,
     routes: line?.routes ?? {},
     missing: !line,
+    feed: line?.feed ?? null,
     ...(line && BYTE_FIELDS.some((field) => field in line) ? Object.fromEntries(BYTE_FIELDS.map((field) => [field, line[field] ?? null])) : {}),
   };
 }
@@ -333,9 +334,86 @@ function profileTable(results, profile) {
   });
   lines.push("", "Requests per route, by count (count, of which 404, and server time), and the time until the counts settled:", "");
   for (const entry of entries) lines.push(`- ${routeDetail(entry)}`);
+  lines.push(...feedTable(entries));
   lines.push(...profileNotes(results, profile, entries));
   if (largeEntries(entries).length) lines.push("", ...bytesTable(entries));
   return [...lines, ""];
+}
+
+// --- the change feed ---------------------------------------------------------------------------
+
+// The spec's goal, measured and not gated: in these steps at most this share of the requests are
+// repeat requests in subscribed folders.
+const REPEAT_GOAL_SHARE = 0.01;
+const REPEAT_GOAL_STEPS = /^npm (ci|install)/;
+const RATE_DECIMALS = 1;
+const MS_DECIMALS = 2;
+const SHARE_DECIMALS = 2;
+
+const formatRate = (value) => (value === null || value === undefined ? NO_VALUE : value.toFixed(RATE_DECIMALS));
+const formatMs = (value) => (value === null || value === undefined ? NO_VALUE : value.toFixed(MS_DECIMALS));
+const MS_PER_SECOND = 1000;
+
+// A check time in ms, or "> bound" when it fell past the histogram's top bound
+// (`check_ms_*_above`): the histogram cannot tell how far past.
+export function formatCheckMs(value, aboveMs) {
+  if (aboveMs !== null && aboveMs !== undefined) {
+    return aboveMs >= MS_PER_SECOND ? `> ${formatCount(aboveMs / MS_PER_SECOND)} s` : `> ${formatCount(aboveMs)} ms`;
+  }
+  return formatMs(value);
+}
+
+// The step's failed checks, "(12 timed out, 1 failed)"; empty when none failed.
+export function formatFailedChecks(feed) {
+  const timedOut = feed.failures?.timeout ?? 0;
+  const failed = feed.failures?.error ?? 0;
+  const parts = [];
+  if (timedOut > 0) parts.push(`${formatCount(timedOut)} timed out`);
+  if (failed > 0) parts.push(`${formatCount(failed)} failed`);
+  return parts.length ? ` (${parts.join(", ")})` : "";
+}
+
+// The step's repeat requests in subscribed folders as a share of all its requests; null when the
+// mount reported no counts.
+export function repeatShare(entry) {
+  const repeats = entry.feed?.mount?.repeats;
+  if (repeats === undefined || repeats === null) return null;
+  const total = routeTotals(entry.routes).count;
+  return total > 0 ? repeats / total : 0;
+}
+
+const formatShare = (share) => (share === null ? NO_VALUE : `${(share * 100).toFixed(SHARE_DECIMALS)}%`);
+
+// Per step: the mount's feed counters and the server's feed metrics over the step and its settle
+// wait. A run without the feed (an older server or mount) has no table.
+export function feedTable(entries) {
+  const measured = entries.filter((entry) => ranOk(entry) && entry.feed);
+  if (!measured.some((entry) => entry.feed.checks > 0 || entry.feed.mount)) return [];
+  const lines = [
+    "",
+    "Change feed, per step (the server's numbers cover the step and its settle wait; the mount's are the status folder's counters):",
+    "",
+    "| Step | Folders subscribed | Answers trusted by feed | Repeat requests in subscribed folders | Share of requests | Frames/s | Checks/s (failed ones included) | Feed statements/s | Catch-ups/s | Rows read per check | ms per check, median / p99 (failed checks) | `relist` lines |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|",
+  ];
+  for (const entry of measured) {
+    const { feed } = entry;
+    const mount = feed.mount;
+    lines.push(
+      `| \`${entry.step}\` | ${mount ? formatCount(mount.folders) : NO_VALUE} | ${mount ? formatCount(mount.trusted) : NO_VALUE} | ` +
+        `${mount ? formatCount(mount.repeats) : NO_VALUE} | ${formatShare(repeatShare(entry))} | ${formatRate(feed.frames_per_second)} | ` +
+        `${formatRate(feed.checks_per_second)} | ${formatRate(feed.statements_per_second)} | ${formatRate(feed.catch_ups_per_second)} | ` +
+        `${formatRate(feed.rows_read_per_check)} | ${formatCheckMs(feed.check_ms_median, feed.check_ms_median_above)} / ` +
+        `${formatCheckMs(feed.check_ms_p99, feed.check_ms_p99_above)}${formatFailedChecks(feed)} | ${formatCount(feed.lines.relist)} |`,
+    );
+  }
+  const goal = measured
+    .filter((entry) => REPEAT_GOAL_STEPS.test(entry.step) && repeatShare(entry) !== null)
+    .map((entry) => `\`${entry.step}\` ${formatShare(repeatShare(entry))} (${repeatShare(entry) <= REPEAT_GOAL_SHARE ? "met" : "missed"})`);
+  if (goal.length) {
+    lines.push("", `Goal, measured and not gated: at most ${REPEAT_GOAL_SHARE * 100}% of the requests of \`npm ci\` and \`npm install\` are repeat requests in subscribed folders: ${goal.join("; ")}.`);
+  }
+  return lines;
 }
 
 function workAfterSyncMark(entry) {

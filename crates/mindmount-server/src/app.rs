@@ -24,6 +24,7 @@ use crate::blobs::{BlobStore, build_blob_store};
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
+use crate::feed::task::Feed;
 use crate::store::access::Access;
 use crate::store::ids::TenantId;
 use crate::tenancy::TenantRegistry;
@@ -43,6 +44,8 @@ pub struct AppState {
     pub buffered_bodies: Arc<Semaphore>,
     /// Set when shutdown starts; `/ready` and `Connection: close` read it.
     pub shutting_down: Arc<AtomicBool>,
+    /// The change feed: the inbox of its check task and its last finished snapshot.
+    pub feed: Arc<Feed>,
 }
 
 impl AppState {
@@ -105,6 +108,7 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
         upload_slots,
         buffered_bodies,
         shutting_down: Arc::new(AtomicBool::new(false)),
+        feed: Arc::new(Feed::new()),
     })
 }
 
@@ -125,14 +129,16 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<serde_json::V
 }
 
 /// During the drain every response asks its client to close the connection, so keep-alive
-/// connections move to another instance instead of staying on one that is about to stop.
+/// connections move to another instance instead of staying on one that is about to stop. A
+/// feed upgrade accepted just before the drain keeps its `Connection: upgrade`; the feed
+/// itself says `going_away` at once.
 async fn close_when_shutting_down(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
     let mut response = next.run(request).await;
-    if state.is_shutting_down() {
+    if state.is_shutting_down() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
         response
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -317,20 +323,31 @@ pub async fn serve_metrics_on(listener: TcpListener) -> anyhow::Result<()> {
 /// Serves until `shutdown` is cancelled, then keeps serving for `shutdown_drain` with `/ready`
 /// answering 503, so a load balancer stops routing here before the listener closes. axum needs
 /// a `'static` future and runs it in its own task, so the flag is set the moment the token fires.
+/// The feed's check task runs as long as the server serves; at the start of the drain every
+/// feed says `going_away {drain}` and closes, so its mount reconnects to another instance.
 pub async fn serve_on(
     listener: TcpListener,
     state: AppState,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let flag = state.shutting_down.clone();
+    let feed = state.feed.clone();
     let drain = state.config.shutdown_drain;
-    axum::serve(listener, router(state))
+    let checks_stop = CancellationToken::new();
+    let checks = crate::feed::task::spawn(state.clone(), checks_stop.clone());
+    let served = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
             shutdown.cancelled_owned().await;
             flag.store(true, Ordering::Relaxed);
+            feed.start_drain();
             tokio::time::sleep(drain).await;
         })
-        .await?;
+        .await;
+    checks_stop.cancel();
+    if let Err(error) = checks.await {
+        tracing::error!(%error, "the feed check task failed");
+    }
+    served?;
     Ok(())
 }
 

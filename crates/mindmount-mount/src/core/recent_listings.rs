@@ -1,6 +1,7 @@
 //! Spec "Folder prefetch": the memory behind it. Lookup misses are counted per folder, one
 //! caller at a time gets the ticket to list the folder, and a listing answers found / not found
-//! / unknown for one window after its request was sent.
+//! / unknown while it is valid: one window after its request was sent, or longer while the
+//! feed keeps the folder (spec "5. The mount", "Listings"; feed lines keep it up to date).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,7 @@ use mindmount_proto::path::FsPath;
 use tokio::sync::watch;
 
 use crate::errno::Errno;
+use crate::feed::{Feed, RecordFacts, Validity};
 
 /// Folders remembered; the least recently touched folder with no listing in flight is dropped
 /// past this. Only recent folders matter: everything here lives one window.
@@ -37,7 +39,8 @@ pub(crate) enum Miss {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     Listed,
-    /// Not in the folder; true until the listing's window ends, `left` from now. `sent_at`
+    /// Not in the folder; true for `left` from now: until the listing's window ends, or the
+    /// feed's trust in it when the feed keeps it valid (`Validity::Feed`). `sent_at`
     /// is when the listing's request was sent: a change of this mount's since then wins.
     NotListed {
         left: Duration,
@@ -58,6 +61,13 @@ struct Folder {
     /// This mount renamed or removed the folder then: a listing sent before it says nothing
     /// about the folder now, and is not installed.
     forgotten_at: Option<Instant>,
+    /// A feed `relist` arrived: the next miss lists the folder at once (decision 13), until
+    /// a listing that no line raced is installed.
+    relist: bool,
+    /// This mount last put an entry in the folder then that its listing did not name. A
+    /// listing sent before it lacks that entry, and the feed never adds it: the line of an
+    /// own save matches the record the save left, so it changes nothing.
+    added_here_at: Option<Instant>,
 }
 
 struct InFlight {
@@ -70,16 +80,44 @@ struct Listed {
     sent_at: Instant,
     names: HashSet<String>,
     covers: Covers,
+    /// A feed line for a name in the folder arrived while the listing was in flight.
+    raced: bool,
+    /// Names a feed line left unknown (decision 5, "drops ... the name's place in the
+    /// folder's listing"): the listing answers nothing about them.
+    unknown: HashSet<String>,
 }
 
 impl Listed {
-    fn new(sent_at: Instant, names: Vec<String>, covers: Covers) -> Self {
+    fn new(sent_at: Instant, names: Vec<String>, covers: Covers, raced: bool) -> Self {
         Self {
             sent_at,
             names: names.into_iter().collect(),
             covers,
+            raced,
+            unknown: HashSet::new(),
         }
     }
+
+    fn facts(&self) -> RecordFacts {
+        RecordFacts {
+            sent_at: self.sent_at,
+            is_link: false,
+            raced: self.raced,
+        }
+    }
+
+    fn covers_name(&self, name: &str) -> bool {
+        match &self.covers {
+            Covers::All => true,
+            Covers::UpTo(last) => name <= last.as_str(),
+        }
+    }
+}
+
+/// A complete listing the feed keeps valid: what `readdir` answers from with no request.
+pub(crate) struct KeptListing {
+    pub names: Vec<String>,
+    pub validity: Validity,
 }
 
 #[derive(Default)]
@@ -144,22 +182,44 @@ impl State {
             .as_ref()
             .is_none_or(|a| a.sent_at <= listed.sent_at)
         {
+            if !listed.raced {
+                entry.relist = false;
+            }
             entry.answer = Some(listed);
         }
+    }
+
+    /// The listing of `path`'s folder, to change by a feed line.
+    fn listing_of_parent(&mut self, path: &FsPath) -> Option<&mut Listed> {
+        let folder = path.parent()?;
+        self.folders.get_mut(&folder)?.answer.as_mut()
     }
 }
 
 pub(crate) struct RecentListings {
     window: Duration,
     state: Arc<Mutex<State>>,
+    feed: Arc<Feed>,
 }
 
 impl RecentListings {
+    /// Listings with a feed of their own that never connects: each answers for `window`.
+    #[cfg(test)]
     pub fn new(window: Duration) -> Self {
+        Self::with_feed(Arc::new(Feed::new(window)))
+    }
+
+    /// Listings valid for the feed's freshness window, or longer while the feed keeps them.
+    pub fn with_feed(feed: Arc<Feed>) -> Self {
         Self {
-            window,
+            window: feed.freshness(),
             state: Arc::default(),
+            feed,
         }
+    }
+
+    fn validity(&self, folder: &FsPath, listed: &Listed, now: Instant) -> Validity {
+        self.feed.validity(&listed.facts(), Some(folder), now)
     }
 
     /// A lookup in `folder` found nothing in the caches. The first miss (or the first after
@@ -178,17 +238,18 @@ impl RecentListings {
         if let Some(listing) = &entry.listing {
             return Miss::Wait(ListWait(listing.wake.subscribe()));
         }
-        let answered = entry
-            .answer
-            .as_ref()
-            .is_some_and(|listed| now.saturating_duration_since(listed.sent_at) < window);
+        let answered = entry.answer.as_ref().is_some_and(|listed| {
+            self.feed
+                .validity(&listed.facts(), Some(folder), now)
+                .is_valid()
+        });
         if answered {
             return Miss::Stat;
         }
         let counted = entry
             .last_miss
             .is_some_and(|at| now.saturating_duration_since(at) < window);
-        if !counted && !made_here {
+        if !counted && !made_here && !entry.relist {
             entry.last_miss = Some(now);
             return Miss::Stat;
         }
@@ -203,9 +264,17 @@ impl RecentListings {
     }
 
     /// A complete listing of `folder` (an opendir, a snapshot) whose request was sent at
-    /// `sent_at`. It replaces an older answer, never a newer one.
-    pub fn record(&self, folder: &FsPath, sent_at: Instant, names: Vec<String>, covers: Covers) {
-        let listed = Listed::new(sent_at, names, covers);
+    /// `sent_at`; `raced` when a feed line raced it. It replaces an older answer, never a newer
+    /// one.
+    pub fn record(
+        &self,
+        folder: &FsPath,
+        sent_at: Instant,
+        names: Vec<String>,
+        covers: Covers,
+        raced: bool,
+    ) {
+        let listed = Listed::new(sent_at, names, covers, raced);
         self.state.lock().unwrap().install(folder, listed);
     }
 
@@ -217,25 +286,175 @@ impl RecentListings {
         let Some(listed) = state.folders.get(&folder).and_then(|f| f.answer.as_ref()) else {
             return Answer::Unknown;
         };
-        let age = now.saturating_duration_since(listed.sent_at);
-        let Some(left) = self.window.checked_sub(age).filter(|left| !left.is_zero()) else {
-            return Answer::Unknown;
-        };
         let name = path.name();
+        if listed.unknown.contains(name) {
+            return Answer::Unknown;
+        }
+        let validity = self.validity(&folder, listed, now);
+        let left = match validity {
+            Validity::Invalid => return Answer::Unknown,
+            Validity::Feed { left } => left,
+            Validity::Recent => {
+                let age = now.saturating_duration_since(listed.sent_at);
+                match self.window.checked_sub(age).filter(|left| !left.is_zero()) {
+                    Some(left) => left,
+                    None => return Answer::Unknown,
+                }
+            }
+        };
         if listed.names.contains(name) {
             return Answer::Listed;
         }
-        let inside = match &listed.covers {
-            Covers::All => true,
-            Covers::UpTo(last) => name <= last.as_str(),
+        if !listed.covers_name(name) {
+            return Answer::Unknown;
+        }
+        self.feed.count_trusted(validity);
+        Answer::NotListed {
+            left,
+            sent_at: listed.sent_at,
+        }
+    }
+
+    /// A feed line found `path` not in its folder's valid listing.
+    pub fn lists_without(&self, path: &FsPath, now: Instant) -> bool {
+        let Some(folder) = path.parent() else {
+            return false;
         };
-        if inside {
-            Answer::NotListed {
-                left,
-                sent_at: listed.sent_at,
+        let state = self.state.lock().unwrap();
+        let Some(listed) = state.folders.get(&folder).and_then(|f| f.answer.as_ref()) else {
+            return false;
+        };
+        let name = path.name();
+        !listed.names.contains(name)
+            && !listed.unknown.contains(name)
+            && listed.covers_name(name)
+            && self.validity(&folder, listed, now).is_valid()
+    }
+
+    /// The complete listing of `folder` that the feed keeps valid at `now`, with every name
+    /// known: `readdir` answers from it with no request (spec "Listings").
+    pub fn kept(&self, folder: &FsPath, now: Instant) -> Option<KeptListing> {
+        let state = self.state.lock().unwrap();
+        let listed = state.folders.get(folder)?.answer.as_ref()?;
+        let complete = listed.covers == Covers::All && listed.unknown.is_empty();
+        let validity = self.validity(folder, listed, now);
+        let added_since = state.folders[folder]
+            .added_here_at
+            .is_some_and(|at| at >= listed.sent_at);
+        if !complete || added_since || !validity.is_valid() {
+            return None;
+        }
+        Some(KeptListing {
+            names: listed.names.iter().cloned().collect(),
+            validity,
+        })
+    }
+
+    /// Whether some listing at or below `root` is refused because this mount added an entry
+    /// under its folder after it was sent (`added_here`): the tree changed here since it was
+    /// listed, and a walk of it would list those folders one by one.
+    pub fn added_at_or_below(&self, root: &FsPath) -> bool {
+        let state = self.state.lock().unwrap();
+        state.folders.iter().any(|(folder, entry)| {
+            folder.is_same_or_descendant_of(root)
+                && entry
+                    .answer
+                    .as_ref()
+                    .zip(entry.added_here_at)
+                    .is_some_and(|(listed, added)| added >= listed.sent_at)
+        })
+    }
+
+    /// Whether `folder` has a listing, valid or not (a request for it is a repeat).
+    pub fn has_listing(&self, folder: &FsPath) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .folders
+            .get(folder)
+            .is_some_and(|entry| entry.answer.is_some())
+    }
+
+    /// The listing of `folder` sent at `sent_at`, if installed, was raced by a feed line. Called
+    /// after the install: a line marked before it is seen here, one marked after it changed
+    /// the installed listing.
+    pub fn mark_raced(&self, folder: &FsPath, sent_at: Instant) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(listed) = state
+            .folders
+            .get_mut(folder)
+            .and_then(|entry| entry.answer.as_mut())
+            .filter(|listed| listed.sent_at == sent_at)
+        {
+            listed.raced = true;
+        }
+    }
+
+    /// A feed line applied an entry at `path`: its folder's listing names it.
+    pub fn line_added(&self, path: &FsPath) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(listed) = state.listing_of_parent(path) {
+            listed.unknown.remove(path.name());
+            listed.names.insert(path.name().to_owned());
+        }
+    }
+
+    /// A feed line applied a `gone` at `path`: its folder's listing lacks it.
+    pub fn line_removed(&self, path: &FsPath) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(listed) = state.listing_of_parent(path) {
+            listed.unknown.remove(path.name());
+            listed.names.remove(path.name());
+        }
+    }
+
+    /// A feed line dropped `path`'s record: its folder's listing answers nothing about it.
+    pub fn line_unknown(&self, path: &FsPath) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(listed) = state.listing_of_parent(path) {
+            listed.names.remove(path.name());
+            listed.unknown.insert(path.name().to_owned());
+        }
+    }
+
+    /// An entry is now at `path`: this mount put it there (a save, a create, a move), or a
+    /// feed line applied it (after `line_added` named it in its folder's listing). Every folder
+    /// above it whose listing does not name the way down holds an entry its listing never had,
+    /// so no listing of it sent before `at` is kept (`kept`). Lookups check this mount's changes
+    /// against the listing's request time themselves (`Answer::NotListed`).
+    pub fn added_here(&self, path: &FsPath, at: Instant) {
+        let mut state = self.state.lock().unwrap();
+        for entry in path.ancestors_and_self() {
+            let Some(folder) = entry.parent() else {
+                continue;
+            };
+            let names_it = state
+                .folders
+                .get(&folder)
+                .and_then(|known| known.answer.as_ref())
+                .is_some_and(|listed| listed.names.contains(entry.name()));
+            if !names_it {
+                let known = state.touch(&folder);
+                known.added_here_at = known.added_here_at.max(Some(at));
             }
-        } else {
-            Answer::Unknown
+        }
+    }
+
+    /// A feed `relist` for `folder`: its listing goes, and its next miss lists it.
+    pub fn relist(&self, folder: &FsPath) {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.touch(folder);
+        entry.answer = None;
+        entry.relist = true;
+    }
+
+    /// A feed line ended or removed `path`: the listings of `path` and of every folder below
+    /// it go. A listing in flight there is raced by the same line.
+    pub fn forget_at_and_below(&self, path: &FsPath) {
+        let mut state = self.state.lock().unwrap();
+        for (folder, entry) in &mut state.folders {
+            if folder.is_same_or_descendant_of(path) {
+                entry.answer = None;
+            }
         }
     }
 
@@ -279,10 +498,10 @@ impl ListTicket {
         self.flight(state).is_some()
     }
 
-    /// The listing was requested at `sent_at` and returned `names`. Installed only if the
-    /// folder was not forgotten while it was in flight.
-    pub fn listed(self, sent_at: Instant, names: Vec<String>, covers: Covers) {
-        let listed = Listed::new(sent_at, names, covers);
+    /// The listing was requested at `sent_at` and returned `names`; `raced` when a feed line
+    /// raced it. Installed only if the folder was not forgotten while it was in flight.
+    pub fn listed(self, sent_at: Instant, names: Vec<String>, covers: Covers, raced: bool) {
+        let listed = Listed::new(sent_at, names, covers, raced);
         let mut state = self.state.lock().unwrap();
         if self.in_flight(&state) {
             state.install(&self.folder, listed);
@@ -459,7 +678,7 @@ mod tests {
         let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0, false) else {
             panic!("should wait");
         };
-        ticket.listed(t0, names(&["a"]), Covers::All);
+        ticket.listed(t0, names(&["a"]), Covers::All, false);
         wait.done().await;
         assert_eq!(recent.answer(&p("/d/a"), t0), Answer::Listed);
     }
@@ -468,15 +687,44 @@ mod tests {
     fn a_listed_name_is_listed() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        two_misses(&recent, &p("/d"), t0).listed(t0, names(&["a", "b"]), Covers::All);
+        two_misses(&recent, &p("/d"), t0).listed(t0, names(&["a", "b"]), Covers::All, false);
         assert_eq!(recent.answer(&p("/d/a"), t0), Answer::Listed);
+    }
+
+    #[test]
+    fn a_listing_sent_before_an_own_add_it_lacks_is_not_kept() {
+        let recent = RecentListings::new(WINDOW);
+        let t0 = Instant::now();
+        let later = t0 + WINDOW / 4;
+        recent.record(&p("/d"), t0, names(&["a"]), Covers::All, false);
+        recent.added_here(&p("/d/a"), later);
+        assert!(
+            recent.kept(&p("/d"), later).is_some(),
+            "it names the way down"
+        );
+        recent.added_here(&p("/d/sub/new"), later);
+        assert!(recent.kept(&p("/d"), later).is_none());
+        recent.record(&p("/d"), later, names(&["a", "sub"]), Covers::All, false);
+        assert!(
+            recent.kept(&p("/d"), later).is_none(),
+            "sent with the add, not after it"
+        );
+        let after = later + WINDOW / 4;
+        recent.record(&p("/d"), after, names(&["a", "sub"]), Covers::All, false);
+        assert!(recent.kept(&p("/d"), after).is_some());
     }
 
     #[test]
     fn a_name_not_listed_inside_the_range_is_not_listed_for_the_time_left() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        recent.record(&p("/d"), t0, names(&["a", "c"]), Covers::UpTo("c".into()));
+        recent.record(
+            &p("/d"),
+            t0,
+            names(&["a", "c"]),
+            Covers::UpTo("c".into()),
+            false,
+        );
         assert_eq!(
             recent.answer(&p("/d/b"), t0 + WINDOW / 4),
             Answer::NotListed {
@@ -490,14 +738,14 @@ mod tests {
     fn a_name_past_the_last_listed_one_is_unknown() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        recent.record(&p("/d"), t0, names(&["Y"]), Covers::UpTo("Y".into()));
+        recent.record(&p("/d"), t0, names(&["Y"]), Covers::UpTo("Y".into()), false);
         assert_eq!(recent.answer(&p("/d/Z"), t0), Answer::Unknown);
         assert_eq!(
             recent.answer(&p("/d/a"), t0),
             Answer::Unknown,
             "Z < a in bytes"
         );
-        recent.record(&p("/e"), t0, names(&["a"]), Covers::UpTo("a".into()));
+        recent.record(&p("/e"), t0, names(&["a"]), Covers::UpTo("a".into()), false);
         assert!(matches!(
             recent.answer(&p("/e/Z"), t0),
             Answer::NotListed { .. }
@@ -508,7 +756,7 @@ mod tests {
     fn a_complete_listing_covers_every_name() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        recent.record(&p("/d"), t0, names(&["a"]), Covers::All);
+        recent.record(&p("/d"), t0, names(&["a"]), Covers::All, false);
         assert!(matches!(
             recent.answer(&p("/d/zzz"), t0),
             Answer::NotListed { .. }
@@ -519,7 +767,7 @@ mod tests {
     fn an_answer_ends_one_window_after_its_request_was_sent() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        recent.record(&p("/d"), t0, names(&["a"]), Covers::All);
+        recent.record(&p("/d"), t0, names(&["a"]), Covers::All, false);
         let almost = t0 + Duration::from_millis(999);
         assert_eq!(recent.answer(&p("/d/a"), almost), Answer::Listed);
         assert_eq!(recent.answer(&p("/d/a"), t0 + WINDOW), Answer::Unknown);
@@ -531,8 +779,8 @@ mod tests {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
         let later = t0 + WINDOW / 2;
-        recent.record(&p("/d"), later, names(&["new"]), Covers::All);
-        recent.record(&p("/d"), t0, names(&["old"]), Covers::All);
+        recent.record(&p("/d"), later, names(&["new"]), Covers::All, false);
+        recent.record(&p("/d"), t0, names(&["old"]), Covers::All, false);
         assert_eq!(recent.answer(&p("/d/new"), later), Answer::Listed);
         assert!(matches!(
             recent.answer(&p("/d/old"), later),
@@ -543,6 +791,7 @@ mod tests {
             later + WINDOW / 4,
             names(&["newest"]),
             Covers::All,
+            false,
         );
         assert_eq!(recent.answer(&p("/d/newest"), later), Answer::Listed);
     }
@@ -551,7 +800,12 @@ mod tests {
     fn a_miss_past_a_fresh_page_stats_without_listing_again() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        two_misses(&recent, &p("/d"), t0).listed(t0, names(&["a"]), Covers::UpTo("a".into()));
+        two_misses(&recent, &p("/d"), t0).listed(
+            t0,
+            names(&["a"]),
+            Covers::UpTo("a".into()),
+            false,
+        );
         assert_eq!(recent.answer(&p("/d/b"), t0), Answer::Unknown);
         for _ in 0..3 {
             assert!(matches!(recent.note_miss(&p("/d"), t0, false), Miss::Stat));
@@ -571,7 +825,7 @@ mod tests {
     fn forget_drops_the_answer() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        recent.record(&p("/d"), t0, names(&["a"]), Covers::All);
+        recent.record(&p("/d"), t0, names(&["a"]), Covers::All, false);
         recent.forget(&p("/d"));
         assert_eq!(recent.answer(&p("/d/a"), t0), Answer::Unknown);
     }
@@ -582,7 +836,7 @@ mod tests {
         let t0 = Instant::now();
         let _ticket = two_misses(&recent, &p("/flying"), t0);
         for i in 0..=REMEMBERED_FOLDERS + 10 {
-            recent.record(&p(&format!("/d{i}")), t0, Vec::new(), Covers::All);
+            recent.record(&p(&format!("/d{i}")), t0, Vec::new(), Covers::All, false);
             assert!(recent.remembered() <= REMEMBERED_FOLDERS);
         }
         assert!(matches!(
@@ -624,7 +878,7 @@ mod tests {
         let sent = Instant::now();
         let ticket = two_misses(&recent, &p("/d"), sent);
         recent.forget(&p("/d"));
-        ticket.listed(sent, names(&["a"]), Covers::All);
+        ticket.listed(sent, names(&["a"]), Covers::All, false);
         assert_eq!(recent.answer(&p("/d/a"), sent), Answer::Unknown);
     }
 
@@ -634,10 +888,10 @@ mod tests {
         let sent = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
         recent.forget(&p("/d"));
-        recent.record(&p("/d"), sent, names(&["a"]), Covers::All);
+        recent.record(&p("/d"), sent, names(&["a"]), Covers::All, false);
         assert_eq!(recent.answer(&p("/d/a"), sent), Answer::Unknown);
         let after = Instant::now();
-        recent.record(&p("/d"), after, names(&["a"]), Covers::All);
+        recent.record(&p("/d"), after, names(&["a"]), Covers::All, false);
         assert_eq!(recent.answer(&p("/d/a"), after), Answer::Listed);
     }
 
@@ -647,8 +901,8 @@ mod tests {
         let t0 = Instant::now();
         let ticket = two_misses(&recent, &p("/d"), t0);
         let later = t0 + WINDOW / 4;
-        recent.record(&p("/d"), later, names(&["new"]), Covers::All);
-        ticket.listed(t0, names(&["old"]), Covers::All);
+        recent.record(&p("/d"), later, names(&["new"]), Covers::All, false);
+        ticket.listed(t0, names(&["old"]), Covers::All, false);
         assert_eq!(recent.answer(&p("/d/new"), later), Answer::Listed);
         assert!(matches!(
             recent.answer(&p("/d/old"), later),

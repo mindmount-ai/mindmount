@@ -36,6 +36,10 @@ English. A new internal term is added here first.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
+- **Change feed**: the one websocket a mount keeps to the server (`GET /v1/feed`). The
+  server sends a line for each change in the mount's subscribed folders, and a feed cursor
+  about every 250 ms. While it is connected, the mount answers from its cache in those folders
+  with no request.
 - **Content cache**: the mount's copy of file content on local disk, kept under
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.
@@ -57,8 +61,17 @@ English. A new internal term is added here first.
   release, or a save whose close wait failed may still wait in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
+- **Feed cursor**: the position of a mount in the change feed: a Postgres snapshot, opaque to
+  the mount. Any server instance resumes a mount from it. The mount trusts its answers only
+  until `metadata_freshness` (1 s by default) after the last cursor's snapshot was taken.
+- **Feed line**: one message on the change feed about one path or folder: the path's new state
+  as `stat` would answer it for the mount's token, its absence, a request to list a folder
+  again, or the end of a subscription.
 - **Folder prefetch**: the mount's listing of a folder after the second lookup miss in it
   within 1 s. For 1 s from when it was asked for, lookups in that folder answer from it.
+- **Folder subscription**: a folder path a mount named on its change feed, because it holds
+  answers there. It ends 20 s after the folder's last use. Folders at or below a link cannot be
+  subscribed.
 - **Folder version**: the record of when a folder existed while its parent was versioned,
   from its first entry (a file, a link or an anchor) to its last (`folder_versions`). A
   point-in-time view of a folder reads its subfolders from these rows.
@@ -153,6 +166,10 @@ English. A new internal term is added here first.
   such as saves that failed.
 - **Tenant settings**: per-tenant options set by an admin through `/v1/tenant/settings`,
   such as the inline limit.
+- **Trust cursor**: the feed cursor a mount held at a folder's first use since its
+  subscription began. The folder's catch-up starts there, and once the server confirmed the
+  folder, an answer in it whose request was sent after the mount received that cursor stays
+  valid past 1 s while the cursor keeps arriving.
 - **Upload rule**: where a written body is stored. A body that ends within the tenant's
   inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
   `content_bytes`. A larger body goes to S3 as a blob.

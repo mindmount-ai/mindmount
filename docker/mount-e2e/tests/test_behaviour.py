@@ -17,8 +17,9 @@ import urllib.parse
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      delta, editor_save, errors_of, get, put, requests_of, run_bounded, sync_mount,
-                      toxiproxy, wait_until, wait_until_visible, batch_put)
+                      answers_trusted_by_feed, delta, editor_save, errors_of, get, put,
+                      requests_of, run_bounded, status_value, sync_mount, toxiproxy,
+                      wait_until, wait_until_visible, batch_put)
 
 MIB = 1024 * 1024
 
@@ -147,28 +148,86 @@ def test_head_and_tail_of_a_large_file_fetch_about_one_chunk(folder):
     assert used["get"] == 0 and used["range"] <= 4, used
 
 
-def test_reopening_an_unchanged_file_after_its_record_expired_stats_instead_of_downloading(folder):
+# A folder's subscription ends 20 s after its last use (the server's `feed.idle_secs`), and the
+# folder's records return to the 1 s rule. This bounds the wait for it.
+SUBSCRIPTIONS_END_DEADLINE_SECONDS = 30
+
+
+def wait_until_mount_a_subscribes_no_folder():
+    """Waits until mount A's feed holds no folder. Nothing uses mount A meanwhile (the status
+    is read through its status folder's handle, which uses no folder), so every folder idles
+    out, the test's own last."""
+    wait_until(lambda: status_value(MOUNT_A, "feed folders") == "0",
+               timeout=SUBSCRIPTIONS_END_DEADLINE_SECONDS, interval=0.5)
+
+
+def reopen_counted(reopen):
+    """Runs `reopen` and returns the requests it sent and the answers the feed kept for it."""
+    trusted_before = answers_trusted_by_feed(MOUNT_A)
+    before = requests_of(MOUNT_A)
+    reopen()
+    used = delta(before, requests_of(MOUNT_A))
+    return used, answers_trusted_by_feed(MOUNT_A) - trusted_before
+
+
+def put_and_read_small(folder):
     put(f"{folder}/small", "cached")
     path = f"{MOUNT_A}{folder}/small"
     assert open(path).read() == "cached"
+    return lambda: assert_reads(path, "cached")
+
+
+def assert_reads(path, content):
+    assert open(path).read() == content
+
+
+def test_reopening_an_unchanged_file_in_a_subscribed_folder_downloads_nothing(folder):
+    reopen = put_and_read_small(folder)
     time.sleep(PAST_FRESHNESS_SECONDS)
-    before = requests_of(MOUNT_A)
-    assert open(path).read() == "cached"
-    used = delta(before, requests_of(MOUNT_A))
+    used, trusted = reopen_counted(reopen)
+    # With the change feed the folder stays subscribed and confirmed, so the record stays
+    # trusted past 1 s and no stat is needed; the content is the cached copy.
+    assert used["get"] == 0 and used["range"] == 0 and used["stat"] == 0, used
+    assert trusted > 0, "the feed kept no answer of the reopen"
+
+
+def test_reopening_an_unchanged_file_after_its_subscription_ended_stats_instead_of_downloading(
+        folder):
+    reopen = put_and_read_small(folder)
+    wait_until_mount_a_subscribes_no_folder()
+    used, _ = reopen_counted(reopen)
+    # On the 1 s rule again: one stat finds the version the content cache holds.
     assert used["get"] == 0 and used["range"] == 0 and used["stat"] >= 1, used
 
 
-def test_reopening_a_large_file_after_its_record_expired_reads_ranges(folder):
-    data = bytes(range(256)) * (10 * MIB // 256)
-    put(f"{folder}/large.bin", data)
+LARGE_FILE_DATA = bytes(range(256)) * (10 * MIB // 256)
+
+
+def put_and_read_large(folder):
+    put(f"{folder}/large.bin", LARGE_FILE_DATA)
     path = f"{MOUNT_A}{folder}/large.bin"
-    with open(path, "rb") as large:
-        assert large.read(100) == data[:100]
+
+    def read_start():
+        with open(path, "rb") as large:
+            assert large.read(100) == LARGE_FILE_DATA[:100]
+
+    read_start()
+    return read_start
+
+
+def test_reopening_a_large_file_in_a_subscribed_folder_downloads_nothing(folder):
+    reopen = put_and_read_large(folder)
     time.sleep(PAST_FRESHNESS_SECONDS)
-    before = requests_of(MOUNT_A)
-    with open(path, "rb") as large:
-        assert large.read(100) == data[:100]
-    used = delta(before, requests_of(MOUNT_A))
+    used, trusted = reopen_counted(reopen)
+    # With the change feed the record stays trusted past 1 s, so no stat is needed.
+    assert used["get"] == 0 and used["stat"] == 0, used
+    assert trusted > 0, "the feed kept no answer of the reopen"
+
+
+def test_reopening_a_large_file_after_its_subscription_ended_reads_ranges(folder):
+    reopen = put_and_read_large(folder)
+    wait_until_mount_a_subscribes_no_folder()
+    used, _ = reopen_counted(reopen)
     assert used["get"] == 0 and used["stat"] >= 1, used
 
 

@@ -473,6 +473,11 @@ impl Remote {
         }
     }
 
+    /// The client every request goes through; the change feed connects with it too.
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
     pub fn counts(&self) -> RequestCounts {
         self.counters.snapshot()
     }

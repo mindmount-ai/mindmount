@@ -401,7 +401,10 @@ pub async fn folder_shown(
 /// carrier) answers nothing here, so the filter is in the query; a deleted file answers with
 /// `live` false, for `file_visibility`. One row per scanned path, so the caller knows how far
 /// the batch reached; a hidden live file is a scanned path too, and counts toward the scan
-/// cap like a hidden deleted one.
+/// cap like a hidden deleted one. The start change and the live node are each one
+/// primary-key probe per answer. As joins, a generic plan that estimates the tenant at a few
+/// rows (partitions shared with many small tenants) reads all of the tenant's changes or
+/// nodes; `OFFSET 0` keeps each subquery a probe.
 pub const PAST_FILES_SQL: &str = r#"
 WITH scanned AS (
     SELECT DISTINCT v.path FROM versions v
@@ -425,8 +428,16 @@ LEFT JOIN LATERAL (
         WHERE x.tenant_id = $1 AND x.node_id = candidate.node_id AND x.change_id <= $3
         ORDER BY x.change_id DESC LIMIT 1
     ) answer
-    JOIN changes c ON c.tenant_id = $1 AND c.id = answer.change_id
-    LEFT JOIN nodes n ON n.tenant_id = $1 AND n.id = answer.node_id
+    CROSS JOIN LATERAL (
+        SELECT c.op, c.actor FROM changes c
+        WHERE c.tenant_id = $1 AND c.id = answer.change_id
+        OFFSET 0
+    ) c
+    LEFT JOIN LATERAL (
+        SELECT n.id, n.acl_node_id FROM nodes n
+        WHERE n.tenant_id = $1 AND n.id = answer.node_id
+        OFFSET 0
+    ) n ON true
     WHERE answer.path = s.path AND answer.kind <> 'delete'
       AND (answer.superseded_by IS NULL OR answer.superseded_by > $3)
       AND (n.id IS NULL OR $6::uuid[] IS NULL OR n.acl_node_id = ANY($6))
