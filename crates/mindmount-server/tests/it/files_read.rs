@@ -2,7 +2,6 @@ use crate::common;
 
 use common::{Actor, TestApp, etag_of};
 use mindmount_proto::error::{ApiError, ErrorCode};
-use mindmount_proto::wire::TENANT_HEADER;
 use reqwest::Method;
 
 #[tokio::test]
@@ -65,39 +64,6 @@ async fn serves_ranges_for_inline_and_blob_files() {
         tail.bytes().await.unwrap().as_ref(),
         &data[data.len() - 10..]
     );
-}
-
-#[tokio::test]
-async fn presigned_redirect_only_for_blobs() {
-    let app = TestApp::spawn().await;
-    app.root()
-        .request(Method::PUT, &Actor::file_url("/b.bin"))
-        .body(vec![0xff_u8; 300_000])
-        .send()
-        .await
-        .unwrap();
-    app.root().seed_text("/a.md", "inline body").await;
-    let no_redirect = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let get = |path: &str| {
-        no_redirect
-            .get(app.url(&format!("{}?redirect=presigned", Actor::file_url(path))))
-            .header(TENANT_HEADER, &app.tenant)
-            .send()
-    };
-    let blob = get("/b.bin").await.unwrap();
-    assert_eq!(blob.status(), 302);
-    assert!(
-        blob.headers()["location"]
-            .to_str()
-            .unwrap()
-            .contains("X-Amz-Signature")
-    );
-    let inline = get("/a.md").await.unwrap();
-    assert_eq!(inline.status(), 200);
-    assert_eq!(inline.text().await.unwrap(), "inline body");
 }
 
 #[tokio::test]
@@ -196,18 +162,6 @@ async fn small_binary_files_are_served_from_postgres() {
     assert_eq!(read.status(), 200);
     assert_eq!(read.headers()["content-length"], "5");
     assert_eq!(read.bytes().await.unwrap().as_ref(), SMALL_BINARY);
-
-    let presigned = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
-        .get(app.url(&format!("{}?redirect=presigned", Actor::file_url("/b.bin"))))
-        .header(TENANT_HEADER, &app.tenant)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(presigned.status(), 200);
-    assert_eq!(presigned.bytes().await.unwrap().as_ref(), SMALL_BINARY);
 }
 
 #[tokio::test]

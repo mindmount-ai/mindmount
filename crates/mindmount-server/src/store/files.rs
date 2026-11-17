@@ -1,8 +1,5 @@
-use std::time::Duration;
-
 use bytes::Bytes;
 use futures::TryStreamExt;
-use mindmount_proto::content_hash::{BlockHashes, ContentHash};
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
@@ -14,16 +11,16 @@ use super::folder_versions::{AffectedFolders, FolderEnds, lock_folders, update_f
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{LinkRow, LockedFile, NodeRow, delete_node, locked_file};
-use super::object_queue::{release_keys, release_keys_locked};
+use super::object_queue::queue_dropped;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use super::versions::{HistoryWrites, end_newest, record_version};
 use super::write::{Locks, WriteSettings};
 use crate::app::AppState;
-use crate::blobs::BlobKey;
+use crate::chunks::manifest::{Manifest, load_node_manifest};
+use crate::chunks::read::stream_range;
 use crate::delta::BaseStored;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::StoredObject;
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
@@ -34,11 +31,11 @@ pub const READ_CONTENT_SQL: &str =
     "SELECT content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
 
 /// The file's content when it is text, as opposed to its searchable text: by the read rule,
-/// `content_text` is the content only when `content_bytes` and `object_key` are both `NULL`.
+/// `content_text` is the content only when `content_bytes` and `chunk_ids` are both `NULL`.
 /// `NULL` for any other row, so text extracted from a document never passes as its content.
 /// Reads `n`, the `nodes` row.
 pub const TEXT_CONTENT_SQL: &str =
-    "CASE WHEN n.content_bytes IS NULL AND n.object_key IS NULL THEN n.content_text END";
+    "CASE WHEN n.content_bytes IS NULL AND n.chunk_ids IS NULL THEN n.content_text END";
 
 /// A file's content kept in Postgres: the original bytes of a binary file, or the text of a
 /// text file.
@@ -57,11 +54,11 @@ impl InlineContent {
     }
 }
 
-/// The content of a file kept in Postgres (`object_key` is `NULL`), by the read rule: a
-/// file's bytes are `content_bytes` if set, else the S3 object if `object_key` is set, else
+/// The content of a file kept in Postgres (`chunk_ids` is `NULL`), by the read rule: a
+/// file's bytes are `content_bytes` if set, else its chunks if `chunk_ids` is set, else
 /// `content_text`. `content_text` is the file's searchable text, which is its content only
 /// when the other two are `NULL`; text extracted from a document never reaches a reader
-/// through here, because such a file always has `content_bytes` or an object.
+/// through here, because such a file always has `content_bytes` or chunks.
 pub async fn read_inline_content(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -80,24 +77,22 @@ pub async fn read_inline_content(
     }
 }
 
-/// Everything a delta write needs of its base, in one read of the row: the object with its
-/// block hashes, hash and size, or the inline content.
-pub const READ_BASE_SQL: &str = "SELECT object_key, content_blocks, content_hash, size_bytes, \
+/// A file's stored content in one primary-key read of its row: its manifest, or its inline
+/// content. A read and a delta write's base both take it.
+pub const READ_BASE_SQL: &str = "SELECT chunk_ids, content_blocks, size_bytes, \
      content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
 
 #[derive(sqlx::FromRow)]
 struct BaseRow {
-    object_key: Option<BlobKey>,
+    chunk_ids: Option<Vec<uuid::Uuid>>,
     content_blocks: Option<Vec<u8>>,
-    content_hash: Option<ContentHash>,
     size_bytes: Option<i64>,
     content_bytes: Option<Vec<u8>>,
     content_text: Option<String>,
 }
 
-/// The stored content of the file `node_id` as a delta write's base, by the read rule: the
-/// object when `object_key` is set (with the block hashes stored next to it), else
-/// `content_bytes`, else `content_text`.
+/// The stored content of the file `node_id`, by the read rule: its manifest when `chunk_ids`
+/// is set, else `content_bytes`, else `content_text`.
 pub async fn read_base(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -109,42 +104,20 @@ pub async fn read_base(
         .fetch_one(&mut *conn)
         .await
         .db("read_base")?;
-    match row {
-        BaseRow {
-            object_key: Some(key),
-            content_blocks: Some(packed),
-            content_hash: Some(hash),
-            size_bytes: Some(size),
-            ..
-        } => Ok(BaseStored::Object(StoredObject {
-            key,
-            size: u64::try_from(size)
-                .map_err(|_| AppError::internal("a file row has a negative size"))?,
-            hash,
-            blocks: BlockHashes::from_packed(&packed).map_err(|error| {
-                AppError::internal(format!("a file row's block hashes: {error}"))
-            })?,
-        })),
-        BaseRow {
-            object_key: Some(_),
-            ..
-        } => Err(AppError::internal(
-            "a file row in object storage has no block hashes, hash or size",
-        )),
-        BaseRow {
-            content_bytes: Some(bytes),
-            ..
-        } => Ok(BaseStored::Inline(Bytes::from(bytes))),
-        BaseRow {
-            content_text: Some(text),
-            ..
-        } => Ok(BaseStored::Inline(Bytes::from(text))),
-        _ => Err(AppError::internal("file row has no content")),
+    if let Some(manifest) =
+        Manifest::from_columns(row.chunk_ids, row.content_blocks, row.size_bytes)?
+    {
+        return Ok(BaseStored::Chunks(manifest));
+    }
+    match (row.content_bytes, row.content_text) {
+        (Some(bytes), _) => Ok(BaseStored::Inline(Bytes::from(bytes))),
+        (None, Some(text)) => Ok(BaseStored::Inline(Bytes::from(text))),
+        (None, None) => Err(AppError::internal("file row has no content")),
     }
 }
 
-/// Current content as text: text kept in Postgres, or a UTF-8 blob no larger than
-/// `max_blob_bytes`.
+/// Current content as text: text kept in Postgres, or UTF-8 chunks no larger than
+/// `max_blob_bytes` in all.
 pub async fn read_text(
     state: &AppState,
     conn: &mut PgConnection,
@@ -152,20 +125,19 @@ pub async fn read_text(
     node: &NodeRow,
     max_blob_bytes: u64,
 ) -> AppResult<String> {
-    let Some(key) = &node.object_key else {
+    let Some(manifest) = load_node_manifest(conn, tenant, node.id).await? else {
         return match read_inline_content(conn, tenant, node.id).await? {
             InlineContent::Text(text) => Ok(text),
             InlineContent::Bytes(_) => Err(AppError::invalid_request("file is not UTF-8 text")),
         };
     };
-    if node.size() > max_blob_bytes {
+    if manifest.size > max_blob_bytes {
         return Err(AppError::too_large(format!(
             "files above {max_blob_bytes} bytes cannot be edited"
         )));
     }
-    let bytes: Vec<u8> = state
-        .blobs
-        .get(key, None)
+    let prefix = &state.config.blobs.prefix;
+    let bytes: Vec<u8> = stream_range(state.blobs.clone(), prefix, tenant, &manifest, None)
         .await?
         .map_ok(|chunk| chunk.to_vec())
         .try_concat()
@@ -195,7 +167,18 @@ pub async fn delete_file(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 let mut access = op.access();
-                delete_and_remember(tx, op, &mut access, resolved, precondition, &settings).await
+                let mut dropped = Vec::new();
+                delete_and_remember(
+                    tx,
+                    op,
+                    &mut access,
+                    resolved,
+                    precondition,
+                    &settings,
+                    &mut dropped,
+                )
+                .await?;
+                queue_dropped(tx, op.tenant, &dropped).await
             })
         },
     )
@@ -204,7 +187,8 @@ pub async fn delete_file(
 
 /// `delete_file` under locks the caller holds on `resolved` (resolved without following a
 /// link at the path): the access check, the precondition, the delete, and the answer under
-/// the operation's idempotency key.
+/// the operation's idempotency key. The file's chunk ids go to `dropped`, which the caller
+/// queues at the end of its transaction.
 pub(crate) async fn delete_and_remember(
     conn: &mut PgConnection,
     op: &Operation,
@@ -212,6 +196,7 @@ pub(crate) async fn delete_and_remember(
     resolved: &Resolved,
     precondition: Precondition,
     settings: &WriteSettings,
+    dropped: &mut Vec<uuid::Uuid>,
 ) -> AppResult<()> {
     if resolved
         .node
@@ -231,15 +216,7 @@ pub(crate) async fn delete_and_remember(
         resolved,
         locked: &locked,
     };
-    delete_file_locked(
-        conn,
-        op.tenant,
-        &op.ctx,
-        &deleted,
-        settings.delete_grace,
-        Locks::Own,
-    )
-    .await?;
+    delete_file_locked(conn, op.tenant, &op.ctx, &deleted, Locks::Own, dropped).await?;
     remember(
         conn,
         op.tenant,
@@ -258,7 +235,7 @@ pub struct DeletedFile<'a> {
     /// Where the file is stored (`physical`, which the audit row names), with the history
     /// policy there.
     pub resolved: &'a Resolved,
-    /// The row as the caller locked it: its S3 key and its newest version.
+    /// The row as the caller locked it: its chunk ids and its newest version.
     pub locked: &'a LockedFile,
 }
 
@@ -316,19 +293,18 @@ pub(crate) async fn delete_file_rows(
 
 /// Deletes one file (`delete_file_rows`). In a folder versioned now a delete version is
 /// recorded, elsewhere the file's newest version is ended; the folders the file or a removed
-/// link was the last entry of end. Content in S3 is released last, queued after
-/// `delete_grace` once nothing references it: the delete adds no reference, so it takes no
-/// key lock up front. The caller holds the path locks and the row lock, and has checked
-/// access and preconditions. Under `Locks::Held` (a folder restore) the caller holds the
-/// folder and key locks too and updates the folder rows itself, those of removed links
-/// included. Returns the file's `delete` change.
+/// link was the last entry of end. The file's chunk ids go to `dropped`, which the caller
+/// queues at the end of its transaction, whatever else holds them. The caller holds the path
+/// locks and the row lock, and has checked access and preconditions. Under `Locks::Held` (a
+/// folder restore) the caller holds the folder locks too and updates the folder rows itself,
+/// those of removed links included. Returns the file's `delete` change.
 pub(crate) async fn delete_file_locked(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
     deleted: &DeletedFile<'_>,
-    delete_grace: Duration,
     locks: Locks,
+    dropped: &mut Vec<uuid::Uuid>,
 ) -> AppResult<ChangeId> {
     let DeletedFile {
         node,
@@ -337,11 +313,7 @@ pub(crate) async fn delete_file_locked(
     } = *deleted;
     let rows = delete_file_rows(conn, tenant, request, node, &resolved.physical).await?;
     record_delete_history(conn, tenant, deleted, &rows, locks).await?;
-    let released: Vec<&BlobKey> = locked.object_key.iter().collect();
-    match locks {
-        Locks::Own => release_keys(conn, tenant, &released, delete_grace).await?,
-        Locks::Held => release_keys_locked(conn, tenant, &released, delete_grace).await?,
-    };
+    dropped.extend(locked.chunk_ids.iter().flatten().copied());
     Ok(rows.change_id)
 }
 

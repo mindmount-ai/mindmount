@@ -17,11 +17,14 @@ use super::headers::{
     json_object_header, media_type_for, precondition,
 };
 use super::idempotency::{or_replay, success_status};
-use super::responses::{entry_response, not_modified_response, redirect_response};
+use super::responses::{entry_response, not_modified_response};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::blobs::{BlobKey, ByteRange};
+use crate::blobs::ByteRange;
+use crate::chunks::manifest::{Manifest, load_version_manifest};
+use crate::chunks::read::stream_range;
 use crate::config::Limits;
+use crate::delta::BaseStored;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
 use crate::ingest::{ExpectedContent, IngestLimits, Ingested, Stored, ingest, interrupted};
@@ -33,7 +36,7 @@ use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
 use crate::store::at::{self as past, VersionRow};
 use crate::store::external_key::validate_external_key;
-use crate::store::files::{delete_file, read_inline_content};
+use crate::store::files::{delete_file, read_base};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::ids::TenantId;
 use crate::store::media::guess_media_type;
@@ -191,7 +194,7 @@ where
     let ingested = ingest(
         content,
         &state.db,
-        state.blobs.as_ref(),
+        &state.blobs,
         op.tenant,
         &ingest_limits(state, inline_max),
         fields.expected,
@@ -235,7 +238,7 @@ where
     let mut buffered = ingest(
         content,
         &state.db,
-        state.blobs.as_ref(),
+        &state.blobs,
         op.tenant,
         &ingest_limits(state, ceiling),
         fields.expected,
@@ -254,7 +257,7 @@ where
     let bytes = match buffered.stored {
         Stored::Text(text) => Bytes::from(text),
         Stored::Bytes(bytes) => bytes,
-        Stored::Blob(_) => {
+        Stored::Chunks(_) => {
             return Err(AppError::internal(
                 "content in object storage was reported over the inline limit",
             ));
@@ -317,26 +320,15 @@ fn ingest_limits(state: &AppState, inline_max: usize) -> IngestLimits {
     IngestLimits::new(&state.config, inline_max)
 }
 
-/// How the body is delivered. Any value other than `presigned` is served directly.
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Redirect {
-    Presigned,
-    #[serde(other)]
-    Direct,
-}
-
-/// The query of a file read: how to deliver it, and the moment to read it at.
+/// The query of a file read: the moment to read it at.
 #[derive(Deserialize, Default)]
 pub struct ReadQuery {
-    pub redirect: Option<Redirect>,
     pub at: Option<At>,
 }
 
 /// How a read is asked for, apart from what it reads.
 struct ReadOptions<'a> {
     headers: &'a HeaderMap,
-    redirect: Option<Redirect>,
     want_body: bool,
     at: Option<At>,
 }
@@ -344,8 +336,11 @@ struct ReadOptions<'a> {
 enum Payload {
     Headers,
     Inline(Bytes),
-    Blob(BlobKey),
-    Redirect(String),
+    /// Streamed from the chunks of the tenant's file.
+    Chunks {
+        tenant: TenantId,
+        manifest: Manifest,
+    },
 }
 
 enum FileRead {
@@ -359,22 +354,21 @@ enum FileRead {
 struct FileContent {
     media_type: Option<String>,
     payload: Payload,
-    /// Bytes in the representation served: the inline content's own length, or the recorded
-    /// size for a blob. Headers and ranges use this, never a separately read value.
+    /// Bytes in the representation served: the inline content's own length, or the manifest's
+    /// size for chunks. Headers and ranges use this, never a separately read value.
     size: u64,
     range: Option<ByteRange>,
     /// The file's `ETag::current`, or a version's `ETag::version`.
     etag: ETag,
 }
 
-/// Where the bytes of a read are stored.
+/// Where the bytes of a read are stored, loaded only when the body is served: its inline
+/// content or its manifest, each with a primary-key read.
 enum StoredBody {
-    /// The file's content in Postgres, loaded only when the body is served.
-    Inline(NodeId),
-    /// The S3 object of the file's content.
-    Blob(BlobKey),
-    /// A version's own inline bytes, by its start change.
-    VersionInline(ChangeId),
+    /// The live file's content.
+    Node(NodeId),
+    /// A version's own content, by its start change.
+    Version(ChangeId),
 }
 
 /// What a read serves, known before any content loads, so a conditional request loads none.
@@ -385,26 +379,22 @@ struct ContentSource {
 }
 
 impl ContentSource {
-    /// The live file's bytes by the read rule: `content_bytes` if set, else the S3 object if
-    /// `object_key` is set, else `content_text`. A file never has both `content_bytes` and an
-    /// object, so checking the object first here and the two Postgres columns in
-    /// `read_inline_content` follows the same order. `content_text` is the searchable text,
-    /// served as the content only when the other two are `NULL`.
+    /// The live file's bytes by the read rule: `content_bytes` if set, else its chunks if
+    /// `chunk_ids` is set, else `content_text` (`read_base`). A file never has both
+    /// `content_bytes` and chunks. `content_text` is the searchable text, served as the
+    /// content only when the other two are `NULL`.
     fn from_node(node: &NodeRow) -> Self {
         Self {
             etag: ETag::current(node.id, node.version),
             recorded_size: node.size(),
-            body: match &node.object_key {
-                None => StoredBody::Inline(node.id),
-                Some(key) => StoredBody::Blob(key.clone()),
-            },
+            body: StoredBody::Node(node.id),
         }
     }
 }
 
 impl ContentSource {
-    /// A version's own content: its inline bytes or its key, tagged so that a merge into the
-    /// version (new content, new hash) changes the tag.
+    /// A version's own content: its inline bytes or its manifest, tagged so that a merge into
+    /// the version (new content, new hash) changes the tag.
     fn from_version(version: &VersionRow) -> Self {
         let sha_hex = version
             .content_hash
@@ -416,25 +406,9 @@ impl ContentSource {
                 .size_bytes
                 .and_then(|size| u64::try_from(size).ok())
                 .unwrap_or(0),
-            body: match &version.object_key {
-                None => StoredBody::VersionInline(version.change_id),
-                Some(key) => StoredBody::Blob(key.clone()),
-            },
+            body: StoredBody::Version(version.change_id),
         }
     }
-}
-
-/// The body to serve for the object `key`: the object, or a presigned URL when asked for one.
-async fn blob_payload(
-    state: &AppState,
-    key: BlobKey,
-    redirect: Option<Redirect>,
-) -> AppResult<Payload> {
-    if redirect != Some(Redirect::Presigned) {
-        return Ok(Payload::Blob(key));
-    }
-    let ttl = state.config.limits.upload.presign_ttl;
-    Ok(Payload::Redirect(state.blobs.presign_get(&key, ttl).await?))
 }
 
 /// Runs in one read-only snapshot (`tenant_read_tx`), so the version, size and content all
@@ -469,14 +443,13 @@ async fn read_file(
             )
         }
     };
-    let read = build_read(state, &mut tx, tenant.id, media_type, source, options).await?;
+    let read = build_read(&mut tx, tenant.id, media_type, source, options).await?;
     tx.rollback().await?;
     Ok(read)
 }
 
 /// Applies the conditional headers to `source`, then loads what the read serves.
 async fn build_read(
-    state: &AppState,
     conn: &mut PgConnection,
     tenant: TenantId,
     media_type: Option<String>,
@@ -493,7 +466,7 @@ async fn build_read(
         return Ok(FileRead::NotModified { etag });
     }
     let (payload, size) = if options.want_body {
-        load_payload(state, conn, tenant, body, recorded_size, options.redirect).await?
+        load_payload(conn, tenant, body).await?
     } else {
         (Payload::Headers, recorded_size)
     };
@@ -507,31 +480,33 @@ async fn build_read(
     })))
 }
 
-/// The payload of `body` and the size of what it serves.
+/// The payload of `body` and the size of what it serves, read in the read's snapshot. The
+/// chunks themselves stream after the snapshot ends: the delete grace keeps a version's
+/// chunks that are dropped meanwhile.
 async fn load_payload(
-    state: &AppState,
     conn: &mut PgConnection,
     tenant: TenantId,
     body: StoredBody,
-    recorded_size: u64,
-    redirect: Option<Redirect>,
 ) -> AppResult<(Payload, u64)> {
     let bytes = match body {
-        StoredBody::Inline(node_id) => Bytes::from(
-            read_inline_content(conn, tenant, node_id)
-                .await?
-                .into_bytes(),
-        ),
-        StoredBody::VersionInline(change_id) => {
+        StoredBody::Node(node_id) => match read_base(conn, tenant, node_id).await? {
+            BaseStored::Inline(bytes) => bytes,
+            BaseStored::Chunks(manifest) => return Ok(chunks_payload(tenant, manifest)),
+        },
+        StoredBody::Version(change_id) => {
+            if let Some(manifest) = load_version_manifest(conn, tenant, change_id).await? {
+                return Ok(chunks_payload(tenant, manifest));
+            }
             Bytes::from(versions::read_inline_content(conn, tenant, change_id).await?)
-        }
-        StoredBody::Blob(key) => {
-            let payload = blob_payload(state, key, redirect).await?;
-            return Ok((payload, recorded_size));
         }
     };
     let size = bytes.len() as u64;
     Ok((Payload::Inline(bytes), size))
+}
+
+fn chunks_payload(tenant: TenantId, manifest: Manifest) -> (Payload, u64) {
+    let size = manifest.size;
+    (Payload::Chunks { tenant, manifest }, size)
 }
 
 fn file_headers(response: &mut Response, content: &FileContent) {
@@ -579,7 +554,8 @@ fn inline_body(bytes: Bytes, range: Option<ByteRange>) -> Bytes {
     }
 }
 
-/// The `GET` response: the content (or its range), or a redirect to it.
+/// The `GET` response: the content, or its range. Chunks stream with their first `GET`
+/// answered before the response starts.
 async fn body_response(state: &AppState, mut content: FileContent) -> AppResult<Response> {
     let status = if content.range.is_some() {
         StatusCode::PARTIAL_CONTENT
@@ -588,13 +564,19 @@ async fn body_response(state: &AppState, mut content: FileContent) -> AppResult<
     };
     // `file_headers` reads no payload, so the payload can be taken out and consumed.
     let mut response = match std::mem::replace(&mut content.payload, Payload::Headers) {
-        Payload::Redirect(url) => return redirect_response(&url),
         Payload::Inline(bytes) => (status, inline_body(bytes, content.range)).into_response(),
-        Payload::Blob(key) => (
-            status,
-            Body::from_stream(state.blobs.get(&key, content.range).await?),
-        )
-            .into_response(),
+        Payload::Chunks { tenant, manifest } => {
+            let prefix = &state.config.blobs.prefix;
+            let bytes = stream_range(
+                state.blobs.clone(),
+                prefix,
+                tenant,
+                &manifest,
+                content.range,
+            )
+            .await?;
+            (status, Body::from_stream(bytes)).into_response()
+        }
         Payload::Headers => status.into_response(),
     };
     file_headers(&mut response, &content);
@@ -611,8 +593,8 @@ fn headers_response(mut content: FileContent) -> Response {
 
 #[utoipa::path(
     get, path = "/v1/files/{path}",
-    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: read the file that was at the path then (needs fs:versions)"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
-    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), BadRequest, Forbidden, PreconditionFailed, NotFound),
+    params(FilePath, ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: read the file that was at the path then (needs fs:versions)"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 304, description = "Not modified"), BadRequest, Forbidden, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn get_file(
@@ -624,7 +606,6 @@ pub async fn get_file(
 ) -> AppResult<Response> {
     let options = ReadOptions {
         headers: &headers,
-        redirect: query.redirect,
         want_body: true,
         at: query.at,
     };
@@ -649,7 +630,6 @@ pub async fn head_file(
 ) -> AppResult<Response> {
     let options = ReadOptions {
         headers: &headers,
-        redirect: query.redirect,
         want_body: false,
         at: query.at,
     };

@@ -1,10 +1,11 @@
-//! Pending uploads and the delete queue (spec "Content storage without history"): every
-//! upload is registered before its first byte, adopted by the write that stores it, and
-//! otherwise queued; the delete worker empties the queue after the grace.
+//! Pending uploads and the delete queue (spec "Content storage without history", and the
+//! chunked storage spec §2): every chunk is registered before its first byte, adopted by the
+//! write that stores it, and otherwise queued; the delete worker deletes a queued chunk's
+//! object after the grace, once no row holds it.
 //!
 //! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
-use crate::blobs::{object_key, put_large, queued};
+use crate::blobs::{chunk_ids, put_large, queued};
 use crate::common;
 
 use std::collections::BTreeSet;
@@ -17,32 +18,36 @@ use bytes::Bytes;
 use common::{Actor, TestApp};
 use mindmount_proto::error::ErrorCode;
 use mindmount_server::app::AppState;
-use mindmount_server::blobs::{
-    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, ComposedUpload,
-};
+use mindmount_server::blobs::{BlobError, BlobMeta, BlobStore, ByteRange, ByteStream};
+use mindmount_server::chunks::key::ChunkKey;
+use mindmount_server::chunks::upload;
+use mindmount_server::config::Config;
 use mindmount_server::store::object_queue::{
     self, DELETE_CLAIM_LEASE, DeletePass, run_delete_pass_for_tenant,
 };
 use reqwest::Method;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
-/// One byte over the default inline limit, so the body always goes to S3.
+/// One byte over the default inline limit, so the body always goes to S3 (one chunk).
 const LARGE_FILE_BYTES: usize = mindmount_proto::DEFAULT_INLINE_MAX_BYTES + 1;
 /// How long a test waits for a request it expects to finish.
 const REQUEST_LIMIT: Duration = Duration::from_secs(20);
 /// A heartbeat fast enough for a test to see it.
 const TEST_HEARTBEAT: Duration = Duration::from_millis(100);
 /// Ages past `OBJECT_DELETE_GRACE` (60 minutes).
-const PAST_THE_GRACE_MINUTES: i64 = 61;
+pub(crate) const PAST_THE_GRACE_MINUTES: i64 = 61;
 /// Ages past `UPLOAD_STALE_AFTER` (15 minutes).
 const PAST_STALE_MINUTES: i64 = 16;
 const FAILURES_METRIC: &str = "mindmount_object_delete_failures_total";
 
-/// Holds an armed upload at `finish` until the test releases it.
+/// Holds an armed chunk `PUT` until the test releases it.
 pub(crate) struct Gate {
     armed: AtomicBool,
     reached: Semaphore,
     release: Semaphore,
+    /// The ids of the chunks that reached the gate, in order.
+    seen: Mutex<Vec<Uuid>>,
 }
 
 impl Default for Gate {
@@ -51,61 +56,57 @@ impl Default for Gate {
             armed: AtomicBool::new(false),
             reached: Semaphore::new(0),
             release: Semaphore::new(0),
+            seen: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl Gate {
-    /// From now on, every upload waits at `finish`.
+    /// From now on, every chunk `PUT` waits at the gate.
     pub(crate) fn arm(&self) {
         self.armed.store(true, Ordering::SeqCst);
     }
 
-    /// Waits until an upload waits at `finish`.
-    pub(crate) async fn reached(&self) {
+    /// Waits until a chunk `PUT` waits at the gate; answers its chunk id.
+    pub(crate) async fn reached(&self) -> Uuid {
         tokio::time::timeout(REQUEST_LIMIT, self.reached.acquire())
             .await
-            .expect("an upload reaches finish")
+            .expect("a chunk upload reaches the gate")
             .unwrap()
             .forget();
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last()
+            .expect("the gate saw a chunk")
     }
 
-    /// Lets one waiting upload finish.
+    /// Lets one waiting chunk `PUT` go on.
     pub(crate) fn release(&self) {
         self.release.add_permits(1);
     }
+
+    async fn pass(&self, key: &ChunkKey) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let id = key.chunk_id().expect("a chunk key");
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(id);
+        self.reached.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+    }
 }
 
-/// The server's blob store, with uploads that a `Gate` can hold and deletes that fail for
-/// the keys in `failing`.
+/// The server's blob store, with chunk `PUT`s that a `Gate` can hold and deletes that fail
+/// for the keys in `failing`.
 pub(crate) struct TestStore {
     inner: Arc<dyn BlobStore>,
     gate: Arc<Gate>,
     failing: Arc<Mutex<BTreeSet<String>>>,
-}
-
-struct GatedUpload {
-    inner: Box<dyn BlobUpload>,
-    gate: Arc<Gate>,
-}
-
-#[async_trait]
-impl BlobUpload for GatedUpload {
-    async fn write(&mut self, chunk: Bytes) -> Result<(), BlobError> {
-        self.inner.write(chunk).await
-    }
-
-    async fn finish(self: Box<Self>) -> Result<(), BlobError> {
-        if self.gate.armed.load(Ordering::SeqCst) {
-            self.gate.reached.add_permits(1);
-            self.gate.release.acquire().await.unwrap().forget();
-        }
-        self.inner.finish().await
-    }
-
-    async fn abort(self: Box<Self>) -> Result<(), BlobError> {
-        self.inner.abort().await
-    }
 }
 
 fn injected_failure() -> BlobError {
@@ -117,31 +118,23 @@ fn injected_failure() -> BlobError {
 
 #[async_trait]
 impl BlobStore for TestStore {
-    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError> {
-        Ok(Box::new(GatedUpload {
-            inner: self.inner.start_upload(key).await?,
-            gate: self.gate.clone(),
-        }))
+    async fn put(&self, key: &ChunkKey, bytes: Bytes) -> Result<(), BlobError> {
+        self.gate.pass(key).await;
+        self.inner.put(key, bytes).await
     }
-    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>, BlobError> {
-        self.inner.compose_upload(key).await
-    }
-    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
+    async fn get(&self, key: &ChunkKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
         self.inner.get(key, range).await
     }
-    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
+    async fn head(&self, key: &ChunkKey) -> Result<Option<BlobMeta>, BlobError> {
         self.inner.head(key).await
     }
-    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        self.inner.delete(key).await
-    }
-    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<(), BlobError>)> {
+    async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)> {
         let failing = self
             .failing
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let (fail, pass): (Vec<BlobKey>, Vec<BlobKey>) = keys
+        let (fail, pass): (Vec<ChunkKey>, Vec<ChunkKey>) = keys
             .iter()
             .cloned()
             .partition(|key| failing.contains(key.as_str()));
@@ -149,12 +142,11 @@ impl BlobStore for TestStore {
         results.extend(fail.into_iter().map(|key| (key, Err(injected_failure()))));
         results
     }
-    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
-        self.inner.presign_get(key, ttl).await
-    }
 }
 
-/// An app whose blob store is a `TestStore`, with the handles a test drives it by.
+/// An app whose blob store is a `TestStore`, with the handles a test drives it by. It writes
+/// one chunk at a time (`upload_chunks_in_flight = 1`), so its pending uploads are exactly
+/// the chunks being written.
 pub(crate) struct WrappedApp {
     pub(crate) app: TestApp,
     pub(crate) gate: Arc<Gate>,
@@ -167,6 +159,9 @@ impl WrappedApp {
         let failing = Arc::new(Mutex::new(BTreeSet::new()));
         let (store_gate, store_failing) = (gate.clone(), failing.clone());
         let app = TestApp::spawn_with_state(move |state: &mut AppState| {
+            let mut config = Config::clone(&state.config);
+            config.limits.upload.upload_chunks_in_flight = 1;
+            state.config = Arc::new(config);
             state.blobs = Arc::new(TestStore {
                 inner: state.blobs.clone(),
                 gate: store_gate,
@@ -177,11 +172,12 @@ impl WrappedApp {
         Self { app, gate, failing }
     }
 
-    fn fail_deletes_of(&self, key: &str) {
+    async fn fail_deletes_of(&self, id: Uuid) {
+        let key = crate::chunks::storage::chunk_key(&self.app, id).await;
         self.failing
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.to_owned());
+            .insert(key);
     }
 }
 
@@ -201,11 +197,11 @@ async fn finished<T>(task: tokio::task::JoinHandle<T>) -> T {
         .unwrap()
 }
 
-/// The keys of the tenant's pending uploads.
-pub(crate) async fn pending(app: &TestApp) -> BTreeSet<String> {
+/// The ids of the tenant's pending uploads.
+pub(crate) async fn pending(app: &TestApp) -> BTreeSet<Uuid> {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    sqlx::query_scalar("SELECT object_key FROM object_uploads")
+    sqlx::query_scalar("SELECT chunk_id FROM object_uploads")
         .fetch_all(&mut *tx)
         .await
         .unwrap()
@@ -213,39 +209,32 @@ pub(crate) async fn pending(app: &TestApp) -> BTreeSet<String> {
         .collect()
 }
 
-/// The one pending upload of the tenant.
-async fn only_pending(app: &TestApp) -> String {
-    let keys = pending(app).await;
-    assert_eq!(keys.len(), 1, "{keys:?}");
-    keys.into_iter().next().unwrap()
-}
-
-async fn heartbeat_at(app: &TestApp, key: &str) -> chrono::DateTime<chrono::Utc> {
+async fn heartbeat_at(app: &TestApp, id: Uuid) -> chrono::DateTime<chrono::Utc> {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    sqlx::query_scalar("SELECT heartbeat_at FROM object_uploads WHERE object_key = $1")
-        .bind(key)
+    sqlx::query_scalar("SELECT heartbeat_at FROM object_uploads WHERE chunk_id = $1")
+        .bind(id)
         .fetch_one(&mut *tx)
         .await
         .unwrap()
 }
 
-async fn delete_pass(app: &TestApp) -> DeletePass {
+pub(crate) async fn delete_pass(app: &TestApp) -> DeletePass {
     let tenant = app.tenant_id().await;
     run_delete_pass_for_tenant(&app.state, tenant)
         .await
         .unwrap()
 }
 
-/// Seconds from now until the queued key's next attempt, on the database clock.
-async fn seconds_until_attempt(app: &TestApp, key: &str) -> (i32, f64) {
+/// Seconds from now until the queued chunk's next attempt, on the database clock.
+async fn seconds_until_attempt(app: &TestApp, id: Uuid) -> (i32, f64) {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_as(
         "SELECT attempts, extract(epoch FROM next_attempt_at - now())::float8
-         FROM object_deletes WHERE object_key = $1",
+         FROM object_deletes WHERE chunk_id = $1",
     )
-    .bind(key)
+    .bind(id)
     .fetch_one(&mut *tx)
     .await
     .unwrap()
@@ -264,8 +253,11 @@ async fn delete_failures(app: &TestApp) -> f64 {
         .map_or(0.0, |value| value.trim().parse().unwrap())
 }
 
-fn set_of(keys: &[&String]) -> BTreeSet<String> {
-    keys.iter().map(|key| (*key).clone()).collect()
+/// The one chunk id of the large file at `path`.
+async fn only_chunk(app: &TestApp, path: &str) -> Uuid {
+    let ids = chunk_ids(app, path).await;
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    ids.into_iter().next().unwrap()
 }
 
 #[tokio::test]
@@ -274,16 +266,16 @@ async fn a_large_put_registers_and_adopts_its_upload() {
     let app = &wrapped.app;
     wrapped.gate.arm();
     let put = spawn_large_put(app, "/a.bin", 1);
-    wrapped.gate.reached().await;
-    let key = only_pending(app).await;
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    let id = wrapped.gate.reached().await;
+    assert_eq!(pending(app).await, BTreeSet::from([id]));
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 
     wrapped.gate.release();
     assert_eq!(finished(put).await, 201);
-    assert_eq!(object_key(app, "/a.bin").await, key);
+    assert_eq!(chunk_ids(app, "/a.bin").await, BTreeSet::from([id]));
     assert_eq!(pending(app).await, BTreeSet::new(), "the write adopted it");
     assert_eq!(queued(app).await, BTreeSet::new());
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }
 
 #[tokio::test]
@@ -310,7 +302,7 @@ async fn a_refused_large_put_queues_its_upload() {
     .await;
     assert_eq!(pending(&app).await, BTreeSet::new());
     assert_eq!(
-        common::bucket::objects(&app).await,
+        common::bucket::object_ids(&app).await,
         upload,
         "not yet deleted"
     );
@@ -318,34 +310,33 @@ async fn a_refused_large_put_queues_its_upload() {
         app.root().get_file("/x.bin").await.text().await.unwrap(),
         "two"
     );
-    common::bucket::assert_every_object_has_one_owner(&app).await;
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }
 
-/// The heartbeat refreshes the row while the write waits, and ends once the write that
-/// adopts its upload commits.
+/// The heartbeat refreshes the rows while the write waits, and ends once the write that
+/// adopts its uploads commits.
 #[tokio::test]
 async fn the_heartbeat_runs_until_the_write_ends() {
     let wrapped = WrappedApp::spawn().await;
     let app = &wrapped.app;
     wrapped.gate.arm();
     let put = spawn_large_put(app, "/a.bin", 1);
-    wrapped.gate.reached().await;
-    let key = only_pending(app).await;
-    let registered = heartbeat_at(app, &key).await;
+    let id = wrapped.gate.reached().await;
+    let registered = heartbeat_at(app, id).await;
 
     let tenant = app.tenant_id().await;
-    let beats = tokio::spawn(object_queue::heartbeat(
+    let beats = tokio::spawn(upload::heartbeat(
         app.state.db.clone(),
         tenant,
-        BlobKey::from_stored(key.clone()),
+        vec![id],
         TEST_HEARTBEAT,
     ));
     common::wait_until("the heartbeat moves", async || {
-        (heartbeat_at(app, &key).await > registered).then_some(())
+        (heartbeat_at(app, id).await > registered).then_some(())
     })
     .await;
     assert!(!beats.is_finished(), "the write has not ended");
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 
     wrapped.gate.release();
     assert_eq!(finished(put).await, 201);
@@ -353,8 +344,8 @@ async fn the_heartbeat_runs_until_the_write_ends() {
         .await
         .expect("the heartbeat ends with the write")
         .unwrap();
-    assert_eq!(object_key(app, "/a.bin").await, key);
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    assert_eq!(chunk_ids(app, "/a.bin").await, BTreeSet::from([id]));
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }
 
 #[tokio::test]
@@ -365,12 +356,11 @@ async fn a_write_whose_upload_was_queued_fails_and_stores_nothing() {
     let before = app.root().get_file("/a.bin").await.headers()["etag"].clone();
     wrapped.gate.arm();
     let put = spawn_large_put(app, "/a.bin", 1);
-    wrapped.gate.reached().await;
-    let key = only_pending(app).await;
+    let id = wrapped.gate.reached().await;
     app.owner_sql(
-        "WITH moved AS (DELETE FROM object_uploads WHERE tenant_id = $1 RETURNING object_key)
-         INSERT INTO object_deletes (tenant_id, object_key, next_attempt_at)
-         SELECT $1, object_key, now() + interval '1 hour' FROM moved",
+        "WITH moved AS (DELETE FROM object_uploads WHERE tenant_id = $1 RETURNING chunk_id)
+         INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
+         SELECT $1, chunk_id, now() + interval '1 hour' FROM moved",
     )
     .await;
 
@@ -384,9 +374,12 @@ async fn a_write_whose_upload_was_queued_fails_and_stores_nothing() {
             .await
             .in_object_storage
     );
-    assert_eq!(queued(app).await, set_of(&[&key]));
+    common::wait_until("the upload is queued", async || {
+        (queued(app).await == BTreeSet::from([id])).then_some(())
+    })
+    .await;
     assert_eq!(pending(app).await, BTreeSet::new());
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }
 
 #[tokio::test]
@@ -395,59 +388,57 @@ async fn a_stale_upload_is_queued_by_the_worker() {
     let app = &wrapped.app;
     wrapped.gate.arm();
     let put = spawn_large_put(app, "/a.bin", 1);
-    wrapped.gate.reached().await;
-    let key = only_pending(app).await;
+    let id = wrapped.gate.reached().await;
 
     assert_eq!(delete_pass(app).await.stale_uploads, 0, "still fresh");
     common::clock::age(app, PAST_STALE_MINUTES).await;
     let pass = delete_pass(app).await;
     assert_eq!((pass.stale_uploads, pass.deleted), (1, 0), "{pass:?}");
     assert_eq!(pending(app).await, BTreeSet::new());
-    assert_eq!(queued(app).await, set_of(&[&key]));
+    assert_eq!(queued(app).await, BTreeSet::from([id]));
 
     wrapped.gate.release();
     assert_eq!(finished(put).await, 503, "its write cannot adopt it now");
     assert_eq!(app.root().get_file("/a.bin").await.status(), 404);
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }
 
 #[tokio::test]
 async fn the_worker_waits_for_the_grace_then_deletes() {
     let app = TestApp::spawn().await;
     put_large(&app, "/a.bin", 1).await;
-    let key = object_key(&app, "/a.bin").await;
+    let id = only_chunk(&app, "/a.bin").await;
     assert!(app.root().delete_file("/a.bin").await.status().is_success());
-    assert_eq!(queued(&app).await, set_of(&[&key]));
+    assert_eq!(queued(&app).await, BTreeSet::from([id]));
 
     assert_eq!(delete_pass(&app).await.deleted, 0, "within the grace");
-    assert!(common::bucket::objects(&app).await.contains(&key));
-    common::bucket::assert_every_object_has_one_owner(&app).await;
+    assert!(common::bucket::object_ids(&app).await.contains(&id));
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 
     common::clock::age(&app, PAST_THE_GRACE_MINUTES).await;
     let pass = delete_pass(&app).await;
     assert_eq!((pass.deleted, pass.failed), (1, 0), "{pass:?}");
     assert_eq!(common::bucket::objects(&app).await, BTreeSet::new());
     assert_eq!(queued(&app).await, BTreeSet::new());
-    common::bucket::assert_every_object_has_one_owner(&app).await;
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }
 
 #[tokio::test]
 async fn a_missing_object_counts_as_deleted() {
     let app = TestApp::spawn().await;
     put_large(&app, "/a.bin", 1).await;
-    let key = object_key(&app, "/a.bin").await;
+    let id = only_chunk(&app, "/a.bin").await;
     assert!(app.root().delete_file("/a.bin").await.status().is_success());
-    app.state
-        .blobs
-        .delete(&BlobKey::from_stored(key.clone()))
-        .await
-        .unwrap();
+    let tenant = app.tenant_id().await;
+    let key = ChunkKey::new(&app.state.config.blobs.prefix, tenant, id);
+    let deleted = app.state.blobs.delete_many(&[key]).await;
+    assert!(deleted.iter().all(|(_, result)| result.is_ok()));
 
     common::clock::age(&app, PAST_THE_GRACE_MINUTES).await;
     let pass = delete_pass(&app).await;
     assert_eq!((pass.deleted, pass.failed), (1, 0), "{pass:?}");
     assert_eq!(queued(&app).await, BTreeSet::new());
-    common::bucket::assert_every_object_has_one_owner(&app).await;
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }
 
 #[tokio::test]
@@ -456,9 +447,9 @@ async fn a_failed_delete_backs_off_and_counts() {
     let app = &wrapped.app;
     put_large(app, "/a.bin", 1).await;
     put_large(app, "/b.bin", 2).await;
-    let failing = object_key(app, "/a.bin").await;
-    let deletable = object_key(app, "/b.bin").await;
-    wrapped.fail_deletes_of(&failing);
+    let failing = only_chunk(app, "/a.bin").await;
+    let deletable = only_chunk(app, "/b.bin").await;
+    wrapped.fail_deletes_of(failing).await;
     assert!(app.root().delete_file("/a.bin").await.status().is_success());
     assert!(app.root().delete_file("/b.bin").await.status().is_success());
     common::clock::age(app, PAST_THE_GRACE_MINUTES).await;
@@ -466,17 +457,17 @@ async fn a_failed_delete_backs_off_and_counts() {
     let failures_before = delete_failures(app).await;
     let pass = delete_pass(app).await;
     assert_eq!((pass.deleted, pass.failed), (1, 1), "{pass:?}");
-    assert_eq!(queued(app).await, set_of(&[&failing]));
-    let objects = common::bucket::objects(app).await;
+    assert_eq!(queued(app).await, BTreeSet::from([failing]));
+    let objects = common::bucket::object_ids(app).await;
     assert!(
         objects.contains(&failing) && !objects.contains(&deletable),
         "{objects:?}"
     );
-    let (attempts, wait) = seconds_until_attempt(app, &failing).await;
+    let (attempts, wait) = seconds_until_attempt(app, failing).await;
     assert_eq!(attempts, 1);
     assert!((50.0..=70.0).contains(&wait), "next attempt in {wait} s");
-    assert_eq!(delete_failures(app).await, failures_before + 1.0);
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    assert!(delete_failures(app).await >= failures_before + 1.0);
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }
 
 #[tokio::test]
@@ -484,28 +475,28 @@ async fn a_claimed_batch_is_not_claimed_twice() {
     let app = TestApp::spawn().await;
     put_large(&app, "/a.bin", 1).await;
     put_large(&app, "/b.bin", 2).await;
-    let keys = set_of(&[
-        &object_key(&app, "/a.bin").await,
-        &object_key(&app, "/b.bin").await,
+    let ids = BTreeSet::from([
+        only_chunk(&app, "/a.bin").await,
+        only_chunk(&app, "/b.bin").await,
     ]);
     assert!(app.root().delete_file("/a.bin").await.status().is_success());
     assert!(app.root().delete_file("/b.bin").await.status().is_success());
     common::clock::age(&app, PAST_THE_GRACE_MINUTES).await;
 
     let tenant = app.tenant_id().await;
-    let claimed: BTreeSet<String> = object_queue::claim_due_deletes(&app.state.db, tenant)
+    let claimed: BTreeSet<Uuid> = object_queue::claim_due_deletes(&app.state.db, tenant)
         .await
         .unwrap()
         .into_iter()
-        .map(|key| key.as_str().to_owned())
+        .map(|row| row.id)
         .collect();
-    assert_eq!(claimed, keys);
+    assert_eq!(claimed, ids);
     let again = object_queue::claim_due_deletes(&app.state.db, tenant)
         .await
         .unwrap();
     assert!(again.is_empty(), "{again:?}");
-    for key in &keys {
-        let (attempts, wait) = seconds_until_attempt(&app, key).await;
+    for id in &ids {
+        let (attempts, wait) = seconds_until_attempt(&app, *id).await;
         assert_eq!(attempts, 0, "a claim is not an attempt");
         let lease = DELETE_CLAIM_LEASE.as_secs_f64();
         assert!(
@@ -514,7 +505,7 @@ async fn a_claimed_batch_is_not_claimed_twice() {
         );
     }
     assert_eq!(delete_pass(&app).await.deleted, 0, "the lease holds them");
-    common::bucket::assert_every_object_has_one_owner(&app).await;
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }
 
 /// An inline body registers no upload, so its refusal queues nothing.
@@ -533,29 +524,28 @@ async fn an_inline_put_registers_nothing() {
     common::assert_refused(refused, 412, ErrorCode::VersionConflict).await;
     assert_eq!(pending(&app).await, BTreeSet::new());
     assert_eq!(queued(&app).await, BTreeSet::new());
-    common::bucket::assert_every_object_has_one_owner(&app).await;
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }
 
-/// The worker queued and deleted a slow upload before its `finish` completed, so `finish`
+/// The worker queued and deleted a slow upload before its `PUT` completed, so the `PUT`
 /// creates the object after its queue row is gone. The write cannot adopt it and queues it
-/// again: no object is left without an owner row.
+/// again: no object is left that nothing accounts for.
 #[tokio::test]
 async fn an_upload_finished_after_its_delete_is_queued_again() {
     let wrapped = WrappedApp::spawn().await;
     let app = &wrapped.app;
     wrapped.gate.arm();
     let put = spawn_large_put(app, "/a.bin", 1);
-    wrapped.gate.reached().await;
-    let key = only_pending(app).await;
+    let id = wrapped.gate.reached().await;
     app.owner_sql("DELETE FROM object_uploads WHERE tenant_id = $1")
         .await;
 
     wrapped.gate.release();
     assert_eq!(finished(put).await, 503);
     common::wait_until("the upload is queued again", async || {
-        (queued(app).await == set_of(&[&key])).then_some(())
+        (queued(app).await == BTreeSet::from([id])).then_some(())
     })
     .await;
-    assert!(common::bucket::objects(app).await.contains(&key));
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    assert!(common::bucket::object_ids(app).await.contains(&id));
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }

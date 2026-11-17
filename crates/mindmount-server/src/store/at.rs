@@ -20,7 +20,6 @@ use super::history::file_visibility;
 use super::history_policy::parent_path;
 use super::node::HistoryFlag;
 use super::resolver::Resolved;
-use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::sql_count;
@@ -59,8 +58,6 @@ pub struct VersionRow {
     pub node_id: NodeId,
     pub path: FsPath,
     pub kind: VersionKind,
-    /// Its S3 content; `None` when its bytes are inline (`versions::read_inline_content`).
-    pub object_key: Option<BlobKey>,
     pub content_hash: Option<ContentHash>,
     pub size_bytes: Option<i64>,
     pub updated_at: DateTime<Utc>,
@@ -89,14 +86,14 @@ impl VersionRow {
 /// started by then (`versions_path`), each node's newest version by then (`versions_node`),
 /// kept when its state still held, it is at the path, and it is not a delete.
 pub const FILE_AT_SQL: &str = r#"
-SELECT a.change_id, a.node_id, a.path, a.kind, a.object_key, a.content_hash, a.size_bytes,
+SELECT a.change_id, a.node_id, a.path, a.kind, a.content_hash, a.size_bytes,
        a.updated_at, c.op, c.actor
 FROM (
     SELECT answer.*
     FROM (SELECT DISTINCT node_id FROM versions
           WHERE tenant_id = $1 AND path = $2 AND change_id <= $3) candidate
     CROSS JOIN LATERAL (
-        SELECT v.change_id, v.node_id, v.path, v.kind, v.object_key, v.content_hash,
+        SELECT v.change_id, v.node_id, v.path, v.kind, v.content_hash,
                v.size_bytes, v.updated_at, v.superseded_by
         FROM versions v
         WHERE v.tenant_id = $1 AND v.node_id = candidate.node_id AND v.change_id <= $3
@@ -412,17 +409,17 @@ WITH scanned AS (
     ORDER BY v.path
     LIMIT $5
 )
-SELECT s.path AS scanned, a.change_id, a.node_id, a.path, a.kind, a.object_key,
+SELECT s.path AS scanned, a.change_id, a.node_id, a.path, a.kind,
        a.content_hash, a.size_bytes, a.updated_at, a.op, a.actor, a.live
 FROM scanned s
 LEFT JOIN LATERAL (
-    SELECT answer.change_id, answer.node_id, answer.path, answer.kind, answer.object_key,
+    SELECT answer.change_id, answer.node_id, answer.path, answer.kind,
            answer.content_hash, answer.size_bytes, answer.updated_at, c.op, c.actor,
            n.id IS NOT NULL AS live
     FROM (SELECT DISTINCT w.node_id FROM versions w
           WHERE w.tenant_id = $1 AND w.path = s.path AND w.change_id <= $3) candidate
     CROSS JOIN LATERAL (
-        SELECT x.change_id, x.node_id, x.path, x.kind, x.object_key, x.content_hash,
+        SELECT x.change_id, x.node_id, x.path, x.kind, x.content_hash,
                x.size_bytes, x.updated_at, x.superseded_by
         FROM versions x
         WHERE x.tenant_id = $1 AND x.node_id = candidate.node_id AND x.change_id <= $3
@@ -497,7 +494,6 @@ struct ScannedPath {
     node_id: Option<NodeId>,
     path: Option<FsPath>,
     kind: Option<VersionKind>,
-    object_key: Option<BlobKey>,
     content_hash: Option<ContentHash>,
     size_bytes: Option<i64>,
     updated_at: Option<DateTime<Utc>>,
@@ -515,7 +511,6 @@ impl ScannedPath {
                 node_id: self.node_id?,
                 path: self.path?,
                 kind: self.kind?,
-                object_key: self.object_key,
                 content_hash: self.content_hash,
                 size_bytes: self.size_bytes,
                 updated_at: self.updated_at?,

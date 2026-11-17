@@ -6,8 +6,8 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
+use uuid::Uuid;
 
-use crate::blobs::BlobKey;
 use crate::error::{AppResult, DbContext};
 use crate::store::access::Perm;
 use crate::store::ids::TenantId;
@@ -16,7 +16,7 @@ use mindmount_proto::content_hash::ContentHash;
 /// Every node column except `content`, plus the link target's path, carrier and kind.
 /// Content is fetched only when a file body is actually read.
 pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
-     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.object_key, n.content_hash, n.size_bytes, n.media_type, \
+     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.content_hash, n.size_bytes, n.media_type, \
      n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
      n.history, n.history_window_days, n.history_since, n.history_until";
 
@@ -25,7 +25,7 @@ pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS tar
 /// and `NodeRow`'s `FromRow` reads the row unchanged. It saves the read-back of the rows.
 pub const FILE_RETURNING: &str = "n.id, n.path, n.kind, n.target_id, NULL::text AS target_path, \
      NULL::uuid AS target_carrier, NULL::text AS target_kind, n.traverse, n.acl_node_id, \
-     n.external_key, n.object_key, n.content_hash, n.size_bytes, n.media_type, \
+     n.external_key, n.content_hash, n.size_bytes, n.media_type, \
      n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
      n.history, n.history_window_days, n.history_since, n.history_until";
 
@@ -125,8 +125,6 @@ pub struct NodeRow {
     pub carrier_id: CarrierId,
     /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
-    /// For content in S3, the key of its object; `None` for inline content.
-    pub object_key: Option<BlobKey>,
     /// For a file, the SHA-256 of its content.
     pub content_hash: Option<ContentHash>,
     /// For a file, the content's length in bytes.
@@ -156,7 +154,6 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             traverse: row.try_get("traverse")?,
             carrier_id: row.try_get("acl_node_id")?,
             external_key: row.try_get("external_key")?,
-            object_key: row.try_get("object_key")?,
             content_hash: row.try_get("content_hash")?,
             size_bytes: row.try_get("size_bytes")?,
             media_type: row.try_get("media_type")?,
@@ -247,7 +244,6 @@ pub(crate) fn test_node(path: &str, kind: NodeKind, carrier_id: CarrierId) -> No
         traverse: None,
         carrier_id,
         external_key: None,
-        object_key: None,
         content_hash: None,
         size_bytes: None,
         media_type: None,
@@ -368,9 +364,9 @@ pub async fn has_descendants(
 pub struct LockedFile {
     /// The current version; preconditions compare against it.
     pub version: Version,
-    /// The S3 object the content is in, which a write that replaces or deletes the content
-    /// releases.
-    pub object_key: Option<BlobKey>,
+    /// The chunk ids of content in S3 (none for inline content), which a write that replaces
+    /// or deletes the content drops.
+    pub chunk_ids: Option<Vec<Uuid>>,
     /// The file's newest version in its history, if any.
     pub history_change_id: Option<ChangeId>,
 }
@@ -383,7 +379,7 @@ pub(crate) async fn locked_file(
     id: NodeId,
 ) -> AppResult<LockedFile> {
     sqlx::query_as(
-        "SELECT version, object_key, history_change_id FROM nodes
+        "SELECT version, chunk_ids, history_change_id FROM nodes
          WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(tenant)
@@ -414,7 +410,7 @@ pub(crate) async fn locked_files(
         return Ok(HashMap::new());
     }
     let rows: Vec<LockedRow> = sqlx::query_as(
-        "SELECT id, version, object_key, history_change_id FROM nodes
+        "SELECT id, version, chunk_ids, history_change_id FROM nodes
          WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE",
     )
     .bind(tenant)

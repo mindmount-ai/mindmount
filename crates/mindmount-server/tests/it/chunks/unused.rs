@@ -38,13 +38,13 @@ async fn new_tenant(owner: &PgPool, tenant: TenantId) -> Uuid {
     root
 }
 
-/// A file of `tenant` whose content is the chunks `ids`. `object_key` still exists, so the
-/// row also sets it and `content_blocks`, sized for the chunks.
+/// A file of `tenant` whose content is the chunks `ids`, with `content_blocks` sized for
+/// them.
 async fn node_holding(owner: &PgPool, tenant: TenantId, root: Uuid, ids: &[Uuid]) -> Uuid {
     sqlx::query_scalar(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, object_key, content_blocks,
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_blocks,
                             chunk_ids, content_hash, size_bytes, created_by, modified_by)
-         VALUES ($1, '/f' || gen_random_uuid(), 'file', $2, 'k' || gen_random_uuid(),
+         VALUES ($1, '/f' || gen_random_uuid(), 'file', $2,
                  decode(repeat('00', 32 * cardinality($3::uuid[])), 'hex'), $3,
                  sha256('x'::bytea), $4 * cardinality($3::uuid[]), 't', 't')
          RETURNING id",
@@ -62,10 +62,9 @@ async fn node_holding(owner: &PgPool, tenant: TenantId, root: Uuid, ids: &[Uuid]
 async fn version_holding(owner: &PgPool, tenant: TenantId, root: Uuid, ids: &[Uuid]) {
     sqlx::query(
         "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind,
-                               object_key, content_blocks, chunk_ids, content_hash,
+                               content_blocks, chunk_ids, content_hash,
                                size_bytes, window_days, policy_node_id, updated_at)
          VALUES ($1, (random() * 1e15)::bigint, gen_random_uuid(), '/old', '', 'save',
-                 'k' || gen_random_uuid(),
                  decode(repeat('00', 32 * cardinality($3::uuid[])), 'hex'), $3,
                  sha256('x'::bytea), $4 * cardinality($3::uuid[]), 30, $2, now())",
     )

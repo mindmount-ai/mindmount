@@ -26,14 +26,11 @@ use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::wire::At;
 use mindmount_proto::wire::routes::{ANCHORS, HISTORY_PURGE, RESTORE, STAT, TENANT_SETTINGS};
-use mindmount_server::blobs::BlobKey;
 use mindmount_server::expiry::run_expiry_pass;
 use mindmount_server::store::folder_versions::{self, FolderEnds, FolderPolicy};
 use mindmount_server::store::history_policy::HistoryPolicy;
 use mindmount_server::store::ids::TenantId;
-use mindmount_server::store::object_queue::{
-    self, OBJECT_DELETE_GRACE, run_delete_pass_for_tenant,
-};
+use mindmount_server::store::object_queue::{queue_dropped, run_delete_pass_for_tenant};
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
@@ -2137,8 +2134,8 @@ impl Driver<'_> {
         assert_eq!(stat.status(), 200, "stat {path} at {at}");
         let entry: PastEntry = stat.json().await.unwrap();
         let change = entry.change_id.expect("a file's entry names its version");
-        let key: String = sqlx::query_scalar(
-            "SELECT object_key FROM versions WHERE tenant_id = $1 AND change_id = $2",
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT chunk_ids FROM versions WHERE tenant_id = $1 AND change_id = $2",
         )
         .bind(self.tenant)
         .bind(change)
@@ -2157,10 +2154,7 @@ impl Driver<'_> {
             .execute(&mut *owner)
             .await
             .unwrap();
-        let key = BlobKey::from_stored(key);
-        object_queue::release_keys(&mut owner, self.tenant, &[&key], OBJECT_DELETE_GRACE)
-            .await
-            .unwrap();
+        queue_dropped(&mut owner, self.tenant, &ids).await.unwrap();
         let request = Self::restore_request(&path, at, (to != path).then_some(to.as_str()), false);
         let adder = spawn(
             self.app

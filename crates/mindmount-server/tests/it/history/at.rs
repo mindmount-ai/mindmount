@@ -927,7 +927,7 @@ async fn at_reads_need_fs_versions() {
 }
 
 #[tokio::test]
-async fn range_and_presigned_work_at_a_moment() {
+async fn whole_and_ranged_reads_work_at_a_moment() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/docs/big.bin", 1).await;
@@ -946,24 +946,15 @@ async fn range_and_presigned_work_at_a_moment() {
         .unwrap();
     assert_eq!(ranged.status(), 206);
     assert_eq!(ranged.bytes().await.unwrap().as_ref(), [1, 1, 1, 1]);
-    let presigned = app
+    let whole = app
         .root()
         .request(Method::GET, &Actor::file_url("/docs/big.bin"))
-        .query(&[("at", first.to_string()), ("redirect", "presigned".into())])
+        .query(&[("at", first.to_string())])
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        presigned.status(),
-        200,
-        "the redirect is followed to the object"
-    );
-    assert!(
-        !presigned.url().path().starts_with("/v1/files"),
-        "served from object storage: {}",
-        presigned.url()
-    );
-    let old = presigned.bytes().await.unwrap();
+    assert_eq!(whole.status(), 200);
+    let old = whole.bytes().await.unwrap();
     assert!(!old.is_empty() && old.iter().all(|byte| *byte == 1));
     let ranged_inline = app
         .root()

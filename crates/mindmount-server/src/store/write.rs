@@ -15,24 +15,23 @@ use super::history_policy::HistoryPolicy;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{LockedFile, NodeRow, fetch_node, locked_file};
-use super::object_queue::{
-    adopt_upload, delete_grace, lock_keys, release_keys, release_keys_locked,
-};
+use super::object_queue::{dropped_ids, queue_dropped};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use super::settings;
 use super::versions::{
-    MergeOutcome, NewVersion, end_newest, lock_source, record_version, try_merge, version_key,
+    MergeOutcome, NewVersion, end_newest, lock_source, record_version, try_merge,
 };
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::blobs::BlobKey;
+use crate::chunks::manifest::Manifest;
 use crate::config::Config;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::{Ingested, Stored, StoredObject};
+use crate::ingest::{Ingested, Stored};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
-use mindmount_proto::content_hash::{BlockHashes, ContentHash};
+use mindmount_proto::content_hash::ContentHash;
+use uuid::Uuid;
 
 /// One file write, as `commit_write` and `write_locked` take it.
 pub struct WriteRequest<'a> {
@@ -61,8 +60,8 @@ pub enum WriteContent<'a> {
     Ingested(&'a Ingested),
     /// The content of the version this change started (a restore): in the write
     /// transaction, after the node lock, the version is locked `FOR SHARE` and re-read (gone:
-    /// `not_found`), and its S3 key is reused or its inline bytes are copied, whatever the
-    /// current inline limit. No pending upload and no S3 call.
+    /// `not_found`), and its manifest is copied or its inline bytes are, whatever the current
+    /// inline limit. No pending upload and no S3 call.
     FromVersion(ChangeId),
 }
 
@@ -108,15 +107,15 @@ pub struct WriteOutcome {
     pub change_id: ChangeId,
 }
 
-/// Who takes a write's folder and key locks and starts or ends its folders' rows.
+/// Who takes a write's folder locks, starts or ends its folders' rows and queues the chunk
+/// ids it drops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Locks {
     /// The write itself, in the lock order.
     Own,
-    /// A folder restore, which took every node row, version, folder and key lock its files
-    /// need before the first of them and updates the folder rows once after the last: the
-    /// write takes none again, releases with `release_keys_locked` and leaves the folder rows
-    /// to it.
+    /// A folder restore, which took every node row, version and folder lock its files need
+    /// before the first of them and updates the folder rows once after the last: the write
+    /// takes none again and leaves the folder rows to it.
     Held,
 }
 
@@ -141,15 +140,12 @@ impl WriteOutcome {
 pub struct WriteSettings {
     /// How long a keyed write's result is replayed to a retry.
     pub idempotency_retention: Duration,
-    /// How long an object whose last reference a write removes waits before it is deleted.
-    pub delete_grace: Duration,
 }
 
 impl WriteSettings {
     pub fn from_config(config: &Config) -> Self {
         Self {
             idempotency_retention: config.jobs.idempotency_retention,
-            delete_grace: delete_grace(config),
         }
     }
 }
@@ -320,7 +316,11 @@ pub async fn commit_write(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 op.access().check_single_file_write(tx, resolved).await?;
-                write_and_remember(tx, op, write, resolved, &settings).await
+                let mut dropped = Vec::new();
+                let outcome =
+                    write_and_remember(tx, op, write, resolved, &settings, &mut dropped).await?;
+                queue_dropped(tx, op.tenant, &dropped).await?;
+                Ok(outcome)
             })
         },
     )
@@ -363,9 +363,11 @@ pub async fn commit_buffered_write(
                     // as a rollback would, and releases the locks.
                     return Ok(BufferedCommit::OverInlineLimit { inline_max_bytes });
                 }
-                write_and_remember(tx, op, write, resolved, &settings)
-                    .await
-                    .map(|outcome| BufferedCommit::Written(Box::new(outcome)))
+                let mut dropped = Vec::new();
+                let outcome =
+                    write_and_remember(tx, op, write, resolved, &settings, &mut dropped).await?;
+                queue_dropped(tx, op.tenant, &dropped).await?;
+                Ok(BufferedCommit::Written(Box::new(outcome)))
             })
         },
     )
@@ -388,7 +390,7 @@ async fn over_inline_limit(
     tenant: TenantId,
     content: &Ingested,
 ) -> AppResult<Option<usize>> {
-    if matches!(content.stored, Stored::Blob(_)) || content.size == 0 {
+    if matches!(content.stored, Stored::Chunks(_)) || content.size == 0 {
         return Ok(None);
     }
     let limit = settings::effective(conn, tenant, &state.config.limits.tenant_defaults)
@@ -398,16 +400,17 @@ async fn over_inline_limit(
 }
 
 /// Writes under the locks and records the answer under the request's idempotency key. The
-/// caller has checked the caller's access to `resolved`.
+/// caller has checked the caller's access to `resolved`, and queues `dropped` at the end of
+/// its transaction (`queue_dropped`).
 pub(crate) async fn write_and_remember(
     conn: &mut PgConnection,
     op: &Operation,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
     settings: &WriteSettings,
+    dropped: &mut Vec<Uuid>,
 ) -> AppResult<WriteOutcome> {
-    let outcome =
-        write_locked(conn, op, write, resolved, settings.delete_grace, Locks::Own).await?;
+    let outcome = write_locked(conn, op, write, resolved, Locks::Own, dropped).await?;
     remember_write(
         conn,
         op.tenant,
@@ -436,27 +439,27 @@ async fn reject_implicit_folder(
 }
 
 /// The write's content as the node row stores it: exactly one of `text`, `binary` and
-/// `object` is set, and a write sets the other two to NULL in the same statement.
+/// `chunks` is set, and a write sets the other two to NULL in the same statement.
 struct StoredContent<'a> {
     /// Text kept in Postgres (`content_text`).
     text: Option<&'a str>,
     /// Binary bytes kept in Postgres (`content_bytes`).
     binary: Option<&'a [u8]>,
-    /// This request's own upload, or the object a restore reuses, for content in S3.
-    object: Option<&'a StoredObject>,
-    /// The object's block hashes, packed as `content_blocks` stores them.
+    /// This request's own chunks, or the manifest a restore copies, for content in S3.
+    chunks: Option<&'a Manifest>,
+    /// The chunks' block hashes, packed as `content_blocks` stores them.
     blocks: Option<Vec<u8>>,
     hash: ContentHash,
     size: i64,
 }
 
 impl StoredContent<'_> {
-    fn object_key(&self) -> Option<&BlobKey> {
-        self.object.map(|object| &object.key)
+    fn chunk_ids(&self) -> Option<&[Uuid]> {
+        self.chunks.map(|manifest| manifest.ids.as_slice())
     }
 }
 
-/// The columns `content` is stored in. An upload is always its own object: identical content
+/// The columns `content` is stored in. An upload is always its own chunks: identical content
 /// is never shared.
 fn stored_content(content: &Ingested) -> AppResult<StoredContent<'_>> {
     let size = i64::try_from(content.size)
@@ -465,22 +468,22 @@ fn stored_content(content: &Ingested) -> AppResult<StoredContent<'_>> {
 }
 
 fn columns(stored: &Stored, hash: ContentHash, size: i64) -> StoredContent<'_> {
-    let (text, binary, object) = match stored {
+    let (text, binary, chunks) = match stored {
         Stored::Text(text) => (Some(text.as_str()), None, None),
         Stored::Bytes(bytes) => (None, Some(bytes.as_ref()), None),
-        Stored::Blob(object) => (None, None, Some(object)),
+        Stored::Chunks(manifest) => (None, None, Some(manifest)),
     };
     StoredContent {
         text,
         binary,
-        object,
-        blocks: object.map(|object| object.blocks.to_packed()),
+        chunks,
+        blocks: chunks.map(|manifest| manifest.blocks.to_packed()),
         hash,
         size,
     }
 }
 
-/// A version's content as a restore writes it back: its object, or its inline bytes stored
+/// A version's content as a restore writes it back: its manifest, or its inline bytes stored
 /// as the upload rule stores them (text or binary), whatever the current inline limit.
 struct RestoredContent {
     stored: Stored,
@@ -489,7 +492,8 @@ struct RestoredContent {
 }
 
 impl RestoredContent {
-    /// Locks the version `change_id` `FOR SHARE` and reads its content (`versions::lock_source`).
+    /// Locks the version `change_id` `FOR SHARE` and reads its content (`versions::lock_source`):
+    /// the row its chunk ids are copied from stays locked until the write commits.
     async fn lock(
         conn: &mut PgConnection,
         tenant: TenantId,
@@ -499,18 +503,11 @@ impl RestoredContent {
         let (Some(hash), Some(size)) = (source.content_hash, source.size_bytes) else {
             return Err(AppError::internal("a restored version has no hash or size"));
         };
-        let stored = match (source.object_key, source.content_blocks, source.content) {
-            (Some(key), Some(packed), _) => Stored::Blob(StoredObject {
-                key,
-                size: u64::try_from(size)
-                    .map_err(|_| AppError::internal("a restored version has a negative size"))?,
-                hash,
-                blocks: BlockHashes::from_packed(&packed).map_err(|error| {
-                    AppError::internal(format!("a restored version's block hashes: {error}"))
-                })?,
-            }),
-            (None, None, Some(bytes)) => Stored::inline(bytes),
-            _ => return Err(AppError::internal("a restored version has no content")),
+        let manifest = Manifest::from_columns(source.chunk_ids, source.content_blocks, Some(size))?;
+        let stored = match (manifest, source.content) {
+            (Some(manifest), _) => Stored::Chunks(manifest),
+            (None, Some(bytes)) => Stored::inline(bytes),
+            (None, None) => return Err(AppError::internal("a restored version has no content")),
         };
         Ok(Self { stored, hash, size })
     }
@@ -529,31 +526,20 @@ impl Content<'_> {
             Self::Restored(restored) => Ok(columns(&restored.stored, restored.hash, restored.size)),
         }
     }
-
-    /// The key a restore reuses: a new reference to an object other rows reference.
-    fn reused_key(&self) -> Option<&BlobKey> {
-        match self {
-            Self::Restored(RestoredContent {
-                stored: Stored::Blob(object),
-                ..
-            }) => Some(&object.key),
-            _ => None,
-        }
-    }
 }
 
 /// The columns a new file's row is inserted with. The single-file and the batch insert both
 /// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
 /// the two agree on the values too.
 pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, external_key, \
-     content_text, content_bytes, object_key, content_blocks, content_hash, size_bytes, \
+     content_text, content_bytes, chunk_ids, content_blocks, content_hash, size_bytes, \
      media_type, metadata, created_by, modified_by";
 
 /// The columns an existing file's row is updated in, in the order of the values each update
 /// gives (`SET ({REPLACED_FILE_COLUMNS}) = (...)`). The single-file and the batch update both
 /// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
 /// the two agree on the values too.
-pub(crate) const REPLACED_FILE_COLUMNS: &str = "content_text, content_bytes, object_key, \
+pub(crate) const REPLACED_FILE_COLUMNS: &str = "content_text, content_bytes, chunk_ids, \
      content_blocks, content_hash, size_bytes, media_type, metadata, external_key, version, modified_by, \
      modified_at";
 
@@ -567,11 +553,6 @@ fn update_file_sql() -> String {
     )
 }
 
-/// A restore's node write adds a reference to a key other rows hold: under the key lock, it
-/// writes only while the key is not queued.
-const KEY_NOT_QUEUED: &str = "NOT EXISTS (
-     SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = $KEY::text)";
-
 /// Inserts a restored file: with `$14`, the deleted file's own id (an undelete), whose version
 /// number restarts above every one it had (each was set by one of its changes, so the newest
 /// change id bounds them), so a tag from before its delete never names it.
@@ -581,17 +562,7 @@ const INSERT_RESTORED_FILE_SQL: &str = "INSERT INTO nodes (id, version, NEW_FILE
                       WHERE c.tenant_id = $1 AND c.node_id = $14::uuid), 1),
             $1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, $10, $11, coalesce($12, '{}'::jsonb),
             $13, $13
-     WHERE $7::text IS NULL OR KEY_NOT_QUEUED
      RETURNING id";
-
-fn key_not_queued(key_param: &str) -> String {
-    KEY_NOT_QUEUED.replace("$KEY", key_param)
-}
-
-/// A restore found the key it reuses queued: its source went meanwhile.
-fn reused_key_queued() -> AppError {
-    AppError::unavailable("the restored content was released meanwhile; retry")
-}
 
 /// A deleted file brought back at two paths at once: the second insert of its id. `nodes` is
 /// partitioned, so the key's name is the partition's (`nodes_p<N>_pkey`).
@@ -610,8 +581,8 @@ fn already_restored(error: sqlx::Error) -> AppError {
 }
 
 /// Updates the file `existing`, or inserts a new one at the physical path, with the write's
-/// content and attributes. Returns the node's id. A restore writes only while the key it
-/// reuses is not queued, and inserts a deleted file with its own id.
+/// content and attributes. Returns the node's id. A restore inserts a deleted file with its
+/// own id.
 async fn upsert_node(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -627,20 +598,15 @@ async fn upsert_node(
     }
     let written: Result<Option<NodeId>, sqlx::Error> = match existing {
         Some(id) => {
-            let guard = if restoring {
-                format!(" AND ($5::text IS NULL OR {})", key_not_queued("$5"))
-            } else {
-                String::new()
-            };
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "{}{guard} RETURNING id",
+                "{} RETURNING id",
                 update_file_sql()
             )))
             .bind(tenant)
             .bind(id)
             .bind(content.text)
             .bind(content.binary)
-            .bind(content.object_key())
+            .bind(content.chunk_ids())
             .bind(&content.blocks)
             .bind(content.hash)
             .bind(content.size)
@@ -664,7 +630,7 @@ async fn upsert_node(
             .bind(&write.external_key)
             .bind(content.text)
             .bind(content.binary)
-            .bind(content.object_key())
+            .bind(content.chunk_ids())
             .bind(&content.blocks)
             .bind(content.hash)
             .bind(content.size)
@@ -679,10 +645,7 @@ async fn upsert_node(
         .map_err(|error| {
             external_key_violation("upsert_node", error, write.external_key.as_deref())
         })?
-        .ok_or_else(|| match restoring {
-            true => reused_key_queued(),
-            false => AppError::internal("the file's row was not written"),
-        })
+        .ok_or_else(|| AppError::internal("the file's row was not written"))
 }
 
 /// The insert of a restored file (`INSERT_RESTORED_FILE_SQL`).
@@ -694,9 +657,7 @@ async fn insert_restored(
     resolved: &Resolved,
     content: &StoredContent<'_>,
 ) -> AppResult<NodeId> {
-    let sql = INSERT_RESTORED_FILE_SQL
-        .replace("NEW_FILE_COLUMNS", NEW_FILE_COLUMNS)
-        .replace("KEY_NOT_QUEUED", &key_not_queued("$7"));
+    let sql = INSERT_RESTORED_FILE_SQL.replace("NEW_FILE_COLUMNS", NEW_FILE_COLUMNS);
     let inserted: Option<NodeId> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(tenant)
         .bind(resolved.physical.as_str())
@@ -704,7 +665,7 @@ async fn insert_restored(
         .bind(&write.external_key)
         .bind(content.text)
         .bind(content.binary)
-        .bind(content.object_key())
+        .bind(content.chunk_ids())
         .bind(&content.blocks)
         .bind(content.hash)
         .bind(content.size)
@@ -715,23 +676,22 @@ async fn insert_restored(
         .fetch_optional(&mut *conn)
         .await
         .map_err(already_restored)?;
-    inserted.ok_or_else(reused_key_queued)
+    inserted.ok_or_else(|| AppError::internal("the restored file's row was not written"))
 }
 
 /// Writes the file under the locks the caller holds. New content in S3 is this request's own
-/// pending upload, adopted before the node write, or, for a restore, the key of its source
-/// version, which the write locks `FOR SHARE` after the node row and, when it reuses a key,
-/// takes the folder and key locks for before the node write adds the reference (the lock
-/// order: node row, version rows, folder locks, key locks), unless the caller holds them
-/// (`Locks::Held`). Content it replaces that is in S3 is released in the same transaction,
-/// queued after `delete_grace` once nothing references it.
+/// chunks, whose pending uploads are adopted before the node write, or, for a restore, the
+/// manifest of its source version, which the write locks `FOR SHARE` after the node row (the
+/// lock order: node row, version rows, folder locks) and holds until it commits. The chunk
+/// ids the write takes out of the file's row (and out of a version a save merges into) go to
+/// `dropped`, which the caller queues at the end of its transaction.
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
     op: &Operation,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
-    delete_grace: Duration,
     locks: Locks,
+    dropped: &mut Vec<Uuid>,
 ) -> AppResult<WriteOutcome> {
     let existing = match &resolved.node {
         Some(node) if node.kind != NodeKind::File => {
@@ -757,26 +717,10 @@ pub(crate) async fn write_locked(
         }
     };
     let content = source.columns()?;
-    let keys_locked = match (locks, source.reused_key()) {
-        (Locks::Held, _) => true,
-        (Locks::Own, Some(key)) => {
-            let old_key = existing
-                .as_ref()
-                .and_then(|(_, locked)| locked.object_key.as_ref());
-            lock_ahead_of_reuse(conn, op.tenant, resolved, existing.is_none(), key, old_key)
-                .await?;
-            true
-        }
-        (Locks::Own, None) => false,
-    };
-    if let (Content::Ingested(ingested), Some(key)) = (&source, content.object_key()) {
-        let adopted = adopt_upload(conn, op.tenant, key).await;
-        if adopted.is_err()
-            && let Some(upload) = &ingested.upload
-        {
-            upload.expired();
-        }
-        adopted?;
+    if let Content::Ingested(ingested) = &source
+        && let Some(upload) = &ingested.upload
+    {
+        upload.adopt(conn).await?;
     }
     let node_id = upsert_node(
         conn,
@@ -812,14 +756,13 @@ pub(crate) async fn write_locked(
             .node
             .as_ref()
             .is_some_and(|old| old.content_hash == Some(content.hash)),
-        new_key: content.object_key(),
+        new_ids: content.chunk_ids().unwrap_or_default(),
         hash: content.hash,
         size: content.size,
         kind: write.kind,
-        keys_locked,
         locks,
     };
-    record_history(conn, op, resolved, &written, delete_grace).await?;
+    record_history(conn, op, resolved, &written, dropped).await?;
     Ok(WriteOutcome {
         node,
         created: existing.is_none(),
@@ -835,49 +778,27 @@ struct WrittenFile<'a> {
     previous: Option<&'a LockedFile>,
     /// The new content has the old content's hash.
     same_content: bool,
-    /// The write's own upload, or the key a restore reuses, for content in S3.
-    new_key: Option<&'a BlobKey>,
+    /// The chunk ids the file holds now (none for inline content).
+    new_ids: &'a [Uuid],
     hash: ContentHash,
     size: i64,
     kind: WriteKind,
-    /// The folder and key locks were taken before the node write (`lock_ahead_of_reuse`),
-    /// or by the caller.
-    keys_locked: bool,
     locks: Locks,
-}
-
-/// A restore that reuses a key adds a reference with its node write, so it takes, before it,
-/// the locks of the folders a new file starts and of every key it adds or releases, in the
-/// lock order; `record_history` then takes none again.
-async fn lock_ahead_of_reuse(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    resolved: &Resolved,
-    created: bool,
-    reused: &BlobKey,
-    old_key: Option<&BlobKey>,
-) -> AppResult<()> {
-    if created {
-        let folders = affected_folders(resolved, &[&resolved.physical]);
-        lock_folders(conn, tenant, &folders).await?;
-    }
-    let keys: Vec<&BlobKey> = std::iter::once(reused).chain(old_key).collect();
-    lock_keys(conn, tenant, &keys).await
 }
 
 /// The history statements of a single-file write, after its node write and change row
 /// (spec 5): in a folder versioned now, a new version or a merge into the newest one (a save
 /// with the old content's hash makes neither); elsewhere, the end of the file's newest
-/// version if it has one; then the rows of the folders a new file starts, and last the
-/// release of the keys that lost a reference. Locks first, in the lock order: the folders,
-/// then, when the write adds a key reference, every key it adds or releases. Unversioned
-/// inline writes whose path has no folder with a versioned parent run nothing here.
+/// version if it has one; then the rows of the folders a new file starts, under their locks.
+/// Last, the chunk ids the file's row dropped, and those a merge took out of the version, go
+/// to `dropped`. Unversioned inline writes whose path has no folder with a versioned parent
+/// run nothing here.
 async fn record_history(
     conn: &mut PgConnection,
     op: &Operation,
     resolved: &Resolved,
     written: &WrittenFile<'_>,
-    delete_grace: Duration,
+    dropped: &mut Vec<Uuid>,
 ) -> AppResult<()> {
     let tenant = op.tenant;
     let created = written.previous.is_none();
@@ -886,34 +807,13 @@ async fn record_history(
     } else {
         Vec::new()
     };
-    let old_key = written
-        .previous
-        .and_then(|locked| locked.object_key.as_ref());
     let versioned = resolved
         .history
         .as_ref()
         .filter(|_| created || !written.same_content);
-    let adds_key = written.keys_locked || (versioned.is_some() && written.new_key.is_some());
-    let may_merge = written.kind != WriteKind::Restore;
-    let newest_key = match written.previous.and_then(|locked| locked.history_change_id) {
-        Some(newest) if adds_key && may_merge => version_key(conn, tenant, newest).await?,
-        _ => None,
-    };
 
-    if !written.keys_locked {
-        lock_folders(conn, tenant, &folders).await?;
-    }
-    if adds_key && !written.keys_locked {
-        let touched: Vec<&BlobKey> = written
-            .new_key
-            .into_iter()
-            .chain(old_key)
-            .chain(newest_key.as_ref())
-            .collect();
-        lock_keys(conn, tenant, &touched).await?;
-    }
-
-    let replaced_key = match versioned {
+    lock_folders(conn, tenant, &folders).await?;
+    let merged_out = match versioned {
         Some(policy) => version_write(conn, op, resolved, written, policy).await?,
         None => {
             if let Some(locked) = written.previous
@@ -921,7 +821,7 @@ async fn record_history(
             {
                 end_newest(conn, tenant, written.node_id, locked, written.change_id).await?;
             }
-            None
+            Vec::new()
         }
     };
     update_folders(
@@ -933,36 +833,32 @@ async fn record_history(
     )
     .await?;
 
-    let mut released: Vec<&BlobKey> = old_key.into_iter().collect();
-    if let Some(key) = &replaced_key
-        && !released.contains(&key)
-    {
-        released.push(key);
-    }
-    if adds_key {
-        release_keys_locked(conn, tenant, &released, delete_grace).await?;
-    } else {
-        release_keys(conn, tenant, &released, delete_grace).await?;
-    }
+    let old_ids = written
+        .previous
+        .and_then(|locked| locked.chunk_ids.as_deref())
+        .unwrap_or_default();
+    dropped.extend(dropped_ids(old_ids, written.new_ids));
+    dropped.extend(dropped_ids(&merged_out, written.new_ids));
     Ok(())
 }
 
 /// The version of a write in a folder versioned now: a merge into the file's newest version
 /// when the merge rule holds (never for a restore), else a new version (a create, a save or a
-/// restore) with a copy of the new content. Returns the key a merge replaced, which lost a reference.
+/// restore) with a copy of the new content. Returns the chunk ids a merge took out of the
+/// version (none otherwise).
 async fn version_write(
     conn: &mut PgConnection,
     op: &Operation,
     resolved: &Resolved,
     written: &WrittenFile<'_>,
     policy: &HistoryPolicy,
-) -> AppResult<Option<BlobKey>> {
+) -> AppResult<Vec<Uuid>> {
     if let Some(locked) = written.previous
         && written.kind != WriteKind::Restore
-        && let MergeOutcome::Merged { replaced_key } =
+        && let MergeOutcome::Merged { replaced_ids } =
             try_merge(conn, op.tenant, written.node_id, locked, &op.ctx.actor).await?
     {
-        return Ok(replaced_key);
+        return Ok(replaced_ids);
     }
     let kind = match (written.kind, written.previous) {
         (WriteKind::Restore, _) => VersionKind::Restore,
@@ -981,5 +877,5 @@ async fn version_write(
         previous: written.previous.and_then(|locked| locked.history_change_id),
     };
     record_version(conn, op.tenant, &new).await?;
-    Ok(None)
+    Ok(Vec::new())
 }

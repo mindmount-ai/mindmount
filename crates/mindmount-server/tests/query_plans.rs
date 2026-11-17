@@ -16,6 +16,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
 use mindmount_proto::path::FsPath;
+use mindmount_server::chunks::manifest::{LOAD_NODE_MANIFEST_SQL, LOAD_VERSION_MANIFEST_SQL};
+use mindmount_server::chunks::release::CHECK_CLAIMED_SQL;
 use mindmount_server::chunks::release::UNUSED_CHUNKS_QUERY;
 use mindmount_server::expiry::{
     EXPIRED_VERSIONS_SQL, EXPIRY_BATCH, LOCK_NODES_SQL,
@@ -53,7 +55,8 @@ use mindmount_server::store::listing::{
 use mindmount_server::store::moves::LINKS_IN_SUBTREE_SQL;
 use mindmount_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
 use mindmount_server::store::object_queue::{
-    CLAIM_DUE_DELETES_SQL, DELETE_BATCH, RELEASE_KEYS_SQL, TAKE_STALE_UPLOADS_SQL,
+    CLAIM_DUE_DELETES_SQL, DELETE_BATCH, LOCK_CLAIMED_SQL, QUEUE_DROPPED_SQL, SETTLE_SQL,
+    TAKE_STALE_UPLOADS_SQL,
 };
 use mindmount_server::store::purge::{
     LOCK_NODES_SQL as PURGE_LOCK_NODES_SQL, LOCK_VERSIONS_SQL as PURGE_LOCK_VERSIONS_SQL,
@@ -92,8 +95,6 @@ const GUARDED_TABLES: [&str; 5] = [
 const PAGE: i64 = 101;
 /// Partition indexes are named after their columns: `changes_pN_tenant_id_old_path_id_idx`.
 const OLD_PATH_INDEX_COLUMN: &str = "old_path";
-/// The key index on a partition is named after its columns: `versions_p2_tenant_id_object_key_idx`.
-const OBJECT_KEY_INDEX: &str = "tenant_id_object_key_idx";
 /// The carrier index on a partition is named after its columns: `nodes_p2_acl_node_id_tenant_id_idx`.
 const CARRIER_INDEX: &str = "acl_node_id_tenant_id_idx";
 /// What the foreign key on `(tenant_id, acl_node_id)` runs when a node is deleted.
@@ -122,7 +123,8 @@ const NEIGHBOUR_TENANTS: &str =
 /// For each tenant in `tenants` (a subquery with column `t`): folders `/kb` and
 /// `/kb/f0`..`/kb/f99` (anchors) holding `files` files (every tenth one in S3), a
 /// `traverse` link in each folder to the next one, a `create` change per node, a `move`
-/// change per tenth file, and a version per fourth file `create`.
+/// change per tenth file, and a version per fourth file `create`. A file in S3 holds one
+/// chunk id.
 fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
     let root = "(SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/')";
     let in_set = format!("IN (SELECT t FROM {tenants} st)");
@@ -136,11 +138,11 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         ),
         format!(
             "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text,
-                                object_key, content_blocks, content_hash, size_bytes,
+                                chunk_ids, content_blocks, content_hash, size_bytes,
                                 created_by, modified_by)
              SELECT st.t, '/kb/f' || (i % {FOLDERS}) || '/doc' || i || '.md', 'file', {root},
                     CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN NULL ELSE 'x' END,
-                    CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN 'k' || i END,
+                    CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN ARRAY[gen_random_uuid()] END,
                     CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN sha256('x'::bytea) END,
                     sha256('x'::bytea), 1, 's', 's'
              FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
@@ -169,11 +171,11 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         ),
         format!(
             "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind,
-                                   content, object_key, content_blocks, content_hash,
+                                   content, chunk_ids, content_blocks, content_hash,
                                    size_bytes, window_days, policy_node_id, updated_at)
              SELECT c.tenant_id, c.id, c.node_id, n.path,
                     regexp_replace(n.path, '/[^/]*$', ''), 'create',
-                    CASE WHEN n.object_key IS NULL THEN 'x'::bytea END, n.object_key,
+                    CASE WHEN n.chunk_ids IS NULL THEN 'x'::bytea END, n.chunk_ids,
                     n.content_blocks, sha256('x'::bytea), 1, 30, n.acl_node_id, now() - interval '30 days'
              FROM changes c JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
              WHERE c.tenant_id {in_set} AND c.op = 'create' AND n.kind = 'file'
@@ -793,27 +795,33 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
 
-    // Whether a node or a version still references a key: through the key indexes, not by
-    // reading every file or version of the tenant.
-    let plans = planner
-        .check("release object keys", RELEASE_KEYS_SQL, |q| {
-            q.bind(tenant)
-                .bind(vec!["k10".to_owned(), "k20".to_owned()])
-                .bind(3_600.0_f64)
-        })
-        .await;
-    let key_indexes: Vec<String> = planner
-        .guard
-        .partitions
-        .iter()
-        .filter(|partition| partition.starts_with("nodes") || partition.starts_with("versions"))
-        .map(|partition| format!("{partition}_{OBJECT_KEY_INDEX}"))
-        .collect();
-    for plan in &plans {
-        for index in &key_indexes {
+    // A manifest is loaded by its row's primary key, never with the node, stat or listing
+    // columns.
+    let manifest_loads = [
+        ("load a file's manifest", LOAD_NODE_MANIFEST_SQL, "nodes"),
+        (
+            "load a version's manifest",
+            LOAD_VERSION_MANIFEST_SQL,
+            "versions",
+        ),
+    ];
+    for (label, sql, table) in manifest_loads {
+        let plans = match table {
+            "nodes" => {
+                planner
+                    .check(label, sql, |q| q.bind(tenant).bind(doc))
+                    .await
+            }
+            _ => {
+                planner
+                    .check(label, sql, |q| q.bind(tenant).bind(4_i64))
+                    .await
+            }
+        };
+        for plan in &plans {
             assert!(
-                uses_index(plan, index),
-                "release does not use {index}:\n{plan:#}"
+                uses_primary_key(plan, table),
+                "{label} is not a primary-key probe:\n{plan:#}"
             );
         }
     }
@@ -1021,13 +1029,17 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             "the batch's version ends do not reach versions and nodes by primary key:\n{plan:#}"
         );
     }
-    planner
-        .plan_generic_executed("batch: release object keys", RELEASE_KEYS_SQL, |q| {
+    let queued = planner
+        .plan_generic_executed("batch: queue dropped chunks", QUEUE_DROPPED_SQL, |q| {
             q.bind(tenant)
-                .bind(vec!["k10".to_owned(), "k20".to_owned()])
+                .bind(vec![Uuid::new_v4(), Uuid::new_v4()])
                 .bind(3_600.0_f64)
         })
         .await;
+    assert!(
+        !seq_scans(&queued, "object_deletes"),
+        "the batch's queueing reads the queue:\n{queued:#}"
+    );
 
     // The foreign-key check a node delete makes: no node may name the deleted one as its
     // carrier. It must go through the carrier index, not read the tenant's partition. The
@@ -1053,7 +1065,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     // After all: it adds thousands of tenants, which change the estimates the checks above
     // were written against (issue draft, not opened: generic-plan tenant skew).
     feed_group_reads_probe_by_key_among_many_tenants(&seeded).await;
-    // Last of all: it gives the seeded files chunk ids, after the statistics were taken.
+    // Last of all: it gives the seeded files more chunk ids, after the statistics were taken.
     unused_chunks_probe_the_gin_index_among_many_tenants(&seeded).await;
 }
 
@@ -1073,15 +1085,15 @@ async fn delete_worker_claim_uses_the_due_index() {
     app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
     let tenants = format!("(SELECT $1::uuid AS t UNION ALL SELECT t FROM {NEIGHBOUR_TENANTS} n)");
     app.owner_sql(&format!(
-        "INSERT INTO object_deletes (tenant_id, object_key, next_attempt_at)
-         SELECT st.t, 'k' || i,
+        "INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
+         SELECT st.t, gen_random_uuid(),
                 now() + CASE WHEN i % {DUE_EVERY} = 0 THEN -interval '1 hour' ELSE interval '1 hour' END
          FROM {tenants} st CROSS JOIN generate_series(1, {QUEUE_ROWS}) i"
     ))
     .await;
     app.owner_sql(&format!(
-        "INSERT INTO object_uploads (tenant_id, object_key, heartbeat_at)
-         SELECT st.t, 'k' || i,
+        "INSERT INTO object_uploads (tenant_id, chunk_id, heartbeat_at)
+         SELECT st.t, gen_random_uuid(),
                 now() - CASE WHEN i % {DUE_EVERY} = 0 THEN interval '1 hour' ELSE interval '0' END
          FROM {tenants} st CROSS JOIN generate_series(1, {QUEUE_ROWS}) i"
     ))
@@ -1120,7 +1132,96 @@ async fn delete_worker_claim_uses_the_due_index() {
             );
         }
     }
+    queue_statements_probe_by_key(&mut planner, tenant, &seeded.app).await;
     planner.assert_indexed();
+}
+
+/// Ids per queue statement planned: a full claim, as the delete worker and an expiry batch
+/// pass them.
+const QUEUED_IDS: usize = 1_000;
+
+/// A remover's queueing, the worker's check and its settle reach each queue row of the batch
+/// by its key (`object_deletes_pN_pkey`): never by reading the tenant's queue, which holds
+/// many rows still in their grace. The ids are real rows of the tenant's queue.
+async fn queue_statements_probe_by_key(planner: &mut Planner, tenant: TenantId, app: &TestApp) {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT chunk_id FROM object_deletes WHERE tenant_id = $1 ORDER BY chunk_id LIMIT $2",
+    )
+    .bind(tenant)
+    .bind(i64::try_from(QUEUED_IDS).unwrap())
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), QUEUED_IDS);
+    let claimed_at: Vec<DateTime<Utc>> = ids.iter().map(|_| Utc::now()).collect();
+    let deleted: Vec<bool> = ids.iter().map(|id| id.as_bytes()[0] % 2 == 0).collect();
+    let mut plans = Vec::new();
+    plans.extend(
+        planner
+            .check("queue dropped chunks", QUEUE_DROPPED_SQL, |q| {
+                q.bind(tenant).bind(ids.clone()).bind(3_600.0_f64)
+            })
+            .await,
+    );
+    let checked = planner
+        .check("check claimed chunks", CHECK_CLAIMED_SQL, |q| {
+            q.bind(ids.clone()).bind(claimed_at.clone()).bind(tenant)
+        })
+        .await;
+    for plan in &checked {
+        assert!(
+            uses_primary_key(plan, "object_deletes"),
+            "the check does not probe the queue by key:\n{plan:#}"
+        );
+    }
+    plans.extend(checked);
+    let mut settled = Vec::new();
+    settled.extend(
+        planner
+            .check("lock claimed rows", LOCK_CLAIMED_SQL, |q| {
+                q.bind(tenant).bind(ids.clone())
+            })
+            .await,
+    );
+    settled.extend(
+        planner
+            .check("settle claimed rows", SETTLE_SQL, |q| {
+                q.bind(tenant)
+                    .bind(ids.clone())
+                    .bind(claimed_at.clone())
+                    .bind(deleted.clone())
+            })
+            .await,
+    );
+    for plan in &settled {
+        assert!(
+            uses_primary_key(plan, "object_deletes"),
+            "the settle does not find the claimed rows by key:\n{plan:#}"
+        );
+    }
+    plans.extend(settled);
+    let partition: String = sqlx::query_scalar(
+        "SELECT tableoid::regclass::text FROM object_deletes WHERE tenant_id = $1 LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+    for plan in &plans {
+        assert!(
+            !seq_scans_relation(plan, &partition),
+            "a queue statement reads the tenant's queue ({partition}):\n{plan:#}"
+        );
+    }
+}
+
+/// Whether some node of `plan` reads exactly `relation` without an index. A generic plan
+/// lists every partition and prunes the others at executor start, so only the tenant's
+/// partition counts.
+fn seq_scans_relation(plan: &Value, relation: &str) -> bool {
+    plan_nodes(plan).into_iter().any(|node| {
+        text_field(node, "Node Type") == "Seq Scan" && text_field(node, "Relation Name") == relation
+    })
 }
 
 /// Whether some node of `plan` scans an index whose name contains `index` with a condition
@@ -2158,7 +2259,7 @@ async fn seed_chunk_ids(owner: &sqlx::PgPool, tenant: TenantId, spread_tenant: U
                                WHERE n.id IS NOT NULL),
              content_blocks = decode(repeat('00', 32 * $1::int), 'hex'),
              size_bytes = $1 * $2
-         WHERE object_key IS NOT NULL",
+         WHERE chunk_ids IS NOT NULL",
     )
     .bind(CHUNKS_PER_OBJECT_FILE)
     .bind(CHUNK_BYTES)
@@ -2204,19 +2305,19 @@ async fn seed_chunk_ids(owner: &sqlx::PgPool, tenant: TenantId, spread_tenant: U
 async fn add_spread_chunked_files(owner: &sqlx::PgPool, only: Option<Uuid>, first: i64, last: i64) {
     sqlx::query(
         "WITH files AS (
-             INSERT INTO nodes (tenant_id, path, kind, acl_node_id, object_key, content_blocks,
+             INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_blocks,
                                 chunk_ids, content_hash, size_bytes, created_by, modified_by)
-             SELECT a.tenant_id, $1 || '/chunked' || i, 'file', a.tenant_id, 'k' || i,
+             SELECT a.tenant_id, $1 || '/chunked' || i, 'file', a.tenant_id,
                     decode(repeat('00', 32), 'hex'), ARRAY[gen_random_uuid()],
                     sha256('x'::bytea), $2, 's', 's'
              FROM nodes a CROSS JOIN generate_series($4::bigint, $5) i
              WHERE a.path = $1 AND a.id = a.tenant_id AND ($3::uuid IS NULL OR a.tenant_id = $3)
-             RETURNING tenant_id, id, path, acl_node_id, object_key, content_blocks, chunk_ids)
+             RETURNING tenant_id, id, path, acl_node_id, content_blocks, chunk_ids)
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind,
-                               object_key, content_blocks, chunk_ids, content_hash,
+                               content_blocks, chunk_ids, content_hash,
                                size_bytes, window_days, policy_node_id, updated_at)
          SELECT f.tenant_id, substring(f.path FROM '[0-9]+$')::bigint, f.id, f.path, $1,
-                'create', f.object_key, f.content_blocks, f.chunk_ids, sha256('x'::bytea), $2,
+                'create', f.content_blocks, f.chunk_ids, sha256('x'::bytea), $2,
                 30, f.acl_node_id, now()
          FROM files f",
     )

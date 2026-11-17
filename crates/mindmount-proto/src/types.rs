@@ -209,3 +209,23 @@ mod tests {
         }
     }
 }
+
+/// A file's chunks (chunked storage spec, section 4): chunk `i` covers bytes
+/// `i * chunk_bytes` up to `min((i + 1) * chunk_bytes, size)`. A file within the inline limit
+/// has no chunks.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub chunk_bytes: u64,
+    pub size: u64,
+    pub chunks: Vec<ManifestChunk>,
+}
+
+/// One chunk of a `Manifest`: its id, and its block hash (64 lowercase hex digits), the
+/// content hash's block for that range.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestChunk {
+    pub id: uuid::Uuid,
+    pub hash: String,
+}

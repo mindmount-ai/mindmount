@@ -7,7 +7,7 @@ use super::audit::{ChangeRecord, record_change};
 use super::files::read_text;
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{fetch_node, locked_file};
-use super::object_queue::delete_grace;
+use super::object_queue::queue_dropped;
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use super::settings;
@@ -86,7 +86,6 @@ pub async fn edit_file(
 ) -> AppResult<EntryMeta> {
     validate_edit(edit)?;
     let limits = &state.config.limits;
-    let delete_grace = delete_grace(&state.config);
     let target = LockPath {
         path: &edit.path,
         follow: FollowFinal::Yes,
@@ -130,9 +129,11 @@ pub async fn edit_file(
                 }
                 let ingested = ingest_edited(state, op, edited, settings.inline_max_bytes).await?;
                 let write = edited_write(edit, &ingested, precondition);
-                write_locked(tx, op, &write, resolved, delete_grace, Locks::Own)
-                    .await
-                    .map(|outcome| EditStep::Written(Box::new(outcome)))
+                let mut dropped = Vec::new();
+                let outcome =
+                    write_locked(tx, op, &write, resolved, Locks::Own, &mut dropped).await?;
+                queue_dropped(tx, op.tenant, &dropped).await?;
+                Ok(EditStep::Written(Box::new(outcome)))
             })
         },
     )
@@ -167,7 +168,7 @@ async fn ingest_edited(
     ingest(
         Box::pin(body),
         &state.db,
-        state.blobs.as_ref(),
+        &state.blobs,
         op.tenant,
         &ingest_limits,
         ExpectedContent::default(),

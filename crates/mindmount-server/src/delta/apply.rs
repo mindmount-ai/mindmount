@@ -1,8 +1,7 @@
-//! Applying a delta to its base. The path is chosen by the base: an object of at least
-//! `PART_COPY_MIN_BASE_BYTES` is built with part copies (`part_copy`); any other base takes
-//! the stream-copy path here, where the result is produced in order as one byte stream
-//! (literals from the body, copies read from the base) and stored by `ingest`, which owns the
-//! inline decision, the pending upload, the parts, the hashes and the size limit.
+//! Applying a delta to its base: the result is produced in order as one byte stream (literals
+//! from the body, copies read from the base's inline bytes or its chunks) and stored by
+//! `ingest`, which owns the inline decision, the chunks and their pending uploads, the hashes
+//! and the size limit.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -14,19 +13,14 @@ use futures::{StreamExt, TryStreamExt};
 use mindmount_proto::delta::{DeltaDecoder, DeltaError, DeltaEvent};
 use sha2::Digest;
 
-use super::part_copy;
 use crate::app::AppState;
-use crate::blobs::{BlobError, BlobKey, BlobStore, ByteRange};
+use crate::blobs::{BlobError, BlobStore, ByteRange};
+use crate::chunks::manifest::Manifest;
+use crate::chunks::read::chunk_stream;
 use crate::error::{AppError, AppResult};
-use crate::ingest::{
-    ExpectedContent, IngestLimits, Ingested, StoredObject, file_too_large, ingest,
-};
+use crate::ingest::{ExpectedContent, IngestLimits, Ingested, file_too_large, ingest};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::node::NodeRow;
-
-/// A base object at least this large is built with part copies; below it, reading the base
-/// and uploading the result costs little more than the copies would.
-pub const PART_COPY_MIN_BASE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The version a delta applies to: the file's row as it was read, and its content.
 #[derive(Debug, Clone)]
@@ -40,7 +34,7 @@ pub struct BaseContent {
 #[derive(Debug, Clone)]
 pub enum BaseStored {
     Inline(Bytes),
-    Object(StoredObject),
+    Chunks(Manifest),
 }
 
 impl BaseContent {
@@ -48,14 +42,16 @@ impl BaseContent {
     pub fn size(&self) -> u64 {
         match &self.stored {
             BaseStored::Inline(bytes) => bytes.len() as u64,
-            BaseStored::Object(object) => object.size,
+            BaseStored::Chunks(manifest) => manifest.size,
         }
     }
 }
 
 /// Builds the content the delta `body` makes of `base` and stores it under the same rules as
-/// a `PUT` of that content: inline within `limits.inline_max`, else a new object registered as
-/// a pending upload. `expected.digest` is checked over the delta body (`Content-Digest`
+/// a `PUT` of that content: inline within `limits.inline_max`, else new chunks registered as
+/// pending uploads. The base's manifest was read with its version and no lock: the write
+/// transaction refuses (`412`) if the version moved, and an unchanged version means the
+/// locked row still holds the ids it read. `expected.digest` is checked over the delta body (`Content-Digest`
 /// describes the bytes sent), `expected.hash` over the result. A result over `max_file_bytes`
 /// is refused at the command header that would take it there. Holds no lock and no
 /// transaction.
@@ -68,13 +64,8 @@ pub async fn apply_delta(
     expected: ExpectedContent,
 ) -> AppResult<Ingested> {
     let reader = DeltaReader::new(body, expected.digest, limits.max_file_bytes, base.size());
-    let source = BaseSource::new(state.blobs.clone(), &base.stored);
-    match &base.stored {
-        BaseStored::Object(object) if object.size >= PART_COPY_MIN_BASE_BYTES => {
-            part_copy::compose(state, tenant, object, reader, source, limits, expected.hash).await
-        }
-        _ => stream_copy(state, tenant, reader, source, limits, expected.hash).await,
-    }
+    let source = BaseSource::new(state, tenant, &base.stored);
+    stream_copy(state, tenant, reader, source, limits, expected.hash).await
 }
 
 /// The stream-copy path: the result as one byte stream, stored by `ingest`.
@@ -98,7 +89,7 @@ async fn stream_copy(
     ingest(
         Box::pin(result),
         &state.db,
-        state.blobs.as_ref(),
+        &state.blobs,
         tenant,
         limits,
         result_hash,
@@ -111,19 +102,23 @@ async fn stream_copy(
 #[derive(Clone)]
 pub(super) enum BaseSource {
     Inline(Bytes),
-    Object {
+    Chunks {
         blobs: Arc<dyn BlobStore>,
-        key: BlobKey,
+        prefix: String,
+        tenant: TenantId,
+        manifest: Arc<Manifest>,
     },
 }
 
 impl BaseSource {
-    pub(super) fn new(blobs: Arc<dyn BlobStore>, stored: &BaseStored) -> Self {
+    pub(super) fn new(state: &AppState, tenant: TenantId, stored: &BaseStored) -> Self {
         match stored {
             BaseStored::Inline(bytes) => Self::Inline(bytes.clone()),
-            BaseStored::Object(object) => Self::Object {
-                blobs,
-                key: object.key.clone(),
+            BaseStored::Chunks(manifest) => Self::Chunks {
+                blobs: state.blobs.clone(),
+                prefix: state.config.blobs.prefix.clone(),
+                tenant,
+                manifest: Arc::new(manifest.clone()),
             },
         }
     }
@@ -138,28 +133,26 @@ impl BaseSource {
                     .map_err(|_| AppError::internal("an inline base range does not fit usize"));
                 stream::once(async move { slice }).boxed()
             }
-            Self::Object { blobs, key } => {
-                let (blobs, key) = (blobs.clone(), key.clone());
+            Self::Chunks {
+                blobs,
+                prefix,
+                tenant,
+                manifest,
+            } => {
                 let range = ByteRange {
                     start: range.start,
                     end_exclusive: range.end,
                 };
-                stream::once(async move {
-                    match blobs.get(&key, Some(range)).await {
-                        Ok(object) => object.map_err(base_read_error).boxed(),
-                        Err(error) => {
-                            stream::once(async move { Err(base_read_error(error)) }).boxed()
-                        }
-                    }
-                })
-                .flatten()
-                .boxed()
+                match chunk_stream(blobs.clone(), prefix, *tenant, manifest, Some(range)) {
+                    Ok(bytes) => bytes.map_err(base_read_error).boxed(),
+                    Err(error) => stream::once(async move { Err(error) }).boxed(),
+                }
             }
         }
     }
 }
 
-/// A base object that is gone (`NoSuchKey`) was replaced and its delete grace has passed: the
+/// A base chunk that is gone (`NoSuchKey`) was dropped and its delete grace has passed: the
 /// delta's base is no longer the file's version, which is `412`, not a server error.
 pub(super) fn base_read_error(error: BlobError) -> AppError {
     match error {

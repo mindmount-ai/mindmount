@@ -20,6 +20,7 @@ use super::audit::AuditFields;
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::media::guess_media_type;
 use super::node::locked_file;
+use super::object_queue::queue_dropped;
 use super::operation::Operation;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
@@ -159,7 +160,9 @@ pub async fn restore_file(
                     kind: WriteKind::Restore,
                     reinsert_node: undelete.then_some(source.node_id),
                 };
-                write_and_remember(tx, op, &write, resolved, &settings).await?;
+                let mut dropped = Vec::new();
+                write_and_remember(tx, op, &write, resolved, &settings, &mut dropped).await?;
+                queue_dropped(tx, op.tenant, &dropped).await?;
                 Ok(undelete)
             })
         },
@@ -181,9 +184,9 @@ pub async fn restore_file(
 
 /// The node-row step of a restore, before its source version is locked (the lock order).
 /// When the source file is live and is not the destination file, its row is locked
-/// `FOR SHARE` too: a save or a move of the source holds its row and the key lock and then
-/// updates the version, while a restore holding that version `FOR SHARE` would wait for the
-/// key lock (a deadlock). The destination's row (`FOR UPDATE`, as the write takes it again)
+/// `FOR SHARE` too: a save or a move of the source holds its row and then updates the version
+/// this restore holds `FOR SHARE`, so the rows come first in the lock order (node rows, then
+/// versions). The destination's row (`FOR UPDATE`, as the write takes it again)
 /// and the source's are taken in node-id order, so two copies in opposite directions cannot
 /// deadlock either. Returns whether the source file is live.
 async fn lock_node_rows(

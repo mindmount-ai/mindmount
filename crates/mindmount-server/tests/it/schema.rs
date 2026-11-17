@@ -171,24 +171,25 @@ fn violated_constraint(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error
         .unwrap_or_else(|| panic!("not a constraint violation: {error}"))
 }
 
-/// Inserts a node at `path` with the given storage columns as the table owner; `key` is an
-/// S3 object key, stored with the block hashes of a 1-byte file. Links point at `target`.
+/// Inserts a node at `path` with the given storage columns as the table owner; `chunk` is a
+/// chunk id, stored as a one-chunk manifest of a 1-byte file. Links point at `target`.
 async fn insert_with_storage(
     owner: &sqlx::PgPool,
     tenant: TenantId,
     root: Uuid,
     kind: &str,
     path: &str,
-    (text, bytes, key): (Option<&str>, Option<&[u8]>, Option<&str>),
+    (text, bytes, chunk): (Option<&str>, Option<&[u8]>, Option<Uuid>),
 ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
     let is_file = kind == "file";
     let is_link = kind == "link";
     sqlx::query(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, target_id, traverse,
-                            content_text, content_bytes, object_key, content_blocks,
+                            content_text, content_bytes, chunk_ids, content_blocks,
                             content_hash, size_bytes, created_by, modified_by)
          VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN $4 END, CASE WHEN $5 THEN true END,
-                 $6, $7, $8, CASE WHEN $8 IS NOT NULL THEN sha256('a'::bytea) END,
+                 $6, $7, CASE WHEN $8::uuid IS NOT NULL THEN ARRAY[$8::uuid] END,
+                 CASE WHEN $8::uuid IS NOT NULL THEN sha256('a'::bytea) END,
                  CASE WHEN $9 THEN sha256('a'::bytea) END, CASE WHEN $9 THEN 1 END, 't', 't')",
     )
     .bind(tenant)
@@ -198,7 +199,7 @@ async fn insert_with_storage(
     .bind(is_link)
     .bind(text)
     .bind(bytes)
-    .bind(key)
+    .bind(chunk)
     .bind(is_file)
     .execute(owner)
     .await
@@ -212,7 +213,7 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
     let owner = owner_pool().await;
     let text = Some("a");
     let bytes = Some(b"\xff".as_slice());
-    let key = Some("k");
+    let key = Some(Uuid::new_v4());
 
     // Postgres tests check constraints in name order, so a row breaking two names the first.
     let refused_files = [
@@ -295,25 +296,29 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
 /// One byte over one 4 MiB block: its block hashes are two 32-byte digests.
 const TWO_BLOCK_FILE_BYTES: i64 = 4_194_305;
 
-/// Inserts a file node as the table owner: in object storage under `key`, else one inline
-/// byte; with `blocks` as its packed block hashes and `size` as its size.
+/// The storage columns `insert_file_blocks` and `insert_version_blocks` take: chunk ids
+/// (else one inline byte), packed block hashes, and the size.
+type BlockColumns = (Option<Vec<Uuid>>, Option<Vec<u8>>, i64);
+
+/// Inserts a file node as the table owner: in object storage as the chunks `ids`, else one
+/// inline byte; with `blocks` as its packed block hashes and `size` as its size.
 async fn insert_file_blocks(
     owner: &sqlx::PgPool,
     tenant: TenantId,
     root: Uuid,
     path: &str,
-    (key, blocks, size): (Option<&str>, Option<Vec<u8>>, i64),
+    (ids, blocks, size): BlockColumns,
 ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_bytes, object_key,
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_bytes, chunk_ids,
                             content_blocks, content_hash, size_bytes, created_by, modified_by)
-         VALUES ($1, $2, 'file', $3, CASE WHEN $4::text IS NULL THEN '\\x61'::bytea END, $4,
+         VALUES ($1, $2, 'file', $3, CASE WHEN $4::uuid[] IS NULL THEN '\\x61'::bytea END, $4,
                  $5, sha256('a'::bytea), $6, 't', 't')",
     )
     .bind(tenant)
     .bind(path)
     .bind(root)
-    .bind(key)
+    .bind(ids)
     .bind(blocks)
     .bind(size)
     .execute(owner)
@@ -326,51 +331,58 @@ async fn insert_version_blocks(
     tenant: TenantId,
     root: Uuid,
     change_id: i64,
-    (key, blocks, size): (Option<&str>, Option<Vec<u8>>, i64),
+    (ids, blocks, size): BlockColumns,
 ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
     sqlx::query(
         "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_blocks, content_hash, size_bytes,
+                               chunk_ids, content_blocks, content_hash, size_bytes,
                                window_days, policy_node_id, updated_at)
          VALUES ($1, $2, $3, '/a.md', '/', 'save',
-                 CASE WHEN $4::text IS NULL THEN '\\x61'::bytea END, $4, $5,
+                 CASE WHEN $4::uuid[] IS NULL THEN '\\x61'::bytea END, $4, $5,
                  sha256('a'::bytea), $6, 30, $3, now())",
     )
     .bind(tenant)
     .bind(change_id)
     .bind(root)
-    .bind(key)
+    .bind(ids)
     .bind(blocks)
     .bind(size)
     .execute(owner)
     .await
 }
 
-/// Block hashes go with an object and only with one, 32 bytes per started 4 MiB block of
-/// the file, on nodes and versions alike (large-file writes spec, "The content hash").
+/// Block hashes go with chunk ids and only with them, 32 bytes per chunk and per started
+/// 4 MiB block of the file, on nodes and versions alike (large-file writes spec, "The content
+/// hash"; chunked storage spec, section 1).
 #[tokio::test]
-async fn content_blocks_follow_object_key() {
+async fn content_blocks_follow_chunk_ids() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
     let tenant = TenantId::new_v4();
     let root = insert_root(&db, tenant).await;
     let owner = owner_pool().await;
     let two_blocks = || Some(vec![7u8; 64]);
     let one_block = || Some(vec![7u8; 32]);
+    let ids = |count: usize| Some((0..count).map(|_| Uuid::new_v4()).collect::<Vec<_>>());
 
     let refused = [
         (
-            "key-without-blocks",
-            (Some("k1"), None, TWO_BLOCK_FILE_BYTES),
-            "follow_object_key",
+            "ids-without-blocks",
+            (ids(2), None, TWO_BLOCK_FILE_BYTES),
+            "follow_chunk_ids",
         ),
         (
-            "blocks-without-key",
+            "blocks-without-ids",
             (None, one_block(), 1),
-            "follow_object_key",
+            "follow_chunk_ids",
         ),
         (
-            "too-few-blocks",
-            (Some("k2"), one_block(), TWO_BLOCK_FILE_BYTES),
+            "fewer-blocks-than-ids",
+            (ids(2), one_block(), TWO_BLOCK_FILE_BYTES),
+            "match_chunk_ids",
+        ),
+        (
+            "too-few-blocks-for-the-size",
+            (ids(1), one_block(), TWO_BLOCK_FILE_BYTES),
             "match_size",
         ),
     ];
@@ -389,7 +401,7 @@ async fn content_blocks_follow_object_key() {
         );
     }
     let stored = [
-        ("object", (Some("k3"), two_blocks(), TWO_BLOCK_FILE_BYTES)),
+        ("chunks", (ids(2), two_blocks(), TWO_BLOCK_FILE_BYTES)),
         ("inline", (None, None, 1)),
     ];
     for (change_id, (name, row)) in (10..).zip(stored) {
@@ -411,29 +423,30 @@ const HISTORY_TABLES: [&str; 4] = [
 ];
 const PARTITIONS: i64 = 32;
 
-/// Inserts a version as the table owner; `content` and `key` are its two content columns (a
-/// key comes with one block hash).
+/// Inserts a version as the table owner; `content` and `chunk` are its two content columns
+/// (a chunk id is a one-chunk manifest, with one block hash).
 async fn insert_version(
     owner: &sqlx::PgPool,
     tenant: TenantId,
     root: Uuid,
     change_id: i64,
     kind: &str,
-    (content, key): (Option<&[u8]>, Option<&str>),
+    (content, chunk): (Option<&[u8]>, Option<Uuid>),
 ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
     sqlx::query(
         "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_blocks, window_days, policy_node_id,
+                               chunk_ids, content_blocks, window_days, policy_node_id,
                                updated_at)
-         VALUES ($1, $2, $3, '/a.md', '/', $4, $5, $6,
-                 CASE WHEN $6 IS NOT NULL THEN sha256('a'::bytea) END, 30, $3, now())",
+         VALUES ($1, $2, $3, '/a.md', '/', $4, $5,
+                 CASE WHEN $6::uuid IS NOT NULL THEN ARRAY[$6::uuid] END,
+                 CASE WHEN $6::uuid IS NOT NULL THEN sha256('a'::bytea) END, 30, $3, now())",
     )
     .bind(tenant)
     .bind(change_id)
     .bind(root)
     .bind(kind)
     .bind(content)
-    .bind(key)
+    .bind(chunk)
     .execute(owner)
     .await
 }
@@ -455,7 +468,7 @@ async fn violated_version_check(
 }
 
 #[tokio::test]
-async fn the_history_schema_has_object_keys_and_no_blobs() {
+async fn the_history_schema_has_chunk_ids_and_no_blobs() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
     let tenant = TenantId::new_v4();
     let root = insert_root(&db, tenant).await;
@@ -476,11 +489,11 @@ async fn the_history_schema_has_object_keys_and_no_blobs() {
     .fetch_all(&owner)
     .await
     .unwrap();
-    for dropped in ["blob_sha256", "snapshots"] {
+    for dropped in ["blob_sha256", "snapshots", "object_key"] {
         assert!(!node_columns.iter().any(|c| c == dropped), "{dropped}");
     }
     for added in [
-        "object_key",
+        "chunk_ids",
         "history_change_id",
         "history",
         "history_window_days",
@@ -506,7 +519,7 @@ async fn the_history_schema_has_object_keys_and_no_blobs() {
     let indexes: Vec<(String, bool)> = sqlx::query_as(
         "SELECT c.relname::text, i.indisunique FROM pg_index i
          JOIN pg_class c ON c.oid = i.indexrelid
-         WHERE c.relname IN ('nodes_object_key', 'versions_object_key', 'versions_parent',
+         WHERE c.relname IN ('nodes_chunk_ids', 'versions_chunk_ids', 'versions_parent',
                              'folder_versions_parent', 'folder_versions_open',
                              'folder_versions_policy', 'folder_versions_expiry')
          ORDER BY 1",
@@ -521,11 +534,11 @@ async fn the_history_schema_has_object_keys_and_no_blobs() {
             ("folder_versions_open".to_owned(), false),
             ("folder_versions_parent".to_owned(), false),
             ("folder_versions_policy".to_owned(), false),
-            ("nodes_object_key".to_owned(), false),
-            ("versions_object_key".to_owned(), false),
+            ("nodes_chunk_ids".to_owned(), false),
+            ("versions_chunk_ids".to_owned(), false),
             ("versions_parent".to_owned(), false),
         ],
-        "a key may be named by many rows"
+        "a chunk may be held by many rows"
     );
 
     let delete_with_content =
@@ -535,6 +548,7 @@ async fn the_history_schema_has_object_keys_and_no_blobs() {
     let save_without_content = insert_version(&owner, tenant, root, 2, "save", (None, None)).await;
     let check = violated_version_check(&owner, save_without_content).await;
     assert!(check.contains("(kind = 'delete'"), "{check}");
+    let shared = Uuid::new_v4();
     for change_id in [3, 4] {
         insert_version(
             &owner,
@@ -542,10 +556,10 @@ async fn the_history_schema_has_object_keys_and_no_blobs() {
             root,
             change_id,
             "save",
-            (None, Some("shared")),
+            (None, Some(shared)),
         )
         .await
-        .expect("versions share a key");
+        .expect("versions share a chunk");
     }
     for path in ["/one", "/two"] {
         insert_with_storage(
@@ -554,10 +568,10 @@ async fn the_history_schema_has_object_keys_and_no_blobs() {
             root,
             "file",
             path,
-            (None, None, Some("shared")),
+            (None, None, Some(shared)),
         )
         .await
-        .expect("nodes share a key");
+        .expect("nodes share a chunk");
     }
     sqlx::query(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)

@@ -13,7 +13,6 @@ use sqlx::PgConnection;
 use super::at;
 use super::audit::{AuditFields, ChangeRecord, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::object_queue::delete_grace;
 use super::operation::Operation;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::sql_count;
@@ -40,7 +39,7 @@ pub const PURGE_CANDIDATES_SQL: &str = "WITH candidates AS (
            AND ($5::bigint IS NULL OR v.change_id < $5)
      )
      SELECT v.change_id, v.node_id,
-            CASE WHEN v.object_key IS NULL THEN coalesce(octet_length(v.content), 0)::bigint
+            CASE WHEN v.chunk_ids IS NULL THEN coalesce(octet_length(v.content), 0)::bigint
                  ELSE coalesce(v.size_bytes, 0) END AS bytes
      FROM candidates c
      JOIN versions v ON v.tenant_id = $1 AND v.change_id = c.change_id
@@ -158,7 +157,6 @@ pub async fn purge(
         return count(state, op, req).await;
     }
     let cap = state.config.limits.listing.max_subtree_nodes;
-    let grace = delete_grace(&state.config);
     let target = LockPath {
         path: &req.path,
         follow: FollowFinal::Yes,
@@ -178,7 +176,7 @@ pub async fn purge(
                 let candidates = selection.candidates(tx, op.tenant, cap).await?;
                 let held = lock_candidates(tx, op.tenant, &candidates).await?;
                 selection.remove_folder_rows(tx, op.tenant).await?;
-                let released = release(tx, op.tenant, &held, grace).await?;
+                let released = release(tx, op.tenant, &held).await?;
                 let purged = PurgeResponse {
                     versions: released.count,
                     bytes: released.bytes,

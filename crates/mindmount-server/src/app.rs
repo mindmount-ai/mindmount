@@ -91,7 +91,7 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
     )
     .await?;
     let auth = build_authenticator(&config.auth).await?;
-    let blobs = build_blob_store(&config.blobs, &config.limits.upload)?;
+    let blobs = build_blob_store(&config.blobs)?;
     crate::telemetry::metrics_handle();
     let upload_slots = Arc::new(Semaphore::new(
         config.limits.upload.large_upload_concurrency,

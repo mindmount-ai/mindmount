@@ -49,14 +49,3 @@ pub fn not_modified_response(etag: &ETag) -> Response {
     );
     response
 }
-
-/// `302 Found` to `url`.
-pub fn redirect_response(url: &str) -> AppResult<Response> {
-    let mut response = StatusCode::FOUND.into_response();
-    response.headers_mut().insert(
-        header::LOCATION,
-        HeaderValue::from_str(url)
-            .map_err(|_| AppError::internal("presigned url is not a valid header"))?,
-    );
-    Ok(response)
-}

@@ -12,11 +12,9 @@ use sqlx::PgConnection;
 
 use super::folder_versions::{FolderEnds, FolderPolicy, lock_folders, update_folders};
 use super::node::{HistoryFlag, NodeRow};
-use super::object_queue::lock_keys;
 use super::resolver::Resolved;
 use super::sql_count;
 use super::subtree::SubtreeRow;
-use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 
@@ -395,7 +393,6 @@ struct SubtreeNode {
     path: FsPath,
     kind: NodeKind,
     sets_policy: bool,
-    object_key: Option<BlobKey>,
     history_change_id: Option<ChangeId>,
     /// For a file, its newest change: a baseline is keyed by it.
     newest_change: Option<ChangeId>,
@@ -406,7 +403,7 @@ struct SubtreeNode {
 /// Locks every node below `anchor` and reads it with, for a file, its newest change; at most
 /// `limit` rows.
 const LOCK_SUBTREE_SQL: &str = "SELECT n.id, n.path, n.kind, n.history IS NOT NULL AS sets_policy,
-            n.object_key, n.history_change_id, c.id AS newest_change,
+            n.history_change_id, c.id AS newest_change,
             c.path AS newest_change_path, c.created_at AS newest_change_at
      FROM nodes n
      LEFT JOIN LATERAL (
@@ -541,19 +538,13 @@ async fn read_newly_versioned(
     })
 }
 
-/// Resumes and baselines the files of `region`, under one lock of the keys the baselines
-/// copy. The caller holds the node rows and the folder locks.
+/// Resumes and baselines the files of `region`. The caller holds the node rows (which the
+/// baselines copy their content from) and the folder locks.
 async fn version_files(
     conn: &mut PgConnection,
     tenant: TenantId,
     region: &NewlyVersioned,
 ) -> AppResult<()> {
-    let keys: Vec<&BlobKey> = region
-        .baselined
-        .iter()
-        .filter_map(|file| file.object_key.as_ref())
-        .collect();
-    lock_keys(conn, tenant, &keys).await?;
     resume(conn, tenant, &region.resumed, &region.policy).await?;
     insert_baselines(conn, tenant, &region.baselined, &region.policy).await
 }
@@ -589,8 +580,8 @@ async fn resume(
 }
 
 /// Inserts a baseline for each file, keyed by its newest change, with a copy of its inline
-/// bytes or its key, ends a version its pointer names that is still current, then points
-/// each file at its baseline. The caller holds the node rows and the locks of the keys.
+/// bytes or its manifest, ends a version its pointer names that is still current, then points
+/// each file at its baseline. The caller holds the node rows.
 async fn insert_baselines(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -635,9 +626,7 @@ async fn insert_baselines(
         .await
         .db("insert_baselines")?;
     if usize::try_from(inserted).ok() != Some(files.len()) {
-        return Err(AppError::unavailable(
-            "a file's content was released while history was turned on; retry",
-        ));
+        return Err(AppError::internal("a baselined file's row was not found"));
     }
     sqlx::query(
         "UPDATE nodes n SET history_change_id = b.change_id
@@ -655,7 +644,7 @@ async fn insert_baselines(
 
 /// The baselines, one statement: the version each file's pointer names is ended by the
 /// baseline's change if it is still current, and each baseline copies the file's content
-/// from its row. A key that was queued meanwhile is not copied (the count tells).
+/// from its row, which the caller holds.
 const INSERT_BASELINES_SQL: &str = "WITH b AS (
          SELECT * FROM unnest($2::uuid[], $3::bigint[], $4::text[], $5::text[],
                               $6::timestamptz[])
@@ -669,16 +658,14 @@ const INSERT_BASELINES_SQL: &str = "WITH b AS (
            AND v.superseded_by IS NULL
      ), inserted AS (
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_blocks, content_hash, size_bytes,
+                               chunk_ids, content_blocks, content_hash, size_bytes,
                                window_days, policy_node_id, updated_at)
          SELECT $1, b.change_id, b.node_id, b.path, b.parent_path, 'baseline',
-                CASE WHEN n.object_key IS NULL
+                CASE WHEN n.chunk_ids IS NULL
                      THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-                n.object_key, n.content_blocks, n.content_hash, n.size_bytes, $7, $8,
+                n.chunk_ids, n.content_blocks, n.content_hash, n.size_bytes, $7, $8,
                 b.changed_at
          FROM b JOIN nodes n ON n.tenant_id = $1 AND n.id = b.node_id
-         WHERE n.object_key IS NULL OR NOT EXISTS (
-             SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = n.object_key)
          RETURNING 1
      )
      SELECT count(*) FROM inserted";

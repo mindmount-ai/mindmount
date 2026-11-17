@@ -1,130 +1,81 @@
-//! The delete queue of S3 objects (`object_deletes`) and the pending uploads
-//! (`object_uploads`). An object is queued only by the transaction that removes the last
-//! reference to its key, or because its upload never committed; nothing deletes content by
-//! inference and nothing lists the bucket.
+//! The delete queue of chunks (`object_deletes`) and its worker. Every transaction that takes
+//! chunk ids out of its rows queues them (`queue_dropped`), whether or not another row still
+//! holds them, with no lock; the worker deletes an id's object only once the unused-chunk
+//! check (`chunks::release`) finds that no row holds it. Nothing lists the bucket.
 
 use std::collections::HashMap;
-use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
-use tokio_util::task::AbortOnDropHandle;
+use uuid::Uuid;
 
-use super::advisory_locks::{LockClass, lock_class};
 use super::sql_count;
 use crate::app::AppState;
-use crate::blobs::{BlobError, BlobKey};
-use crate::config::Config;
+use crate::blobs::BlobError;
+use crate::chunks::key::ChunkKey;
+use crate::chunks::release::check_claimed;
 use crate::db::Db;
-use crate::error::{AppError, AppResult, DbContext, error_chain};
+use crate::error::{AppResult, DbContext, error_chain};
 use crate::store::ids::TenantId;
 
-/// The least time between queueing an object and deleting it, so that a read that started
-/// before its file changed still finds it.
+/// The least time between queueing a chunk and deleting its object, so that a read that
+/// started before its file changed still finds it.
 pub const OBJECT_DELETE_GRACE: Duration = Duration::from_secs(3_600);
 
-/// Queues every key, due after the grace. A key already queued keeps its row.
-pub const QUEUE_DELETE_SQL: &str =
-    "INSERT INTO object_deletes (tenant_id, object_key, next_attempt_at)
-     SELECT $1, k.key, now() + make_interval(secs => $3) FROM unnest($2::text[]) AS k(key)
-     ON CONFLICT DO NOTHING";
+/// Queues each id of `$2` once, due after `$3` seconds from the statement's clock. An id
+/// already queued is due at the later of its time and the new one, so the last drop of an id
+/// always gets the full grace. The ids are inserted in id order, so every remover and the
+/// worker lock queue rows in one order (`DO UPDATE` locks an existing row); `DISTINCT`,
+/// because `ON CONFLICT DO UPDATE` cannot touch one row twice in a statement.
+/// `clock_timestamp()`, not `now()`: a remover whose transaction started before the worker's
+/// claim still moves a claimed row past its claimed time.
+pub const QUEUE_DROPPED_SQL: &str =
+    "INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
+     SELECT $1, d.id, clock_timestamp() + make_interval(secs => $3)
+     FROM (SELECT DISTINCT u.id FROM unnest($2::uuid[]) AS u(id)) d
+     ORDER BY d.id
+     ON CONFLICT (tenant_id, chunk_id) DO UPDATE
+         SET next_attempt_at = greatest(object_deletes.next_attempt_at,
+                                        EXCLUDED.next_attempt_at)";
 
-/// Queues the keys that no node and no version references any more. Run after the key
-/// locks, so its snapshot sees every reference committed by a transaction that held them.
-pub const RELEASE_KEYS_SQL: &str =
-    "INSERT INTO object_deletes (tenant_id, object_key, next_attempt_at)
-     SELECT $1, k.key, now() + make_interval(secs => $3) FROM unnest($2::text[]) AS k(key)
-     WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.object_key = k.key)
-       AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.tenant_id = $1 AND v.object_key = k.key)
-     ON CONFLICT DO NOTHING
-     RETURNING object_key";
-
-/// How long a queued object waits before it is deleted: the larger of `OBJECT_DELETE_GRACE`
-/// and the presigned URL lifetime, so a URL handed out before the drop works until it expires.
-pub fn delete_grace(config: &Config) -> Duration {
-    OBJECT_DELETE_GRACE.max(config.limits.upload.presign_ttl)
-}
-
-fn key_names<'k>(keys: &[&'k BlobKey]) -> Vec<&'k str> {
-    keys.iter().map(|key| key.as_str()).collect()
-}
-
-/// Queues `keys` for deletion after `grace`, whatever references them. Only for keys no node
-/// or version has ever referenced (a pending upload that never committed); a key that lost a
-/// reference goes through `release_keys`.
-pub async fn queue_delete(
+/// Queues `ids`, the chunk ids leaving the caller's rows, due after `OBJECT_DELETE_GRACE`: the
+/// only way an id reaches the queue. One statement, run once at the end of the caller's
+/// transaction (after its last row lock), so the queue rows are locked last and in one order.
+/// An id another row still holds is queued anyway: the delete worker checks every id before
+/// deleting its object and drops the row of one still held.
+///
+/// This is safe because the check is monotone. Invariant: a chunk id enters a manifest only
+/// (a) by copying it from a row the transaction holds locked `FOR SHARE` or `FOR UPDATE` (a
+/// save its node, a restore its source version, a baseline or a version row its node, a delta
+/// write the node whose version it checks), or (b) by adopting the transaction's own pending
+/// upload (its `object_uploads` rows, locked by the delete). So once no committed row holds an
+/// id, no row ever will again, and an object the check found unused can be deleted whenever
+/// the worker gets to it. A later dedup by hash would add ids from no held row: it must bring
+/// its own lock.
+pub async fn queue_dropped(
     conn: &mut PgConnection,
     tenant: TenantId,
-    keys: &[&BlobKey],
-    grace: Duration,
+    ids: &[Uuid],
 ) -> AppResult<()> {
-    if keys.is_empty() {
+    if ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(QUEUE_DELETE_SQL)
+    sqlx::query(QUEUE_DROPPED_SQL)
         .bind(tenant)
-        .bind(key_names(keys))
-        .bind(grace.as_secs_f64())
+        .bind(ids)
+        .bind(OBJECT_DELETE_GRACE.as_secs_f64())
         .execute(&mut *conn)
         .await
-        .db("queue_delete")?;
+        .db("queue_dropped")?;
     Ok(())
 }
 
-/// Locks `keys` until the transaction ends. Every transaction that adds or removes a
-/// reference to a key takes it, so two removers of the last two references cannot both see
-/// the other's row (a leak), and a remover cannot queue a key an adder is referencing (a
-/// loss): the second runs its check after the first commits.
-pub async fn lock_keys(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    keys: &[&BlobKey],
-) -> AppResult<()> {
-    lock_class(conn, LockClass::Key, tenant, &key_names(keys)).await
+/// The ids of `old` that `new` does not hold: what a row change drops (as sets).
+pub fn dropped_ids<'a>(old: &'a [Uuid], new: &'a [Uuid]) -> impl Iterator<Item = Uuid> + 'a {
+    old.iter().copied().filter(move |id| !new.contains(id))
 }
 
-/// Queues each of `keys` that no node and no version references any more, due after `grace`,
-/// and returns the keys it queued (a key already queued is not among them). The caller has
-/// already removed or changed its own reference in this transaction, and adds none: it holds
-/// no key lock yet, so this takes them (exactly two statements). The only way a key that a
-/// node or a version referenced reaches the queue.
-pub async fn release_keys(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    keys: &[&BlobKey],
-    grace: Duration,
-) -> AppResult<Vec<BlobKey>> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    lock_keys(conn, tenant, keys).await?;
-    release_keys_locked(conn, tenant, keys, grace).await
-}
-
-/// `release_keys` for a caller that already holds the locks of `keys` (`lock_keys`), taken
-/// with the keys it adds, ahead of its first history statement.
-pub async fn release_keys_locked(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    keys: &[&BlobKey],
-    grace: Duration,
-) -> AppResult<Vec<BlobKey>> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let queued = sqlx::query_scalar(RELEASE_KEYS_SQL)
-        .bind(tenant)
-        .bind(key_names(keys))
-        .bind(grace.as_secs_f64())
-        .fetch_all(&mut *conn)
-        .await
-        .db("release_keys")?;
-    Ok(queued)
-}
-
-/// How often a pending upload's row is refreshed while its request runs.
-pub const UPLOAD_HEARTBEAT: Duration = Duration::from_secs(60);
 /// A pending upload whose row was not refreshed for this long belongs to a request that
 /// ended without its cleanup (a crash); the delete worker queues it.
 pub const UPLOAD_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
@@ -137,38 +88,44 @@ const DELETE_BACKOFF_BASE: Duration = Duration::from_secs(60);
 /// The longest wait between two attempts of a failed delete.
 const DELETE_BACKOFF_CAP: Duration = Duration::from_secs(3_600);
 /// 2^6 minutes passes the cap, so more doublings change nothing; bounding them keeps
-/// `power` far from overflow however many attempts a key has failed.
+/// `power` far from overflow however many attempts a chunk has failed.
 const DELETE_BACKOFF_MAX_DOUBLINGS: i32 = 6;
-
-const REGISTER_UPLOAD_SQL: &str =
-    "INSERT INTO object_uploads (tenant_id, object_key) VALUES ($1, $2)";
-const UPLOAD_HEARTBEAT_SQL: &str =
-    "UPDATE object_uploads SET heartbeat_at = now() WHERE tenant_id = $1 AND object_key = $2";
-/// Removes the pending upload's row, if it is still there.
-const TAKE_UPLOAD_SQL: &str =
-    "DELETE FROM object_uploads WHERE tenant_id = $1 AND object_key = $2 RETURNING object_key";
 
 /// Removes up to `$3` pending uploads not refreshed for `$2` seconds. A row a write is
 /// adopting is locked by it and skipped: it is gone once that write commits.
 pub const TAKE_STALE_UPLOADS_SQL: &str = "DELETE FROM object_uploads u
-     WHERE u.tenant_id = $1 AND u.object_key IN (
-         SELECT s.object_key FROM object_uploads s
+     WHERE u.tenant_id = $1 AND u.chunk_id IN (
+         SELECT s.chunk_id FROM object_uploads s
          WHERE s.tenant_id = $1 AND s.heartbeat_at < now() - make_interval(secs => $2)
          LIMIT $3 FOR UPDATE SKIP LOCKED)
-     RETURNING u.object_key";
+     RETURNING u.chunk_id";
 
-/// Claims up to `$3` due rows by moving their next attempt `$2` seconds ahead. Rows another
-/// pass holds are skipped, and a claimed row is not due again until its lease ends.
+/// Claims up to `$3` due rows by moving their next attempt `$2` seconds ahead, and returns
+/// each one's new time. Rows another pass holds are skipped, and a claimed row is not due
+/// again until its lease ends.
 pub const CLAIM_DUE_DELETES_SQL: &str = "UPDATE object_deletes d
      SET next_attempt_at = now() + make_interval(secs => $2)
-     WHERE d.tenant_id = $1 AND d.object_key IN (
-         SELECT q.object_key FROM object_deletes q
+     WHERE d.tenant_id = $1 AND d.chunk_id IN (
+         SELECT q.chunk_id FROM object_deletes q
          WHERE q.tenant_id = $1 AND q.next_attempt_at <= now()
          ORDER BY q.next_attempt_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-     RETURNING d.object_key";
+     RETURNING d.chunk_id, d.next_attempt_at";
 
-const FORGET_DELETED_SQL: &str =
-    "DELETE FROM object_deletes WHERE tenant_id = $1 AND object_key = ANY($2)";
+/// Locks the claimed rows still there, in chunk-id order (the order every remover locks
+/// queue rows in), before `SETTLE_SQL` changes them.
+pub const LOCK_CLAIMED_SQL: &str = "SELECT chunk_id FROM object_deletes
+     WHERE tenant_id = $1 AND chunk_id = ANY($2::uuid[])
+     ORDER BY chunk_id FOR UPDATE";
+
+/// Removes the row of each claimed id `$2` (claimed at `$3`) whose object was deleted (`$4`),
+/// and of each other one still at its claimed time: an id still held, or one checked before a
+/// re-queue moved its row, keeps a re-queued row. Failed deletes are not in `$2`. The rows are
+/// found by key (`chunk_id = ANY`), each one's claimed time and outcome by its position in
+/// `$2`: as a join with the arrays, the planner read all of the tenant's queue rows.
+pub const SETTLE_SQL: &str = "DELETE FROM object_deletes d
+     WHERE d.tenant_id = $1 AND d.chunk_id = ANY($2::uuid[])
+       AND (($4::bool[])[array_position($2::uuid[], d.chunk_id)]
+            OR d.next_attempt_at = ($3::timestamptz[])[array_position($2::uuid[], d.chunk_id)])";
 
 /// Counts a failed attempt and moves the next one by the backoff: `$3` seconds doubled per
 /// earlier attempt, at most `$4` seconds.
@@ -176,166 +133,15 @@ const BACK_OFF_SQL: &str = "UPDATE object_deletes
      SET attempts = attempts + 1,
          next_attempt_at = now() + make_interval(secs => least($4,
              $3 * power(2.0::float8, least(attempts, $5)::float8)))
-     WHERE tenant_id = $1 AND object_key = ANY($2)
-     RETURNING object_key, attempts";
+     WHERE tenant_id = $1 AND chunk_id = ANY($2)
+     RETURNING chunk_id, attempts";
 
-/// An upload in progress, registered in `object_uploads` before its first byte
-/// (`register_upload`). While it lives, a task refreshes the row every `UPLOAD_HEARTBEAT`.
-/// The write that stores the key removes the row in its transaction (`adopt_upload`) and
-/// then calls `adopted`. Dropped otherwise, it moves the key from `object_uploads` to the
-/// delete queue in one small transaction, whatever the write's outcome: a write that did
-/// commit already removed the row, so nothing is queued.
-pub struct UploadGuard {
-    db: Db,
-    tenant: TenantId,
-    key: BlobKey,
-    heartbeat: Option<AbortOnDropHandle<()>>,
-    adopted: bool,
-    /// Set when the write found the row gone (`adopt_upload`): the worker queued the key, and
-    /// may have deleted the object before a slow `finish` created it, so the drop queues the
-    /// key again.
-    expired: AtomicBool,
-}
-
-impl fmt::Debug for UploadGuard {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UploadGuard")
-            .field("key", &self.key)
-            .field("adopted", &self.adopted)
-            .finish_non_exhaustive()
-    }
-}
-
-impl UploadGuard {
-    /// The write that adopted the upload committed: its row is gone and nothing is left to
-    /// queue. Stops the heartbeat.
-    pub fn adopted(mut self) {
-        self.adopted = true;
-    }
-
-    /// The write could not adopt the upload: its row was already gone.
-    pub fn expired(&self) {
-        self.expired.store(true, Ordering::Relaxed);
-    }
-}
-
-impl Drop for UploadGuard {
-    fn drop(&mut self) {
-        self.heartbeat.take();
-        if self.adopted {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(tenant = %self.tenant, "no runtime to queue an upload that did not commit; the delete worker queues it once it is stale");
-            return;
-        };
-        let (db, tenant, key) = (self.db.clone(), self.tenant, self.key.clone());
-        let expired = self.expired.load(Ordering::Relaxed);
-        runtime.spawn(async move {
-            if let Err(error) = queue_unadopted_upload(&db, tenant, &key, expired).await {
-                tracing::warn!(error = %error.report(), %tenant, "could not queue an upload that did not commit; the delete worker queues it once it is stale");
-            }
-        });
-    }
-}
-
-/// Registers the upload of `key` in its own short transaction, before its first byte goes
-/// to S3, and starts its heartbeat. The connection is taken before any locked transaction
-/// of the request, so a request never waits for a second connection while it holds locks.
-pub async fn register_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppResult<UploadGuard> {
-    let mut tx = db.tenant_tx(tenant).await?;
-    sqlx::query(REGISTER_UPLOAD_SQL)
-        .bind(tenant)
-        .bind(key)
-        .execute(&mut *tx)
-        .await
-        .db("register_upload")?;
-    tx.commit().await?;
-    let beats = heartbeat(db.clone(), tenant, key.clone(), UPLOAD_HEARTBEAT);
-    Ok(UploadGuard {
-        db: db.clone(),
-        tenant,
-        key: key.clone(),
-        heartbeat: Some(AbortOnDropHandle::new(tokio::spawn(beats))),
-        adopted: false,
-        expired: AtomicBool::new(false),
-    })
-}
-
-/// Refreshes the pending upload's `heartbeat_at` every `every`, until its row is gone
-/// (adopted by its write, or queued). A failed refresh is logged and tried again at the
-/// next beat: the row goes stale only after `UPLOAD_STALE_AFTER` without one.
-pub async fn heartbeat(db: Db, tenant: TenantId, key: BlobKey, every: Duration) {
-    loop {
-        tokio::time::sleep(every).await;
-        match refresh_upload(&db, tenant, &key).await {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                tracing::warn!(error = %error.report(), %tenant, "could not refresh a pending upload");
-            }
-        }
-    }
-}
-
-/// Whether the row was still there to refresh.
-async fn refresh_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppResult<bool> {
-    let mut tx = db.tenant_tx(tenant).await?;
-    let refreshed = sqlx::query(UPLOAD_HEARTBEAT_SQL)
-        .bind(tenant)
-        .bind(key)
-        .execute(&mut *tx)
-        .await
-        .db("refresh_upload")?
-        .rows_affected();
-    tx.commit().await?;
-    Ok(refreshed > 0)
-}
-
-/// Whether this transaction removed the pending upload's row.
-async fn take_upload(conn: &mut PgConnection, tenant: TenantId, key: &BlobKey) -> AppResult<bool> {
-    let taken: Option<String> = sqlx::query_scalar(TAKE_UPLOAD_SQL)
-        .bind(tenant)
-        .bind(key)
-        .fetch_optional(&mut *conn)
-        .await
-        .db("take_upload")?;
-    Ok(taken.is_some())
-}
-
-/// Removes the pending upload of `key` in the write transaction that stores the key, before
-/// its node write. Its row gone means the delete worker already queued the key, so the write
-/// fails (retry): a live file never names a queued key.
-pub async fn adopt_upload(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    key: &BlobKey,
-) -> AppResult<()> {
-    if take_upload(conn, tenant, key).await? {
-        return Ok(());
-    }
-    Err(AppError::unavailable(
-        "the upload expired before its write committed; retry",
-    ))
-}
-
-/// Moves an upload whose write did not commit from `object_uploads` to the delete queue. A
-/// row already gone queues nothing (the write may have committed), unless the write saw it
-/// gone (`expired`): then the key is queued again, as an object a slow `finish` created after
-/// the worker deleted it would otherwise have no owner; a key still queued keeps its row. No
-/// presigned URL was ever handed out for it, so it waits only `OBJECT_DELETE_GRACE`.
-async fn queue_unadopted_upload(
-    db: &Db,
-    tenant: TenantId,
-    key: &BlobKey,
-    expired: bool,
-) -> AppResult<()> {
-    let mut tx = db.tenant_tx(tenant).await?;
-    if take_upload(&mut tx, tenant, key).await? || expired {
-        queue_delete(&mut tx, tenant, &[key], OBJECT_DELETE_GRACE).await?;
-    }
-    tx.commit().await?;
-    Ok(())
+/// A row the worker claimed: its id and the time the claim set, which a re-queue moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct Claimed {
+    #[sqlx(rename = "chunk_id")]
+    pub id: Uuid,
+    pub next_attempt_at: DateTime<Utc>,
 }
 
 /// What one run of the delete worker did.
@@ -343,8 +149,10 @@ async fn queue_unadopted_upload(
 pub struct DeletePass {
     /// Objects deleted, or found already gone.
     pub deleted: usize,
-    /// Objects whose delete failed; each waits for its backoff.
+    /// Objects whose delete failed, or claimed ids whose check failed; each is tried again.
     pub failed: usize,
+    /// Claimed ids the check found still held (or re-queued): no object deleted.
+    pub held: usize,
     /// Pending uploads found stale and queued.
     pub stale_uploads: usize,
 }
@@ -353,6 +161,7 @@ impl DeletePass {
     fn add(&mut self, other: Self) {
         self.deleted += other.deleted;
         self.failed += other.failed;
+        self.held += other.held;
         self.stale_uploads += other.stale_uploads;
     }
 
@@ -379,10 +188,12 @@ pub async fn run_delete_pass(state: &AppState) -> AppResult<DeletePass> {
     Ok(total)
 }
 
-/// Queues the tenant's stale pending uploads, then deletes its due objects in batches of
-/// `DELETE_BATCH`. Each batch is claimed in a short transaction that commits, deleted from S3
-/// with no transaction open, and settled in a second transaction: done rows are removed,
-/// failed ones back off. Safe to run twice: "not found" counts as deleted.
+/// Queues the tenant's stale pending uploads, then works through its due rows in batches of
+/// `DELETE_BATCH`, each in three short transactions with no transaction open across an S3
+/// call: claim (`claim_due_deletes`), check (`check_claimed`), then S3 `DeleteObjects` for the
+/// ids the check kept, and settle (`settle_claimed`). A failed check leaves its batch claimed
+/// until the lease ends, counts it as failed and ends the pass for the tenant. Safe to run
+/// twice: "not found" counts as deleted.
 pub async fn run_delete_pass_for_tenant(
     state: &AppState,
     tenant: TenantId,
@@ -396,15 +207,56 @@ pub async fn run_delete_pass_for_tenant(
         if claimed.is_empty() {
             break;
         }
-        let (done, failed) = split_results(state.blobs.delete_many(&claimed).await);
-        settle_deletes(&state.db, tenant, &done, failed).await?;
-        pass.deleted += done.len();
-        pass.failed += claimed.len() - done.len();
+        let unused = match check_claimed(&state.db, tenant, &claimed).await {
+            Ok(unused) => unused,
+            Err(error) => {
+                tracing::warn!(error = %error.report(), %tenant, "the unused-chunk check failed; its batch is tried again once the claim's lease ends");
+                pass.failed += claimed.len();
+                crate::telemetry::count_object_delete_failures(claimed.len());
+                break;
+            }
+        };
+        let (deleted, failed) = delete_objects(state, tenant, &unused).await;
+        pass.deleted += deleted.len();
+        pass.failed += failed.len();
+        pass.held += claimed.len() - unused.len();
+        settle_claimed(&state.db, tenant, &claimed, &deleted, failed).await?;
         if claimed.len() < DELETE_BATCH {
             break;
         }
     }
     Ok(pass)
+}
+
+/// Deletes the objects of `ids` (one S3 `DeleteObjects` per 1,000); answers the ids deleted
+/// and the error of each that was not.
+async fn delete_objects(
+    state: &AppState,
+    tenant: TenantId,
+    ids: &[Uuid],
+) -> (Vec<Uuid>, HashMap<Uuid, BlobError>) {
+    let mut deleted = Vec::new();
+    let mut failed = HashMap::new();
+    if ids.is_empty() {
+        return (deleted, failed);
+    }
+    let prefix = &state.config.blobs.prefix;
+    let keys: Vec<ChunkKey> = ids
+        .iter()
+        .map(|id| ChunkKey::new(prefix, tenant, *id))
+        .collect();
+    for (key, result) in state.blobs.delete_many(&keys).await {
+        let Some(id) = key.chunk_id() else {
+            continue;
+        };
+        match result {
+            Ok(()) => deleted.push(id),
+            Err(error) => {
+                failed.insert(id, error);
+            }
+        }
+    }
+    (deleted, failed)
 }
 
 /// Moves pending uploads not refreshed for `UPLOAD_STALE_AFTER` to the delete queue, in
@@ -413,15 +265,14 @@ async fn queue_stale_uploads(db: &Db, tenant: TenantId) -> AppResult<usize> {
     let mut moved = 0;
     loop {
         let mut tx = db.tenant_tx(tenant).await?;
-        let stale: Vec<BlobKey> = sqlx::query_scalar(TAKE_STALE_UPLOADS_SQL)
+        let stale: Vec<Uuid> = sqlx::query_scalar(TAKE_STALE_UPLOADS_SQL)
             .bind(tenant)
             .bind(UPLOAD_STALE_AFTER.as_secs_f64())
             .bind(sql_count(DELETE_BATCH))
             .fetch_all(&mut *tx)
             .await
             .db("take_stale_uploads")?;
-        let keys: Vec<&BlobKey> = stale.iter().collect();
-        queue_delete(&mut tx, tenant, &keys, OBJECT_DELETE_GRACE).await?;
+        queue_dropped(&mut tx, tenant, &stale).await?;
         tx.commit().await?;
         moved += stale.len();
         if stale.len() < DELETE_BATCH {
@@ -431,10 +282,10 @@ async fn queue_stale_uploads(db: &Db, tenant: TenantId) -> AppResult<usize> {
 }
 
 /// Claims up to `DELETE_BATCH` due rows of the tenant for `DELETE_CLAIM_LEASE`, in a
-/// transaction that commits before any S3 call.
-pub async fn claim_due_deletes(db: &Db, tenant: TenantId) -> AppResult<Vec<BlobKey>> {
+/// transaction that commits before the check and any S3 call.
+pub async fn claim_due_deletes(db: &Db, tenant: TenantId) -> AppResult<Vec<Claimed>> {
     let mut tx = db.tenant_tx(tenant).await?;
-    let claimed = sqlx::query_scalar(CLAIM_DUE_DELETES_SQL)
+    let claimed = sqlx::query_as(CLAIM_DUE_DELETES_SQL)
         .bind(tenant)
         .bind(DELETE_CLAIM_LEASE.as_secs_f64())
         .bind(sql_count(DELETE_BATCH))
@@ -445,47 +296,50 @@ pub async fn claim_due_deletes(db: &Db, tenant: TenantId) -> AppResult<Vec<BlobK
     Ok(claimed)
 }
 
-/// The keys deleted, and the error of each key that was not.
-fn split_results(
-    results: Vec<(BlobKey, Result<(), BlobError>)>,
-) -> (Vec<BlobKey>, HashMap<BlobKey, BlobError>) {
-    let mut done = Vec::new();
-    let mut failed = HashMap::new();
-    for (key, result) in results {
-        match result {
-            Ok(()) => done.push(key),
-            Err(error) => {
-                failed.insert(key, error);
-            }
-        }
-    }
-    (done, failed)
-}
-
-/// Removes the rows of `done` and backs off the rows of `failed`, in one transaction. Each
-/// failure is logged with its attempt count and counted.
-async fn settle_deletes(
+/// Settles a checked batch in one transaction: locks its rows in chunk-id order, removes
+/// the rows of the ids in `deleted` (their objects are gone) and of every other claimed id
+/// still at its claimed time, and backs off the rows of `failed`, whose objects stay. A row
+/// a remover re-queued after the check keeps its new time. Each failure is logged with its
+/// attempt count and counted.
+pub async fn settle_claimed(
     db: &Db,
     tenant: TenantId,
-    done: &[BlobKey],
-    failed: HashMap<BlobKey, BlobError>,
+    claimed: &[Claimed],
+    deleted: &[Uuid],
+    failed: HashMap<Uuid, BlobError>,
 ) -> AppResult<()> {
+    let settled: Vec<&Claimed> = claimed
+        .iter()
+        .filter(|row| !failed.contains_key(&row.id))
+        .collect();
+    let ids: Vec<Uuid> = settled.iter().map(|row| row.id).collect();
+    let claimed_at: Vec<DateTime<Utc>> = settled.iter().map(|row| row.next_attempt_at).collect();
+    let was_deleted: Vec<bool> = settled
+        .iter()
+        .map(|row| deleted.contains(&row.id))
+        .collect();
     let mut tx = db.tenant_tx(tenant).await?;
-    if !done.is_empty() {
-        let keys: Vec<&BlobKey> = done.iter().collect();
-        sqlx::query(FORGET_DELETED_SQL)
-            .bind(tenant)
-            .bind(key_names(&keys))
-            .execute(&mut *tx)
-            .await
-            .db("forget_deleted")?;
-    }
-    let mut attempts: Vec<(BlobKey, i32)> = Vec::new();
+    let all: Vec<Uuid> = claimed.iter().map(|row| row.id).collect();
+    sqlx::query(LOCK_CLAIMED_SQL)
+        .bind(tenant)
+        .bind(&all)
+        .execute(&mut *tx)
+        .await
+        .db("lock_claimed")?;
+    sqlx::query(SETTLE_SQL)
+        .bind(tenant)
+        .bind(&ids)
+        .bind(&claimed_at)
+        .bind(&was_deleted)
+        .execute(&mut *tx)
+        .await
+        .db("settle_claimed")?;
+    let mut attempts: Vec<(Uuid, i32)> = Vec::new();
     if !failed.is_empty() {
-        let keys: Vec<&BlobKey> = failed.keys().collect();
+        let failed_ids: Vec<Uuid> = failed.keys().copied().collect();
         attempts = sqlx::query_as(BACK_OFF_SQL)
             .bind(tenant)
-            .bind(key_names(&keys))
+            .bind(&failed_ids)
             .bind(DELETE_BACKOFF_BASE.as_secs_f64())
             .bind(DELETE_BACKOFF_CAP.as_secs_f64())
             .bind(DELETE_BACKOFF_MAX_DOUBLINGS)
@@ -494,9 +348,9 @@ async fn settle_deletes(
             .db("back_off_deletes")?;
     }
     tx.commit().await?;
-    for (key, attempts) in &attempts {
-        if let Some(error) = failed.get(key) {
-            tracing::warn!(error = %error_chain(error), %tenant, attempts, "an object delete failed; it is retried after a backoff");
+    for (id, attempts) in &attempts {
+        if let Some(error) = failed.get(id) {
+            tracing::warn!(error = %error_chain(error), %tenant, chunk = %id, attempts, "a chunk delete failed; it is retried after a backoff");
         }
     }
     crate::telemetry::count_object_delete_failures(failed.len());

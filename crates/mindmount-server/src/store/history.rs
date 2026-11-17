@@ -277,7 +277,7 @@ pub const VERSION_PATHS_SQL: &str =
 /// reads all of the tenant's changes; `OFFSET 0` keeps the subquery a probe.
 pub const VERSIONS_SQL: &str = r#"
 SELECT v.change_id, v.kind, c.op, v.path, c.created_at, v.updated_at, c.actor, v.size_bytes,
-       v.content_hash, (v.content IS NOT NULL OR v.object_key IS NOT NULL) AS has_content
+       v.content_hash, (v.content IS NOT NULL OR v.chunk_ids IS NOT NULL) AS has_content
 FROM versions v
 CROSS JOIN LATERAL (
     SELECT c.op, c.created_at, c.actor FROM changes c

@@ -1,7 +1,7 @@
-//! The block hashes of a part-copy result (large-file writes spec, "Rehash"). A result block
+//! The block hashes of a delta's result (large-file writes spec, "Rehash"). A result block
 //! that is exactly a base block keeps the base block's stored hash; every other block is
-//! hashed from its bytes: the bytes the server holds for upload parts, and ranged reads of
-//! the base for the copy parts it must hash.
+//! hashed from its bytes: the bytes the server holds, and ranged reads of the base for the
+//! copies it must hash.
 
 use std::ops::Range;
 
@@ -10,9 +10,25 @@ use mindmount_proto::content_hash::{BLOCK_BYTES, BlockHashes, ContentHash, combi
 use sha2::Digest;
 
 use super::apply::BaseSource;
-use super::plan::Segment;
+use crate::chunks::manifest::Manifest;
 use crate::error::{AppError, AppResult};
-use crate::ingest::StoredObject;
+
+/// A stretch of the result, as the delta makes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Segment {
+    /// Bytes of the base at `offset`.
+    Copy { offset: u64, len: u64 },
+    /// Literal bytes from the delta body, `len` of them.
+    Literal(u64),
+}
+
+impl Segment {
+    pub fn len(&self) -> u64 {
+        match *self {
+            Self::Copy { len, .. } | Self::Literal(len) => len,
+        }
+    }
+}
 
 /// The base block whose stored hash result block `out_block` may take: the block is one copy
 /// whose source is that whole base block, at the same length. `segments` are the result's
@@ -60,11 +76,11 @@ pub(super) struct Rehasher {
 }
 
 impl Rehasher {
-    pub(super) fn new(base: BaseSource, object: &StoredObject) -> Self {
+    pub(super) fn new(base: BaseSource, manifest: &Manifest) -> Self {
         Self {
             base,
-            base_blocks: object.blocks.clone(),
-            base_len: object.size,
+            base_blocks: manifest.blocks.clone(),
+            base_len: manifest.size,
             blocks: BlockHashes::default(),
             current: sha2::Sha256::new(),
             current_len: 0,
@@ -208,7 +224,6 @@ mod tests {
     use rand::{RngExt, SeedableRng};
 
     use super::*;
-    use crate::blobs::BlobKey;
 
     const BLOCK: u64 = BLOCK_BYTES;
     /// Seeds of the random rehash test: each builds about 20 MiB of result.
@@ -356,7 +371,7 @@ mod tests {
         steps
     }
 
-    /// The rehash of a random part-copy result equals the content hash and block hashes of
+    /// The rehash of a random delta result equals the content hash and block hashes of
     /// its bytes hashed from scratch.
     #[tokio::test]
     async fn rehash_equals_hashing_the_result() {
@@ -366,15 +381,14 @@ mod tests {
             let base = pseudo_random_bytes(base_len, rng.random());
             let mut base_hasher = ContentHasher::new();
             base_hasher.update(&base);
-            let (base_hash, base_blocks) = base_hasher.finish();
-            let object = StoredObject {
-                key: BlobKey::from_stored("test/base".into()),
-                size: base_len,
-                hash: base_hash,
+            let (_, base_blocks) = base_hasher.finish();
+            let manifest = Manifest {
+                ids: Vec::new(),
                 blocks: base_blocks,
+                size: base_len,
             };
             let mut rehasher =
-                Rehasher::new(BaseSource::Inline(Bytes::from(base.clone())), &object);
+                Rehasher::new(BaseSource::Inline(Bytes::from(base.clone())), &manifest);
             let mut result = Vec::new();
             for step in random_steps(&mut rng, &base) {
                 match step {

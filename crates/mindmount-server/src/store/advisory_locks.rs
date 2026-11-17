@@ -60,11 +60,9 @@ pub async fn lock_paths(
 }
 
 /// What a two-integer advisory lock (`lock_class`) is taken on. Each class is the first
-/// integer of the lock, so a key and a folder with the same name never share a lock.
+/// integer of the lock, so names of two classes never share a lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockClass {
-    /// An S3 object key: every transaction that adds or removes a reference to it.
-    Key = 1,
     /// A folder whose history rows a transaction starts or ends.
     Folder = 2,
 }

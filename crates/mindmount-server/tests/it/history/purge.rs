@@ -1,7 +1,8 @@
 //! Purge (spec 10): an admin removes the past under a folder (the versions at or below the
 //! path, and those of the files now there), never a file's present version and never an
-//! open folder row. Each removed key is queued only when no node and no version references
-//! it any more, so the versions left keep their content.
+//! open folder row. Every chunk id a removed version held is queued, and the delete worker
+//! deletes only the ones no node and no version holds, so the versions left keep their
+//! content.
 //!
 //! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
@@ -19,8 +20,11 @@ use super::invariant;
 use super::policy::{folder_rows, history_on, version_count};
 use super::write::{VersionRow, contents, delete, kinds, large, seed, versions_at};
 use super::{changes, historian};
-use crate::blobs::{object_key, queued};
+use crate::blobs::{chunk_ids, queued};
 use crate::common::{self, Actor, JwtIssuer, TestApp, assert_refused, clock, p};
+use crate::object_queue::{PAST_THE_GRACE_MINUTES, delete_pass};
+use mindmount_server::store::object_queue::DeletePass;
+use uuid::Uuid;
 
 /// The size of each large file the tests write: one byte over the inline limit.
 const LARGE_BYTES: u64 = mindmount_proto::DEFAULT_INLINE_MAX_BYTES as u64 + 1;
@@ -94,11 +98,16 @@ async fn created_at(app: &TestApp, change: i64) -> DateTime<Utc> {
         .unwrap()
 }
 
-fn keys(versions: &[VersionRow]) -> Vec<Option<&str>> {
-    versions
-        .iter()
-        .map(|version| version.object_key.as_deref())
-        .collect()
+fn chunk_sets(versions: &[VersionRow]) -> Vec<Option<BTreeSet<Uuid>>> {
+    versions.iter().map(VersionRow::chunk_set).collect()
+}
+
+/// Runs the delete worker once the queue is past its grace; it deletes nothing a row holds.
+async fn worker_pass(app: &TestApp) -> DeletePass {
+    clock::age(app, PAST_THE_GRACE_MINUTES).await;
+    let pass = delete_pass(app).await;
+    common::bucket::assert_every_chunk_accounted_for(app).await;
+    pass
 }
 
 /// A purge row as the table owner reads it: its node, carrier, path and context.
@@ -140,9 +149,9 @@ async fn purge_removes_the_past_and_keeps_the_present() {
     seed(&app, "/docs/a.md", "one").await;
     seed(&app, "/docs/a.md", "two").await;
     large(&app, "/docs/big.bin", 1).await;
-    let old_key = object_key(&app, "/docs/big.bin").await;
+    let old = chunk_ids(&app, "/docs/big.bin").await;
     large(&app, "/docs/big.bin", 2).await;
-    let new_key = object_key(&app, "/docs/big.bin").await;
+    let new = chunk_ids(&app, "/docs/big.bin").await;
     seed(&app, "/elsewhere/c.md", "c").await;
 
     let purged = purge(&app, &request("/docs")).await;
@@ -160,11 +169,11 @@ async fn purge_removes_the_past_and_keeps_the_present() {
         "the present version stays"
     );
     assert_eq!(
-        keys(&versions_at(&app, "/docs/big.bin").await),
-        [Some(new_key.as_str())]
+        chunk_sets(&versions_at(&app, "/docs/big.bin").await),
+        [Some(new.clone())]
     );
-    assert_eq!(queued(&app).await, BTreeSet::from([old_key]));
-    assert_eq!(object_key(&app, "/docs/big.bin").await, new_key);
+    assert_eq!(queued(&app).await, old);
+    assert_eq!(chunk_ids(&app, "/docs/big.bin").await, new);
 
     let again = purge(&app, &request("/docs")).await;
     assert_eq!(again, PurgeResponse::default(), "only the present is left");
@@ -221,6 +230,7 @@ async fn dry_run_counts_without_removing() {
     seed(&app, "/docs/a.md", "one").await;
     seed(&app, "/docs/a.md", "two").await;
     large(&app, "/docs/big.bin", 1).await;
+    let deleted = chunk_ids(&app, "/docs/big.bin").await;
     delete(&app, "/docs/big.bin").await;
     let before = version_count(&app).await;
 
@@ -237,7 +247,7 @@ async fn dry_run_counts_without_removing() {
         }
     );
     assert_eq!(version_count(&app).await, before, "nothing removed");
-    assert!(queued(&app).await.is_empty());
+    assert_eq!(queued(&app).await, deleted, "a dry run queues nothing");
     assert!(
         purge_rows(&app).await.is_empty(),
         "a dry run is not audited"
@@ -254,12 +264,12 @@ async fn purge_by_path_keeps_content_of_older_versions() {
     history_on(&app, "/w", 30).await;
     seed(&app, "/w/x/f.md", "one").await;
     large(&app, "/w/x/big.bin", 1).await;
-    let first_key = object_key(&app, "/w/x/big.bin").await;
+    let first = chunk_ids(&app, "/w/x/big.bin").await;
     move_to(&app, "/w/x/f.md", "/w/mid/f.md").await;
     move_to(&app, "/w/x/big.bin", "/w/mid/big.bin").await;
     seed(&app, "/w/mid/f.md", "two").await;
     large(&app, "/w/mid/big.bin", 2).await;
-    let second_key = object_key(&app, "/w/mid/big.bin").await;
+    let second = chunk_ids(&app, "/w/mid/big.bin").await;
     move_to(&app, "/w/mid/f.md", "/w/y/f.md").await;
     move_to(&app, "/w/mid/big.bin", "/w/y/big.bin").await;
 
@@ -275,12 +285,13 @@ async fn purge_by_path_keeps_content_of_older_versions() {
         [Some(&b"one"[..])]
     );
     assert_eq!(
-        keys(&versions_at(&app, "/w/x/big.bin").await),
-        [Some(first_key.as_str())]
+        chunk_sets(&versions_at(&app, "/w/x/big.bin").await),
+        [Some(first.clone())]
     );
-    assert!(
-        queued(&app).await.is_empty(),
-        "the first key has a version at /w/x, the second the live file"
+    let pass = worker_pass(&app).await;
+    assert_eq!(
+        pass.deleted, 0,
+        "the first chunks have a version at /w/x, the second the live file"
     );
 
     // A file's own past follows it: a purge of its current folder takes its versions from
@@ -289,44 +300,54 @@ async fn purge_by_path_keeps_content_of_older_versions() {
     assert_eq!(purged.versions, 2, "the creates at /w/x");
     assert_eq!(kinds(&versions_at(&app, "/w/y/f.md").await), ["move"]);
     assert_eq!(
-        keys(&versions_at(&app, "/w/y/big.bin").await),
-        [Some(second_key.as_str())]
+        chunk_sets(&versions_at(&app, "/w/y/big.bin").await),
+        [Some(second.clone())]
     );
-    assert_eq!(queued(&app).await, BTreeSet::from([first_key]));
+    assert_eq!(queued(&app).await, first);
+    assert_eq!(worker_pass(&app).await.deleted, first.len());
+    let objects = common::bucket::object_ids(&app).await;
+    assert!(objects.is_disjoint(&first) && objects.is_superset(&second));
 }
 
 #[tokio::test]
-async fn purge_keeps_a_key_the_live_file_or_a_kept_version_uses() {
+async fn purge_keeps_the_chunks_the_live_file_or_a_kept_version_holds() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     history_on(&app, "/a", 30).await;
     history_on(&app, "/b", 30).await;
 
-    // The live file uses the key of the version purged.
+    // The live file holds the chunks of the version purged.
     large(&app, "/docs/live.bin", 1).await;
-    let live_key = object_key(&app, "/docs/live.bin").await;
+    let live = chunk_ids(&app, "/docs/live.bin").await;
     move_to(&app, "/docs/live.bin", "/plain/live.bin").await;
     assert_eq!(purge(&app, &request("/docs")).await.versions, 1);
-    assert!(queued(&app).await.is_empty(), "the live file uses the key");
-    assert_eq!(object_key(&app, "/plain/live.bin").await, live_key);
+    assert_eq!(
+        queued(&app).await,
+        live,
+        "queued, though the live file holds them"
+    );
+    assert_eq!(worker_pass(&app).await.deleted, 0);
+    assert_eq!(chunk_ids(&app, "/plain/live.bin").await, live);
 
-    // A version outside the purged folder shares the key.
+    // A version outside the purged folder shares the chunks.
     large(&app, "/a/big.bin", 1).await;
-    let shared_key = object_key(&app, "/a/big.bin").await;
+    let shared = chunk_ids(&app, "/a/big.bin").await;
     move_to(&app, "/a/big.bin", "/b/big.bin").await;
     large(&app, "/b/big.bin", 2).await;
     assert_eq!(purge(&app, &request("/a")).await.versions, 1);
     assert_eq!(
-        keys(&versions_at(&app, "/b/big.bin").await)[0],
-        Some(shared_key.as_str())
+        chunk_sets(&versions_at(&app, "/b/big.bin").await)[0],
+        Some(shared.clone())
     );
-    assert!(
-        queued(&app).await.is_empty(),
-        "the move version at /b keeps it"
+    assert_eq!(
+        worker_pass(&app).await.deleted,
+        0,
+        "the move version at /b keeps them"
     );
 
     assert_eq!(purge(&app, &request("/b")).await.versions, 1);
-    assert_eq!(queued(&app).await, BTreeSet::from([shared_key]));
+    assert_eq!(queued(&app).await, shared);
+    assert_eq!(worker_pass(&app).await.deleted, shared.len());
 }
 
 #[tokio::test]
@@ -366,7 +387,7 @@ async fn purge_of_a_deleted_files_versions() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/docs/big.bin", 1).await;
-    let key = object_key(&app, "/docs/big.bin").await;
+    let ids = chunk_ids(&app, "/docs/big.bin").await;
     delete(&app, "/docs/big.bin").await;
     assert_eq!(
         kinds(&versions_at(&app, "/docs/big.bin").await),
@@ -383,7 +404,7 @@ async fn purge_of_a_deleted_files_versions() {
         "a deleted file has no present: its delete version goes too"
     );
     assert_eq!(version_count(&app).await, 0);
-    assert_eq!(queued(&app).await, BTreeSet::from([key]));
+    assert_eq!(queued(&app).await, ids);
 }
 
 #[tokio::test]

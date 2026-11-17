@@ -3,8 +3,13 @@
 //! are `mindmount_proto::delta`; this module applies a decoded delta to a stored base.
 
 mod apply;
-mod part_copy;
-mod plan;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the delta's block builder takes these hashes up next"
+    )
+)]
 mod rehash;
 
-pub use apply::{BaseContent, BaseStored, PART_COPY_MIN_BASE_BYTES, apply_delta};
+pub use apply::{BaseContent, BaseStored, apply_delta};

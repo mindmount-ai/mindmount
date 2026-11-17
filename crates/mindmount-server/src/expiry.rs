@@ -10,7 +10,6 @@ use crate::app::AppState;
 use crate::error::{AppResult, DbContext};
 use crate::store::folder_versions::remove_expired;
 use crate::store::ids::TenantId;
-use crate::store::object_queue::delete_grace;
 use crate::store::sql_count;
 use crate::store::versions::{Released, release};
 
@@ -24,8 +23,6 @@ pub struct ExpiryPass {
     pub removed: u64,
     /// Folder rows removed.
     pub folder_rows: u64,
-    /// The size of the objects queued for deletion because their last reference went.
-    pub bytes_queued: u64,
 }
 
 /// The oldest `$2` versions whose window passed, on the database clock, each with whether
@@ -57,10 +54,12 @@ pub const LOCK_VERSIONS_SQL: &str = "SELECT v.change_id FROM versions v
      FOR UPDATE OF v SKIP LOCKED";
 
 /// The tenant's history size for the gauges, in one aggregate: off the request path, at the
-/// maintenance interval.
+/// maintenance interval. Logical bytes: inline bytes plus each chunked version's size, so
+/// chunks that versions share count once per version; the storage they take is what the
+/// chunk check and the benchmark's sizes report.
 const HISTORY_SIZE_SQL: &str = "SELECT count(*),
             coalesce(sum(octet_length(content)), 0)::bigint
-              + coalesce(sum(size_bytes) FILTER (WHERE object_key IS NOT NULL), 0)::bigint
+              + coalesce(sum(size_bytes) FILTER (WHERE chunk_ids IS NOT NULL), 0)::bigint
      FROM versions WHERE tenant_id = $1";
 
 #[derive(sqlx::FromRow)]
@@ -97,19 +96,18 @@ pub async fn run_expiry_pass(state: &AppState, tenant: TenantId) -> AppResult<Ex
     Ok(ExpiryPass {
         removed: released.count,
         folder_rows,
-        bytes_queued: released.bytes_queued,
     })
 }
 
 /// One batch: reads the oldest expired versions, locks their live files, then the versions
-/// (both `SKIP LOCKED`), and releases the versions it holds (the key locks come last, in
+/// (both `SKIP LOCKED`), and releases the versions it holds (their chunk ids queued last, in
 /// `release`). A version of a deleted file needs no node lock. A file read as gone that has
 /// come back (an undelete committed before the version lock) is left to the next pass, which
 /// locks its node first (`LOCK_VERSIONS_SQL`). An undelete still uncommitted then is not seen,
 /// and that is safe: it holds its source version `FOR SHARE` (skipped here), it adds a new
-/// version rather than changing the old ones, its pointer names only that new version, and its
-/// key references are under the key locks `release` takes. Returns what it removed and how
-/// many candidates it read.
+/// version rather than changing the old ones, its pointer names only that new version, and the
+/// chunk ids it copies come from the rows it holds, which the delete worker's check sees.
+/// Returns what it removed and how many candidates it read.
 async fn expire_versions_batch(state: &AppState, tenant: TenantId) -> AppResult<(Released, usize)> {
     let mut tx = state.db.tenant_tx(tenant).await?;
     let candidates: Vec<Candidate> = sqlx::query_as(EXPIRED_VERSIONS_SQL)
@@ -130,7 +128,7 @@ async fn expire_versions_batch(state: &AppState, tenant: TenantId) -> AppResult<
         .collect();
     let locked_nodes: Vec<NodeId> = locked_nodes.into_iter().collect();
     let held = lock_versions(&mut tx, tenant, &removable, &locked_nodes).await?;
-    let released = release(&mut tx, tenant, &held, delete_grace(&state.config)).await?;
+    let released = release(&mut tx, tenant, &held).await?;
     tx.commit().await?;
     Ok((released, candidates.len()))
 }

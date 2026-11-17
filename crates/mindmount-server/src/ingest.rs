@@ -1,30 +1,20 @@
 use std::fmt::Display;
+use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use mindmount_proto::content_hash::{BlockHashes, ContentHash, ContentHasher};
 use sha2::Digest;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::blobs::{BlobKey, BlobStore, BlobUpload};
+use crate::blobs::BlobStore;
+use crate::chunks::manifest::{CHUNK_BYTES, Manifest};
+use crate::chunks::upload::{ChunkUploads, ChunkWriter};
 use crate::config::Config;
 use crate::db::Db;
-use crate::error::{AppError, AppResult, error_chain};
+use crate::error::{AppError, AppResult};
 use crate::store::ids::{Sha256, TenantId};
-use crate::store::object_queue::{UploadGuard, register_upload};
-use crate::telemetry::{self, ObjectWrite};
-
-/// Content in object storage: its key, with what every row that names the key stores next to
-/// it. Copying a key means copying this whole value, so a key never travels without its
-/// block hashes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredObject {
-    pub key: BlobKey,
-    pub size: u64,
-    pub hash: ContentHash,
-    pub blocks: BlockHashes,
-}
 
 #[derive(Debug)]
 pub enum Stored {
@@ -32,8 +22,8 @@ pub enum Stored {
     Text(String),
     /// Any other content kept in Postgres (`content_bytes`).
     Bytes(Bytes),
-    /// Content in object storage (`object_key`, `content_blocks`).
-    Blob(StoredObject),
+    /// Content in object storage: its chunks (`chunk_ids`, `content_blocks`).
+    Chunks(Manifest),
 }
 
 impl Stored {
@@ -72,13 +62,14 @@ pub struct Ingested {
     pub stored: Stored,
     pub hash: ContentHash,
     pub size: u64,
-    /// The pending upload of `Stored::Blob` content: its heartbeat runs until the request's
-    /// write ends, lock waits and commit included, and a write that does not commit queues it.
-    pub upload: Option<UploadGuard>,
+    /// The pending uploads of `Stored::Chunks` content: their heartbeat runs until the
+    /// request's write ends, lock waits and commit included, and a write that does not commit
+    /// queues them.
+    pub upload: Option<ChunkUploads>,
 }
 
 impl Ingested {
-    /// The write that stores this content committed: its upload is adopted.
+    /// The write that stores this content committed: its uploads are adopted.
     pub fn adopted(&mut self) {
         if let Some(upload) = self.upload.take() {
             upload.adopted();
@@ -116,8 +107,8 @@ impl ExpectedContent {
 pub struct IngestLimits {
     pub inline_max: usize,
     pub max_file_bytes: u64,
-    /// The blob store bounds its memory only for writes of at most this size.
-    pub part_bytes: usize,
+    /// Chunk `PUT`s in flight per upload (`upload_chunks_in_flight`).
+    pub chunks_in_flight: usize,
     pub key_prefix: String,
     /// How long a large upload waits for an upload slot before it is told to retry.
     pub slot_wait: Duration,
@@ -131,7 +122,7 @@ impl IngestLimits {
         Self {
             inline_max,
             max_file_bytes: config.limits.upload.max_file_bytes,
-            part_bytes: config.limits.upload.upload_part_bytes,
+            chunks_in_flight: config.limits.upload.upload_chunks_in_flight,
             key_prefix: config.blobs.prefix.clone(),
             slot_wait: config.limits.upload.upload_slot_wait,
         }
@@ -266,17 +257,17 @@ pub(crate) async fn upload_slot<'a>(
 
 /// Buffers at most `inline_max` bytes (`hold_inline_head`). A body that ends within that is
 /// stored in Postgres, whatever its content, as text or bytes by the upload rule
-/// (`Stored::inline`). Otherwise the buffered prefix and the rest of the stream go to object
-/// storage, hashed chunk by chunk, under a new key registered as a pending upload
-/// (`register_upload`) before the first byte. The content hash and block hashes are always
-/// computed; `expected` is checked once the body has ended. On an error while uploading,
-/// including a mismatch, the multipart upload is aborted and the key queued. A failed
-/// `finish`, a failed abort, or a cancelled request leaves the parts to the bucket's
-/// abort-incomplete-uploads lifecycle rule (`migrate --s3-lifecycle`).
+/// (`Stored::inline`). Otherwise the buffered prefix and the rest of the stream are cut into
+/// 4 MiB chunks, each a new object written with one `PUT` (`ChunkWriter`), its id registered
+/// as a pending upload before its first byte. Every chunk is new: a full upload never
+/// compares blocks with the old content. The content hash and block hashes are always
+/// computed, and the block hashes are the chunks'; `expected` is checked once the body has
+/// ended. On an error, including a mismatch, the chunks' pending uploads are queued when
+/// `ChunkUploads` drops.
 pub async fn ingest<S>(
     mut body: S,
     db: &Db,
-    blobs: &dyn BlobStore,
+    blobs: &Arc<dyn BlobStore>,
     tenant: TenantId,
     limits: &IngestLimits,
     expected: ExpectedContent,
@@ -293,58 +284,35 @@ where
         };
 
     let _permit = upload_slot(upload_slots, limits.slot_wait).await?;
-    let key = BlobKey::for_new_blob(&limits.key_prefix, tenant);
-    let pending = register_upload(db, tenant, &key).await?;
-    let mut upload = blobs.start_upload(&key).await?;
-    let pumped = pump(
-        upload.as_mut(),
-        limits.part_bytes,
-        Bytes::from(head),
-        overflow,
-        &mut body,
-        &mut progress,
-    )
-    .await;
+    let mut writer = ChunkWriter::new(
+        db,
+        blobs.clone(),
+        &limits.key_prefix,
+        tenant,
+        limits.chunks_in_flight,
+    );
+    cut_into_chunks(&mut writer, &head, overflow, &mut body, &mut progress).await?;
+    let (ids, upload) = writer.finish().await?;
     let size = progress.size;
     let hashes = progress.finish();
-    if let Err(error) = pumped.and_then(|()| expected.check(&hashes)) {
-        if let Err(abort) = upload.abort().await {
-            tracing::warn!(error = %error_chain(&abort), "multipart abort failed; the bucket's abort-incomplete-uploads rule will reap it");
-        }
-        return Err(error);
-    }
-    upload.finish().await?;
+    expected.check(&hashes)?;
     Ok(Ingested {
-        stored: Stored::Blob(StoredObject {
-            key,
-            size,
-            hash: hashes.hash,
+        stored: Stored::Chunks(Manifest {
+            ids,
             blocks: hashes.blocks,
+            size,
         }),
         hash: hashes.hash,
         size,
-        upload: Some(pending),
+        upload: Some(upload),
     })
 }
 
-async fn write_in_parts(
-    upload: &mut dyn BlobUpload,
-    part_bytes: usize,
-    mut chunk: Bytes,
-) -> AppResult<()> {
-    while !chunk.is_empty() {
-        let part = chunk.split_to(part_bytes.min(chunk.len()));
-        let part_len = part.len() as u64;
-        upload.write(part).await?;
-        telemetry::record_object_bytes(ObjectWrite::Uploaded, part_len);
-    }
-    Ok(())
-}
-
-async fn pump<S>(
-    upload: &mut dyn BlobUpload,
-    part_bytes: usize,
-    head: Bytes,
+/// Cuts `head`, then `overflow`, then the rest of `body` into chunks of `CHUNK_BYTES` (the
+/// last one shorter) and hands each to `writer` once it is whole.
+async fn cut_into_chunks<S>(
+    writer: &mut ChunkWriter,
+    head: &[u8],
     overflow: Bytes,
     body: &mut S,
     progress: &mut Progress,
@@ -352,12 +320,34 @@ async fn pump<S>(
 where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
-    write_in_parts(upload, part_bytes, head).await?;
-    write_in_parts(upload, part_bytes, overflow).await?;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        progress.absorb(&chunk)?;
-        write_in_parts(upload, part_bytes, chunk).await?;
+    let chunk_len = usize::try_from(CHUNK_BYTES)
+        .map_err(|_| AppError::internal("the chunk size does not fit usize"))?;
+    let mut chunk = BytesMut::with_capacity(chunk_len);
+    let mut piece = Bytes::copy_from_slice(head);
+    let mut overflow = Some(overflow);
+    loop {
+        while !piece.is_empty() {
+            let take = (chunk_len - chunk.len()).min(piece.len());
+            chunk.extend_from_slice(&piece.split_to(take));
+            if chunk.len() == chunk_len {
+                writer.write(chunk.split().freeze(), false).await?;
+                chunk.reserve(chunk_len);
+            }
+        }
+        piece = match overflow.take() {
+            Some(overflow) => overflow,
+            None => match body.next().await {
+                Some(next) => {
+                    let next = next?;
+                    progress.absorb(&next)?;
+                    next
+                }
+                None => break,
+            },
+        };
+    }
+    if !chunk.is_empty() {
+        writer.write(chunk.freeze(), true).await?;
     }
     Ok(())
 }

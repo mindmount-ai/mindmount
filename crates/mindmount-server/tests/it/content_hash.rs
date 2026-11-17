@@ -114,8 +114,9 @@ async fn expected_hash_mismatch_is_422_and_stores_nothing() {
             "{path}: nothing stored"
         );
     }
-    wait_until("the refused upload's key is queued", async || {
-        (queued(&app).await.len() == 1).then_some(())
+    wait_until("the refused upload's chunks are queued", async || {
+        let written = crate::common::bucket::object_ids(&app).await;
+        (written.len() == 3 && queued(&app).await.is_superset(&written)).then_some(())
     })
     .await;
 

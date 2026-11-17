@@ -2491,7 +2491,7 @@ async fn a_batch_touches_no_s3() {
     assert_eq!(
         count(
             &app,
-            "SELECT count(*) FROM nodes WHERE object_key IS NOT NULL"
+            "SELECT count(*) FROM nodes WHERE chunk_ids IS NOT NULL"
         )
         .await,
         0

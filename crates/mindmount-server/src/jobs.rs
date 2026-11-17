@@ -221,7 +221,6 @@ pub async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()>
         Ok(expired) if *expired != ExpiryPass::default() => tracing::info!(
             versions = expired.removed,
             folder_rows = expired.folder_rows,
-            bytes_queued = expired.bytes_queued,
             "history expiry"
         ),
         Ok(_) => {}

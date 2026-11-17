@@ -17,19 +17,19 @@ use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::types::{ChangeOp, EntryMeta};
 use mindmount_proto::wire::At;
 use mindmount_proto::wire::routes::{RESTORE, TENANT_SETTINGS, VERSIONS};
-use mindmount_server::blobs::BlobKey;
 use mindmount_server::expiry::{
     EXPIRED_VERSIONS_SQL, ExpiryPass, LOCK_VERSIONS_SQL, run_expiry_pass,
 };
-use mindmount_server::store::object_queue::{self, OBJECT_DELETE_GRACE};
+use mindmount_server::store::object_queue::queue_dropped;
 use reqwest::Method;
 
 use super::invariant::{self, Model};
 use super::policy::{history_off, history_on};
 use super::write::{delete, kinds, large, pointer, same_minute, seed, versions_at};
-use crate::blobs::{object_key, queued};
+use crate::blobs::{chunk_ids, queued};
 use crate::common::{self, Actor, TestApp, assert_refused, bucket, clock, p, stored_content};
 use crate::folders::delete_folder;
+use crate::object_queue::{PAST_THE_GRACE_MINUTES, delete_pass};
 
 const DAY_MINUTES: i64 = 24 * 60;
 /// How long a test waits for a request or a pass it expects to finish.
@@ -155,7 +155,7 @@ async fn age_days(app: &TestApp, days: i64) {
 }
 
 /// The start change of the file's version at `path` of `kind`.
-async fn version_of_kind(app: &TestApp, path: &str, kind: &str) -> i64 {
+pub(crate) async fn version_of_kind(app: &TestApp, path: &str, kind: &str) -> i64 {
     versions_at(app, path)
         .await
         .into_iter()
@@ -400,23 +400,24 @@ async fn if_match_guards_the_destination() {
 }
 
 #[tokio::test]
-async fn restoring_a_deleted_large_file_reuses_the_versions_key() {
+async fn restoring_a_deleted_large_file_reuses_the_versions_chunks() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 1).await;
     large(&app, "/docs/big.bin", 1).await;
-    let key = object_key(&app, "/docs/big.bin").await;
+    let ids = chunk_ids(&app, "/docs/big.bin").await;
     let first = latest(&app).await;
     delete(&app, "/docs/big.bin").await;
     let objects = bucket::objects(&app).await;
 
     restore(&app, &request("/docs/big.bin", first)).await;
-    assert_eq!(object_key(&app, "/docs/big.bin").await, key, "the same key");
+    assert_eq!(
+        chunk_ids(&app, "/docs/big.bin").await,
+        ids,
+        "the same chunks"
+    );
     assert_eq!(bucket::objects(&app).await, objects, "no copy");
     let restored = versions_at(&app, "/docs/big.bin").await;
-    assert_eq!(
-        restored.last().unwrap().object_key.as_deref(),
-        Some(key.as_str())
-    );
+    assert_eq!(restored.last().unwrap().chunk_set(), Some(ids.clone()));
 
     age_days(&app, 2).await;
     let pass = expire(&app).await;
@@ -425,113 +426,74 @@ async fn restoring_a_deleted_large_file_reuses_the_versions_key() {
         kinds(&versions_at(&app, "/docs/big.bin").await),
         ["restore"]
     );
-    assert!(
-        queued(&app).await.is_empty(),
-        "the restored file uses the key"
-    );
+    assert_worker_keeps(&app, &ids).await;
     assert_eq!(body(&app, "/docs/big.bin").await.first(), Some(&1));
 }
 
+/// The delete worker, run once the queue is past its grace, deletes none of `ids`: a row
+/// holds each of them.
+async fn assert_worker_keeps(app: &TestApp, ids: &BTreeSet<uuid::Uuid>) {
+    clock::age(app, PAST_THE_GRACE_MINUTES).await;
+    delete_pass(app).await;
+    assert!(queued(app).await.is_disjoint(ids));
+    assert!(bucket::object_ids(app).await.is_superset(ids));
+    bucket::assert_every_chunk_accounted_for(app).await;
+}
+
 #[tokio::test]
-async fn a_restore_to_another_path_shares_the_key_between_two_files() {
+async fn a_restore_to_another_path_shares_the_chunks_between_two_files() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/docs/a.bin", 1).await;
-    let key = object_key(&app, "/docs/a.bin").await;
+    let ids = chunk_ids(&app, "/docs/a.bin").await;
     let first = latest(&app).await;
 
     for to in ["/docs/b.bin", "/plain/c.bin"] {
         let mut copy = request("/docs/a.bin", first);
         copy.to = Some(p(to));
         restore(&app, &copy).await;
-        assert_eq!(object_key(&app, to).await, key);
+        assert_eq!(chunk_ids(&app, to).await, ids);
     }
     delete(&app, "/plain/c.bin").await;
-    assert!(
-        queued(&app).await.is_empty(),
-        "a.bin's versions still use it"
+    assert_eq!(
+        queued(&app).await,
+        ids,
+        "queued, though a.bin and its versions hold them"
     );
+    assert_worker_keeps(&app, &ids).await;
     delete(&app, "/docs/b.bin").await;
-    assert!(
-        queued(&app).await.is_empty(),
-        "a.bin and the versions still use it"
-    );
+    assert_worker_keeps(&app, &ids).await;
     assert_eq!(body(&app, "/docs/a.bin").await.first(), Some(&1));
 }
 
+/// An expiry of the source holds its row and queues its chunks; the restore waits for the
+/// row, then finds the source gone. (A restore that holds its source first is in
+/// `chunks::races`.)
 #[tokio::test]
-async fn a_restore_racing_the_expiry_of_its_source_keeps_the_object_or_is_not_found() {
+async fn a_restore_whose_source_expires_first_is_not_found() {
     let app = TestApp::spawn().await;
     let tenant = app.tenant_id().await;
     history_on(&app, "/docs", 1).await;
     large(&app, "/docs/big.bin", 1).await;
-    let key = object_key(&app, "/docs/big.bin").await;
-    let blob_key = BlobKey::from_stored(key.clone());
-    let first = latest(&app).await;
-    delete(&app, "/docs/big.bin").await;
+    let ids = chunk_ids(&app, "/docs/big.bin").await;
     let source = version_of_kind(&app, "/docs/big.bin", "create").await;
-
-    // The restore holds its source `FOR SHARE` and waits for the key lock: a pass skips it.
-    let mut owner = app.state.db.tenant_tx(tenant).await.unwrap();
-    let owner_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *owner)
-        .await
-        .unwrap();
-    age_days(&app, 2).await;
-    object_queue::lock_keys(&mut owner, tenant, &[&blob_key])
-        .await
-        .unwrap();
-    let waiting = tokio::spawn(
-        app.root()
-            .request(Method::POST, RESTORE)
-            .json(&request("/docs/big.bin", first))
-            .send(),
-    );
-    common::wait_until_blocked_by(&app, owner_pid).await;
-    let pass = expire(&app).await;
-    assert_eq!(
-        pass.removed, 1,
-        "only the delete version: the restore holds its source"
-    );
-    assert!(!waiting.is_finished());
-    owner.rollback().await.unwrap();
-    let response = tokio::time::timeout(FINISH_LIMIT, waiting)
-        .await
-        .expect("the restore finishes once the key lock is free")
-        .unwrap()
-        .unwrap();
-    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
-    invariant::check(&app, None).await;
-    assert_eq!(object_key(&app, "/docs/big.bin").await, key);
-    assert!(
-        versions_at(&app, "/docs/big.bin")
-            .await
-            .iter()
-            .any(|v| v.change_id == source)
-    );
-    expire(&app).await;
-    assert!(
-        queued(&app).await.is_empty(),
-        "the restored file uses the key"
-    );
-
-    // The other order: an expiry of the source holds its row and the key; the restore
-    // waits, then finds the source gone.
     delete(&app, "/docs/big.bin").await;
     let gone_at = latest(&app).await;
-    let restored = version_of_kind(&app, "/docs/big.bin", "restore").await;
+
     let mut owner = app.state.db.tenant_tx(tenant).await.unwrap();
     let owner_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *owner)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM versions WHERE tenant_id = $1 AND change_id = $2")
-        .bind(tenant)
-        .bind(restored)
-        .execute(&mut *owner)
-        .await
-        .unwrap();
-    object_queue::release_keys(&mut owner, tenant, &[&blob_key], OBJECT_DELETE_GRACE)
+    let dropped: Option<Vec<uuid::Uuid>> = sqlx::query_scalar(
+        "DELETE FROM versions WHERE tenant_id = $1 AND change_id = $2 RETURNING chunk_ids",
+    )
+    .bind(tenant)
+    .bind(source)
+    .fetch_one(&mut *owner)
+    .await
+    .unwrap();
+    queue_dropped(&mut owner, tenant, &dropped.unwrap_or_default())
         .await
         .unwrap();
     let waiting = tokio::spawn(
@@ -552,7 +514,7 @@ async fn a_restore_racing_the_expiry_of_its_source_keeps_the_object_or_is_not_fo
         .unwrap()
         .unwrap();
     assert_refused(response, 404, ErrorCode::NotFound).await;
-    assert_eq!(queued(&app).await, BTreeSet::from([key]));
+    assert_eq!(queued(&app).await, ids);
     assert_eq!(app.root().get_file("/docs/big.bin").await.status(), 404);
     invariant::check(&app, None).await;
 }
@@ -713,16 +675,16 @@ async fn blocked_by(app: &TestApp, blocker_pid: i32) -> i64 {
     .unwrap()
 }
 
-/// A save of the live source holds its node row and the key lock, then updates the version a
-/// copy restores. The restore locks the source's row first, so it waits rather than holding
-/// the version and waiting for the key (a deadlock).
+/// A save of the live source holds its node row, then updates the version a copy restores.
+/// The restore locks the source's row first, so it waits rather than holding the version the
+/// save then waits for.
 #[tokio::test]
 async fn a_copy_restore_waits_for_a_save_of_its_live_source() {
     let app = TestApp::spawn().await;
     let tenant = app.tenant_id().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/docs/a.bin", 1).await;
-    let key = BlobKey::from_stored(object_key(&app, "/docs/a.bin").await);
+    let ids = chunk_ids(&app, "/docs/a.bin").await;
     let first = latest(&app).await;
     let source = version_of_kind(&app, "/docs/a.bin", "create").await;
     let node = node_id(&app, "/docs/a.bin").await;
@@ -736,9 +698,6 @@ async fn a_copy_restore_waits_for_a_save_of_its_live_source() {
         .bind(tenant)
         .bind(node)
         .execute(&mut *saver)
-        .await
-        .unwrap();
-    object_queue::lock_keys(&mut saver, tenant, &[&key])
         .await
         .unwrap();
     let mut copy = request("/docs/a.bin", first);
@@ -766,7 +725,7 @@ async fn a_copy_restore_waits_for_a_save_of_its_live_source() {
         .unwrap();
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
     invariant::check(&app, None).await;
-    assert_eq!(object_key(&app, "/docs/b.bin").await, key.as_str());
+    assert_eq!(chunk_ids(&app, "/docs/b.bin").await, ids);
 }
 
 /// Two restores bring one deleted file back at two paths at once: one returns it, the other
@@ -777,17 +736,20 @@ async fn two_concurrent_undeletes_of_one_file_return_it_once() {
     let tenant = app.tenant_id().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/docs/a.bin", 1).await;
-    let key = BlobKey::from_stored(object_key(&app, "/docs/a.bin").await);
     let first = latest(&app).await;
+    let source = version_of_kind(&app, "/docs/a.bin", "create").await;
     delete(&app, "/docs/a.bin").await;
 
-    // Both decide on an undelete, then wait for the key lock the holder has.
+    // Both decide on an undelete, then wait for their source version, which the holder has.
     let mut holder = app.state.db.tenant_tx(tenant).await.unwrap();
     let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *holder)
         .await
         .unwrap();
-    object_queue::lock_keys(&mut holder, tenant, &[&key])
+    sqlx::query("SELECT 1 FROM versions WHERE tenant_id = $1 AND change_id = $2 FOR UPDATE")
+        .bind(tenant)
+        .bind(source)
+        .execute(&mut *holder)
         .await
         .unwrap();
     let send = |to: &str| {
@@ -1038,13 +1000,13 @@ async fn if_unchanged_since_refuses_after_a_change() {
 }
 
 #[tokio::test]
-async fn a_folder_restore_reuses_keys_and_queues_nothing() {
+async fn a_folder_restore_reuses_manifests_and_deletes_no_held_chunk() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/docs/big.bin", 1).await;
     large(&app, "/docs/gone.bin", 2).await;
-    let big = object_key(&app, "/docs/big.bin").await;
-    let gone = object_key(&app, "/docs/gone.bin").await;
+    let big = chunk_ids(&app, "/docs/big.bin").await;
+    let gone = chunk_ids(&app, "/docs/gone.bin").await;
     let then = latest(&app).await;
     next_minute(&app).await;
     large(&app, "/docs/big.bin", 3).await;
@@ -1056,13 +1018,16 @@ async fn a_folder_restore_reuses_keys_and_queues_nothing() {
     assert_eq!(answer.written, paths(&["/docs/big.bin"]));
     assert_eq!(answer.returned, paths(&["/docs/gone.bin"]));
     assert_eq!(answer.deleted, paths(&["/docs/new.bin"]));
-    assert_eq!(object_key(&app, "/docs/big.bin").await, big);
-    assert_eq!(object_key(&app, "/docs/gone.bin").await, gone);
+    assert_eq!(chunk_ids(&app, "/docs/big.bin").await, big);
+    assert_eq!(chunk_ids(&app, "/docs/gone.bin").await, gone);
     assert_eq!(bucket::objects(&app).await, objects, "no copy, no upload");
-    assert!(
-        queued(&app).await.is_empty(),
-        "every replaced or deleted key is still in a version"
+    clock::age(&app, PAST_THE_GRACE_MINUTES).await;
+    let pass = delete_pass(&app).await;
+    assert_eq!(
+        pass.deleted, 0,
+        "every replaced or deleted chunk is still in a version: {pass:?}"
     );
+    bucket::assert_every_chunk_accounted_for(&app).await;
     assert_eq!(body(&app, "/docs/big.bin").await.first(), Some(&1));
 }
 
