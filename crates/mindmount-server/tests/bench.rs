@@ -1143,6 +1143,10 @@ async fn cursor_fan_out(app: &TestApp) -> String {
         Confirmed,
         Cursor(Instant),
     }
+    // A subscribe confirms only a folder the caller can see: the folder must exist.
+    app.root()
+        .seed_text(&format!("{FAN_OUT_FOLDER}/seed.md"), "x")
+        .await;
     let address = app.base_url.trim_start_matches("http://").to_owned();
     let url = format!("{}{}", app.base_url.replacen("http", "ws", 1), routes::FEED);
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
