@@ -14,8 +14,20 @@ pub struct ChunkKey(String);
 
 impl ChunkKey {
     pub fn new(prefix: &str, tenant: TenantId, id: Uuid) -> Self {
-        let raw = format!("{prefix}/tenants/{tenant}/{CHUNKS_FOLDER}/{id}");
+        let raw = format!("{}/{id}", Self::folder(prefix, tenant));
         Self(object_store::path::Path::from(raw).to_string())
+    }
+
+    /// `{prefix}/tenants/{tenant}/chunks`, canonical: the prefix a listing of the tenant's
+    /// chunks takes.
+    pub fn folder(prefix: &str, tenant: TenantId) -> String {
+        let raw = format!("{prefix}/tenants/{tenant}/{CHUNKS_FOLDER}");
+        object_store::path::Path::from(raw).to_string()
+    }
+
+    /// The key a listing returned, as object storage wrote it.
+    pub(crate) fn listed(location: String) -> Self {
+        Self(location)
     }
 
     pub fn as_str(&self) -> &str {
@@ -51,6 +63,11 @@ mod tests {
                 "{prefix}"
             );
             assert_eq!(key.chunk_id(), Some(id), "{prefix}");
+            assert_eq!(
+                format!("{}/{id}", ChunkKey::folder(prefix, tenant)),
+                key.as_str(),
+                "{prefix}"
+            );
         }
     }
 

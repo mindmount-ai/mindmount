@@ -1,7 +1,7 @@
 //! Races between the writers that copy chunk ids, the removers that drop them, and the delete
 //! worker (spec §2, "Done when": races). Each holds one transaction at a chosen point with a
 //! lock a real writer takes, runs the other side, then lets go; every wait on another task
-//! is bounded. Each ends with every manifest id still having its object.
+//! is bounded. Each ends with the chunks check finding nothing: no orphan, nothing missing.
 
 use crate::blobs::{chunk_ids, queued};
 use crate::common;
@@ -46,7 +46,7 @@ async fn assert_worker_deletes_no_held_chunk(app: &TestApp) {
     tokio::time::timeout(WAIT, delete_pass(app))
         .await
         .expect("a delete pass finishes");
-    common::bucket::assert_every_manifest_id_has_an_object(app).await;
+    super::check::assert_check_finds_nothing(app).await;
 }
 
 /// A transaction of the app's tenant holding the lock of `folder`'s history rows, which a
@@ -373,5 +373,5 @@ async fn a_download_started_before_its_version_expires_completes() {
         received.extend_from_slice(&bytes);
     }
     assert_eq!(received, old, "the download completes");
-    common::bucket::assert_every_manifest_id_has_an_object(&app).await;
+    super::check::assert_check_finds_nothing(&app).await;
 }

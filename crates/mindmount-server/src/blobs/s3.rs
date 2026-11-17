@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload};
@@ -131,5 +132,13 @@ impl BlobStore for S3BlobStore {
                 (key.clone(), result)
             })
             .collect()
+    }
+
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>> {
+        self.store
+            .list(Some(&Path::from(prefix)))
+            .map_ok(|meta| ChunkKey::listed(meta.location.to_string()))
+            .map_err(map_error)
+            .boxed()
     }
 }

@@ -49,7 +49,9 @@ pub struct BlobMeta {
 
 /// Object storage as chunked storage uses it: whole objects written with one plain `PUT`,
 /// ranged reads and bulk deletes, the same on every backend. A backend counts the requests
-/// it sends (`telemetry::count_object_requests`).
+/// it sends (`telemetry::count_object_requests`), except listings: only the check command
+/// lists (`chunks::check`), no API request does, and the backend does not say how many pages
+/// a listing took.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Writes `bytes` as the whole object `key`.
@@ -59,6 +61,9 @@ pub trait BlobStore: Send + Sync {
     /// Deletes every key (S3 `DeleteObjects`, up to 1,000 keys a call) and answers for each
     /// one. A key already gone counts as deleted.
     async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)>;
+    /// Every key under the folder `prefix` (S3 `ListObjectsV2`, paged as the stream is read),
+    /// in key order.
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>>;
 }
 
 pub fn build_blob_store(config: &BlobConfig) -> Result<Arc<dyn BlobStore>, BlobError> {

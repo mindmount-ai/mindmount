@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp};
+use futures::stream::BoxStream;
 use mindmount_proto::content_hash::ContentHasher;
 use mindmount_proto::wire::routes::{LIST, STAT};
 use mindmount_server::app::AppState;
@@ -160,6 +161,9 @@ impl BlobStore for RegistrationCheck {
     }
     async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)> {
         self.inner.delete_many(keys).await
+    }
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>> {
+        self.inner.list(prefix)
     }
 }
 

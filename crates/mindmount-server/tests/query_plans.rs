@@ -16,6 +16,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
 use mindmount_proto::path::FsPath;
+use mindmount_server::chunks::check::{
+    NODE_MANIFESTS_SQL, PENDING_UPLOADS_SQL, QUEUED_DELETES_SQL, VERSION_MANIFESTS_SQL,
+};
 use mindmount_server::chunks::manifest::{LOAD_NODE_MANIFEST_SQL, LOAD_VERSION_MANIFEST_SQL};
 use mindmount_server::chunks::release::CHECK_CLAIMED_SQL;
 use mindmount_server::chunks::release::UNUSED_CHUNKS_QUERY;
@@ -1068,6 +1071,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     feed_group_reads_probe_by_key_among_many_tenants(&seeded).await;
     // Last of all: it gives the seeded files more chunk ids, after the statistics were taken.
     unused_chunks_probe_the_gin_index_among_many_tenants(&seeded).await;
+    chunks_check_reads_only_the_tenants_rows(&seeded).await;
 }
 
 /// Queued deletes and pending uploads per tenant: one in a hundred due or stale.
@@ -2370,4 +2374,53 @@ async fn add_spread_chunked_files(owner: &sqlx::PgPool, only: Option<Uuid>, firs
     .execute(owner)
     .await
     .unwrap();
+}
+
+/// The check command streams all of a tenant's manifests, pending uploads and queued
+/// deletes, once each: by design it reads every row of the tenant, and nothing of another
+/// partition. Whether it reads them through an index or reads the tenant's partition is the
+/// planner's cost choice (a small partition is read whole); what must hold is that a custom
+/// plan and a generic one, as a connection checking tenant after tenant ends up with, scan
+/// only the tenant's partition of each table.
+async fn chunks_check_reads_only_the_tenants_rows(seeded: &Seeded) {
+    let statements = [
+        ("check: node manifests", NODE_MANIFESTS_SQL),
+        ("check: version manifests", VERSION_MANIFESTS_SQL),
+        ("check: pending uploads", PENDING_UPLOADS_SQL),
+        ("check: queued deletes", QUEUED_DELETES_SQL),
+    ];
+    for (tenant_label, planned) in [
+        ("the large tenant", seeded.tenant),
+        ("a small tenant", TenantId::new(seeded.spread_tenant)),
+    ] {
+        let mut tx = seeded.app.state.db.tenant_read_tx(planned).await.unwrap();
+        let nodes_partition: String =
+            sqlx::query_scalar("SELECT tableoid::regclass::text FROM nodes LIMIT 1")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let suffix = nodes_partition.strip_prefix("nodes").unwrap().to_owned();
+        for (label, sql) in statements {
+            let custom: Value =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}")))
+                    .bind(planned)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let generic = plan_generic_executed(&mut tx, label, sql, |q| q.bind(planned)).await;
+            for (kind, plan) in [("custom", &custom), ("generic, executed", &generic)] {
+                let relations: Vec<&str> = plan_nodes(plan)
+                    .into_iter()
+                    .map(|node| text_field(node, "Relation Name"))
+                    .filter(|relation| !relation.is_empty())
+                    .collect();
+                assert!(
+                    relations.len() == 1 && relations[0].ends_with(&suffix),
+                    "{label} for {tenant_label} ({kind} plan) does not scan only the tenant's \
+                     partition (*{suffix}):\n{plan:#}"
+                );
+            }
+        }
+        tx.rollback().await.unwrap();
+    }
 }

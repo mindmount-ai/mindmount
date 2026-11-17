@@ -430,7 +430,7 @@ async fn a_copy_racing_a_save_that_drops_the_sources_chunks_keeps_them() {
     tokio::time::timeout(WAIT, delete_pass(&app))
         .await
         .expect("a delete pass finishes");
-    common::bucket::assert_every_manifest_id_has_an_object(&app).await;
+    super::check::assert_check_finds_nothing(&app).await;
     assert_eq!(read(&app, "/docs/sub/c.bin").await, body);
     assert_eq!(read(&app, "/src/a.bin").await, new);
 }

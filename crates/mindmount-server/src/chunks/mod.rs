@@ -3,6 +3,7 @@
 //! holds its id.
 
 pub mod build;
+pub mod check;
 pub mod key;
 pub mod manifest;
 pub mod read;

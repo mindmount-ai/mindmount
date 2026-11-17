@@ -1,7 +1,8 @@
 //! The delete queue of chunks (`object_deletes`) and its worker. Every transaction that takes
 //! chunk ids out of its rows queues them (`queue_dropped`), whether or not another row still
 //! holds them, with no lock; the worker deletes an id's object only once the unused-chunk
-//! check (`chunks::release`) finds that no row holds it. Nothing lists the bucket.
+//! check (`chunks::release`) finds that no row holds it. Only the check command
+//! (`chunks::check`) lists the bucket.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -174,7 +175,7 @@ impl DeletePass {
 /// the others.
 pub async fn run_delete_pass(state: &AppState) -> AppResult<DeletePass> {
     let mut total = DeletePass::default();
-    for tenant in crate::jobs::list_tenants(state).await? {
+    for tenant in crate::jobs::list_tenants(&state.db).await? {
         match run_delete_pass_for_tenant(state, tenant).await {
             Ok(pass) => total.add(pass),
             Err(error) => {

@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use mindmount_proto::content_hash::BLOCK_BYTES;
 use mindmount_proto::error::ErrorCode;
 use mindmount_server::blobs::{
@@ -95,6 +96,9 @@ impl BlobStore for RecordingStore {
     }
     async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)> {
         self.inner.delete_many(keys).await
+    }
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>> {
+        self.inner.list(prefix)
     }
 }
 

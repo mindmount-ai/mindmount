@@ -16,6 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp};
+use futures::stream::BoxStream;
 use mindmount_proto::error::ErrorCode;
 use mindmount_server::app::AppState;
 use mindmount_server::blobs::{BlobError, BlobMeta, BlobStore, ByteRange, ByteStream};
@@ -141,6 +142,9 @@ impl BlobStore for TestStore {
         let mut results = self.inner.delete_many(&pass).await;
         results.extend(fail.into_iter().map(|key| (key, Err(injected_failure()))));
         results
+    }
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>> {
+        self.inner.list(prefix)
     }
 }
 

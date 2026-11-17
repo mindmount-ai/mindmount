@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp, etag_of};
+use futures::stream::BoxStream;
 use mindmount_proto::content_hash::{ContentHash, ContentHasher};
 use mindmount_proto::ids::ETag;
 use mindmount_server::app::AppState;
@@ -70,6 +71,9 @@ impl BlobStore for CountingStore {
     }
     async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)> {
         self.inner.delete_many(keys).await
+    }
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>> {
+        self.inner.list(prefix)
     }
 }
 
