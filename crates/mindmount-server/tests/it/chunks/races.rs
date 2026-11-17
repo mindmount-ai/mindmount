@@ -9,6 +9,7 @@ use crate::history::policy::history_on;
 use crate::history::restore::{latest, request};
 use crate::object_queue::{PAST_THE_GRACE_MINUTES, delete_pass};
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use common::{Actor, TestApp, clock};
@@ -17,6 +18,7 @@ use mindmount_proto::wire::routes::RESTORE;
 use mindmount_server::expiry::{ExpiryPass, run_expiry_pass};
 use mindmount_server::store::advisory_locks::{LockClass, lock_class};
 use reqwest::Method;
+use uuid::Uuid;
 
 use super::storage::{CHUNK, pattern, put_bytes};
 
@@ -170,16 +172,12 @@ async fn a_folder_restore_racing_expiry_of_its_versions_keeps_their_chunks() {
     assert_eq!(read(&app, "/docs/f/sub/x.bin").await, body);
 }
 
-/// A save of a file and the expiry of the versions that hold its old chunks run at once: the
-/// save drops the old chunks from the file, expiry from the versions (or skips them while the
-/// save holds the file), and in every order the worker deletes no chunk a row holds; once
-/// nothing holds the old chunks, they go.
-#[tokio::test]
-async fn expiry_racing_a_save_deletes_no_held_chunk() {
-    let app = TestApp::spawn().await;
-    history_on(&app, "/docs", 1).await;
-    put_bytes(&app, "/docs/a.bin", pattern(2 * CHUNK + 1)).await;
-    let old = chunk_ids(&app, "/docs/a.bin").await;
+/// A file at `/plain/a.bin` whose only versions (its create and its move out of `/docs`)
+/// hold its chunks and have expired, not yet removed; answers the chunk ids.
+async fn file_with_expired_versions(app: &TestApp) -> BTreeSet<Uuid> {
+    history_on(app, "/docs", 1).await;
+    put_bytes(app, "/docs/a.bin", pattern(2 * CHUNK + 1)).await;
+    let old = chunk_ids(app, "/docs/a.bin").await;
     let moved = MoveRequest {
         from: common::p("/docs/a.bin"),
         to: common::p("/plain/a.bin"),
@@ -187,28 +185,113 @@ async fn expiry_racing_a_save_deletes_no_held_chunk() {
         target_if_match: None,
     };
     assert!(app.root().move_path(&moved).await.status().is_success());
-    clock::age(&app, 2 * DAY_MINUTES).await;
+    clock::age(app, 2 * DAY_MINUTES).await;
+    old
+}
 
-    let new = pattern(CHUNK + 7).into_iter().rev().collect::<Vec<u8>>();
-    let save = app
+/// New content for `/plain/a.bin`, saved as a full upload: it drops every old chunk.
+async fn save(app: &TestApp) -> Vec<u8> {
+    let new: Vec<u8> = pattern(CHUNK + 7).into_iter().rev().collect();
+    let response = app
         .root()
         .request(Method::PUT, &Actor::file_url("/plain/a.bin"))
         .body(new.clone())
-        .send();
-    let (saved, _) = tokio::time::timeout(WAIT, async { tokio::join!(save, expire(&app)) })
+        .send()
         .await
-        .expect("the save and the expiry pass finish");
-    assert_eq!(saved.unwrap().status(), 200);
-    assert_worker_deletes_no_held_chunk(&app).await;
-    assert_eq!(read(&app, "/plain/a.bin").await, new);
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    new
+}
 
-    expire(&app).await;
-    assert_worker_deletes_no_held_chunk(&app).await;
+/// Once nothing holds the old chunks, the worker deletes them, and nothing else.
+async fn assert_old_chunks_go(app: &TestApp, old: &BTreeSet<Uuid>) {
+    expire(app).await;
+    assert_worker_deletes_no_held_chunk(app).await;
     assert!(
-        common::bucket::object_ids(&app).await.is_disjoint(&old),
+        common::bucket::object_ids(app).await.is_disjoint(old),
         "nothing holds the old chunks any more"
     );
-    common::bucket::assert_every_chunk_accounted_for(&app).await;
+    common::bucket::assert_every_chunk_accounted_for(app).await;
+}
+
+/// Expiry first: it removes the versions and queues their chunks, which the live file still
+/// holds; a worker pass then keeps them (the file holds them), drops their rows, and the save
+/// after it queues them again.
+#[tokio::test]
+async fn expiry_before_a_save_deletes_no_held_chunk() {
+    let app = TestApp::spawn().await;
+    let old = file_with_expired_versions(&app).await;
+    assert_eq!(expire(&app).await.removed, 2);
+    assert_eq!(
+        queued(&app).await,
+        old,
+        "queued while the live file holds them"
+    );
+    clock::age(&app, PAST_THE_GRACE_MINUTES).await;
+    let pass = tokio::time::timeout(WAIT, delete_pass(&app))
+        .await
+        .expect("a delete pass finishes");
+    assert_eq!((pass.deleted, pass.held), (0, old.len()), "{pass:?}");
+    assert!(common::bucket::object_ids(&app).await.is_superset(&old));
+
+    let new = save(&app).await;
+    assert_eq!(read(&app, "/plain/a.bin").await, new);
+    assert_old_chunks_go(&app, &old).await;
+}
+
+/// The save first: it queues the old chunks, which the expired versions still hold; a worker
+/// pass then keeps them, and the expiry after it queues them again.
+#[tokio::test]
+async fn a_save_before_expiry_deletes_no_held_chunk() {
+    let app = TestApp::spawn().await;
+    let old = file_with_expired_versions(&app).await;
+    let new = save(&app).await;
+    assert_eq!(
+        queued(&app).await,
+        old,
+        "queued while the versions hold them"
+    );
+    clock::age(&app, PAST_THE_GRACE_MINUTES).await;
+    let pass = tokio::time::timeout(WAIT, delete_pass(&app))
+        .await
+        .expect("a delete pass finishes");
+    assert_eq!((pass.deleted, pass.held), (0, old.len()), "{pass:?}");
+    assert!(common::bucket::object_ids(&app).await.is_superset(&old));
+
+    assert_eq!(expire(&app).await.removed, 2);
+    assert_eq!(read(&app, "/plain/a.bin").await, new);
+    assert_old_chunks_go(&app, &old).await;
+}
+
+/// Expiry while a save holds the file's row (a side transaction holds it `FOR UPDATE`, as the
+/// save's own transaction does): expiry skips the file's versions rather than wait, the save
+/// then runs, and the next expiry removes them; the worker deletes no chunk a row holds.
+#[tokio::test]
+async fn expiry_racing_a_save_deletes_no_held_chunk() {
+    let app = TestApp::spawn().await;
+    let old = file_with_expired_versions(&app).await;
+    let tenant = app.tenant_id().await;
+    let mut saver = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query("SELECT 1 FROM nodes WHERE tenant_id = $1 AND path = '/plain/a.bin' FOR UPDATE")
+        .bind(tenant)
+        .execute(&mut *saver)
+        .await
+        .unwrap();
+    assert_eq!(
+        expire(&app).await.removed,
+        0,
+        "the held file's versions are skipped"
+    );
+    saver.rollback().await.unwrap();
+
+    let new = save(&app).await;
+    assert_worker_deletes_no_held_chunk(&app).await;
+    assert!(
+        common::bucket::object_ids(&app).await.is_superset(&old),
+        "the versions hold them"
+    );
+    assert_eq!(read(&app, "/plain/a.bin").await, new);
+    assert_old_chunks_go(&app, &old).await;
 }
 
 /// A save queues the chunks the file dropped, which its version still holds; a restore of
