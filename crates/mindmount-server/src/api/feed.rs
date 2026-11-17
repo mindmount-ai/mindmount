@@ -1,5 +1,7 @@
 //! `GET /v1/feed`, the change feed's websocket (spec Design §2, "The wire").
 
+use std::time::SystemTime;
+
 use axum::extract::State;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::response::Response;
@@ -7,6 +9,7 @@ use axum::response::Response;
 use crate::api::extract::{ReadScope, Tenant};
 use crate::app::AppState;
 use crate::auth::Identity;
+use crate::auth::jwt::INVALID_OR_EXPIRED;
 use crate::error::{AppError, AppResult};
 use crate::feed::connection::{self, Accepted};
 use crate::openapi::error_responses::{Forbidden, Unavailable};
@@ -14,7 +17,9 @@ use crate::openapi::error_responses::{Forbidden, Unavailable};
 /// Opens the feed: any token that can read may. A draining instance, or one at
 /// `feed.max_connections`, answers `503 unavailable` before the upgrade; the mount stays on
 /// its 1 s rule and tries again with backoff. The scope is checked before the upgrade
-/// headers, so a token that cannot read gets `403` whatever it sends.
+/// headers, so a token that cannot read gets `403` whatever it sends. A token past its `exp`
+/// gets `401`, as an expired token does on any route, even inside the clock-skew leeway the
+/// other routes allow: its connection would close with 1008 at once.
 #[utoipa::path(
     get, path = "/v1/feed",
     responses(
@@ -31,6 +36,9 @@ pub async fn feed_handler(
     upgrade: WebSocketUpgrade,
 ) -> AppResult<Response> {
     let expires_at = identity.expires_at;
+    if expires_at.is_some_and(|at| at <= SystemTime::now()) {
+        return Err(AppError::unauthenticated(INVALID_OR_EXPIRED));
+    }
     if state.is_shutting_down() {
         return Err(AppError::unavailable("the instance is draining"));
     }

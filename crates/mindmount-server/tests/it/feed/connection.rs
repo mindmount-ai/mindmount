@@ -579,6 +579,58 @@ async fn the_token_exp_closes_with_1008() {
     assert_eq!(got, [going_away(GoingAwayReason::Token)]);
 }
 
+/// A token past its `exp` but inside the clock-skew leeway is refused like an expired one:
+/// a connection would close at once with 1008, and the mount would reconnect, again and again.
+#[tokio::test]
+async fn a_token_past_its_exp_within_the_clock_skew_leeway_is_refused_with_401() {
+    const SECONDS_PAST_EXP: i64 = 5;
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    let token =
+        issuer.token_expiring_in(&app.tenant, "alice", READ_WRITE_SCOPES, -SECONDS_PAST_EXP);
+    let refused =
+        FeedClient::try_open(&app, Who::Bearer(&token), TcpSocket::new_v4().unwrap()).await;
+    let refusal = refused.err().expect("a token past its exp is refused");
+    assert_eq!(refusal.status, 401);
+    assert_eq!(refusal.body.unwrap().code, ErrorCode::Unauthenticated);
+}
+
+/// A connection with no subscription gets no cursor: the pongs to the mount's pings are all
+/// it hears, and the instance keeps it open past the mount's 10 s silence limit.
+#[tokio::test]
+async fn an_idle_connection_answered_by_pongs_outlives_the_silence_limit() {
+    /// The mount's ping interval, and a time past its 10 s silence limit.
+    const PING_EVERY: Duration = Duration::from_secs(5);
+    const WATCHED: Duration = Duration::from_secs(12);
+    let app = TestApp::spawn().await;
+    let mut feed = FeedClient::open(&app, Who::Root).await;
+    feed.hello().await;
+
+    let started = Instant::now();
+    let mut next_ping = started;
+    let mut pongs = 0;
+    while started.elapsed() < WATCHED {
+        if Instant::now() >= next_ping {
+            feed.socket
+                .send(Message::Ping(Default::default()))
+                .await
+                .unwrap();
+            next_ping += PING_EVERY;
+        }
+        let until = next_ping.min(started + WATCHED);
+        match tokio::time::timeout(
+            until.saturating_duration_since(Instant::now()),
+            feed.socket.next(),
+        )
+        .await
+        {
+            Err(_) | Ok(Some(Ok(Message::Ping(_)))) => {}
+            Ok(Some(Ok(Message::Pong(_)))) => pongs += 1,
+            Ok(other) => panic!("an idle connection got {other:?}"),
+        }
+    }
+    assert!(pongs >= 2, "pongs: {pongs}");
+}
+
 #[tokio::test]
 async fn the_age_limit_sends_going_away_age() {
     let app = TestApp::spawn_with(|config| {

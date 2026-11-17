@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use mindmount_proto::path::FsPath;
 
 use crate::auth::Caller;
+use crate::store::access::Readable;
 use crate::store::ids::TenantId;
 
 /// One feed websocket on this instance.
@@ -20,6 +21,9 @@ struct Connection {
     /// admin token's answer never reaches a non-admin token of the same principal.
     caller: Caller,
     folders: HashSet<FsPath>,
+    /// The carriers its caller could read at the last read of them: at a subscribe, or when
+    /// its group's lines were built. `None` before the first.
+    readable: Option<Readable>,
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +46,7 @@ impl Hub {
             tenant,
             caller,
             folders: HashSet::new(),
+            readable: None,
         };
         self.connections.insert(conn, connection);
     }
@@ -178,6 +183,19 @@ impl Hub {
             .values()
             .map(|connection| connection.folders.len())
             .sum()
+    }
+
+    /// Keeps `readable`, read for the connection's caller at the end of a check, as what it
+    /// could read before the next check's changes.
+    pub fn remember_readable(&mut self, conn: ConnectionId, readable: Readable) {
+        if let Some(connection) = self.connections.get_mut(&conn) {
+            connection.readable = Some(readable);
+        }
+    }
+
+    /// The carriers the connection's caller could read at their last read on this instance.
+    pub fn remembered_readable(&self, conn: ConnectionId) -> Option<&Readable> {
+        self.connections.get(&conn)?.readable.as_ref()
     }
 
     /// The caller a registered connection authenticated as.

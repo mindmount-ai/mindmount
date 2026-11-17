@@ -293,6 +293,7 @@ impl CheckTask {
                 for pending in self.pending.iter_mut().filter(|p| p.conn == conn) {
                     pending.folders.retain(|folder| !folders.contains(folder));
                 }
+                self.pending.retain(|pending| !pending.folders.is_empty());
             }
             Command::StartOver { conn } => {
                 if !self.queues.contains_key(&conn) {
@@ -435,7 +436,9 @@ impl CheckTask {
     /// Every connection starts over from a fresh snapshot (`fresh`, or the database's now):
     /// its folders and pending subscribes are dropped and it gets `start_over`. The mount drops
     /// its trust, subscribes again after a random 0–1 s and lists only on use. When no snapshot
-    /// can be taken, nothing changes and the next check tries again.
+    /// can be taken, nothing changes, and the streak counts one failure short of a restart:
+    /// the next failed check tries again. Left at the restart count, the streak would pass it
+    /// and never restart, and its checks would fail on with no cursor.
     async fn restart(&mut self, state: &AppState, fresh: Option<FeedSnapshot>) {
         let fresh = match fresh {
             Some(snapshot) => snapshot,
@@ -443,6 +446,7 @@ impl CheckTask {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     tracing::warn!(error = %error.report(), "could not take a fresh feed snapshot");
+                    self.failed_checks = FAILED_CHECKS_BEFORE_RESTART - 1;
                     return;
                 }
             },
@@ -459,17 +463,23 @@ impl CheckTask {
         self.answer_start_overs(state).await;
     }
 
-    /// Counts each group's consecutive failures: a group read again starts over at 0, a group
-    /// with no connection left is forgotten. A failed group's connections are answered
-    /// `start_over` (returned), or, at `GROUP_FAILURES_BEFORE_CLOSE`, every connection of the
-    /// group is closed with 1011. Each failure is logged once, with the tenant and the error's
-    /// kind only.
+    /// Counts each group's consecutive failed checks: a group read again starts over at 0, a
+    /// group with no connection left is forgotten. A group counts once per check, even when
+    /// its catch-up and the check's read both failed. A failed group's connections are
+    /// answered `start_over` (returned), or, at `GROUP_FAILURES_BEFORE_CLOSE`, every
+    /// connection of the group is closed with 1011. Each failure is logged once, with the
+    /// tenant and the error's kind only.
     fn weigh_failures(&mut self, outcome: &CheckOutcome) -> HashSet<ConnectionId> {
         for (tenant, caller) in &outcome.groups_read {
             self.group_failures.remove(&(*tenant, caller.clone()));
         }
         let mut start_overs = HashSet::new();
+        let mut counted: HashSet<(TenantId, &Caller)> = HashSet::new();
         for group in &outcome.failed_groups {
+            if !counted.insert((group.tenant, &group.caller)) {
+                start_overs.extend(group.conns.iter().copied());
+                continue;
+            }
             tracing::warn!(tenant = %group.tenant, sqlstate = %group.sqlstate, "a feed group's reads failed");
             let key = (group.tenant, group.caller.clone());
             let failures = self.group_failures.entry(key.clone()).or_default();
@@ -486,7 +496,6 @@ impl CheckTask {
                 self.drop_connection(conn);
             }
         }
-        telemetry::count_feed_start_overs(start_overs.len());
         let hub = &self.hub;
         self.group_failures
             .retain(|(tenant, caller), _| !hub.connections_of(*tenant, caller).is_empty());
@@ -505,6 +514,8 @@ impl CheckTask {
         });
         let mut start_overs: HashSet<ConnectionId> = outcome.start_overs.iter().copied().collect();
         start_overs.extend(failed);
+        // Counted here, once each: an over-limit check counts its start-overs in `restart`.
+        telemetry::count_feed_start_overs(start_overs.len());
         let mut lines_frames: HashMap<&Caller, Vec<(&[Line], Utf8Bytes)>> = HashMap::new();
         let mut dropped = Vec::new();
         for (conn, queue) in &self.queues {

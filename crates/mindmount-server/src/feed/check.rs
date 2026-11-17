@@ -16,13 +16,14 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::db::scope_to_tenant;
 use crate::error::{AppResult, DbContext};
+use crate::feed::groups::{GroupAsk, GroupRead, read_groups};
 use crate::feed::hub::{ConnectionId, Hub};
 use crate::feed::lines::{CheckLines, ConnectionLines, FailedGroup, check_lines};
 use crate::feed::matching::match_rows;
 use crate::feed::rows::{
     CatchUp, FeedSnapshot, new_rows, open_check, tenant_rows_between, with_node_facts,
 };
-use crate::store::access::{paths_allow, readable_carrier_ids};
+use crate::store::access::{Readable, paths_allow};
 use crate::store::ids::TenantId;
 use crate::store::node::{NodeRow, fetch_nodes_at};
 use crate::telemetry;
@@ -121,6 +122,9 @@ struct Checked {
     confirmed: Vec<(ConnectionId, Vec<FsPath>, Vec<Refused>)>,
     start_overs: Vec<ConnectionId>,
     endings: Vec<(ConnectionId, FsPath)>,
+    /// What each connection's caller may read at this check's snapshot, for the hub to
+    /// remember once the check succeeded.
+    readable: Vec<(ConnectionId, Readable)>,
     failed_groups: Vec<FailedGroup>,
     groups_read: Vec<(TenantId, Caller)>,
     over_limit: bool,
@@ -139,7 +143,9 @@ impl Check<'_> {
         hub: &mut Hub,
         pending: Vec<PendingSubscribe>,
     ) -> AppResult<()> {
-        for subscribe in pending {
+        // A subscribe whose folders were all unsubscribed before its check, or that named
+        // none, has nothing to catch up or confirm.
+        for subscribe in pending.into_iter().filter(|s| !s.folders.is_empty()) {
             self.subscribe(tx, hub, subscribe).await?;
         }
         let limit = self.state.config.feed.check_row_limit;
@@ -158,12 +164,6 @@ impl Check<'_> {
             .collect();
         let built = check_lines(self.state, tx, hub, &per_tenant).await?;
         self.checked.add(built);
-        for matches in matched.per_tenant.values() {
-            let endings = matches.endings.iter();
-            self.checked
-                .endings
-                .extend(endings.map(|(conn, folder, _)| (*conn, folder.clone())));
-        }
         Ok(())
     }
 
@@ -194,9 +194,13 @@ impl Check<'_> {
         }
         telemetry::count_feed_statements(1);
         scope_to_tenant(tx, tenant).await?;
+        let readable = subscriber_readable(tx, tenant, &caller).await?;
         let sorted = self
-            .sort_folders(tx, hub, tenant, &caller, conn, &folders)
+            .sort_folders(tx, hub, readable.as_ref(), conn, &folders)
             .await?;
+        if let Some(readable) = readable {
+            self.checked.readable.push((conn, readable));
+        }
         let rows = if cursor.xmax() > self.since.xmax() {
             Vec::new()
         } else {
@@ -216,11 +220,15 @@ impl Check<'_> {
         let mut alone = Hub::new();
         alone.register(conn, tenant, caller);
         alone.subscribe(conn, &sorted.accepted);
+        if let Some(before) = hub.remembered_readable(conn) {
+            alone.remember_readable(conn, before.clone());
+        }
         let matched = match_rows(&alone, &rows);
         let mut ended: HashSet<FsPath> = HashSet::new();
         if let Some(matches) = matched.per_tenant.get(&tenant) {
-            ended.extend(matches.endings.iter().map(|(_, folder, _)| folder.clone()));
             let built = check_lines(self.state, tx, &alone, &[(tenant, matches)]).await?;
+            // A folder held already and ended here leaves the hub with the check's endings.
+            ended.extend(built.endings.iter().map(|(_, folder)| folder.clone()));
             let failed = !built.failed.is_empty();
             self.checked.add(built);
             if failed {
@@ -254,15 +262,17 @@ impl Check<'_> {
         &self,
         tx: &mut Transaction<'static, Postgres>,
         hub: &Hub,
-        tenant: TenantId,
-        caller: &Caller,
+        readable: Option<&Readable>,
         conn: ConnectionId,
         folders: &[FsPath],
     ) -> AppResult<SortedFolders> {
         let mut sorted = SortedFolders::default();
+        let Some((tenant, caller)) = hub.connection(conn) else {
+            return Ok(sorted);
+        };
         let mut seen: HashSet<&FsPath> = HashSet::new();
         let asked: Vec<&FsPath> = folders.iter().filter(|f| seen.insert(*f)).collect();
-        let links = visible_links_on_the_way(tx, tenant, caller, &asked).await?;
+        let links = visible_links_on_the_way(tx, tenant, readable, &asked).await?;
         let mut held = hub.folders_of(conn).len();
         let max_folders = self.state.config.feed.max_folders;
         for folder in asked {
@@ -301,18 +311,46 @@ struct SortedFolders {
     refused: Vec<Refused>,
 }
 
-/// The links at or above any of `folders` that the caller can see: their carrier is
-/// readable to it, or it bypasses the ACL. A link the caller cannot see is not refused: that
-/// refusal would tell that it exists, where the stat route answers "not found". Such a folder
-/// is accepted like any unreadable one and gets no lines; a grant that shows the link writes
-/// an `acl` row at or above it, and any row about the link node ends the subscription. One
-/// statement for the chains, one more for the readable carriers when there is a link.
-async fn visible_links_on_the_way(
+/// What a subscriber's caller may read, read at every subscribe: the hub keeps it as what the
+/// caller could read before a later change (`lines::ending_passes`), and it shows which links
+/// on the way the caller can see. It goes through the groups' call, so a caller whose reads
+/// fail (a value Postgres cannot take in its claims) fails only itself: `None`, and its lines
+/// fail, and are counted, when they are built. No statement for a caller that bypasses the
+/// ACL.
+async fn subscriber_readable(
     tx: &mut Transaction<'static, Postgres>,
     tenant: TenantId,
     caller: &Caller,
+) -> AppResult<Option<Readable>> {
+    if caller.bypasses_acl() {
+        return Ok(Some(Readable::All));
+    }
+    let ask = GroupAsk {
+        tenant,
+        caller,
+        paths: Vec::new(),
+    };
+    Ok(match read_groups(tx, &[ask]).await?.pop() {
+        Some(GroupRead::Read { readable, .. }) => Some(readable),
+        Some(GroupRead::Failed { .. }) | None => None,
+    })
+}
+
+/// The links at or above any of `folders` that the caller can see (`readable`; none when its
+/// carriers could not be read): their carrier is readable to it, or it bypasses the ACL. A link the caller cannot see is not refused: that
+/// refusal would tell that it exists, where the stat route answers "not found". Such a folder
+/// is accepted like any unreadable one and gets no lines; a grant that shows the link writes
+/// an `acl` row at or above it, and any row about the link node ends the subscription. One
+/// statement for the chains.
+async fn visible_links_on_the_way(
+    tx: &mut Transaction<'static, Postgres>,
+    tenant: TenantId,
+    readable: Option<&Readable>,
     folders: &[&FsPath],
 ) -> AppResult<HashSet<FsPath>> {
+    let Some(readable) = readable else {
+        return Ok(HashSet::new());
+    };
     let mut chain: Vec<String> = folders
         .iter()
         .flat_map(|folder| folder.ancestors_and_self())
@@ -329,11 +367,6 @@ async fn visible_links_on_the_way(
         .into_iter()
         .filter(|node| node.kind == NodeKind::Link)
         .collect();
-    if links.is_empty() {
-        return Ok(HashSet::new());
-    }
-    telemetry::count_feed_statements(carrier_statements(caller));
-    let readable = readable_carrier_ids(tx, tenant, caller).await?;
     Ok(links
         .into_iter()
         .filter(|link| readable.allows(link.carrier_id))
@@ -344,6 +377,8 @@ async fn visible_links_on_the_way(
 impl Checked {
     fn add(&mut self, built: CheckLines) {
         self.add_lines(built.lines);
+        self.endings.extend(built.endings);
+        self.readable.extend(built.readable);
         self.failed_groups.extend(built.failed);
         self.groups_read.extend(built.read);
     }
@@ -360,6 +395,9 @@ impl Checked {
         for (conn, folder) in &self.endings {
             hub.unsubscribe(*conn, std::slice::from_ref(folder));
         }
+        for (conn, readable) in self.readable {
+            hub.remember_readable(conn, readable);
+        }
         let mut lines = self.lines;
         let failed = self.failed_groups.iter().flat_map(|group| &group.conns);
         for conn in self.start_overs.iter().chain(failed) {
@@ -372,7 +410,6 @@ impl Checked {
             .filter(|(_, lines)| !lines.is_empty())
             .collect();
         count_lines(&lines);
-        telemetry::count_feed_start_overs(self.start_overs.len());
         Applied {
             outcome: CheckOutcome {
                 snapshot,
@@ -403,10 +440,4 @@ fn count_lines(lines: &HashMap<ConnectionId, Vec<Line>>) {
     telemetry::count_feed_lines("gone", gones);
     telemetry::count_feed_lines("relist", relists);
     telemetry::count_feed_lines("ended", endings);
-}
-
-/// The statements `readable_carrier_ids` sends: none for a caller that bypasses the ACL or
-/// cannot read, one otherwise.
-pub(crate) fn carrier_statements(caller: &Caller) -> usize {
-    usize::from(!caller.bypasses_acl() && caller.scopes.read)
 }

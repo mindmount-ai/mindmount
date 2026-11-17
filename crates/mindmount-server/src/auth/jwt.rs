@@ -17,6 +17,8 @@ use crate::config::{AuthConfig, AuthMode, IssuerConfig, IssuerKeys};
 use crate::error::{AppError, AppResult};
 
 const CLOCK_SKEW_SECS: u64 = 60;
+/// What a refused token is told, whether it is invalid or past its `exp`.
+pub const INVALID_OR_EXPIRED: &str = "invalid or expired token";
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_HS256_SECRET_BYTES: usize = 32;
 const JWKS_REFRESH: Duration = Duration::from_secs(600);
@@ -499,7 +501,7 @@ impl Authenticate for JwtAuthenticator {
         let claims = self.verify_with_refresh(token).await.map_err(|rejection| {
             // The reason and the algorithm only: never the token, which is a credential.
             tracing::debug!(reason = ?rejection, "token rejected");
-            AppError::unauthenticated("invalid or expired token")
+            AppError::unauthenticated(INVALID_OR_EXPIRED)
         })?;
         if !is_valid_tenant_id(&claims.tenant) {
             return Err(AppError::unauthenticated(
@@ -518,7 +520,7 @@ impl Authenticate for JwtAuthenticator {
         // An `exp` past what the clock can hold is refused, never a panic on every route.
         let expires_at = UNIX_EPOCH
             .checked_add(Duration::from_secs(claims.exp))
-            .ok_or_else(|| AppError::unauthenticated("invalid or expired token"))?;
+            .ok_or_else(|| AppError::unauthenticated(INVALID_OR_EXPIRED))?;
         Ok(Identity {
             tenant_external_id: claims.tenant,
             caller: Caller {

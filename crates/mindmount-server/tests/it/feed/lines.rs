@@ -819,3 +819,174 @@ async fn a_cursor_between_the_last_check_and_this_one_needs_no_catch_up() {
     assert!(outcome.start_overs.is_empty());
     assert_eq!(outcome.confirmed, [(alice, paths(&["/p"]), Vec::new())]);
 }
+
+/// An ending tells a token that something changed at a path, so it goes only to a token that
+/// could read the affected node before or after the change: the row's carrier, its old
+/// carrier or the node's current carrier. Any other token gets nothing, not even an ending,
+/// and keeps its subscription: nothing it can see changed below the row, and its later lines
+/// are filtered by carrier as usual.
+#[tokio::test]
+async fn an_ending_reaches_only_a_token_that_can_read_the_row_before_or_after() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/pub/y/p.md", "x").await;
+    app.root().seed_text("/secret/x/f.md", "x").await;
+    app.db_make_carrier("/secret", &[]).await;
+    let mut feed = Feed::new(&app).await;
+    let folders = ["/secret/x", "/secret/l/y"];
+    let alice = feed.connect(reader("alice"), &folders);
+    let root = feed.connect(admin("root"), &folders);
+
+    link(&app, "/secret/l", "/pub").await;
+    set_acl(&app, "/secret/x", &["bob"]).await;
+    let outcome = feed.check().await;
+    assert_eq!(
+        summary(&outcome, alice),
+        none(),
+        "a token that can read neither carrier learns nothing"
+    );
+    for folder in folders {
+        assert!(feed.hub.holds(alice, &p(folder)), "{folder} is kept");
+    }
+    assert_eq!(
+        summary(&outcome, root),
+        ["ended /secret/l/y Link", "ended /secret/x AccessChanged"],
+        "the admin token sees both"
+    );
+
+    set_acl(&app, "/secret", &["alice"]).await;
+    let outcome = feed.check().await;
+    assert_eq!(
+        summary(&outcome, alice),
+        [
+            "ended /secret/l/y AccessChanged",
+            "ended /secret/x AccessChanged"
+        ],
+        "the grant makes the new carrier readable: the kept subscriptions end now"
+    );
+}
+
+/// A link under a folder the token cannot read cannot be followed (a link's own carrier must
+/// be readable to use it), so it changes nothing the token sees there, through the real
+/// routes, and the feed tells it nothing either.
+#[tokio::test]
+async fn a_link_under_an_unreadable_folder_to_a_readable_one_ends_nothing_for_the_token() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/pub/x/a.md", "x").await;
+    app.root().seed_text("/secret/s.md", "x").await;
+    app.db_make_carrier("/secret", &[]).await;
+    let alice = app.user("alice");
+    let seen = async || {
+        let stat = alice.stat("/secret/l/x").await.status().as_u16();
+        let list = alice
+            .request(Method::GET, "/v1/list")
+            .query(&[("path", "/secret/l/x")])
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        (stat, list)
+    };
+    assert_eq!(seen().await, (404, 404), "before the link");
+    let mut feed = Feed::new(&app).await;
+    let subscribed = feed.connect(reader("alice"), &["/secret/l/x"]);
+
+    link(&app, "/secret/l", "/pub").await;
+    assert_eq!(seen().await, (404, 404), "after the link: no change");
+    let outcome = feed.check().await;
+    assert_eq!(summary(&outcome, subscribed), none());
+    assert!(feed.hub.holds(subscribed, &p("/secret/l/x")));
+}
+
+/// A link created, moved or removed at or above a subscribed folder ends the subscription
+/// with `ended {link}` (decision 4). Such a folder gets nothing else from that check.
+#[tokio::test]
+async fn a_link_created_moved_or_removed_at_or_above_a_subscribed_folder_ends_it() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/real/sub/a.md", "x").await;
+    app.root().seed_text("/m/keep.md", "x").await;
+    let mut feed = Feed::new(&app).await;
+    let alice = feed.connect(reader("alice"), &["/l", "/l/sub"]);
+
+    link(&app, "/l", "/real").await;
+    let outcome = feed.check().await;
+    assert_eq!(
+        summary(&outcome, alice),
+        ["ended /l Link", "ended /l/sub Link"],
+        "created"
+    );
+    assert!(feed.hub.folders_of(alice).is_empty());
+
+    feed.hub.subscribe(alice, &paths(&["/l", "/m/l/sub"]));
+    move_path(&app, "/l", "/m/l").await;
+    let outcome = feed.check().await;
+    assert_eq!(
+        summary(&outcome, alice),
+        ["ended /l Link", "ended /m/l/sub Link"],
+        "moved: from its old path and onto the new one"
+    );
+
+    feed.hub.subscribe(alice, &paths(&["/m/l"]));
+    let removed = app
+        .root()
+        .request(Method::DELETE, "/v1/links")
+        .query(&[("path", "/m/l")])
+        .send()
+        .await
+        .unwrap();
+    assert!(removed.status().is_success(), "{}", removed.status());
+    let outcome = feed.check().await;
+    assert_eq!(summary(&outcome, alice), ["ended /m/l Link"], "removed");
+}
+
+/// A folder the connection holds already and its own catch-up ends leaves the hub with the
+/// ending, so no later line goes to it.
+#[tokio::test]
+async fn a_held_folder_ended_by_its_own_catch_up_leaves_the_hub() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/p/team/doc.md", "x").await;
+    let mut feed = Feed::new(&app).await;
+    let alice = feed.register(reader("alice"));
+    let cursor = feed.since.clone();
+    set_acl(&app, "/p/team", &["alice"]).await;
+    feed.check().await;
+    feed.hub.subscribe(alice, &paths(&["/p/team"]));
+
+    let outcome = feed
+        .check_with(vec![PendingSubscribe {
+            conn: alice,
+            folders: paths(&["/p/team"]),
+            cursor,
+        }])
+        .await;
+    assert_eq!(summary(&outcome, alice), ["ended /p/team AccessChanged"]);
+    assert_eq!(outcome.confirmed, [(alice, Vec::new(), Vec::new())]);
+    assert!(!feed.hub.holds(alice, &p("/p/team")));
+}
+
+/// An ACL edited in place keeps its carrier: the token that loses access reads none of the
+/// row's carriers now, but could at its last read (its subscribe), so it hears of it. A token
+/// that never could is told nothing and keeps its subscription.
+#[tokio::test]
+async fn a_revoke_in_place_ends_only_for_the_token_that_could_read_before() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/p/team/doc.md", "x").await;
+    set_acl(&app, "/p/team", &["alice"]).await;
+    let mut feed = Feed::new(&app).await;
+    let alice = feed.register(reader("alice"));
+    let carol = feed.register(reader("carol"));
+    let cursor = feed.since.clone();
+    let subscribe = |conn| PendingSubscribe {
+        conn,
+        folders: paths(&["/p/team"]),
+        cursor: cursor.clone(),
+    };
+    feed.check_with(vec![subscribe(alice), subscribe(carol)])
+        .await;
+
+    set_acl(&app, "/p/team", &["bob"]).await;
+    let outcome = feed.check().await;
+    assert_eq!(summary(&outcome, alice), ["ended /p/team AccessChanged"]);
+    assert_eq!(summary(&outcome, carol), none());
+    assert!(feed.hub.holds(carol, &p("/p/team")));
+}

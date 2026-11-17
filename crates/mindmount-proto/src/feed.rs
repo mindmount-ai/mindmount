@@ -78,7 +78,7 @@ pub enum RefuseReason {
     Limit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
     Link,
@@ -100,13 +100,16 @@ pub mod close_code {
     pub const NORMAL: u16 = 1000;
     /// A drain or the connection's age limit.
     pub const GOING_AWAY: u16 = 1001;
-    /// A message from the mount the server could not parse.
+    /// A message that is not a feed message: from the mount, the server closes with it; from
+    /// the server, the mount does. A message over the size limit, or a frame that is not
+    /// valid UTF-8, breaks the socket instead, and no close frame can follow.
     pub const PROTOCOL: u16 = 1002;
-    /// The token expired.
+    /// The token passed its `exp`, after `going_away {token}`. The mount backs off as after a
+    /// failed attempt.
     pub const POLICY: u16 = 1008;
-    /// RFC 6455 "internal error": sent only when a database error keeps the server from
-    /// answering a `subscribe` (it cannot parse the cursor). No `going_away` comes before it;
-    /// the mount reconnects as after a lost connection.
+    /// RFC 6455 "internal error": a database error kept the server from answering a
+    /// `subscribe` cursor, or the connection's (tenant, caller) group failed three checks in a
+    /// row. No `going_away` comes before it; the mount backs off as after a failed attempt.
     pub const INTERNAL: u16 = 1011;
     /// The connection's send queue is full.
     pub const TRY_AGAIN_LATER: u16 = 1013;
@@ -115,7 +118,6 @@ pub mod close_code {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::EntryMeta;
     use serde::de::DeserializeOwned;
     use serde_json::json;
 

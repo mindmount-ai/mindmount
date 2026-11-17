@@ -11,8 +11,10 @@ use mindmount_server::app::AppState;
 use mindmount_server::auth::{Caller, Scopes};
 use mindmount_server::db::Db;
 use mindmount_server::feed::hub::ConnectionId;
+use mindmount_server::feed::rows::FeedSnapshot;
 use mindmount_server::feed::task::{
-    CheckTask, Command, Feed, GROUP_FAILURES_BEFORE_CLOSE, Outbound, SEND_QUEUE_MESSAGES, queue,
+    CheckTask, Command, FAILED_CHECKS_BEFORE_RESTART, Feed, GROUP_FAILURES_BEFORE_CLOSE, Outbound,
+    SEND_QUEUE_MESSAGES, queue,
 };
 use tokio::sync::mpsc;
 
@@ -68,6 +70,45 @@ impl Driven {
             cursor,
         });
     }
+
+    /// The mount subscribes `folder` again from the `start_over` cursor in `got`.
+    async fn resubscribe(&self, app: &TestApp, conn: ConnectionId, got: &[Outbound], folder: &str) {
+        let Some(ServerMessage::StartOver { cursor }) = messages(got)
+            .into_iter()
+            .find(|message| matches!(message, ServerMessage::StartOver { .. }))
+        else {
+            panic!("no start_over in {got:?}")
+        };
+        let cursor = FeedSnapshot::parse(app.state.db.pool(), &cursor)
+            .await
+            .unwrap()
+            .unwrap();
+        self.feed.send(Command::Subscribe {
+            conn,
+            folders: vec![p(folder)],
+            cursor,
+        });
+    }
+}
+
+/// An app state whose database pool is closed: every statement fails, a snapshot included.
+async fn closed_pool(app: &TestApp) -> AppState {
+    let broken_db = Db::connect(&common::env().app_db_url, 1).await.unwrap();
+    broken_db.pool().close().await;
+    AppState {
+        db: broken_db,
+        ..app.state.clone()
+    }
+}
+
+/// Catch-up statements of `role` so far.
+async fn catch_ups(app: &TestApp, role: u32) -> i64 {
+    statements_of(app, role)
+        .await
+        .iter()
+        .filter(|(query, _)| query.contains("pg_visible_in_snapshot"))
+        .map(|(_, calls)| calls)
+        .sum()
 }
 
 /// Everything queued so far.
@@ -203,13 +244,7 @@ async fn a_failed_check_keeps_the_pending_subscribes() {
     let mut alice = driven.register(&app, ALICE).await;
     driven.subscribe(&app, ALICE, &["/p"]).await;
 
-    let broken_db = Db::connect(&common::env().app_db_url, 1).await.unwrap();
-    broken_db.pool().close().await;
-    let broken = AppState {
-        db: broken_db,
-        ..app.state.clone()
-    };
-    driven.task.check(&broken).await;
+    driven.task.check(&closed_pool(&app).await).await;
     assert!(
         queued(&mut alice).is_empty(),
         "a failed check sends nothing"
@@ -252,14 +287,6 @@ async fn a_subscribe_of_fifty_folders_runs_one_catch_up() {
     let mut driven = Driven::new();
     let mut alice = driven.register(&app, ALICE).await;
     let folders: Vec<FsPath> = (0..50).map(|at| p(&format!("/f{at}"))).collect();
-    let catch_ups = async || -> i64 {
-        statements_of(&app, role)
-            .await
-            .iter()
-            .filter(|(query, _)| query.contains("pg_visible_in_snapshot"))
-            .map(|(_, calls)| calls)
-            .sum()
-    };
     // The first run of a statement on a connection may look up types first.
     driven.subscribe(&app, ALICE, &["/warm"]).await;
     driven.task.check(&app.state).await;
@@ -272,7 +299,7 @@ async fn a_subscribe_of_fifty_folders_runs_one_catch_up() {
         cursor: cursor.clone(),
     });
     driven.task.check(&app.state).await;
-    assert_eq!(catch_ups().await, 1);
+    assert_eq!(catch_ups(&app, role).await, 1);
 
     reset_statements_of(&app, role).await;
     for half in folders.chunks(25) {
@@ -283,7 +310,11 @@ async fn a_subscribe_of_fifty_folders_runs_one_catch_up() {
         });
     }
     driven.task.check(&app.state).await;
-    assert_eq!(catch_ups().await, 1, "two subscribes from one cursor merge");
+    assert_eq!(
+        catch_ups(&app, role).await,
+        1,
+        "two subscribes from one cursor merge"
+    );
     let confirmed: Vec<ServerMessage> = messages(&queued(&mut alice))
         .into_iter()
         .filter(|message| matches!(message, ServerMessage::Confirmed { .. }))
@@ -337,23 +368,7 @@ async fn a_group_that_fails_three_checks_in_a_row_is_closed_with_1011() {
             };
             assert_eq!(kinds(&got), expected, "round {round}");
             assert!(driven.task.hub().folders_of(MALLORY).is_empty());
-            // The mount subscribes again from the start_over cursor.
-            let Some(ServerMessage::StartOver { cursor }) = messages(&got)
-                .into_iter()
-                .find(|message| matches!(message, ServerMessage::StartOver { .. }))
-            else {
-                unreachable!()
-            };
-            let cursor =
-                mindmount_server::feed::rows::FeedSnapshot::parse(app.state.db.pool(), &cursor)
-                    .await
-                    .unwrap()
-                    .unwrap();
-            driven.feed.send(Command::Subscribe {
-                conn: MALLORY,
-                folders: vec![p("/p")],
-                cursor,
-            });
+            driven.resubscribe(&app, MALLORY, &got, "/p").await;
         } else {
             assert!(
                 matches!(&got[..], [.., Outbound::Failed]),
@@ -407,4 +422,141 @@ async fn a_read_over_the_row_limit_starts_every_connection_over_from_a_fresh_sna
     }
     assert!(driven.task.hub().folders_of(ALICE).is_empty());
     assert!(driven.task.hub().folders_of(ALICE_AGAIN).is_empty());
+}
+
+/// A subscribe left with no folder (every one unsubscribed before its check), or sent with
+/// none, runs no catch-up and gets no `confirmed`.
+#[tokio::test]
+async fn a_subscribe_with_no_folders_left_runs_no_catch_up() {
+    let (app, role) = spawn_counting().await;
+    let mut driven = Driven::new();
+    let mut alice = driven.register(&app, ALICE).await;
+    driven.subscribe(&app, ALICE, &["/held"]).await;
+    driven.task.check(&app.state).await;
+    queued(&mut alice);
+
+    reset_statements_of(&app, role).await;
+    driven.subscribe(&app, ALICE, &["/p"]).await;
+    driven.feed.send(Command::Unsubscribe {
+        conn: ALICE,
+        folders: vec![p("/p")],
+    });
+    driven.subscribe(&app, ALICE, &[]).await;
+    driven.task.check(&app.state).await;
+    assert_eq!(catch_ups(&app, role).await, 0);
+    assert_eq!(kinds(&queued(&mut alice)), ["cursor"]);
+}
+
+/// A group's catch-up and the check's read can both fail in one check: that is one failed
+/// check of the group, not two, so a close with 1011 still takes three checks in a row.
+#[tokio::test]
+async fn a_group_failing_its_catch_up_and_its_read_in_one_check_counts_one_failure() {
+    const MALLORY: ConnectionId = ConnectionId(3);
+    let app = TestApp::spawn().await;
+    let mut driven = Driven::new();
+    let mut mallory = driven.register_as(&app, MALLORY, failing_caller()).await;
+    driven.subscribe(&app, MALLORY, &["/r"]).await;
+    driven.task.check(&app.state).await;
+    assert_eq!(kinds(&queued(&mut mallory)), ["confirmed", "cursor"]);
+    let behind = driven.feed.hello_cursor(app.state.db.pool()).await.unwrap();
+    app.root().seed_text("/p/a.md", "x").await;
+    driven.task.check(&app.state).await;
+    queued(&mut mallory);
+
+    // The catch-up of /p reads /p/a.md, the check's read /r/b.md: both fail.
+    app.root().seed_text("/r/b.md", "x").await;
+    driven.feed.send(Command::Subscribe {
+        conn: MALLORY,
+        folders: vec![p("/p")],
+        cursor: behind,
+    });
+    driven.task.check(&app.state).await;
+    let got = queued(&mut mallory);
+    assert_eq!(kinds(&got), ["start_over", "cursor"]);
+
+    driven.resubscribe(&app, MALLORY, &got, "/r").await;
+    app.root().seed_text("/r/c.md", "x").await;
+    driven.task.check(&app.state).await;
+    let got = queued(&mut mallory);
+    assert!(
+        !got.contains(&Outbound::Failed),
+        "the second failed check is not the third failure: {got:?}"
+    );
+    // The hub emptied at the start-over, so the instance took a fresh snapshot: the
+    // resubscribe's catch-up reads /r/c.md, and fails.
+    assert_eq!(kinds(&got), ["start_over", "cursor"]);
+}
+
+/// A restart that cannot take a snapshot changes nothing, and the next failed check tries it
+/// again: otherwise the failures would go on with no restart and no cursor.
+#[tokio::test]
+async fn a_restart_that_could_not_take_a_snapshot_is_tried_again_at_the_next_failure() {
+    let (database_url, _) = common::counting_role().await;
+    let role = reqwest::Url::parse(&database_url)
+        .unwrap()
+        .username()
+        .to_owned();
+    let app = TestApp::spawn_with(|config| config.database_url = database_url).await;
+    let mut driven = Driven::new();
+    let mut alice = driven.register(&app, ALICE).await;
+    driven.subscribe(&app, ALICE, &["/p"]).await;
+    driven.task.check(&app.state).await;
+    assert_eq!(kinds(&queued(&mut alice)), ["confirmed", "cursor"]);
+
+    let closed = closed_pool(&app).await;
+    for _ in 0..FAILED_CHECKS_BEFORE_RESTART {
+        driven.task.check(&closed).await;
+    }
+    assert!(queued(&mut alice).is_empty(), "no snapshot, so no restart");
+
+    // The check fails without its rights, while a snapshot can be taken.
+    let owner = |sql: String| async {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(app.owner_pool().await)
+            .await
+            .unwrap();
+    };
+    owner(format!("REVOKE mindmount_app FROM {role}")).await;
+    driven.task.check(&app.state).await;
+    let got = queued(&mut alice);
+    owner(format!("GRANT mindmount_app TO {role}")).await;
+    assert_eq!(kinds(&got), ["start_over"]);
+}
+
+/// The end the task decides always fits: a group's third failure in a row on a full queue
+/// closes it with 1011, not 1013.
+#[tokio::test]
+async fn a_full_queue_at_a_groups_third_failure_still_closes_with_1011() {
+    const MALLORY: ConnectionId = ConnectionId(3);
+    let app = TestApp::spawn().await;
+    let mut driven = Driven::new();
+    let (sender, mut mallory) = queue();
+    let filler = sender.clone();
+    driven.feed.send(Command::Register {
+        conn: MALLORY,
+        tenant: app.tenant_id().await,
+        caller: failing_caller(),
+        queue: sender,
+    });
+    driven.subscribe(&app, MALLORY, &["/p"]).await;
+    driven.task.check(&app.state).await;
+    queued(&mut mallory);
+
+    for round in 1..=GROUP_FAILURES_BEFORE_CLOSE {
+        app.root().seed_text(&format!("/p/f{round}.md"), "x").await;
+        let last = round == GROUP_FAILURES_BEFORE_CLOSE;
+        if last {
+            for _ in 0..SEND_QUEUE_MESSAGES {
+                filler.try_send(Outbound::Frame("x".into())).unwrap();
+            }
+        }
+        driven.task.check(&app.state).await;
+        let got = queued(&mut mallory);
+        if !last {
+            driven.resubscribe(&app, MALLORY, &got, "/p").await;
+            continue;
+        }
+        assert_eq!(got.len(), SEND_QUEUE_MESSAGES + 1);
+        assert_eq!(got.last(), Some(&Outbound::Failed));
+    }
 }
