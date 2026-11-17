@@ -43,7 +43,8 @@ const HEADS_IN_FLIGHT: usize = 16;
 pub struct CheckReport {
     /// Objects in no manifest, not pending and not queued, still there when checked again.
     pub orphans: Vec<Uuid>,
-    /// Ids a row holds whose object is gone, each with the row that holds it.
+    /// Ids a row holds whose object is gone, one finding per holder: an id two rows hold is
+    /// reported twice.
     pub missing: Vec<Missing>,
     /// Chunk objects the listing found.
     pub listed: usize,
@@ -82,6 +83,7 @@ impl Listed {
     fn new(mut ids: Vec<Uuid>) -> Self {
         ids.sort_unstable();
         ids.dedup();
+        ids.shrink_to_fit();
         let accounted = vec![0; ids.len().div_ceil(64)];
         Self { ids, accounted }
     }
@@ -120,7 +122,7 @@ struct Unlisted {
 ///   the listing, or released it since the snapshot.
 ///
 /// With `queue_orphans`, the orphans are queued for deletion after the usual grace
-/// (`queue_dropped`); nothing else changes anything.
+/// (`queue_orphan_ids`); nothing else changes anything.
 pub async fn check_tenant(
     db: &Db,
     blobs: &dyn BlobStore,
@@ -142,16 +144,28 @@ pub async fn check_tenant(
         .filter(|id| present.contains(id))
         .collect();
     let missing = confirm_missing(db, blobs, prefix, tenant, unlisted).await?;
-    if queue_orphans && !orphans.is_empty() {
-        let mut tx = db.tenant_tx(tenant).await?;
-        queue_dropped(&mut tx, tenant, &orphans).await?;
-        tx.commit().await?;
+    if queue_orphans {
+        queue_orphan_ids(db, tenant, &orphans).await?;
     }
     Ok(CheckReport {
         orphans,
         missing,
         listed: listed.ids.len(),
     })
+}
+
+/// Queues `orphans` (the orphans a check found) for deletion after the usual grace
+/// (`queue_dropped`), in one transaction. Nothing is deleted now: the delete worker's own check
+/// guards every delete. The command calls it after printing the findings, so a failure here
+/// loses none of them.
+pub async fn queue_orphan_ids(db: &Db, tenant: TenantId, orphans: &[Uuid]) -> AppResult<()> {
+    if orphans.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db.tenant_tx(tenant).await?;
+    queue_dropped(&mut tx, tenant, orphans).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The ids of the tenant's chunk objects. A key under the folder that names no chunk is

@@ -6,16 +6,24 @@ use crate::common::TestApp;
 
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+/// How long a command may run before the test fails.
+const COMMAND_LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs `mindmount-server`; the process is killed if the test stops waiting for it.
 async fn mindmount_server(args: &[&str], env: &[(&str, &str)]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mindmount-server"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mindmount-server"))
         .args(args)
         .envs(env.iter().copied())
-        .output()
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(COMMAND_LIMIT, output)
         .await
+        .unwrap_or_else(|_| panic!("mindmount-server {args:?} did not finish"))
         .expect("run mindmount-server")
 }
 
@@ -77,7 +85,8 @@ async fn migrate_help_hides_the_database_url_from_the_environment() {
 }
 
 /// `chunks check --tenant` for the app's tenant, with the app's database (the app role) and
-/// object storage. The AWS credentials come from the test process's environment.
+/// object storage. The AWS credentials come from the test process's environment. Debug logs
+/// are on (sqlx logs every statement): they must not reach stdout, which holds the result.
 async fn chunks_check(app: &TestApp) -> Output {
     let tenant = app.tenant_id().await.to_string();
     let config = &app.state.config;
@@ -96,6 +105,7 @@ async fn chunks_check(app: &TestApp) -> Output {
             ("MINDMOUNT_BLOBS__ENDPOINT", endpoint),
             ("MINDMOUNT_BLOBS__FORCE_PATH_STYLE", "true"),
             ("MINDMOUNT_BLOBS__PREFIX", &blobs.prefix),
+            ("RUST_LOG", "debug"),
         ],
     )
     .await
@@ -138,6 +148,7 @@ async fn chunks_check_exits_0_when_clean() {
 
     let output = chunks_check(&app).await;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!output.stderr.is_empty(), "the debug logs go to stderr");
     assert_eq!(
         json_lines(&output),
         vec![json!({"tenants": 1, "listed": 2, "orphans": 0, "missing": 0, "queued": 0})]

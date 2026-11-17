@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use mindmount_server::config::Config;
+use mindmount_server::telemetry::{LogOutput, init_tracing};
 
 mod chunks;
 mod keys;
@@ -50,16 +51,26 @@ enum Command {
     },
 }
 
+impl Command {
+    /// `chunks check` prints its result on stdout, so its logs go to stderr.
+    fn log_output(&self) -> LogOutput {
+        match self {
+            Self::Chunks { .. } => LogOutput::Stderr,
+            _ => LogOutput::Stdout,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let tracer_provider = match mindmount_server::telemetry::init_tracing() {
+    let cli = Cli::parse();
+    let tracer_provider = match init_tracing(cli.command.log_output()) {
         Ok(provider) => provider,
         Err(error) => {
             eprintln!("Error: {error:?}");
             return ExitCode::FAILURE;
         }
     };
-    let cli = Cli::parse();
     let code = run(cli.command).await;
     if let Some(provider) = tracer_provider
         && let Err(error) = provider.shutdown()

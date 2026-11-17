@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
 use mindmount_server::blobs::{BlobStore, build_blob_store};
-use mindmount_server::chunks::check::{CheckReport, check_tenant};
+use mindmount_server::chunks::check::{CheckReport, check_tenant, queue_orphan_ids};
 use mindmount_server::config::Config;
 use mindmount_server::db::Db;
 use mindmount_server::jobs::list_tenants;
@@ -30,8 +30,13 @@ pub enum ChunksCommand {
     /// an object after the usual grace, once its own check finds that nothing holds it. The
     /// missing report never changes anything.
     ///
+    /// The summary counts the tenants checked successfully (`tenants`), the chunk objects
+    /// listed, the orphans, the missing findings (one per file or version that holds a missing
+    /// chunk) and the orphans queued. Logs go to stderr.
+    ///
     /// Exit status: 0 when nothing is found, 1 when anything is reported, 2 when the check
-    /// failed (the error goes to stderr).
+    /// failed for a tenant or at all (the error goes to stderr). The findings of a tenant are
+    /// printed before its orphans are queued, so a failed queueing loses none.
     Check(CheckArgs),
 }
 
@@ -39,7 +44,8 @@ pub enum ChunksCommand {
 pub struct CheckArgs {
     #[arg(long, env = "MINDMOUNT_CONFIG")]
     config: Option<PathBuf>,
-    /// Check only this tenant: its id, as in `{prefix}/tenants/{id}/chunks/`.
+    /// Check only this tenant, by its database id: the uuid in `{prefix}/tenants/{id}/chunks/`
+    /// and in `tenants.id`, not the external tenant name that `token --tenant` takes.
     #[arg(long)]
     tenant: Option<Uuid>,
     /// Queue the orphans found for deletion; nothing is deleted now.
@@ -58,10 +64,13 @@ impl ChunksCommand {
 /// The totals of a run, the summary line.
 #[derive(Default)]
 struct Totals {
+    /// Tenants checked successfully.
     tenants: usize,
     listed: usize,
     orphans: usize,
+    /// Missing findings: one per row that holds a missing chunk.
     missing: usize,
+    /// Orphans queued (`--queue-orphans`).
     queued: usize,
 }
 
@@ -78,10 +87,25 @@ impl CheckArgs {
         let mut totals = Totals::default();
         let mut failed = false;
         for tenant in tenants {
-            match check_tenant(&db, blobs.as_ref(), &prefix, tenant, queue_orphans).await {
-                Ok(report) => print_findings(tenant, &report, queue_orphans, &mut totals),
+            let report = match check_tenant(&db, blobs.as_ref(), &prefix, tenant, false).await {
+                Ok(report) => report,
                 Err(error) => {
                     eprintln!("Error: tenant {tenant}: {}", error.report());
+                    failed = true;
+                    continue;
+                }
+            };
+            print_findings(tenant, &report, &mut totals);
+            if !queue_orphans {
+                continue;
+            }
+            match queue_orphan_ids(&db, tenant, &report.orphans).await {
+                Ok(()) => totals.queued += report.orphans.len(),
+                Err(error) => {
+                    eprintln!(
+                        "Error: tenant {tenant}: queueing its orphans: {}",
+                        error.report()
+                    );
                     failed = true;
                 }
             }
@@ -130,7 +154,7 @@ impl CheckArgs {
     }
 }
 
-fn print_findings(tenant: TenantId, report: &CheckReport, queued: bool, totals: &mut Totals) {
+fn print_findings(tenant: TenantId, report: &CheckReport, totals: &mut Totals) {
     let tenant = tenant.to_string();
     for chunk in &report.orphans {
         println!(
@@ -153,7 +177,4 @@ fn print_findings(tenant: TenantId, report: &CheckReport, queued: bool, totals: 
     totals.listed += report.listed;
     totals.orphans += report.orphans.len();
     totals.missing += report.missing.len();
-    if queued {
-        totals.queued += report.orphans.len();
-    }
 }

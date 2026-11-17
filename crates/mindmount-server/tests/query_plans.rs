@@ -2338,16 +2338,21 @@ async fn seed_chunk_ids(owner: &sqlx::PgPool, tenant: TenantId, spread_tenant: U
         .unwrap();
     add_spread_chunked_files(
         owner,
-        Some(spread_tenant),
+        Some(&[spread_tenant]),
         2,
         PLANNED_TENANT_CHUNKED_FILES + 1,
     )
     .await;
 }
 
-/// Chunked files `first..=last` (one chunk and a version each) for `only`, or for every
-/// spread tenant.
-async fn add_spread_chunked_files(owner: &sqlx::PgPool, only: Option<Uuid>, first: i64, last: i64) {
+/// Chunked files `first..=last` (one chunk and a version each) for the tenants `only`, or for
+/// every spread tenant. A tenant needs an anchor at `SPREAD_FOLDER` whose id is its own.
+async fn add_spread_chunked_files(
+    owner: &sqlx::PgPool,
+    only: Option<&[Uuid]>,
+    first: i64,
+    last: i64,
+) {
     sqlx::query(
         "WITH files AS (
              INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_blocks,
@@ -2356,7 +2361,8 @@ async fn add_spread_chunked_files(owner: &sqlx::PgPool, only: Option<Uuid>, firs
                     decode(repeat('00', 32), 'hex'), ARRAY[gen_random_uuid()],
                     sha256('x'::bytea), $2, 's', 's'
              FROM nodes a CROSS JOIN generate_series($4::bigint, $5) i
-             WHERE a.path = $1 AND a.id = a.tenant_id AND ($3::uuid IS NULL OR a.tenant_id = $3)
+             WHERE a.path = $1 AND a.id = a.tenant_id
+               AND ($3::uuid[] IS NULL OR a.tenant_id = ANY($3))
              RETURNING tenant_id, id, path, acl_node_id, content_blocks, chunk_ids)
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind,
                                content_blocks, chunk_ids, content_hash,
@@ -2376,22 +2382,41 @@ async fn add_spread_chunked_files(owner: &sqlx::PgPool, only: Option<Uuid>, firs
     .unwrap();
 }
 
+/// Tenants besides the minority one in its partition, for the check command's plans.
+const CROWD_TENANTS: i64 = 100;
+/// Chunked files, pending uploads and queued deletes of each crowd tenant.
+const CROWD_ROWS_PER_TENANT: i64 = 200;
+/// Pending uploads and queued deletes of the minority tenant.
+const MINORITY_QUEUE_ROWS: i64 = 3;
+
 /// The check command streams all of a tenant's manifests, pending uploads and queued
 /// deletes, once each: by design it reads every row of the tenant, and nothing of another
-/// partition. Whether it reads them through an index or reads the tenant's partition is the
-/// planner's cost choice (a small partition is read whole); what must hold is that a custom
-/// plan and a generic one, as a connection checking tenant after tenant ends up with, scan
-/// only the tenant's partition of each table.
+/// partition. In a custom plan and in a generic one as executed (a connection checking tenant
+/// after tenant ends up with generic plans), each of its four statements scans only the
+/// tenant's partition of its table. For a small tenant among many in its partition, the
+/// common case, that scan is an index scan narrowed by `tenant_id`, never the partition read
+/// whole. The large tenant and the spread tenant that grew to 4,000 rows dominate their
+/// partitions, so reading the partition whole is a fair choice for them: they may.
 async fn chunks_check_reads_only_the_tenants_rows(seeded: &Seeded) {
+    let minority = seed_crowded_partition(seeded).await;
     let statements = [
         ("check: node manifests", NODE_MANIFESTS_SQL),
         ("check: version manifests", VERSION_MANIFESTS_SQL),
         ("check: pending uploads", PENDING_UPLOADS_SQL),
         ("check: queued deletes", QUEUED_DELETES_SQL),
     ];
-    for (tenant_label, planned) in [
-        ("the large tenant", seeded.tenant),
-        ("a small tenant", TenantId::new(seeded.spread_tenant)),
+    for (tenant_label, planned, dominates_its_partition) in [
+        ("the large tenant", seeded.tenant, true),
+        (
+            "a small tenant that grew to dominate its partition",
+            TenantId::new(seeded.spread_tenant),
+            true,
+        ),
+        (
+            "a small tenant among many in its partition",
+            minority,
+            false,
+        ),
     ] {
         let mut tx = seeded.app.state.db.tenant_read_tx(planned).await.unwrap();
         let nodes_partition: String =
@@ -2419,8 +2444,83 @@ async fn chunks_check_reads_only_the_tenants_rows(seeded: &Seeded) {
                     "{label} for {tenant_label} ({kind} plan) does not scan only the tenant's \
                      partition (*{suffix}):\n{plan:#}"
                 );
+                if dominates_its_partition {
+                    continue;
+                }
+                assert!(
+                    !seq_scans(plan, ""),
+                    "{label} for {tenant_label} ({kind} plan) reads its partition whole:\n{plan:#}"
+                );
+                assert!(
+                    index_conditions(plan)
+                        .iter()
+                        .any(|cond| cond.trim_start_matches('(').starts_with("tenant_id =")),
+                    "{label} for {tenant_label} ({kind} plan) is no index scan led by \
+                     tenant_id:\n{plan:#}"
+                );
             }
         }
         tx.rollback().await.unwrap();
     }
+}
+
+/// A spread tenant other than the planned one, with a chunked file, a version and a few
+/// queue rows, and `CROWD_TENANTS` more tenants in its partition with
+/// `CROWD_ROWS_PER_TENANT` rows each in all four tables the check reads; then fresh
+/// statistics. Returns the spread tenant.
+async fn seed_crowded_partition(seeded: &Seeded) -> TenantId {
+    let owner = seeded.app.owner_pool().await;
+    let (minority, remainder): (Uuid, i32) = sqlx::query_as(
+        "SELECT n.tenant_id, substring(n.tableoid::regclass::text FROM '[0-9]+$')::int
+         FROM nodes n
+         WHERE n.path = $1 AND n.id = n.tenant_id AND n.tenant_id <> $2
+           AND n.tableoid <> (SELECT p.tableoid FROM nodes p WHERE p.tenant_id = $2 LIMIT 1)
+         LIMIT 1",
+    )
+    .bind(SPREAD_FOLDER)
+    .bind(seeded.spread_tenant)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    let crowd: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT u, u, $1, 'dir', u, 's', 's'
+         FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, $2 * 32)) t
+         WHERE satisfies_hash_partition('nodes'::regclass, 32, $3, u)
+         LIMIT $2
+         RETURNING tenant_id",
+    )
+    .bind(SPREAD_FOLDER)
+    .bind(CROWD_TENANTS)
+    .bind(remainder)
+    .fetch_all(owner)
+    .await
+    .unwrap();
+    add_spread_chunked_files(owner, Some(&crowd), 1, CROWD_ROWS_PER_TENANT).await;
+    let queue_rows = [
+        (crowd.as_slice(), CROWD_ROWS_PER_TENANT),
+        (&[minority][..], MINORITY_QUEUE_ROWS),
+    ];
+    for (tenants, rows) in queue_rows {
+        sqlx::query(
+            "WITH ids AS (SELECT t.id AS tenant_id, gen_random_uuid() AS chunk_id
+                          FROM unnest($1::uuid[]) AS t(id) CROSS JOIN generate_series(1, $2)),
+                  uploads AS (INSERT INTO object_uploads (tenant_id, chunk_id)
+                              SELECT tenant_id, chunk_id FROM ids)
+             INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
+             SELECT tenant_id, chunk_id, now() + interval '1 hour' FROM ids",
+        )
+        .bind(tenants)
+        .bind(rows)
+        .execute(owner)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(
+        "ANALYZE nodes; ANALYZE versions; ANALYZE object_uploads; ANALYZE object_deletes;",
+    )
+    .execute(owner)
+    .await
+    .unwrap();
+    TenantId::new(minority)
 }

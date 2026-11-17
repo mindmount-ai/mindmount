@@ -9,6 +9,7 @@ use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -227,10 +228,28 @@ pub async fn render_metrics() -> String {
     metrics_handle().render()
 }
 
-/// Console logs always (JSON when `MINDMOUNT_LOG_FORMAT=json`); OTLP traces when
+/// Where console logs go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogOutput {
+    /// The server's logs.
+    Stdout,
+    /// A command whose stdout is its result (`chunks check` prints JSON lines there).
+    Stderr,
+}
+
+impl LogOutput {
+    fn writer(self) -> BoxMakeWriter {
+        match self {
+            Self::Stdout => BoxMakeWriter::new(std::io::stdout),
+            Self::Stderr => BoxMakeWriter::new(std::io::stderr),
+        }
+    }
+}
+
+/// Console logs always, to `output` (JSON when `MINDMOUNT_LOG_FORMAT=json`); OTLP traces when
 /// `OTEL_EXPORTER_OTLP_ENDPOINT` is set. The caller shuts the returned provider down on exit
 /// to flush spans.
-pub fn init_tracing() -> anyhow::Result<Option<SdkTracerProvider>> {
+pub fn init_tracing(output: LogOutput) -> anyhow::Result<Option<SdkTracerProvider>> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     let json_logs = std::env::var(LOG_FORMAT_ENV)
@@ -244,8 +263,8 @@ pub fn init_tracing() -> anyhow::Result<Option<SdkTracerProvider>> {
         .map(|provider| tracing_opentelemetry::layer().with_tracer(provider.tracer(SERVICE_NAME)));
     tracing_subscriber::registry()
         .with(filter)
-        .with(json_logs.then(|| fmt::layer().json()))
-        .with((!json_logs).then(fmt::layer))
+        .with(json_logs.then(|| fmt::layer().json().with_writer(output.writer())))
+        .with((!json_logs).then(|| fmt::layer().with_writer(output.writer())))
         .with(otel_layer)
         .init();
     Ok(provider)

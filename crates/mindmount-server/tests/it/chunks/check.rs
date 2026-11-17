@@ -6,6 +6,7 @@ use crate::history::policy::history_on;
 use crate::object_queue::{PAST_THE_GRACE_MINUTES, delete_pass};
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -209,16 +210,55 @@ async fn queue_orphans_queues_and_never_deletes() {
     assert_check_finds_nothing(&app).await;
 }
 
-/// The server's blob store with a listing that, once read whole, waits until the test lets it
-/// go: what the check reads is then older than the rows it reads.
-struct HeldListing {
+/// A point where one call of the store waits until the test lets it go: the first call that
+/// passes it while it is armed.
+struct Hold {
+    armed: AtomicBool,
+    reached: Semaphore,
+    release: Semaphore,
+}
+
+impl Hold {
+    fn new(armed: bool) -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(armed),
+            reached: Semaphore::new(0),
+            release: Semaphore::new(0),
+        })
+    }
+
+    async fn pass(&self) {
+        if !self.armed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.reached.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+    }
+
+    /// Waits until a call waits here.
+    async fn reached(&self, what: &str) {
+        tokio::time::timeout(WAIT, self.reached.acquire())
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+            .unwrap()
+            .forget();
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+/// The server's blob store with two holds: the listing, once read whole, and the first
+/// `HEAD`. What the check read before a hold is then older than what happens during it.
+struct HeldStore {
     inner: Arc<dyn BlobStore>,
-    reached: Arc<Semaphore>,
-    release: Arc<Semaphore>,
+    listing: Arc<Hold>,
+    head: Arc<Hold>,
 }
 
 #[async_trait]
-impl BlobStore for HeldListing {
+impl BlobStore for HeldStore {
     async fn put(&self, key: &ChunkKey, bytes: Bytes) -> Result<(), BlobError> {
         self.inner.put(key, bytes).await
     }
@@ -226,6 +266,7 @@ impl BlobStore for HeldListing {
         self.inner.get(key, range).await
     }
     async fn head(&self, key: &ChunkKey) -> Result<Option<BlobMeta>, BlobError> {
+        self.head.pass().await;
         self.inner.head(key).await
     }
     async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)> {
@@ -233,16 +274,49 @@ impl BlobStore for HeldListing {
     }
     fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>> {
         let listing = self.inner.list(prefix);
-        let (reached, release) = (self.reached.clone(), self.release.clone());
+        let hold = self.listing.clone();
         stream::once(async move {
             let keys: Vec<Result<ChunkKey, BlobError>> = listing.collect().await;
-            reached.add_permits(1);
-            release.acquire().await.unwrap().forget();
+            hold.pass().await;
             stream::iter(keys)
         })
         .flatten()
         .boxed()
     }
+}
+
+/// Runs a check of the app's tenant through `store` in its own task.
+async fn spawn_check(
+    app: &TestApp,
+    store: HeldStore,
+) -> tokio::task::JoinHandle<mindmount_server::error::AppResult<CheckReport>> {
+    let state = app.state.clone();
+    let tenant = app.tenant_id().await;
+    tokio::spawn(async move {
+        let prefix = state.config.blobs.prefix.clone();
+        check_tenant(&state.db, &store, &prefix, tenant, false).await
+    })
+}
+
+async fn finished(
+    checking: tokio::task::JoinHandle<mindmount_server::error::AppResult<CheckReport>>,
+) -> CheckReport {
+    tokio::time::timeout(WAIT, checking)
+        .await
+        .expect("the check finishes")
+        .unwrap()
+        .unwrap()
+}
+
+/// Saves over `path` with new chunks, then lets the delete worker delete the old ones.
+async fn save_over_and_delete_the_old_chunks(app: &TestApp, path: &str) {
+    let (old, _) = manifest_of(app, path).await;
+    put_bytes(app, path, vec![7; CHUNK + 1]).await;
+    clock::age(app, PAST_THE_GRACE_MINUTES).await;
+    let pass = tokio::time::timeout(WAIT, delete_pass(app))
+        .await
+        .expect("a delete pass finishes");
+    assert_eq!(pass.deleted, old.len(), "{pass:?}");
 }
 
 /// A save replaces the file's chunks and the worker deletes the old objects while the
@@ -253,40 +327,55 @@ async fn a_release_racing_the_listing_is_not_reported_missing() {
     let app = TestApp::spawn().await;
     put_bytes(&app, "/a.bin", pattern(CHUNK + 1)).await;
     let (old, _) = manifest_of(&app, "/a.bin").await;
-    let held = HeldListing {
-        inner: app.state.blobs.clone(),
-        reached: Arc::new(Semaphore::new(0)),
-        release: Arc::new(Semaphore::new(0)),
-    };
-    let (reached, release) = (held.reached.clone(), held.release.clone());
-    let checking = tokio::spawn({
-        let app_state = app.state.clone();
-        let tenant = app.tenant_id().await;
-        async move {
-            let prefix = app_state.config.blobs.prefix.clone();
-            check_tenant(&app_state.db, &held, &prefix, tenant, false).await
-        }
-    });
-    tokio::time::timeout(WAIT, reached.acquire())
-        .await
-        .expect("the check lists")
-        .unwrap()
-        .forget();
+    let (listing, head) = (Hold::new(true), Hold::new(false));
+    let checking = spawn_check(
+        &app,
+        HeldStore {
+            inner: app.state.blobs.clone(),
+            listing: listing.clone(),
+            head,
+        },
+    )
+    .await;
+    listing.reached("the check lists").await;
 
-    put_bytes(&app, "/a.bin", vec![7; CHUNK + 1]).await;
-    clock::age(&app, PAST_THE_GRACE_MINUTES).await;
-    let pass = tokio::time::timeout(WAIT, delete_pass(&app))
-        .await
-        .expect("a delete pass finishes");
-    assert_eq!(pass.deleted, old.len(), "{pass:?}");
-    release.add_permits(1);
+    save_over_and_delete_the_old_chunks(&app, "/a.bin").await;
+    listing.release();
 
-    let report = tokio::time::timeout(WAIT, checking)
-        .await
-        .expect("the check finishes")
-        .unwrap()
-        .unwrap();
+    let report = finished(checking).await;
     assert!(report.is_clean(), "{report:?}");
     assert_eq!(report.listed, old.len(), "the listing predates the save");
     assert_check_finds_nothing(&app).await;
+}
+
+/// A chunk uploaded after the listing is in the check's snapshot but not listed. Before its
+/// `HEAD`, a save drops it and the worker deletes its object: the fresh manifest read finds
+/// that no row holds it any more, so it is not missing. The first `HEAD` (a stray object's,
+/// the orphans are confirmed first) holds the check between its snapshot and that read.
+#[tokio::test]
+async fn a_chunk_released_after_the_snapshot_is_not_reported_missing() {
+    let app = TestApp::spawn().await;
+    let stray = put_stray_object(&app).await;
+    let (listing, head) = (Hold::new(true), Hold::new(true));
+    let checking = spawn_check(
+        &app,
+        HeldStore {
+            inner: app.state.blobs.clone(),
+            listing: listing.clone(),
+            head: head.clone(),
+        },
+    )
+    .await;
+    listing.reached("the check lists").await;
+    put_bytes(&app, "/b.bin", pattern(CHUNK + 1)).await;
+    listing.release();
+    head.reached("the check confirms its orphans").await;
+
+    save_over_and_delete_the_old_chunks(&app, "/b.bin").await;
+    head.release();
+
+    let report = finished(checking).await;
+    assert!(report.missing.is_empty(), "{report:?}");
+    assert_eq!(report.orphans, vec![stray]);
+    assert_eq!(report.listed, 1, "the listing predates the upload");
 }
