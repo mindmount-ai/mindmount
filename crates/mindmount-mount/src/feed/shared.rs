@@ -38,8 +38,11 @@ pub enum Validity {
     Invalid,
     /// Its request was sent within `metadata_freshness`.
     Recent,
-    /// Older, and kept valid by the feed.
-    Feed,
+    /// Older, and kept valid by the feed for `left` more: a kernel cache of the answer must
+    /// end by then (`trust::feed_trust_left`).
+    Feed {
+        left: Duration,
+    },
 }
 
 impl Validity {
@@ -92,7 +95,7 @@ impl Feed {
         self.state().freshness()
     }
 
-    /// The trust check (`trust::is_valid`) for an answer cached in `folder` (the folder that
+    /// The trust check (`trust::is_valid`, with the time the feed's trust has left) for an answer cached in `folder` (the folder that
     /// holds its path; `None` for a path with no folder in the mount, which only the freshness
     /// window covers).
     pub fn validity(
@@ -106,10 +109,9 @@ impl Feed {
             return Validity::Recent;
         }
         let feed_folder = folder.and_then(|folder| state.folder(folder));
-        if trust::is_valid(record, feed_folder, &state, now) {
-            Validity::Feed
-        } else {
-            Validity::Invalid
+        match trust::feed_trust_left(record, feed_folder, &state, now) {
+            Some(left) => Validity::Feed { left },
+            None => Validity::Invalid,
         }
     }
 
@@ -145,7 +147,7 @@ impl Feed {
 
     /// An answer was used past the freshness window because the feed kept it valid.
     pub fn count_trusted(&self, validity: Validity) {
-        if validity == Validity::Feed {
+        if matches!(validity, Validity::Feed { .. }) {
             self.trusted_answers.fetch_add(1, Ordering::Relaxed);
         }
     }

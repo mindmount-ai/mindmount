@@ -49,22 +49,26 @@ pub enum Ended {
     /// `going_away {age}`, then close 1001: the connection reached its age limit, and the
     /// server expects the mount back at once.
     AgeLimit,
-    /// A drain, an expired token (1008), a full queue (1013), a protocol error, or a
-    /// connection lost without a close.
+    /// A drain, a full queue (1013), a protocol error, or a socket error.
     Lost,
     /// Closed with 1011: the server could not build this token's lines, three checks in a row.
     /// The cause is likely to last, so it backs off like a failed attempt.
     ServerError,
-    /// Nothing arrived for `SILENCE_LIMIT`: the network or the instance may still be unwell.
+    /// Closed with 1008 (`going_away {token}`): the token passed its `exp`. Until the mount
+    /// has a new token, the server refuses it at the upgrade (401), and a token the server's
+    /// clock still takes would be closed at once again: it backs off like a failed attempt.
+    TokenExpired,
+    /// Nothing arrived for `SILENCE_LIMIT`, or a ping or a send stalled that long: the
+    /// network or the instance may still be unwell.
     Silent,
 }
 
 /// The reconnect delays of decision 10: none after the age limit, a random 0–1 s after any
-/// other end, then exponential backoff from 1 s to 30 s while attempts fail. A silent
-/// connection counts as a failed attempt: it waits the current backoff and doubles it, with no
-/// reset, so a path that keeps going silent backs off to 30 s instead of reconnecting every
-/// `SILENCE_LIMIT`. A 1011 close does the same, plus the random spread: a token the server
-/// keeps failing on reconnects at most once every 30 s, and the server logs as rarely.
+/// other end, then exponential backoff from 1 s to 30 s while attempts fail. A silent end, a
+/// 1011 close and a 1008 close count as failed attempts: each waits the current backoff and
+/// doubles it, with no reset, plus the random spread. A path that keeps going silent, or a
+/// token the server keeps failing or refusing, reconnects at most once every 30 s or so, the
+/// mounts of one instance not all at once, and the server logs as rarely.
 #[derive(Debug)]
 pub struct Reconnect {
     next_backoff: Duration,
@@ -80,12 +84,12 @@ impl Default for Reconnect {
 
 impl Reconnect {
     /// The wait before the first attempt after a connection that had received `hello` ended.
-    /// The backoff starts over, except after a silent end, which waits the current backoff and
-    /// doubles it like a failed attempt.
+    /// The backoff starts over after the age limit and a lost connection.
     pub fn after_connection(&mut self, ended: Ended) -> Duration {
         match ended {
-            Ended::Silent => self.after_failure(),
-            Ended::ServerError => self.after_failure() + spread(),
+            Ended::Silent | Ended::ServerError | Ended::TokenExpired => {
+                self.after_failure() + spread()
+            }
             Ended::AgeLimit => {
                 self.next_backoff = FIRST_BACKOFF;
                 Duration::ZERO
@@ -277,8 +281,11 @@ impl Runner {
         }
         for (cursor, folders) in resubscribes {
             let subscribe = MountMessage::Subscribe { folders, cursor };
-            if !send(&mut connection, subscribe).await {
-                return lost(true);
+            if let Err(ended) = send(&mut connection, subscribe).await {
+                return Outcome::Ended {
+                    connected: true,
+                    ended,
+                };
             }
         }
         let mut going_away = None;
@@ -308,8 +315,11 @@ impl Runner {
                 }
                 Event::Ping => {
                     let pinged = tokio::time::timeout(SILENCE_LIMIT, connection.ping()).await;
-                    if !matches!(pinged, Ok(Ok(()))) {
-                        return lost(true);
+                    if let Err(ended) = sent(pinged) {
+                        return Outcome::Ended {
+                            connected: true,
+                            ended,
+                        };
                     }
                     next_ping = tokio::time::Instant::now() + PING_INTERVAL;
                 }
@@ -318,8 +328,11 @@ impl Runner {
                     return Outcome::Stopped;
                 }
                 Event::Flush => {
-                    if !self.flush(&mut connection).await {
-                        return lost(true);
+                    if let Err(ended) = self.flush(&mut connection).await {
+                        return Outcome::Ended {
+                            connected: true,
+                            ended,
+                        };
                     }
                     next_flush = tokio::time::Instant::now() + SUBSCRIBE_INTERVAL;
                 }
@@ -405,8 +418,9 @@ impl Runner {
         .await;
     }
 
-    /// Sends the subscribes and unsubscribes that are due. False when the socket failed.
-    async fn flush(&self, connection: &mut FeedConnection) -> bool {
+    /// Sends the subscribes and unsubscribes that are due; how the connection ended when a
+    /// send failed or stalled.
+    async fn flush(&self, connection: &mut FeedConnection) -> Result<(), Ended> {
         let (unsubscribe, subscribes) = {
             let mut state = self.feed.state();
             let unsubscribe = state.due_unsubscribes(Instant::now());
@@ -416,17 +430,13 @@ impl Runner {
             let message = MountMessage::Unsubscribe {
                 folders: unsubscribe,
             };
-            if !send(connection, message).await {
-                return false;
-            }
+            send(connection, message).await?;
         }
         for (cursor, folders) in subscribes {
             let message = MountMessage::Subscribe { folders, cursor };
-            if !send(connection, message).await {
-                return false;
-            }
+            send(connection, message).await?;
         }
-        true
+        Ok(())
     }
 
     /// The connection failed with `error`. A message the mount cannot read closes it with
@@ -459,6 +469,11 @@ impl Runner {
                         connected,
                         ended: Ended::ServerError,
                     }
+                } else if code == Some(close_code::POLICY) {
+                    Outcome::Ended {
+                        connected,
+                        ended: Ended::TokenExpired,
+                    }
                 } else {
                     lost(connected)
                 }
@@ -476,12 +491,20 @@ impl Runner {
     }
 }
 
-/// Sends `message` within `SILENCE_LIMIT`; false when the socket failed or stalled.
-async fn send(connection: &mut FeedConnection, message: MountMessage) -> bool {
-    matches!(
-        tokio::time::timeout(SILENCE_LIMIT, connection.send(message)).await,
-        Ok(Ok(()))
-    )
+/// Sends `message` within `SILENCE_LIMIT`; how the connection ended when it could not.
+async fn send(connection: &mut FeedConnection, message: MountMessage) -> Result<(), Ended> {
+    sent(tokio::time::timeout(SILENCE_LIMIT, connection.send(message)).await)
+}
+
+/// A send or a ping bounded by `SILENCE_LIMIT`: one that stalled that long is a silent end,
+/// which backs off (the network or the instance may be unwell); a socket error is a lost
+/// connection.
+fn sent<E>(result: Result<Result<(), E>, tokio::time::error::Elapsed>) -> Result<(), Ended> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(Ended::Lost),
+        Err(_) => Err(Ended::Silent),
+    }
 }
 
 fn lost(connected: bool) -> Outcome {
@@ -515,32 +538,34 @@ mod tests {
         assert_eq!(reconnect.after_failure(), FIRST_BACKOFF);
     }
 
+    /// A 1011 close, a 1008 close and a silent end each double the backoff, with no reset,
+    /// plus the random 0–1 s.
     #[test]
-    fn a_1011_close_doubles_the_backoff_and_does_not_reset_it() {
-        let mut reconnect = Reconnect::default();
-        let waits: Vec<u64> = (0..7)
-            .map(|_| reconnect.after_connection(Ended::ServerError).as_millis())
-            .map(|millis| u64::try_from(millis).unwrap())
-            .collect();
-        for (wait, backoff) in waits.iter().zip([1, 2, 4, 8, 16, 30, 30]) {
-            let least = backoff * 1_000;
-            assert!(
-                (least..=least + MAX_RECONNECT_SPREAD_MS).contains(wait),
-                "{waits:?}"
-            );
+    fn server_error_token_expiry_and_silence_double_the_backoff_with_a_spread() {
+        for ended in [Ended::ServerError, Ended::TokenExpired, Ended::Silent] {
+            let mut reconnect = Reconnect::default();
+            let waits: Vec<u64> = (0..7)
+                .map(|_| reconnect.after_connection(ended).as_millis())
+                .map(|millis| u64::try_from(millis).unwrap())
+                .collect();
+            for (wait, backoff) in waits.iter().zip([1, 2, 4, 8, 16, 30, 30]) {
+                let least = backoff * 1_000;
+                assert!(
+                    (least..=least + MAX_RECONNECT_SPREAD_MS).contains(wait),
+                    "{ended:?}: {waits:?}"
+                );
+            }
+            assert!(reconnect.after_connection(Ended::Lost) <= Duration::from_secs(1));
+            assert_eq!(reconnect.after_failure(), FIRST_BACKOFF);
         }
-        assert!(reconnect.after_connection(Ended::Lost) <= Duration::from_secs(1));
-        assert_eq!(reconnect.after_failure(), FIRST_BACKOFF);
     }
 
-    #[test]
-    fn a_silent_connection_keeps_backing_off() {
-        let mut reconnect = Reconnect::default();
-        let waits: Vec<u64> = (0..7)
-            .map(|_| reconnect.after_connection(Ended::Silent).as_secs())
-            .collect();
-        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
-        assert!(reconnect.after_connection(Ended::Lost) <= Duration::from_secs(1));
-        assert_eq!(reconnect.after_failure(), FIRST_BACKOFF);
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_send_or_ping_is_a_silent_end_and_a_socket_error_a_lost_one() {
+        let stalled =
+            tokio::time::timeout(SILENCE_LIMIT, std::future::pending::<Result<(), ()>>()).await;
+        assert_eq!(sent::<()>(Ok(Ok(()))), Ok(()));
+        assert_eq!(sent(Ok(Err(()))), Err(Ended::Lost));
+        assert_eq!(sent(stalled), Err(Ended::Silent));
     }
 }

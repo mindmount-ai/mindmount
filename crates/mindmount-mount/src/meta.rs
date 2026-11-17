@@ -403,15 +403,15 @@ impl MetaCache {
     }
 
     /// The server answered `404` for `path` and the answer is valid: the time that absence
-    /// has left, so a kernel cache of it never outlives it. One the feed keeps valid has a
-    /// whole freshness window left: the feed says at once when it ends.
+    /// has left, so a kernel cache of it never outlives it. One the feed keeps valid has the
+    /// feed's trust left: if no cursor renews it, the feed may have stopped.
     pub fn fresh_absent(&self, path: &FsPath) -> Option<Duration> {
         let (record, validity) = self.valid_record(path)?;
         if !record.is_absence() {
             return None;
         }
         Some(match validity {
-            Validity::Feed => self.freshness,
+            Validity::Feed { left } => left,
             Validity::Recent | Validity::Invalid => {
                 self.freshness.saturating_sub(record.asked_at.elapsed())
             }

@@ -1,6 +1,6 @@
 //! Whether a cached answer is still valid (spec "5. The mount", "One trust check").
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::state::{FeedState, FolderFeed, FolderStatus};
 
@@ -43,24 +43,36 @@ pub fn is_valid(
     feed: &FeedState,
     now: Instant,
 ) -> bool {
-    if now.saturating_duration_since(record.sent_at) < feed.freshness() {
-        return true;
-    }
+    now.saturating_duration_since(record.sent_at) < feed.freshness()
+        || feed_trust_left(record, folder, feed, now).is_some()
+}
+
+/// The time the feed's trust in `record` has left at `now`: until one `metadata_freshness`
+/// after the snapshot of the folder's connection's last cursor, under the rules of
+/// `is_valid` past the freshness window. `None` when the feed does not keep it valid. A
+/// kernel cache of the answer must end by then: if no cursor follows, the feed may have
+/// stopped, and the answer is not known to be right past that.
+pub fn feed_trust_left(
+    record: &RecordFacts,
+    folder: Option<&FolderFeed>,
+    feed: &FeedState,
+    now: Instant,
+) -> Option<Duration> {
     if record.is_link || record.raced {
-        return false;
+        return None;
     }
-    let Some(folder) = folder else {
-        return false;
-    };
+    let folder = folder?;
     if record.sent_at <= folder.trust_cursor_at {
-        return false;
+        return None;
     }
     let FolderStatus::Confirmed { connection } = folder.status else {
-        return false;
+        return None;
     };
-    feed.connection(connection)
-        .and_then(|connection| connection.last_snapshot_at)
-        .is_some_and(|snapshot_at| now.saturating_duration_since(snapshot_at) < feed.freshness())
+    let snapshot_at = feed.connection(connection)?.last_snapshot_at?;
+    let left = feed
+        .freshness()
+        .checked_sub(now.saturating_duration_since(snapshot_at))?;
+    (!left.is_zero()).then_some(left)
 }
 
 #[cfg(test)]
@@ -68,7 +80,6 @@ mod tests {
     use super::*;
     use mindmount_proto::feed::{RefuseReason, Refused};
     use mindmount_proto::path::FsPath;
-    use std::time::Duration;
 
     /// The default `metadata_freshness`.
     const FRESHNESS: Duration = Duration::from_secs(1);
@@ -231,5 +242,14 @@ mod tests {
         };
         assert!(!valid(&fresh, &feed, t0 + ms(2_000)));
         assert!(!valid(&answer(t0), &feed, t0 + ms(2_000)));
+    }
+    #[test]
+    fn the_feeds_trust_ends_one_freshness_after_the_last_cursors_snapshot() {
+        let t0 = Instant::now();
+        let feed = confirmed(t0);
+        let left = |now| feed_trust_left(&answer(t0), feed.folder(&folder()), &feed, now);
+        assert_eq!(left(t0 + ms(2_300)), Some(ms(700)));
+        assert_eq!(left(t0 + ms(2_999)), Some(ms(1)));
+        assert_eq!(left(t0 + ms(3_000)), None);
     }
 }

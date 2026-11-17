@@ -39,7 +39,8 @@ pub(crate) enum Miss {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     Listed,
-    /// Not in the folder; true until the listing's window ends, `left` from now. `sent_at`
+    /// Not in the folder; true for `left` from now: until the listing's window ends, or the
+    /// feed's trust in it when the feed keeps it valid (`Validity::Feed`). `sent_at`
     /// is when the listing's request was sent: a change of this mount's since then wins.
     NotListed {
         left: Duration,
@@ -288,7 +289,7 @@ impl RecentListings {
         let validity = self.validity(&folder, listed, now);
         let left = match validity {
             Validity::Invalid => return Answer::Unknown,
-            Validity::Feed => self.window,
+            Validity::Feed { left } => left,
             Validity::Recent => {
                 let age = now.saturating_duration_since(listed.sent_at);
                 match self.window.checked_sub(age).filter(|left| !left.is_zero()) {

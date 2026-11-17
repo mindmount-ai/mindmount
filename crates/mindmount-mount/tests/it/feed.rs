@@ -559,6 +559,56 @@ async fn losing_the_feed_falls_back_to_the_1s_rule() {
     assert!(h.status_text().await.contains("feed: reconnecting\n"));
 }
 
+/// An absence the feed keeps valid goes to the kernel only for the trust it has left: when
+/// no cursor follows (a feed that stopped without a word), the kernel's negative entry ends
+/// with the trust, one freshness window after the last cursor's snapshot, not a whole
+/// `negative_ttl` after the lookup.
+#[tokio::test]
+async fn a_feed_trusted_absence_is_cached_by_the_kernel_only_while_the_trust_lasts() {
+    /// The default `metadata_freshness`.
+    const FRESHNESS: Duration = Duration::from_secs(1);
+    /// When the only cursor comes, after the lookup that recorded the absence.
+    const CURSOR_AFTER: Duration = Duration::from_millis(700);
+    /// The cursor's way from the fake server to the mount.
+    const SLACK: Duration = Duration::from_millis(150);
+    let h = Harness::new().await;
+    h.put("/p/a", "x").await;
+    let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
+    let _feed = h.core.start_feed_with(fake.opener());
+    let mut connection = fake.next_connection().await;
+    connection.send(fake::hello("c1"));
+    wait_connected(&h).await;
+    let folder = h.ino("/p").await;
+    let asked = Instant::now();
+    assert!(is_missing(&lookup(&h, folder, "missing").await));
+    connection.subscribed_until(&[p("/p")]).await;
+    connection.send(ServerMessage::Confirmed {
+        folders: vec![p("/"), p("/p")],
+        refused: vec![],
+    });
+    wait_confirmed(&h, "/p").await;
+    tokio::time::sleep(CURSOR_AFTER.saturating_sub(asked.elapsed())).await;
+    let cursor_sent = Instant::now();
+    connection.send(fake::cursor("c2"));
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS.saturating_sub(asked.elapsed())).await;
+
+    let before = h.counts();
+    let looked = Instant::now();
+    let Lookup::NotFound { cache_for } = lookup(&h, folder, "missing").await else {
+        panic!("the name is missing")
+    };
+    assert_eq!(
+        h.counts().since(&before).total(),
+        0,
+        "kept valid by the feed"
+    );
+    assert!(
+        looked + cache_for <= cursor_sent + FRESHNESS + SLACK,
+        "the kernel keeps it {cache_for:?} from {:?} after the cursor",
+        looked - cursor_sent
+    );
+}
+
 #[tokio::test]
 async fn a_malformed_server_message_closes_with_1002_and_reconnects() {
     let h = Harness::new().await;
@@ -573,7 +623,7 @@ async fn a_malformed_server_message_closes_with_1002_and_reconnects() {
 }
 
 #[tokio::test]
-async fn token_expiry_and_full_queue_closes_reconnect_after_a_random_delay() {
+async fn a_full_queue_close_reconnects_after_a_random_delay() {
     /// The random delay is at most 1 s; a backoff would wait 1 s, then 2 s, 4 s, ...
     const RANDOM_DELAY_AND_MARGIN: Duration = Duration::from_millis(1_300);
     let unreachable = unreachable_core();
@@ -581,8 +631,7 @@ async fn token_expiry_and_full_queue_closes_reconnect_after_a_random_delay() {
     let _feed = unreachable.core.start_feed_with(fake.opener());
     let mut connection = fake.next_connection().await;
     let mut gaps = Vec::new();
-    let codes = [close_code::POLICY, close_code::TRY_AGAIN_LATER];
-    for code in codes.repeat(2) {
+    for code in [close_code::TRY_AGAIN_LATER; 3] {
         connection.send(fake::hello("c1"));
         connection.close(code);
         let answered = connection.closed_with().await;
@@ -602,6 +651,20 @@ async fn token_expiry_and_full_queue_closes_reconnect_after_a_random_delay() {
 /// waits longer, with no reset in between.
 #[tokio::test(start_paused = true)]
 async fn a_server_error_close_backs_off() {
+    backs_off_after(close_code::INTERNAL, None).await;
+}
+
+/// An expired token (`going_away {token}`, then 1008) backs off like a failed attempt: a token
+/// the server still takes at the upgrade but finds past its `exp` would otherwise reconnect
+/// about once a second.
+#[tokio::test(start_paused = true)]
+async fn a_token_expiry_close_backs_off() {
+    backs_off_after(close_code::POLICY, Some(GoingAwayReason::Token)).await;
+}
+
+/// Two connections in a row end with `code` (after `going_away`, when given): the first
+/// reconnect waits 1 s plus up to 1 s, the second 2 s plus up to 1 s.
+async fn backs_off_after(code: u16, going_away: Option<GoingAwayReason>) {
     let unreachable = unreachable_core();
     let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
     let _feed = unreachable.core.start_feed_with(fake.opener());
@@ -609,10 +672,13 @@ async fn a_server_error_close_backs_off() {
     let mut gaps = Vec::new();
     for _ in 0..2 {
         connection.send(fake::hello("c1"));
-        connection.close(close_code::INTERNAL);
+        if let Some(reason) = going_away {
+            connection.send(ServerMessage::GoingAway { reason });
+        }
+        connection.close(code);
         assert!(
             connection.closed_with().await.is_some(),
-            "the mount answered 1011"
+            "the mount answered {code}"
         );
         let ended = tokio::time::Instant::now();
         connection = fake
@@ -630,8 +696,8 @@ async fn a_server_error_close_backs_off() {
 
 #[tokio::test(start_paused = true)]
 async fn a_silent_connection_reconnects_after_the_silence_limit() {
-    /// The first wait after a silent end: the backoff's first step.
-    const FIRST_WAIT: Duration = Duration::from_secs(1);
+    /// The first wait after a silent end: the backoff's first step, plus the random 0–1 s.
+    const FIRST_WAIT: Duration = Duration::from_secs(2);
     const SLACK: Duration = Duration::from_millis(500);
     let unreachable = unreachable_core();
     let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
@@ -710,33 +776,35 @@ async fn requested_folders_resubscribe_from_their_own_trust_cursor() {
     h.put("/b/f", "x").await;
     let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
     let _feed = h.core.start_feed_with(fake.opener());
+    // Cursors named so the first to arrive is not the smallest string: a mount that took
+    // the smallest cursor instead of the oldest would fail.
     let mut first = fake.next_connection().await;
-    first.send(fake::hello("c1"));
+    first.send(fake::hello("z1"));
     wait_connected(&h).await;
 
     h.ino("/a/f").await;
     let subscribed = first.subscribed_until(&[p("/"), p("/a")]).await;
-    assert!(subscribed.iter().all(|(cursor, _)| cursor == "c1"));
+    assert!(subscribed.iter().all(|(cursor, _)| cursor == "z1"));
     first.send(ServerMessage::Confirmed {
         folders: vec![p("/")],
         refused: vec![],
     });
-    first.send(fake::cursor("c2"));
+    first.send(fake::cursor("m2"));
     wait_confirmed(&h, "/").await;
     h.ino("/b/f").await;
     let subscribed = first.subscribed_until(&[p("/b")]).await;
-    assert_eq!(subscribed, vec![("c2".to_owned(), vec![p("/b")])]);
+    assert_eq!(subscribed, vec![("m2".to_owned(), vec![p("/b")])]);
 
     first.drop_connection();
     let mut second = fake.next_connection().await;
-    second.send(fake::hello("c9"));
+    second.send(fake::hello("a9"));
     let mut resubscribed = second.subscribed_until(&[p("/"), p("/a"), p("/b")]).await;
     resubscribed.sort();
     assert_eq!(
         resubscribed,
         vec![
-            ("c1".to_owned(), vec![p("/a"), p("/b")]),
-            ("c2".to_owned(), vec![p("/")]),
+            ("m2".to_owned(), vec![p("/")]),
+            ("z1".to_owned(), vec![p("/a"), p("/b")]),
         ],
         "confirmed folders from the last cursor, the others from their oldest trust cursor"
     );
