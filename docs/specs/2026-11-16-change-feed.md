@@ -652,8 +652,8 @@ group. The table is the code's.)
   split into the group call 43.8 ms, the node facts 8.2 ms and the row read 1.3 ms. The time
   is Postgres's, about 0.44 ms per group, not round trips.
 - **A transaction held open** across many checks while 50 unsubscribed tenants write 250 rows
-  a check: 2.82 ms at the median in the final gate run (4 statements). The 250 rows of other tenants
-  are read and dropped.
+  a check: 2.82 ms at the median in the final gate run (4 statements). The 250 rows of other
+  tenants are read and dropped.
 - **Fan-out:** 1,000 real connections of one tenant, 18.24 ms at the median (max 42.19 ms) per
   check in the final gate run, the cursor queued on every connection.
 - **Per tenant and Caller, not per mount.** The hub groups connections by tenant, and lines by Caller

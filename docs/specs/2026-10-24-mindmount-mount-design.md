@@ -293,7 +293,8 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   read, before the mount handled it) − its `age_ms` (counted by the server up to the write,
   its send queue included) − the longest time it may have spent on the network: the largest
   round trip of the connection's last 4 pings (the connect round trip before the first pong),
-  or how long the oldest unanswered ping has been out, if longer. So neither a slow check, a server queue nor a slow network stretches trust. While
+  or how long the oldest unanswered ping has been out, if longer. So neither a slow check, a
+  server queue nor a slow network stretches trust. While
   the cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not found" and
   listings with no request. A link's entry stays on the 1 s rule: a change of its
   target writes nothing at the link's path. Folders at or below a link are refused by the
