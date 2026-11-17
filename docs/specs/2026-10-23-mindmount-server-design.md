@@ -428,12 +428,11 @@ describes. "History access" defines how they are used.
 
 ### The change feed's functions
 
-Migration `0010_change_feed.sql` adds three functions; besides `mindmount_current_tenant()` they
-are the schema's only ones. Each holds no business rule, only reads, and the feed's check task
-is their one caller.
+Migration `0010_change_feed.sql` adds three functions. Each holds no business rule, only
+reads, and the feed's check task is their one caller.
 
-- **`mindmount_feed_rows(since pg_snapshot, max_rows bigint)`**, `SECURITY DEFINER`, the
-  check's only way past row-level security. It returns seven routing columns of `changes`
+- **`mindmount_feed_rows(since pg_snapshot, max_rows bigint)`**, `SECURITY DEFINER`: a definer
+  function for the feed check; it reads `changes` only and returns seven routing columns
   (`tenant_id`, `op`, `path`, `old_path`, `node_id`, `acl_node_id`, `old_acl_node_id`) of the
   rows of every tenant that became visible since `since`, and reads nothing else: no `nodes`,
   no content, no actor, no context. Owned by the migration role, which owns the tables and so

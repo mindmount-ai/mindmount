@@ -9,8 +9,8 @@ CREATE INDEX changes_xid ON changes (xid);
 -- its rows-read limit.
 CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);
 
--- The feed check's only way past row-level security: routing columns of the rows that became
--- visible since `since`, for every tenant, and nothing of `nodes`. Called by name from the
+-- A definer function for the feed check; it reads `changes` only and returns routing columns
+-- of the rows that became visible since `since`, for every tenant, and nothing of `nodes`. Called by name from the
 -- check task only. It runs as its owner, the table owner, which row-level security does not
 -- apply to; `search_path` is fixed with `pg_temp` last and every name is schema-qualified, so
 -- a caller's objects cannot stand in for these. The parameter is a `pg_snapshot`, so a

@@ -45,10 +45,10 @@ rule.
   one else changed. A miss means looking for the next improvement.
 - **Cost gate** (server benchmark, local Postgres; see "Cost of a check"): a check with no
   changes takes at most 2 ms at the median, the same at 1, 1,000 and 10,000 tenants with a
-  subscription. Proposed, owner to confirm at PR review (the approved budgets were 20 ms and
-  2 ms; measured 58.69 ms and 2.93 ms): at 1,000 changes a second spread over 100 tenants, at
-  most 75 ms at the median; while one transaction stays open across many checks, at most
-  2 ms with no writes and at most 3 ms at the median while other tenants write.
+  subscription. Owner decision on PR #60, 2026-11-17: at 1,000 changes a second spread over
+  100 groups, at most 75 ms at the median; while one transaction stays open across many
+  checks, at most 2 ms at the median with no writes and at most 3 ms while other tenants
+  write.
 - **Reported:** wall time, total requests, share of answers trusted through the feed, folders
   subscribed per step, feed frames per second, checks per second, feed statements per second,
   milliseconds per check (median and p99), and rows read per check; for `npm ci`, `npm install`, `git status` and `git checkout`, cloud-like, against
@@ -421,8 +421,9 @@ ALTER TABLE changes ADD COLUMN xid xid8 NOT NULL DEFAULT pg_current_xact_id();
 CREATE INDEX changes_xid ON changes (xid);                     -- the check, all tenants
 CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);   -- a catch-up, one tenant
 
--- The feed check's only way past row-level security: routing columns of the rows that
--- became visible since `since`, for every tenant, and nothing of `nodes`. Called by name from
+-- A definer function for the feed check; it reads `changes` only and returns routing
+-- columns of the rows that became visible since `since`, for every tenant, and nothing of
+-- `nodes`. Called by name from
 -- the check task only. Each statement reads at most `max_rows` (the check's limit plus one).
 CREATE FUNCTION mindmount_feed_rows(since pg_snapshot, max_rows bigint)
 RETURNS TABLE (tenant_id uuid, op text, path text, old_path text, node_id uuid,
@@ -702,11 +703,10 @@ group. The table is the code's.)
   written, so its age includes the queue wait (about 70 bytes each).
 - **Budget, gated in the server benchmark** (`cargo test --release -p mindmount-server --test
   bench`, a new case, local Postgres): a check with no changes takes at most 2 ms at the median,
-  at 1, 1,000 and 10,000 tenants with a subscription. Proposed, owner to confirm at PR review:
-  at 1,000 changes a second spread over 100 tenants, at most 75 ms at the median (was 20 ms);
-  while one transaction is held open across many checks, at most 2 ms with no writes and at
-  most 3 ms at the median while other tenants write (was 2 ms). The benchmark still gates the
-  approved budgets until the owner confirms. The tenants' subscriptions are registered in the hub in-process, with
+  at 1, 1,000 and 10,000 tenants with a subscription. Owner decision on PR #60, 2026-11-17: at
+  1,000 changes a second spread over 100 groups, at most 75 ms at the median; while one
+  transaction is held open across many checks, at most 2 ms at the median with no writes and
+  at most 3 ms while other tenants write. The tenants' subscriptions are registered in the hub in-process, with
   no sockets: the check's cost does not depend on sockets, and 10,000 websockets do not fit a
   test box. A separate case measures 1,000 real connections of one tenant (the cursor fan-out). **Reported** in the mount benchmark (cloud-like): checks per second,
   feed statements per second, rows read per check and milliseconds per check (median and p99),
