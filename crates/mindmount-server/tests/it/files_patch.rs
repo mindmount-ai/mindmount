@@ -29,26 +29,26 @@ const OBJECT_BASE_BYTES: usize = 9 * 1024 * 1024;
 
 /// One delta command, as a test writes it.
 #[derive(Clone)]
-enum Command {
+pub(crate) enum Command {
     Copy { offset: u64, len: u64 },
     Literal(Vec<u8>),
 }
 
 use Command::{Copy, Literal};
 
-fn copy(offset: usize, len: usize) -> Command {
+pub(crate) fn copy(offset: usize, len: usize) -> Command {
     Copy {
         offset: offset as u64,
         len: len as u64,
     }
 }
 
-fn literal(bytes: impl AsRef<[u8]>) -> Command {
+pub(crate) fn literal(bytes: impl AsRef<[u8]>) -> Command {
     Literal(bytes.as_ref().to_vec())
 }
 
 /// The commands as a whole delta: the magic, the commands, END.
-fn encode(commands: &[Command]) -> Vec<u8> {
+pub(crate) fn encode(commands: &[Command]) -> Vec<u8> {
     let mut delta = DELTA_MAGIC.to_vec();
     for command in commands {
         match command {
@@ -64,7 +64,7 @@ fn encode(commands: &[Command]) -> Vec<u8> {
 }
 
 /// The commands applied to `base` here, as the server must apply them.
-fn applied(base: &[u8], commands: &[Command]) -> Vec<u8> {
+pub(crate) fn applied(base: &[u8], commands: &[Command]) -> Vec<u8> {
     let mut result = Vec::new();
     for command in commands {
         match command {
@@ -630,8 +630,9 @@ async fn identical_result_makes_no_version() {
     assert_eq!(kinds(&versions), ["create"], "no version, no merge");
     assert_eq!(versions[0].chunk_set(), Some(old.clone()));
     assert_eq!(
-        queued(&app).await,
+        chunk_ids(&app, "/docs/big.bin").await,
         old,
-        "the file dropped them; its version holds them"
+        "the delta copies the base's block whole at its position: the file keeps its chunk"
     );
+    assert_eq!(queued(&app).await, BTreeSet::new(), "nothing dropped");
 }

@@ -57,9 +57,10 @@ English. A new internal term is added here first.
   and no version holds it; the row of an id still held is dropped.
 - **Delta write**: a `PATCH` of a file whose body is a librsync delta against the version
   `If-Match` names: literals carry new bytes, copies take ranges of that version. The server
-  builds the result and stores it as a `PUT` of the whole would be (inline or new chunks,
-  same history and idempotency rules), so a change to a large file sends only what
-  changed.
+  builds the result in 4 MiB blocks and stores it under a `PUT`'s rules (inline within the
+  inline limit, same history and idempotency rules). A block the copies take whole from the
+  base at the same position keeps that base chunk; every other block is a new chunk. So a
+  change to a large file sends, and writes, only the blocks it touches.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
   yet. Example: after `write()` and before `close()`. After `close()` a new file's save, a save left to the last
   release, or a save whose close wait failed may still wait in the group commit queue.

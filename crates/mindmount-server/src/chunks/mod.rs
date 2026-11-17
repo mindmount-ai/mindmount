@@ -2,6 +2,7 @@
 //! limit is a list of 4 MiB chunks, each its own object, shared by every node and version that
 //! holds its id.
 
+pub mod build;
 pub mod key;
 pub mod manifest;
 pub mod read;

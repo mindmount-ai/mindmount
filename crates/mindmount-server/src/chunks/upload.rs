@@ -220,7 +220,7 @@ pub struct ChunkWriter {
     uploads: ChunkUploads,
     /// Registered ids no chunk took yet.
     spare: std::vec::IntoIter<Uuid>,
-    /// The ids of the chunks written, in order.
+    /// The manifest's ids so far, in order: the chunks written and the ones kept.
     written: Vec<Uuid>,
     puts: JoinSet<Result<(), BlobError>>,
 }
@@ -276,6 +276,12 @@ impl ChunkWriter {
         });
         self.written.push(id);
         Ok(())
+    }
+
+    /// The next chunk is one the content already holds (a delta's base chunk at the same
+    /// position): its id goes in the manifest, and nothing is registered or written.
+    pub fn keep(&mut self, id: Uuid) {
+        self.written.push(id);
     }
 
     /// Waits for every `PUT`; answers the chunks' ids in order and their pending uploads.

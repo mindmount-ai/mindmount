@@ -1,22 +1,21 @@
-//! Applying a delta to its base: the result is produced in order as one byte stream (literals
-//! from the body, copies read from the base's inline bytes or its chunks) and stored by
-//! `ingest`, which owns the inline decision, the chunks and their pending uploads, the hashes
-//! and the size limit.
+//! Applying a delta to its base. A chunked base is built block by block
+//! (`chunks::build`), keeping the base's chunks the delta leaves in place. An inline base is
+//! small: the result is produced in order as one byte stream (literals from the body, copies
+//! sliced from the base's bytes) and stored by `ingest`, which owns the inline decision, the
+//! chunks and their pending uploads, the hashes and the size limit.
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::stream::{self, BoxStream};
-use futures::{StreamExt, TryStreamExt};
 use mindmount_proto::delta::{DeltaDecoder, DeltaError, DeltaEvent};
 use sha2::Digest;
 
 use crate::app::AppState;
-use crate::blobs::{BlobError, BlobStore, ByteRange};
+use crate::chunks::build::build_from_delta;
 use crate::chunks::manifest::Manifest;
-use crate::chunks::read::{MissingChunk, chunk_stream};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{ExpectedContent, IngestLimits, Ingested, file_too_large, ingest};
 use crate::store::ids::{Sha256, TenantId};
@@ -48,13 +47,14 @@ impl BaseContent {
 }
 
 /// Builds the content the delta `body` makes of `base` and stores it under the same rules as
-/// a `PUT` of that content: inline within `limits.inline_max`, else new chunks registered as
-/// pending uploads. The base's manifest was read with its version and no lock: the write
-/// transaction refuses (`412`) if the version moved, and an unchanged version means the
-/// locked row still holds the ids it read. `expected.digest` is checked over the delta body (`Content-Digest`
-/// describes the bytes sent), `expected.hash` over the result. A result over `max_file_bytes`
-/// is refused at the command header that would take it there. Holds no lock and no
-/// transaction.
+/// a `PUT` of that content: inline within `limits.inline_max`, else chunks, the new ones
+/// registered as pending uploads. A chunked base keeps every chunk the delta copies whole at
+/// its own position (`build_from_delta`). The base's manifest was read with its version and
+/// no lock: the write transaction refuses (`412`) if the version moved, and an unchanged
+/// version means the locked row still holds the ids it read. `expected.digest` is checked
+/// over the delta body (`Content-Digest` describes the bytes sent), `expected.hash` over the
+/// result. A result over `max_file_bytes` is refused at the command header that would take
+/// it there. Holds no lock and no transaction.
 pub async fn apply_delta(
     state: &AppState,
     tenant: TenantId,
@@ -64,28 +64,34 @@ pub async fn apply_delta(
     expected: ExpectedContent,
 ) -> AppResult<Ingested> {
     let reader = DeltaReader::new(body, expected.digest, limits.max_file_bytes, base.size());
-    let source = BaseSource::new(state, tenant, &base.stored);
-    stream_copy(state, tenant, reader, source, limits, expected.hash).await
+    match &base.stored {
+        BaseStored::Chunks(manifest) => {
+            build_from_delta(state, tenant, manifest, reader, limits, expected).await
+        }
+        BaseStored::Inline(bytes) => {
+            stream_copy(state, tenant, reader, bytes.clone(), limits, expected).await
+        }
+    }
 }
 
-/// The stream-copy path: the result as one byte stream, stored by `ingest`.
+/// The stream-copy path of an inline base: the result as one byte stream, stored by
+/// `ingest`.
 async fn stream_copy(
     state: &AppState,
     tenant: TenantId,
     reader: DeltaReader,
-    base: BaseSource,
+    base: Bytes,
     limits: &IngestLimits,
-    hash: Option<mindmount_proto::content_hash::ContentHash>,
+    expected: ExpectedContent,
 ) -> AppResult<Ingested> {
-    let applier = StreamApplier {
-        reader,
-        base,
-        reading: None,
-    };
+    let applier = StreamApplier { reader, base };
     let result = stream::try_unfold(applier, |mut applier| async move {
         Ok(applier.next_piece().await?.map(|piece| (piece, applier)))
     });
-    let result_hash = ExpectedContent { digest: None, hash };
+    let result_hash = ExpectedContent {
+        digest: None,
+        hash: expected.hash,
+    };
     ingest(
         Box::pin(result),
         &state.db,
@@ -98,77 +104,6 @@ async fn stream_copy(
     .await
 }
 
-/// The base as the applier reads it.
-#[derive(Clone)]
-pub(super) enum BaseSource {
-    Inline(Bytes),
-    Chunks {
-        blobs: Arc<dyn BlobStore>,
-        prefix: String,
-        tenant: TenantId,
-        manifest: Arc<Manifest>,
-    },
-}
-
-impl BaseSource {
-    pub(super) fn new(state: &AppState, tenant: TenantId, stored: &BaseStored) -> Self {
-        match stored {
-            BaseStored::Inline(bytes) => Self::Inline(bytes.clone()),
-            BaseStored::Chunks(manifest) => Self::Chunks {
-                blobs: state.blobs.clone(),
-                prefix: state.config.blobs.prefix.clone(),
-                tenant,
-                manifest: Arc::new(manifest.clone()),
-            },
-        }
-    }
-
-    /// The bytes of `range`, which lies within the base.
-    pub(super) fn read(&self, range: Range<u64>) -> BoxStream<'static, AppResult<Bytes>> {
-        match self {
-            Self::Inline(bytes) => {
-                let slice = usize::try_from(range.start)
-                    .and_then(|start| Ok(start..usize::try_from(range.end)?))
-                    .map(|range| bytes.slice(range))
-                    .map_err(|_| AppError::internal("an inline base range does not fit usize"));
-                stream::once(async move { slice }).boxed()
-            }
-            Self::Chunks {
-                blobs,
-                prefix,
-                tenant,
-                manifest,
-            } => {
-                let range = ByteRange {
-                    start: range.start,
-                    end_exclusive: range.end,
-                };
-                let missing = MissingChunk::Expected;
-                match chunk_stream(
-                    blobs.clone(),
-                    prefix,
-                    *tenant,
-                    manifest,
-                    Some(range),
-                    missing,
-                ) {
-                    Ok(bytes) => bytes.map_err(base_read_error).boxed(),
-                    Err(error) => stream::once(async move { Err(error) }).boxed(),
-                }
-            }
-        }
-    }
-}
-
-/// A base chunk that is gone (`NoSuchKey`) was dropped and its delete grace has passed: the
-/// delta's base is no longer the file's version, which is `412`, not a server error.
-pub(super) fn base_read_error(error: BlobError) -> AppError {
-    match error {
-        BlobError::NotFound => AppError::changed_since_read(),
-        other => other.into(),
-    }
-}
-
 fn delta_error(error: DeltaError, max_file_bytes: u64) -> AppError {
     match error {
         DeltaError::TooLarge => file_too_large(max_file_bytes),
@@ -177,14 +112,14 @@ fn delta_error(error: DeltaError, max_file_bytes: u64) -> AppError {
 }
 
 /// A stretch of the result as the delta gives it: adjacent copies already joined.
-pub(super) enum Span {
+pub enum Span {
     Copy(Range<u64>),
     Literal(Bytes),
 }
 
 /// Reads and decodes the delta body, checks its digest once it ends, and yields the result's
 /// spans in order. Adjacent copies are joined, so a run of copies is one span.
-pub(super) struct DeltaReader {
+pub struct DeltaReader {
     body: BoxStream<'static, AppResult<Bytes>>,
     /// The `Content-Digest` sent, and the SHA-256 of the body so far.
     digest: Option<(Sha256, sha2::Sha256)>,
@@ -217,7 +152,7 @@ impl DeltaReader {
     }
 
     /// The next span of the result, or `None` once the delta has ended and been checked.
-    pub(super) async fn next_span(&mut self) -> AppResult<Option<Span>> {
+    pub async fn next_span(&mut self) -> AppResult<Option<Span>> {
         loop {
             let Some(event) = self.next_event().await? else {
                 return Ok(self.joined.take().map(Span::Copy));
@@ -304,30 +239,28 @@ impl DeltaReader {
     }
 }
 
-/// Produces the result's bytes in order for the stream-copy path: each copy span is one
-/// ranged read of the base.
+/// Produces the result's bytes in order for the stream-copy path: each copy span is a slice
+/// of the inline base.
 struct StreamApplier {
     reader: DeltaReader,
-    base: BaseSource,
-    /// The base range being read.
-    reading: Option<BoxStream<'static, AppResult<Bytes>>>,
+    base: Bytes,
 }
 
 impl StreamApplier {
     /// The next piece of the result, or `None` once the delta has ended and been checked.
     async fn next_piece(&mut self) -> AppResult<Option<Bytes>> {
-        loop {
-            if let Some(reading) = &mut self.reading {
-                match reading.next().await {
-                    Some(piece) => return piece.map(Some),
-                    None => self.reading = None,
-                }
-            }
-            match self.reader.next_span().await? {
-                Some(Span::Copy(range)) => self.reading = Some(self.base.read(range)),
-                Some(Span::Literal(bytes)) => return Ok(Some(bytes)),
-                None => return Ok(None),
-            }
+        match self.reader.next_span().await? {
+            Some(Span::Copy(range)) => slice(&self.base, range).map(Some),
+            Some(Span::Literal(bytes)) => Ok(Some(bytes)),
+            None => Ok(None),
         }
     }
+}
+
+/// The bytes of `range`, which the delta reader checked lies within `base`.
+fn slice(base: &Bytes, range: Range<u64>) -> AppResult<Bytes> {
+    usize::try_from(range.start)
+        .and_then(|start| Ok(start..usize::try_from(range.end)?))
+        .map(|range| base.slice(range))
+        .map_err(|_| AppError::internal("an inline base range does not fit usize"))
 }
