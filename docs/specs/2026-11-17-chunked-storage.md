@@ -143,8 +143,8 @@ recorded as a `create` change (a `write` when the destination file existed).
 - **The manifest is fetched at the first read**, not at open (refines decision 5). Accepted.
 - **The 256 random 4 KiB writes miss the 0.5 s goal** by design (about 650 MiB read and written
   per save with 4 MiB chunks). The miss is accepted; the number is reported.
-- **The manifest JSON fields and the copy headers** are confirmed as written in sections 4
-  and 5.
+- **The manifest JSON fields and the copy headers** stay as written in sections 4 and 5 for
+  now. The owner confirms the names before the first release.
 - Still open with the owner: the isolation gate's reading ("Done when") and the
   `copy_file_range` rule for files over 4 GiB (section 6).
 
