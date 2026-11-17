@@ -74,6 +74,11 @@ enum Change {
     HistoryPolicyOnHiddenFolder,
     /// The same on a held anchor folder the caller can read.
     HistoryPolicyOnReadableFolder,
+    /// An admin purges the history of the held folder `top/s/x/h`, an anchor the caller
+    /// cannot read (seen as implicit, as above): one `purge` row at its path.
+    PurgeOnHiddenFolder,
+    /// The same on a held anchor folder the caller can read.
+    PurgeOnReadableFolder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +221,9 @@ const TABLE: &[Row] = &[
     // its carrier.
     row(HistoryPolicyOnHiddenFolder,   Y, Y, Stays, NOTHING, Confirmed, Confirmed),
     row(HistoryPolicyOnReadableFolder, Y, Y, Stays, RELIST,  Confirmed, Confirmed),
+    // A purge changes no listing entry: no line at all, whatever the caller can read.
+    row(PurgeOnHiddenFolder,           Y, Y, Stays, NOTHING, Confirmed, Confirmed),
+    row(PurgeOnReadableFolder,         Y, Y, Stays, NOTHING, Confirmed, Confirmed),
     // Not listed: the reviewer's rows for a caller that cannot see the folder before the
     // change (it is never confirmed, so nothing can reach it: the rows above show it).
 ];
@@ -324,7 +332,10 @@ fn folder_of(top: &str, change: Change) -> FsPath {
     match change {
         OuterEditImplicit | RevokeBelowImplicit => p(&format!("{top}/s")),
         LinkToHiddenTarget => p(&format!("{top}/s/l/x")),
-        HistoryPolicyOnHiddenFolder | HistoryPolicyOnReadableFolder => p(&format!("{top}/s/x/h")),
+        HistoryPolicyOnHiddenFolder
+        | HistoryPolicyOnReadableFolder
+        | PurgeOnHiddenFolder
+        | PurgeOnReadableFolder => p(&format!("{top}/s/x/h")),
         _ => p(&format!("{top}/s/x")),
     }
 }
@@ -362,11 +373,17 @@ async fn set_up(app: &TestApp, top: &str, row: &Row) {
             let readable = row.change == HistoryPolicyBelowReadable;
             set_acl(app, &h, readers(readable)).await;
         }
-        HistoryPolicyOnHiddenFolder | HistoryPolicyOnReadableFolder => {
+        HistoryPolicyOnHiddenFolder
+        | HistoryPolicyOnReadableFolder
+        | PurgeOnHiddenFolder
+        | PurgeOnReadableFolder => {
             set_acl(app, top, readers(true)).await;
             let h = format!("{x}/h");
             app.root().seed_text(&format!("{h}/d/f.md"), "x").await;
-            let readable = row.change == HistoryPolicyOnReadableFolder;
+            let readable = matches!(
+                row.change,
+                HistoryPolicyOnReadableFolder | PurgeOnReadableFolder
+            );
             set_acl(app, &h, readers(readable)).await;
             set_acl(app, &format!("{h}/d"), readers(true)).await;
         }
@@ -445,6 +462,7 @@ async fn change(app: &TestApp, top: &str, row: &Row) {
         | HistoryPolicyBelowReadable
         | HistoryPolicyOnHiddenFolder
         | HistoryPolicyOnReadableFolder => set_history(app, &format!("{x}/h")).await,
+        PurgeOnHiddenFolder | PurgeOnReadableFolder => purge_row(app, &format!("{x}/h")).await,
         FileAclRevoke => set_acl(app, &format!("{x}/f.md"), readers(false)).await,
         Grant => set_acl(app, &s, readers(row.after)).await,
         Revoke => {
@@ -603,6 +621,17 @@ async fn follow_up(app: &TestApp, top: &str, row: &Row) -> bool {
     app.root().seed_text(&format!("{x}/f.md"), "x").await;
     set_acl(app, &x, readers(false)).await;
     true
+}
+
+/// The row an admin's history purge of `path` writes: one `purge` row on the path, naming
+/// its node and carrier.
+async fn purge_row(app: &TestApp, path: &str) {
+    app.owner_sql(&format!(
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+         SELECT $1, gen_random_uuid(), id, 'purge', path, acl_node_id, 'admin'
+         FROM nodes WHERE tenant_id = $1 AND path = '{path}'"
+    ))
+    .await;
 }
 
 /// Sets a history policy on the anchor at `path`: a `policy` row with its carrier unchanged.

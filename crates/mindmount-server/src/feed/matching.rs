@@ -177,11 +177,14 @@ impl TenantMatcher<'_> {
         if gives_no_candidates(row.op) {
             // An anchor created or removed without a carrier change still changes the
             // folder at its own path: for a `policy` row that changed no carrier, only for a
-            // caller that can read its carrier, as for the folders above.
-            if row.op == ChangeOp::Policy && !is_access_row(row) {
-                self.relist_guarded(row.path.clone(), row.carrier);
-            } else {
-                self.relist(row.path.clone());
+            // caller that can read its carrier, as for the folders above. A purge removes
+            // history only and changes no listing: no relist at all.
+            match row.op {
+                ChangeOp::Purge => {}
+                ChangeOp::Policy if !is_access_row(row) => {
+                    self.relist_guarded(row.path.clone(), row.carrier);
+                }
+                _ => self.relist(row.path.clone()),
             }
             return;
         }
