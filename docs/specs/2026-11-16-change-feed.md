@@ -251,10 +251,10 @@ reversibility.
      of that caller that hold the folder get `ended {access_changed}` for it and are
      unsubscribed, instead of a relist that would go nowhere. The same holds for a held folder
      with a line in the check whose stat no longer shows it: a delete or a move writes no
-     access row, so the folder ends with that check's lines, and a hidden anchor or link made
+     access row, so the folder ends in that check, in place of its lines, and a hidden anchor or link made
      there later tells the connection nothing. A `policy` row that changed no carrier (a
      history policy, an anchor made or removed with its carrier) relists the folders above
-     only for callers that can read its carrier; an `acl` row's relists above are not
+     and the folder at its own path only for callers that can read its carrier; an `acl` row's relists above are not
      filtered, as they remove a stale implicit entry after an in-place revoke. A folder
      confirmed and ended by the same check is left out of that check's `confirmed`. The table test
      `feed::endings` checks every kind of change for a caller who can see the folder before

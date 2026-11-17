@@ -69,6 +69,11 @@ enum Change {
     HistoryPolicyBelowReadable,
     /// The file `top/s/x/f.md` carries its own ACL, revoked in place for the caller.
     FileAclRevoke,
+    /// A history policy set on the held folder `top/s/x/h` itself, an anchor the caller cannot
+    /// read: it sees the folder only as implicit, through a readable anchor below it.
+    HistoryPolicyOnHiddenFolder,
+    /// The same on a held anchor folder the caller can read.
+    HistoryPolicyOnReadableFolder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +212,10 @@ const TABLE: &[Row] = &[
     // A file's own ACL revoked in place (the file is its carrier) in the held folder: no
     // ending, the folder is listed again.
     row(FileAclRevoke,           Y, Y, Stays, RELIST,  Confirmed,   Confirmed),
+    // A history policy on the held folder itself: a relist only for a caller that can read
+    // its carrier.
+    row(HistoryPolicyOnHiddenFolder,   Y, Y, Stays, NOTHING, Confirmed, Confirmed),
+    row(HistoryPolicyOnReadableFolder, Y, Y, Stays, RELIST,  Confirmed, Confirmed),
     // Not listed: the reviewer's rows for a caller that cannot see the folder before the
     // change (it is never confirmed, so nothing can reach it: the rows above show it).
 ];
@@ -315,6 +324,7 @@ fn folder_of(top: &str, change: Change) -> FsPath {
     match change {
         OuterEditImplicit | RevokeBelowImplicit => p(&format!("{top}/s")),
         LinkToHiddenTarget => p(&format!("{top}/s/l/x")),
+        HistoryPolicyOnHiddenFolder | HistoryPolicyOnReadableFolder => p(&format!("{top}/s/x/h")),
         _ => p(&format!("{top}/s/x")),
     }
 }
@@ -351,6 +361,14 @@ async fn set_up(app: &TestApp, top: &str, row: &Row) {
             app.root().seed_text(&format!("{h}/f.md"), "x").await;
             let readable = row.change == HistoryPolicyBelowReadable;
             set_acl(app, &h, readers(readable)).await;
+        }
+        HistoryPolicyOnHiddenFolder | HistoryPolicyOnReadableFolder => {
+            set_acl(app, top, readers(true)).await;
+            let h = format!("{x}/h");
+            app.root().seed_text(&format!("{h}/d/f.md"), "x").await;
+            let readable = row.change == HistoryPolicyOnReadableFolder;
+            set_acl(app, &h, readers(readable)).await;
+            set_acl(app, &format!("{h}/d"), readers(true)).await;
         }
         FileAclRevoke => {
             set_acl(app, top, readers(true)).await;
@@ -423,20 +441,10 @@ async fn change(app: &TestApp, top: &str, row: &Row) {
         LinkToHiddenTarget => {}
         RevokeBelowImplicit => set_acl(app, &x, readers(false)).await,
         DeletedThenHiddenAnchor => delete_folder(app, &x).await,
-        HistoryPolicyBelowHidden | HistoryPolicyBelowReadable => {
-            let response = app
-                .root()
-                .request(Method::PUT, "/v1/anchors")
-                .json(&PutAnchorRequest {
-                    path: p(&format!("{x}/h")),
-                    history: Some(HistorySetting::On),
-                    window_days: None,
-                })
-                .send()
-                .await
-                .unwrap();
-            assert!(response.status().is_success(), "{}", response.status());
-        }
+        HistoryPolicyBelowHidden
+        | HistoryPolicyBelowReadable
+        | HistoryPolicyOnHiddenFolder
+        | HistoryPolicyOnReadableFolder => set_history(app, &format!("{x}/h")).await,
         FileAclRevoke => set_acl(app, &format!("{x}/f.md"), readers(false)).await,
         Grant => set_acl(app, &s, readers(row.after)).await,
         Revoke => {
@@ -595,6 +603,22 @@ async fn follow_up(app: &TestApp, top: &str, row: &Row) -> bool {
     app.root().seed_text(&format!("{x}/f.md"), "x").await;
     set_acl(app, &x, readers(false)).await;
     true
+}
+
+/// Sets a history policy on the anchor at `path`: a `policy` row with its carrier unchanged.
+async fn set_history(app: &TestApp, path: &str) {
+    let response = app
+        .root()
+        .request(Method::PUT, "/v1/anchors")
+        .json(&PutAnchorRequest {
+            path: p(path),
+            history: Some(HistorySetting::On),
+            window_days: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
 }
 
 async fn delete_folder(app: &TestApp, path: &str) {

@@ -152,12 +152,7 @@ impl TenantMatcher<'_> {
             // `create` or `delete`, and policy rows give no content lines: the folders above
             // learn of the entry by listing again, if they can read its carrier.
             for folder in row.path.ancestors() {
-                if self.is_open(&folder) {
-                    let guarded = (folder, row.carrier);
-                    if !self.matches.guarded_relists.contains(&guarded) {
-                        self.matches.guarded_relists.push(guarded);
-                    }
-                }
+                self.relist_guarded(folder, row.carrier);
             }
         }
     }
@@ -181,8 +176,13 @@ impl TenantMatcher<'_> {
     fn match_paths(&mut self, row: &FeedRow) {
         if gives_no_candidates(row.op) {
             // An anchor created or removed without a carrier change still changes the
-            // folder at its own path.
-            self.relist(row.path.clone());
+            // folder at its own path: for a `policy` row that changed no carrier, only for a
+            // caller that can read its carrier, as for the folders above.
+            if row.op == ChangeOp::Policy && !is_access_row(row) {
+                self.relist_guarded(row.path.clone(), row.carrier);
+            } else {
+                self.relist(row.path.clone());
+            }
             return;
         }
         let carriers = RowCarriers::of(row);
@@ -220,6 +220,17 @@ impl TenantMatcher<'_> {
         }
         self.candidates.insert(candidate.clone());
         self.matches.candidates.push(candidate);
+    }
+
+    /// A relist of `folder` for callers that can read `carrier` only.
+    fn relist_guarded(&mut self, folder: FsPath, carrier: CarrierId) {
+        if !self.is_open(&folder) {
+            return;
+        }
+        let guarded = (folder, carrier);
+        if !self.matches.guarded_relists.contains(&guarded) {
+            self.matches.guarded_relists.push(guarded);
+        }
     }
 
     fn relist(&mut self, folder: FsPath) {
