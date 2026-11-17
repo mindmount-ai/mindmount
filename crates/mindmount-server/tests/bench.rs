@@ -258,7 +258,7 @@ async fn measure_batch_locks(
 }
 
 #[tokio::test]
-#[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1"]
 async fn server_side_targets() {
     let app = TestApp::spawn().await;
     app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
@@ -481,6 +481,12 @@ const BURST_GAP: Duration = Duration::from_millis(100);
 const FEED_WAIT: Duration = Duration::from_secs(120);
 
 const ROWS_READ_METRIC: &str = "mindmount_feed_rows_read_total";
+/// The most rows a floor read asks for: as a check asks, one more than its default limit.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "the default limit is far below i64::MAX"
+)]
+const READ_LIMIT: i64 = mindmount_server::config::DEFAULT_CHECK_ROW_LIMIT as i64 + 1;
 const STATEMENTS_METRIC: &str = "mindmount_feed_statements_total";
 
 /// Owner-run seeding statements; `$1` is an array of tenants.
@@ -583,7 +589,8 @@ async fn warm_feed_connections(app: &TestApp) {
     let mut opened = join_all((0..connections).map(|_| app.state.db.pool().acquire())).await;
     for conn in &mut opened {
         let conn = conn.as_mut().unwrap();
-        sqlx::query("SELECT count(*) FROM mindmount_feed_rows(pg_current_snapshot(), 50001)")
+        sqlx::query("SELECT count(*) FROM mindmount_feed_rows(pg_current_snapshot(), $1)")
+            .bind(READ_LIMIT)
             .execute(&mut **conn)
             .await
             .unwrap();
@@ -638,7 +645,9 @@ impl FeedGate {
 }
 
 /// `MEASURED_CHECKS` checks of `hub` after `WARM_UP_CHECKS` untimed ones, `between` before
-/// each; returns the samples, rows read per check and statements per check.
+/// each; returns the samples, rows read per check and statements per check. The counts are the
+/// process's metrics before and after the measured checks: nothing else checks meanwhile (the
+/// instance's own check task has no subscription until the fan-out, which runs last).
 async fn measure_checks(
     app: &TestApp,
     hub: &mut mindmount_server::feed::hub::Hub,
@@ -748,8 +757,9 @@ async fn feed_read_floor(app: &TestApp) -> String {
         sqlx::query("SELECT 1").execute(&mut *conn).await.unwrap();
         round_trips.push(started.elapsed());
         let started = Instant::now();
-        sqlx::query("SELECT * FROM mindmount_feed_rows($1::pg_snapshot, 50001)")
+        sqlx::query("SELECT * FROM mindmount_feed_rows($1::pg_snapshot, $2)")
             .bind(since.as_str())
+            .bind(READ_LIMIT)
             .execute(&mut *conn)
             .await
             .unwrap();
@@ -1240,7 +1250,7 @@ async fn cursor_fan_out(app: &TestApp) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture feed_check_cost"]
+#[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1 feed_check_cost"]
 async fn feed_check_cost() {
     mindmount_server::telemetry::metrics_handle();
     let app = TestApp::spawn().await;
@@ -1274,6 +1284,9 @@ async fn feed_check_cost() {
         println!("{line}");
     }
     println!("{}", index_cost_line(&app).await);
+    // Last: its sockets keep the instance's own check task running, whose feed metrics would
+    // count in a gate's numbers.
+    println!("{}", cursor_fan_out(&app).await);
 
     let failed: Vec<&str> = gates
         .iter()
@@ -1285,13 +1298,4 @@ async fn feed_check_cost() {
         "feed gates failed: {}",
         failed.join("; ")
     );
-}
-
-/// The cursor fan-out, apart from the gates: a fresh instance with only its 1,000 sockets. The
-/// name starts like the gates' so one filter runs both.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture feed_check_cost"]
-async fn feed_check_cost_fan_out() {
-    let app = TestApp::spawn().await;
-    println!("{}", cursor_fan_out(&app).await);
 }

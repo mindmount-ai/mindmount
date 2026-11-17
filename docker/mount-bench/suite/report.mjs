@@ -382,7 +382,7 @@ export function feedTable(entries) {
     lines.push(
       `| \`${entry.step}\` | ${mount ? formatCount(mount.folders) : NO_VALUE} | ${mount ? formatCount(mount.trusted) : NO_VALUE} | ` +
         `${mount ? formatCount(mount.repeats) : NO_VALUE} | ${formatShare(repeatShare(entry))} | ${formatRate(feed.frames_per_second)} | ` +
-        `${formatRate(feed.checks_per_second)} | ${formatRate(feed.statements_per_second)} | ${formatMs(feed.catch_ups_per_second)} | ` +
+        `${formatRate(feed.checks_per_second)} | ${formatRate(feed.statements_per_second)} | ${formatRate(feed.catch_ups_per_second)} | ` +
         `${formatRate(feed.rows_read_per_check)} | ${formatMs(feed.check_ms_median)} / ${formatMs(feed.check_ms_p99)} | ${formatCount(feed.lines.relist)} |`,
     );
   }
