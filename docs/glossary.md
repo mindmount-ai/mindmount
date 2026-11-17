@@ -166,6 +166,10 @@ English. A new internal term is added here first.
   such as saves that failed.
 - **Tenant settings**: per-tenant options set by an admin through `/v1/tenant/settings`,
   such as the inline limit.
+- **Trust cursor**: the feed cursor a mount held at a folder's first use since its
+  subscription began. The folder's catch-up starts there, and once the server confirmed the
+  folder, an answer in it whose request was sent after the mount received that cursor stays
+  valid past 1 s while the cursor keeps arriving.
 - **Upload rule**: where a written body is stored. A body that ends within the tenant's
   inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
   `content_bytes`. A larger body goes to S3 as a blob.

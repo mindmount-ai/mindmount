@@ -553,8 +553,22 @@ The mount runs in the foreground.
 
 How it behaves:
 
-- Names and attributes are cached for 1 s, folder listings are fetched on every
-  `opendir`, and file content is cached on disk, validated by the file's ETag. Files
+- Change feed: the mount keeps one websocket to the server (`GET /v1/feed`) and subscribes
+  the folders it uses (a lookup, `stat`, open, read or write uses the folder that holds the
+  path; a listing uses the folder itself), at most 2,000, each until 20 s after its last use.
+  The server sends a line for each change in them and a cursor about every 250 ms. While the
+  cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not found" and `ls`
+  from the mount's cache with no request, and a change made by another mount or an API
+  client still shows within about 1 s: its line updates or drops what the mount holds and the
+  kernel's cached name. An access change (a grant, a revoke, an anchor added or removed) ends
+  the subscriptions below it, so newly readable files show within about 1 s too. A link's
+  entry, and folders at or below a link, stay on the 1 s rule. Without a feed (the server
+  refuses it, or the connection is lost) every answer falls back to the 1 s rule within 1 s;
+  the mount reconnects (a random 0–1 s, then 1 s doubling to 30 s) and catches up. No
+  setting turns the feed off.
+- Names and attributes are cached for 1 s (longer in a subscribed folder, see above), folder
+  listings are fetched on every `opendir` (except in a subscribed folder the feed keeps up to
+  date), and file content is cached on disk, validated by the file's ETag. Files
   larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
   fetched whole; a sequential reader keeps four chunks fetched ahead
   (`read_ahead_chunks`). A file that grows past 8 MiB just before it is opened is still
@@ -685,7 +699,16 @@ How it behaves:
   error, token expiry, dirty buffers, `queued: <entries>` (saves and deletes waiting for the
   next batch), `batch in flight: <items or 0>`, cache usage and request counts. `reachable` is
   `unknown` before the first request, then `yes` or `no`. Reading the file fails if the
-  mount process is gone, so it works as a health check (an empty folder does not).
+  mount process is gone, so it works as a health check (an empty folder does not). The
+  change feed adds five lines:
+  - `feed: connected`, `reconnecting` or `refused` (the server answered the last attempt
+    `503`: draining, full, or serving no feeds);
+  - `feed folders: N`, the folders subscribed;
+  - `feed cursor age: N ms`, since the last cursor's snapshot (`none` before the first);
+  - `answers trusted by feed: N`, answers used past the 1 s freshness because the feed kept
+    them;
+  - `repeat requests in subscribed folders: N`, `stat`s and listings for a path whose answer
+    the mount held, in a confirmed folder.
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
   such as saves lost to `ESTALE`. The same lines go to the mount's log (standard
   output). A line repeating the previous one's operation, path and error within 1 s is
@@ -716,7 +739,7 @@ Unknown keys are an error.
 |---|---|---|
 | `attr_ttl_ms` | `1000` | How long the kernel caches attributes and names (must be above 0) |
 | `negative_ttl_ms` | `1000` | How long the kernel caches "not found" after a real `404`, and how long a new folder answers "not found" itself |
-| `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted (must be above 0) |
+| `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted without the change feed, and how long after the feed's last cursor it stays trusted with it (must be above 0) |
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
 | `range_chunk_bytes` | `1048576` | Size of a ranged read (above 0, at most 67108864) |
