@@ -5,6 +5,7 @@
 //! transaction still in progress at a snapshot is read once, by the first read whose snapshot
 //! sees it committed, however late it commits.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use mindmount_proto::ids::{CarrierId, NodeId};
@@ -82,7 +83,8 @@ fn is_data_exception(error: &sqlx::Error) -> bool {
 }
 
 /// A row of `changes` with what routing it needs: where it happened, under which carrier, and
-/// what its node is now.
+/// what its node is now. A check's rows get their node facts under each tenant's row-level
+/// security (`with_node_facts`); a catch-up reads them in its own statement.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct FeedRow {
     #[sqlx(rename = "tenant_id")]
@@ -137,45 +139,125 @@ pub async fn open_check(
 }
 
 /// The statements `mindmount_feed_rows` (migration `0010_change_feed.sql`) runs, `$1` being
-/// `since`. Kept here because a SECURITY DEFINER function is not inlined: planning `SELECT *
-/// FROM mindmount_feed_rows($1)` shows only a function scan, so query_plans plans these texts.
-/// The migration holds the same texts, which a test checks.
+/// `since` and `$2` the most rows each may read. Kept here because a SECURITY DEFINER function
+/// is not inlined: planning `SELECT * FROM mindmount_feed_rows($1, $2)` shows only a function
+/// scan, so query_plans plans these texts. The migration holds the same texts, which a test
+/// checks.
 ///
 /// The rows that started at or after `since`'s xmax: one range probe of `changes_xid` per
 /// partition.
 pub const FEED_NEW_RANGE_QUERY: &str = "\
-SELECT c FROM public.changes c
+SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id
+FROM public.changes c
 WHERE c.xid >= pg_catalog.pg_snapshot_xmax($1)
-  AND c.xid < pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())";
+  AND c.xid < pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())
+LIMIT $2";
 
 /// The rows of the transactions in progress at `since`: one lookup of `changes_xid` per
 /// partition and transaction. Run only when there were any.
 pub const FEED_IN_PROGRESS_QUERY: &str = "\
-SELECT c FROM public.changes c
-WHERE c.xid = ANY(ARRAY(SELECT pg_catalog.pg_snapshot_xip($1)))";
+SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id
+FROM public.changes c
+WHERE c.xid = ANY(ARRAY(SELECT pg_catalog.pg_snapshot_xip($1)))
+LIMIT $2";
 
-/// The routing columns of the rows found (`found_rows`, the function's variable), each with
-/// its node now: one primary-key probe per row. Run only when rows were found.
-pub const FEED_NODES_QUERY: &str = "\
-SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id,
-       n.acl_node_id, n.kind = 'link'
-FROM pg_catalog.unnest(found_rows) c
-LEFT JOIN LATERAL (
-    SELECT n.acl_node_id, n.kind FROM public.nodes n
-    WHERE n.tenant_id = c.tenant_id AND n.id = c.node_id
-    OFFSET 0) n ON true";
+/// The facts of one tenant's nodes (`$2`) the check routes by: the carrier now and whether the
+/// node is a link. `mindmount_feed_nodes` runs it per tenant under row-level security, with
+/// `g_tenant` and `g_nodes` for `$1` and `$2`.
+pub const NODE_FACTS_SQL: &str = "SELECT n.id, n.acl_node_id, n.kind = 'link' FROM nodes n WHERE n.tenant_id = $1 AND n.id = ANY($2)";
 
-/// The rows of every tenant committed after `since` and visible in the check's snapshot.
+/// The function's variables for `NODE_FACTS_SQL`'s parameters.
+pub const NODE_FACTS_VARIABLES: [&str; 2] = ["g_tenant", "g_nodes"];
+
+/// A row of `changes` as the check reads it across tenants: routing columns only.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ChangeRow {
+    #[sqlx(rename = "tenant_id")]
+    pub tenant: TenantId,
+    pub op: ChangeOp,
+    pub path: FsPath,
+    pub old_path: Option<FsPath>,
+    pub node_id: NodeId,
+    #[sqlx(rename = "acl_node_id")]
+    pub carrier: CarrierId,
+    #[sqlx(rename = "old_acl_node_id")]
+    pub old_carrier: Option<CarrierId>,
+}
+
+/// The rows of every tenant committed after `since` and visible in the check's snapshot, at
+/// most `limit` from each of the read's two statements: a caller that asks one more than its
+/// limit knows when it is over.
 pub async fn new_rows(
     tx: &mut Transaction<'static, Postgres>,
     since: &FeedSnapshot,
-) -> AppResult<Vec<FeedRow>> {
+    limit: usize,
+) -> AppResult<Vec<ChangeRow>> {
     telemetry::count_feed_statements(1);
-    sqlx::query_as("SELECT * FROM mindmount_feed_rows($1::pg_snapshot)")
+    sqlx::query_as("SELECT * FROM mindmount_feed_rows($1::pg_snapshot, $2)")
         .bind(since.as_str())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&mut **tx)
         .await
         .db("read new feed rows")
+}
+
+/// The check's rows of the tenants `wanted` keeps, with their nodes' facts read under each
+/// tenant's row-level security: one call for all of them, none when no row is kept. The other
+/// tenants' rows are dropped unread.
+pub async fn with_node_facts(
+    tx: &mut Transaction<'static, Postgres>,
+    rows: Vec<ChangeRow>,
+    wanted: impl Fn(TenantId) -> bool,
+) -> AppResult<Vec<FeedRow>> {
+    let kept: Vec<ChangeRow> = rows.into_iter().filter(|row| wanted(row.tenant)).collect();
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut nodes: HashMap<TenantId, Vec<NodeId>> = HashMap::new();
+    for row in &kept {
+        nodes.entry(row.tenant).or_default().push(row.node_id);
+    }
+    let tenants: Vec<TenantId> = nodes.keys().copied().collect();
+    let documents: Vec<String> = tenants
+        .iter()
+        .map(|tenant| {
+            serde_json::json!({ "tenant": tenant.to_string(), "nodes": nodes[tenant] }).to_string()
+        })
+        .collect();
+    telemetry::count_feed_statements(1);
+    let facts: Vec<(i32, NodeId, CarrierId, bool)> =
+        sqlx::query_as("SELECT * FROM mindmount_feed_nodes($1)")
+            .bind(&documents)
+            .fetch_all(&mut **tx)
+            .await
+            .db("read feed node facts")?;
+    let mut known: HashMap<(TenantId, NodeId), (CarrierId, bool)> = HashMap::new();
+    for (group, node, carrier, is_link) in facts {
+        let tenant = usize::try_from(group)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| tenants.get(n));
+        if let Some(tenant) = tenant {
+            known.insert((*tenant, node), (carrier, is_link));
+        }
+    }
+    Ok(kept
+        .into_iter()
+        .map(|row| {
+            let fact = known.get(&(row.tenant, row.node_id));
+            FeedRow {
+                tenant: row.tenant,
+                op: row.op,
+                path: row.path,
+                old_path: row.old_path,
+                node_id: row.node_id,
+                carrier: row.carrier,
+                old_carrier: row.old_carrier,
+                current_carrier: fact.map(|(carrier, _)| *carrier),
+                is_link: fact.map(|(_, is_link)| *is_link),
+            }
+        })
+        .collect())
 }
 
 /// A catch-up's answer.

@@ -327,25 +327,28 @@ CREATE INDEX changes_xid ON changes (xid);                     -- the check, all
 CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);   -- a catch-up, one tenant
 
 -- The feed check's only way past row-level security: routing columns of the rows that
--- became visible since `since`, for every tenant. Called by name from the check task only.
-CREATE FUNCTION mindmount_feed_rows(since pg_snapshot)
+-- became visible since `since`, for every tenant, and nothing of `nodes`. Called by name from
+-- the check task only. Each statement reads at most `max_rows` (the check's limit plus one).
+CREATE FUNCTION mindmount_feed_rows(since pg_snapshot, max_rows bigint)
 RETURNS TABLE (tenant_id uuid, op text, path text, old_path text, node_id uuid,
-               acl_node_id uuid, old_acl_node_id uuid, node_acl_node_id uuid, is_link boolean)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-  SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id,
-         c.old_acl_node_id, n.acl_node_id,        -- the node's current carrier, for the filter
-         (n.kind = 'link')                        -- NULL when the node is gone
-  FROM public.changes c
-  LEFT JOIN public.nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
-  -- Not visible in `since`: started at or after its xmax, or in progress then.
-  WHERE c.xid >= pg_snapshot_xmax(since)
-     OR c.xid IN (SELECT pg_snapshot_xip(since))
-$$;
--- The meaning and the columns are fixed; the exact form is the plan's: the statement that runs must use
--- changes_xid in every partition (for example, PL/pgSQL with the snapshot's xmax and xip as
--- literals in RETURN QUERY EXECUTE, or the two arms as UNION ALL).
-REVOKE ALL ON FUNCTION mindmount_feed_rows(pg_snapshot) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION mindmount_feed_rows(pg_snapshot) TO mindmount_app;
+               acl_node_id uuid, old_acl_node_id uuid)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  -- Not visible in `since`: started at or after its xmax, or in progress then; the second
+  -- statement runs only when transactions were in progress.
+  RETURN QUERY SELECT … FROM public.changes c
+    WHERE c.xid >= pg_snapshot_xmax($1) AND c.xid < pg_snapshot_xmax(pg_current_snapshot())
+    LIMIT $2;
+  IF EXISTS (SELECT FROM pg_snapshot_xip($1)) THEN
+    RETURN QUERY SELECT … FROM public.changes c
+      WHERE c.xid = ANY(ARRAY(SELECT pg_snapshot_xip($1))) LIMIT $2;
+  END IF;
+END $$;
+REVOKE ALL ON FUNCTION mindmount_feed_rows(pg_snapshot, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mindmount_feed_rows(pg_snapshot, bigint) TO mindmount_app;
+-- The rows' node facts (the carrier now, whether the node is a link) are read under
+-- row-level security, only for tenants with subscriptions on the instance, by the invoker's
+-- function mindmount_feed_nodes; the groups' carriers and stats by mindmount_feed_groups.
 ```
 
 **Two indexes, and why.** `changes` is hash-partitioned, so each is a partitioned index: one

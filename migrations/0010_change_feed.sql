@@ -10,24 +10,27 @@ CREATE INDEX changes_xid ON changes (xid);
 CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);
 
 -- The feed check's only way past row-level security: routing columns of the rows that became
--- visible since `since`, for every tenant. Called by name from the check task only. It runs
--- as its owner, the table owner, which row-level security does not apply to; `search_path`
--- is fixed with `pg_temp` last and every name is schema-qualified, so a caller's objects
--- cannot stand in for these. The parameter is a `pg_snapshot`, so a malformed cursor fails
--- at the cast, before the function runs. Every statement is static: no SQL is built from text.
+-- visible since `since`, for every tenant, and nothing of `nodes`. Called by name from the
+-- check task only. It runs as its owner, the table owner, which row-level security does not
+-- apply to; `search_path` is fixed with `pg_temp` last and every name is schema-qualified, so
+-- a caller's objects cannot stand in for these. The parameter is a `pg_snapshot`, so a
+-- malformed cursor fails at the cast, before the function runs. Every statement is static: no
+-- SQL is built from text. What the check needs of the rows' nodes (the carrier now, whether it
+-- is a link) it reads under row-level security, and only for tenants with subscriptions
+-- (`mindmount_feed_nodes`).
 --
 -- A row is not visible in `since` when its transaction started at or after `since`'s xmax,
 -- or was in progress then (PgQ's read). So the function reads the new range, and, only when
 -- transactions were in progress at `since`, one lookup per such transaction; each probes
 -- `changes_xid` in every partition. A row that is not committed yet is not visible to the
--- caller's snapshot, so a later call reads it, once. Only when rows were found does it look
--- up their nodes, one primary-key probe per row.
+-- caller's snapshot, so a later call reads it, once. Each statement reads at most `max_rows`:
+-- the check asks one row more than its limit, so it knows when it is over (and starts every
+-- connection over) without reading a backlog whole.
 --
--- Why three statements and not one: the function runs every check of every instance, and
+-- Why two statements and not one: the function runs every check of every instance, and
 -- nearly always finds nothing. A plan's cost then is its start-up, which grows with the
--- partitions each statement touches (32 per arm, and as many again for a node join that never
--- runs). Measured on Postgres 17 with nothing new: one statement with both arms and the node
--- join 2.7 ms a call; the new range alone 0.75 ms.
+-- partitions each statement touches (32 per arm). Measured on Postgres 17 with nothing new:
+-- both arms and a node join in one statement 2.7 ms a call; the new range alone 0.75 ms.
 --
 -- How it is planned, which `query_plans` checks:
 -- - Each statement is prepared once per connection and runs as a generic plan
@@ -37,16 +40,14 @@ CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);
 --   finds nothing.
 -- - No JIT: a generic plan's estimates can pass `jit_above_cost`, and compiling then costs
 --   tens of milliseconds a call for a read of a few rows.
+-- - No sequential scans: a generic plan sized for a small partition would pick one there;
+--   each partition must be probed by `changes_xid` however large it grows.
 -- - Not knowing `since`, the planner estimates an open range at a third of each partition.
 --   `xid < pg_snapshot_xmax(pg_current_snapshot())` closes it and changes no answer (a later
 --   transaction is not visible to the caller anyway), so each partition is read by index.
--- - The node lookup is a lateral probe with `OFFSET 0`, by the row's tenant: never a hash or a
---   scan of a `nodes` partition, whatever the estimate. A generic plan sized for a small
---   partition would pick a sequential scan there (`enable_seqscan` off): each probe must stay
---   one primary-key lookup however large the partition grows.
-CREATE FUNCTION mindmount_feed_rows(since pg_snapshot)
+CREATE FUNCTION mindmount_feed_rows(since pg_snapshot, max_rows bigint)
 RETURNS TABLE (tenant_id uuid, op text, path text, old_path text, node_id uuid,
-               acl_node_id uuid, old_acl_node_id uuid, node_acl_node_id uuid, is_link boolean)
+               acl_node_id uuid, old_acl_node_id uuid)
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 SET max_parallel_workers_per_gather = 0
@@ -54,33 +55,59 @@ SET plan_cache_mode = force_generic_plan
 SET jit = off
 SET enable_seqscan = off
 AS $$
-DECLARE
-    found_rows public.changes[];
 BEGIN
-found_rows := ARRAY(
-SELECT c FROM public.changes c
-WHERE c.xid >= pg_catalog.pg_snapshot_xmax($1)
-  AND c.xid < pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot()));
-IF EXISTS (SELECT FROM pg_catalog.pg_snapshot_xip($1)) THEN
-    found_rows := found_rows || ARRAY(
-SELECT c FROM public.changes c
-WHERE c.xid = ANY(ARRAY(SELECT pg_catalog.pg_snapshot_xip($1))));
-END IF;
-IF pg_catalog.cardinality(found_rows) = 0 THEN
-    RETURN;
-END IF;
 RETURN QUERY
-SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id,
-       n.acl_node_id, n.kind = 'link'
-FROM pg_catalog.unnest(found_rows) c
-LEFT JOIN LATERAL (
-    SELECT n.acl_node_id, n.kind FROM public.nodes n
-    WHERE n.tenant_id = c.tenant_id AND n.id = c.node_id
-    OFFSET 0) n ON true;
+SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id
+FROM public.changes c
+WHERE c.xid >= pg_catalog.pg_snapshot_xmax($1)
+  AND c.xid < pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())
+LIMIT $2;
+IF EXISTS (SELECT FROM pg_catalog.pg_snapshot_xip($1)) THEN
+    RETURN QUERY
+SELECT c.tenant_id, c.op, c.path, c.old_path, c.node_id, c.acl_node_id, c.old_acl_node_id
+FROM public.changes c
+WHERE c.xid = ANY(ARRAY(SELECT pg_catalog.pg_snapshot_xip($1)))
+LIMIT $2;
+END IF;
 END
 $$;
-REVOKE ALL ON FUNCTION mindmount_feed_rows(pg_snapshot) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION mindmount_feed_rows(pg_snapshot) TO mindmount_app;
+REVOKE ALL ON FUNCTION mindmount_feed_rows(pg_snapshot, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mindmount_feed_rows(pg_snapshot, bigint) TO mindmount_app;
+
+-- What the check needs of the rows' nodes, per tenant with subscriptions on the instance and
+-- rows in the check: each node's carrier now, and whether it is a link. A node that is gone
+-- answers nothing (a deleted node has no carrier and is no link; an `unlink` row is known by
+-- its op). Invoker's rights: for each tenant it sets the tenant transaction-locally and reads
+-- `nodes` under row-level security, then puts back the tenant setting it found. Each tenant is
+-- one JSON document (`feed::rows::node_facts`).
+CREATE FUNCTION mindmount_feed_nodes(tenants text[])
+RETURNS TABLE (grp integer, id uuid, acl_node_id uuid, is_link boolean)
+LANGUAGE plpgsql
+SET max_parallel_workers_per_gather = 0
+SET plan_cache_mode = force_generic_plan
+SET jit = off
+SET enable_seqscan = off
+AS $$
+#variable_conflict use_column
+DECLARE
+    tenant_before text := pg_catalog.current_setting('mindmount.tenant', true);
+    g jsonb;
+    g_tenant uuid;
+    g_nodes uuid[];
+BEGIN
+    FOR i IN 1 .. coalesce(pg_catalog.array_length(tenants, 1), 0) LOOP
+        g := tenants[i]::jsonb;
+        g_tenant := (g ->> 'tenant')::uuid;
+        g_nodes := ARRAY(SELECT pg_catalog.jsonb_array_elements_text(g -> 'nodes'))::uuid[];
+        PERFORM pg_catalog.set_config('mindmount.tenant', g_tenant::text, true);
+        RETURN QUERY SELECT i, f.* FROM (
+SELECT n.id, n.acl_node_id, n.kind = 'link' FROM nodes n WHERE n.tenant_id = g_tenant AND n.id = ANY(g_nodes)) f;
+    END LOOP;
+    PERFORM pg_catalog.set_config('mindmount.tenant', coalesce(tenant_before, ''), true);
+END
+$$;
+REVOKE ALL ON FUNCTION mindmount_feed_nodes(text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION mindmount_feed_nodes(text[]) TO mindmount_app;
 
 -- The reads of a check's (tenant, caller) groups, in one call: for each group, its readable
 -- carriers and the stat of its paths, the statements `readable_carrier_ids` and `stat_many`

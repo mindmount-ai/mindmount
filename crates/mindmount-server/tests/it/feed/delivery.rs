@@ -366,3 +366,45 @@ async fn a_group_that_fails_three_checks_in_a_row_is_closed_with_1011() {
     driven.task.check(&app.state).await;
     assert_eq!(kinds(&queued(&mut alice)), ["lines", "cursor"]);
 }
+
+/// A check whose read is over `feed.check_row_limit` does nothing else: the instance takes the
+/// check's fresh snapshot, and every connection is answered `start_over` from it, with its
+/// folders and pending subscribes dropped.
+#[tokio::test]
+async fn a_read_over_the_row_limit_starts_every_connection_over_from_a_fresh_snapshot() {
+    /// Rows past the limit: other tests' rows come in too, so only the floor is known.
+    const OVER: usize = 3;
+    let app = TestApp::spawn_with(|config| config.feed.check_row_limit = OVER).await;
+    let mut driven = Driven::new();
+    let mut alice = driven.register(&app, ALICE).await;
+    let mut again = driven.register(&app, ALICE_AGAIN).await;
+    driven.subscribe(&app, ALICE, &["/p"]).await;
+    driven.subscribe(&app, ALICE_AGAIN, &["/q"]).await;
+    driven.task.check(&app.state).await;
+    queued(&mut alice);
+    queued(&mut again);
+    let before = driven.feed.hello_cursor(app.state.db.pool()).await.unwrap();
+
+    for n in 0..=OVER {
+        app.root().seed_text(&format!("/p/f{n}.md"), "x").await;
+    }
+    driven.task.check(&app.state).await;
+
+    let fresh = driven.feed.hello_cursor(app.state.db.pool()).await.unwrap();
+    assert!(
+        fresh.xmax() > before.xmax(),
+        "a fresh snapshot: {before:?} → {fresh:?}"
+    );
+    for receiver in [&mut alice, &mut again] {
+        let got = queued(receiver);
+        assert_eq!(kinds(&got), ["start_over"], "{got:?}");
+        assert_eq!(
+            messages(&got)[0],
+            ServerMessage::StartOver {
+                cursor: fresh.as_str().to_owned()
+            }
+        );
+    }
+    assert!(driven.task.hub().folders_of(ALICE).is_empty());
+    assert!(driven.task.hub().folders_of(ALICE_AGAIN).is_empty());
+}

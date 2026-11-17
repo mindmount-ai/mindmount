@@ -37,6 +37,12 @@ pub const SEND_QUEUE_MESSAGES: usize = 1_000;
 /// gives a passing cause (a lock, a restart) two retries first.
 pub const GROUP_FAILURES_BEFORE_CLOSE: u32 = 3;
 
+/// After this many failed checks in a row the instance takes a fresh snapshot and every
+/// connection starts over. One failure is retried from the same snapshot, which loses nothing;
+/// but a check that keeps failing (a backlog past the statement timeout) would retry with more
+/// rows each time and never send a cursor again.
+pub const FAILED_CHECKS_BEFORE_RESTART: u32 = 2;
+
 /// What a feed connection asks of the check task. Commands are applied in order at the start
 /// of the next check.
 #[derive(Debug)]
@@ -135,6 +141,7 @@ impl Feed {
             pending: Vec::new(),
             start_overs: Vec::new(),
             group_failures: HashMap::new(),
+            failed_checks: 0,
         };
         Self {
             inbox,
@@ -225,6 +232,8 @@ pub struct CheckTask {
     start_overs: Vec<ConnectionId>,
     /// Consecutive failed checks of each (tenant, caller) group that has connections.
     group_failures: HashMap<(TenantId, Caller), u32>,
+    /// Checks failed in a row.
+    failed_checks: u32,
 }
 
 /// Starts the check task; it stops when `stop` is cancelled. The next check starts one
@@ -390,7 +399,15 @@ impl CheckTask {
         };
         let pending = self.pending.clone();
         match run_once(state, &mut self.hub, &since, pending).await {
+            Ok(outcome) if outcome.over_limit => {
+                tracing::warn!(
+                    limit = state.config.feed.check_row_limit,
+                    "the feed check is over its row limit; every connection starts over"
+                );
+                self.restart(state, Some(outcome.snapshot)).await;
+            }
             Ok(outcome) => {
+                self.failed_checks = 0;
                 self.pending.clear();
                 let start_overs = self.weigh_failures(&outcome);
                 let kept = (!self.hub.is_empty()).then(|| outcome.snapshot.clone());
@@ -399,9 +416,43 @@ impl CheckTask {
                 self.record_size();
             }
             Err(error) => {
-                tracing::warn!(error = %error.report(), "the feed check failed; the next one retries from the same snapshot");
+                self.failed_checks += 1;
+                if self.failed_checks < FAILED_CHECKS_BEFORE_RESTART {
+                    tracing::warn!(error = %error.report(), "the feed check failed; the next one retries from the same snapshot");
+                    return;
+                }
+                tracing::warn!(error = %error.report(), "the feed check failed again; every connection starts over");
+                self.restart(state, None).await;
             }
         }
+    }
+
+    /// Every connection starts over from a fresh snapshot (`fresh`, or the database's now):
+    /// its folders and pending subscribes are dropped and it gets `start_over`. The mount drops
+    /// its trust, subscribes again after a random 0–1 s and lists only on use. When no snapshot
+    /// can be taken, nothing changes and the next check tries again.
+    async fn restart(&mut self, state: &AppState, fresh: Option<FeedSnapshot>) {
+        let fresh = match fresh {
+            Some(snapshot) => snapshot,
+            None => match FeedSnapshot::current(state.db.pool()).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::warn!(error = %error.report(), "could not take a fresh feed snapshot");
+                    return;
+                }
+            },
+        };
+        self.failed_checks = 0;
+        self.pending.clear();
+        self.snapshot.send_replace(Some(fresh));
+        let conns: Vec<ConnectionId> = self.queues.keys().copied().collect();
+        for conn in conns {
+            self.hub.unsubscribe_all(conn);
+            if !self.start_overs.contains(&conn) {
+                self.start_overs.push(conn);
+            }
+        }
+        self.answer_start_overs(state).await;
     }
 
     /// Counts each group's consecutive failures: a group read again starts over at 0, a group

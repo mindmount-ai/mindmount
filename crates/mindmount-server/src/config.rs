@@ -745,7 +745,16 @@ pub struct FeedConfig {
         deserialize_with = "duration_from_secs"
     )]
     pub connection_age_max: Duration,
+    /// The most rows one check reads (`DEFAULT_CHECK_ROW_LIMIT`). A check that would read more
+    /// takes a fresh snapshot and every connection starts over instead.
+    pub check_row_limit: usize,
 }
+
+/// A check this far behind (about 50 s of 1,000 changes a second) would read its backlog in one
+/// statement, which can pass the check's 1 s statement timeout; the failed check would retry
+/// from the same snapshot with more rows each time. Starting every connection over from a fresh
+/// snapshot costs each mount a few listings, on use, instead.
+pub const DEFAULT_CHECK_ROW_LIMIT: usize = 50_000;
 
 impl Default for FeedConfig {
     fn default() -> Self {
@@ -756,6 +765,7 @@ impl Default for FeedConfig {
             idle: Duration::from_secs(20),
             connection_age_min: Duration::from_secs(600),
             connection_age_max: Duration::from_secs(900),
+            check_row_limit: DEFAULT_CHECK_ROW_LIMIT,
         }
     }
 }
@@ -1216,6 +1226,7 @@ mod tests {
             assert_eq!(feed.idle, Duration::from_secs(20));
             assert_eq!(feed.connection_age_min, Duration::from_secs(600));
             assert_eq!(feed.connection_age_max, Duration::from_secs(900));
+            assert_eq!(feed.check_row_limit, 50_000);
 
             for (key, value) in [
                 ("MAX_CONNECTIONS", "0"),
@@ -1224,6 +1235,7 @@ mod tests {
                 ("IDLE_SECS", "3"),
                 ("CONNECTION_AGE_MIN_SECS", "1"),
                 ("CONNECTION_AGE_MAX_SECS", "2"),
+                ("CHECK_ROW_LIMIT", "9"),
             ] {
                 jail.set_env(format!("MINDMOUNT_FEED__{key}"), value);
             }
@@ -1234,6 +1246,7 @@ mod tests {
             assert_eq!(feed.idle, Duration::from_secs(3));
             assert_eq!(feed.connection_age_min, Duration::from_secs(1));
             assert_eq!(feed.connection_age_max, Duration::from_secs(2));
+            assert_eq!(feed.check_row_limit, 9);
             Ok(())
         });
     }

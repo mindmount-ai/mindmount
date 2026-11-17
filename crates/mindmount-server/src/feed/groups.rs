@@ -206,6 +206,14 @@ mod tests {
             "the migration's stat statement must be FEED_STAT_SQL:\n{}",
             group_stat_sql()
         );
+        let node_facts = with_variables(
+            crate::feed::rows::NODE_FACTS_SQL,
+            &crate::feed::rows::NODE_FACTS_VARIABLES,
+        );
+        assert!(
+            MIGRATION.contains(&node_facts),
+            "the migration's node facts statement must be NODE_FACTS_SQL:\n{node_facts}"
+        );
         assert!(
             MIGRATION.contains(&group_carriers_sql()),
             "the migration's carriers statement must be readable_carriers_sql:\n{}",

@@ -183,24 +183,6 @@ impl FeedClient {
             }
         }
     }
-
-    /// Whether no message arrives within `quiet`.
-    async fn silent_for(&mut self, quiet: Duration) -> bool {
-        tokio::time::timeout(quiet, self.socket.next())
-            .await
-            .is_err()
-    }
-
-    /// Reads and drops messages until none comes for `quiet`, within `WAIT`.
-    async fn skip_until_quiet(&mut self, quiet: Duration) {
-        let started = Instant::now();
-        while !self.silent_for(quiet).await {
-            assert!(
-                started.elapsed() < WAIT,
-                "no quiet {quiet:?} within {WAIT:?}"
-            );
-        }
-    }
 }
 
 pub(crate) fn is_cursor(message: &ServerMessage) -> bool {
@@ -638,12 +620,11 @@ async fn a_malformed_mount_message_closes_with_1002() {
 }
 
 /// The instance's check fails while its database role may not read: only this instance's
-/// role loses `mindmount_app` for a while, so no other test's check is touched.
+/// role loses `mindmount_app` for a while, so no other test's check is touched. A failed check
+/// sends no cursor; after `FAILED_CHECKS_BEFORE_RESTART` failures in a row every connection
+/// starts over from a fresh snapshot, and subscribes again from it.
 #[tokio::test]
-async fn a_failed_check_sends_no_cursor() {
-    // Four check intervals: checks that still succeed would send a cursor in that time.
-    const QUIET: Duration = Duration::from_secs(1);
-    const FAILING: Duration = Duration::from_millis(1_500);
+async fn a_failed_check_sends_no_cursor_and_repeated_failures_start_over() {
     let (database_url, _) = common::counting_role().await;
     let role = reqwest::Url::parse(&database_url)
         .unwrap()
@@ -663,12 +644,17 @@ async fn a_failed_check_sends_no_cursor() {
             .unwrap();
     };
     owner(format!("REVOKE mindmount_app FROM {role}")).await;
-    // A check that started before the revoke may still finish, late on a busy box: skip
-    // until the cursors stop.
-    feed.skip_until_quiet(QUIET).await;
-    let silent = feed.silent_for(FAILING).await;
+    // A check that started before the revoke may still finish, late on a busy box: its
+    // cursor may come first. Then no cursor, only the start_over.
+    let mut seen = feed.until(is_start_over).await;
+    let Some(ServerMessage::StartOver { cursor: fresh }) = seen.pop() else {
+        unreachable!()
+    };
+    assert!(seen.iter().all(is_cursor), "{seen:?}");
     owner(format!("GRANT mindmount_app TO {role}")).await;
-    assert!(silent, "a failed check sends no cursor");
+
+    feed.subscribe(&["/p"], &fresh).await;
+    feed.until(is_confirmed).await;
     assert!(
         is_cursor(&feed.message().await),
         "cursors come again once the checks succeed"

@@ -9,13 +9,15 @@ use mindmount_proto::ids::CarrierId;
 use mindmount_proto::types::ChangeOp;
 use mindmount_server::db::Db;
 use mindmount_server::feed::rows::{
-    CatchUp, FeedRow, FeedSnapshot, new_rows, open_check, tenant_rows_between,
+    CatchUp, FeedRow, FeedSnapshot, new_rows, open_check, tenant_rows_between, with_node_facts,
 };
 use mindmount_server::store::ids::TenantId;
 use reqwest::Method;
 
 /// Big enough for every catch-up here that is not about the limit.
 const LIMIT: usize = 100;
+/// Big enough for every check read here: other tests' rows come in too.
+const READ_LIMIT: usize = 1_000_000;
 /// Connections of the pool the open-transaction test writes through: one per transaction.
 const WRITERS: u32 = 2;
 
@@ -26,10 +28,12 @@ async fn snapshot(app: &TestApp) -> FeedSnapshot {
     snapshot
 }
 
-/// One check from `since`: the rows it reads, and its snapshot, the next check's `since`.
+/// One check from `since`: the rows it reads, every tenant's with its nodes' facts, and its
+/// snapshot, the next check's `since`.
 async fn check(app: &TestApp, since: &FeedSnapshot) -> (Vec<FeedRow>, FeedSnapshot) {
     let (mut tx, snapshot) = open_check(app.state.db.pool()).await.unwrap();
-    let rows = new_rows(&mut tx, since).await.unwrap();
+    let read = new_rows(&mut tx, since, READ_LIMIT).await.unwrap();
+    let rows = with_node_facts(&mut tx, read, |_| true).await.unwrap();
     tx.rollback().await.unwrap();
     (rows, snapshot)
 }
@@ -240,7 +244,7 @@ async fn feed_rows_isolation() {
                 has_function_privilege('mindmount_app', f.oid, 'EXECUTE'),
                 f.prosecdef, f.proconfig,
                 f.proowner = (SELECT relowner FROM pg_class WHERE oid = 'changes'::regclass)
-         FROM pg_proc f WHERE f.oid = 'mindmount_feed_rows(pg_snapshot)'::regprocedure",
+         FROM pg_proc f WHERE f.oid = 'mindmount_feed_rows(pg_snapshot, bigint)'::regprocedure",
     )
     .fetch_one(owner)
     .await
@@ -251,6 +255,18 @@ async fn feed_rows_isolation() {
     assert!(
         config.contains(&"search_path=pg_catalog, pg_temp".to_owned()),
         "{config:?}"
+    );
+    // The node facts are read with the caller's rights, under row-level security.
+    let (public, definer): (bool, bool) = sqlx::query_as(
+        "SELECT has_function_privilege('public', f.oid, 'EXECUTE'), f.prosecdef
+         FROM pg_proc f WHERE f.oid = 'mindmount_feed_nodes(text[])'::regprocedure",
+    )
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert!(
+        !public && !definer,
+        "mindmount_feed_nodes is the caller's, not PUBLIC's"
     );
 
     let pool = a.state.db.pool();

@@ -19,7 +19,9 @@ use crate::error::{AppResult, DbContext};
 use crate::feed::hub::{ConnectionId, Hub};
 use crate::feed::lines::{CheckLines, ConnectionLines, FailedGroup, check_lines};
 use crate::feed::matching::match_rows;
-use crate::feed::rows::{CatchUp, FeedSnapshot, new_rows, open_check, tenant_rows_between};
+use crate::feed::rows::{
+    CatchUp, FeedSnapshot, new_rows, open_check, tenant_rows_between, with_node_facts,
+};
 use crate::store::access::{paths_allow, readable_carrier_ids};
 use crate::store::ids::TenantId;
 use crate::store::node::{NodeRow, fetch_nodes_at};
@@ -61,6 +63,9 @@ pub struct CheckOutcome {
     pub failed_groups: Vec<FailedGroup>,
     /// Groups whose reads succeeded: their failure count starts over.
     pub groups_read: Vec<(TenantId, Caller)>,
+    /// The read found more than `feed.check_row_limit` rows: nothing else was done, and every
+    /// connection must start over from a fresh snapshot (this check's).
+    pub over_limit: bool,
 }
 
 /// One check from `since`: each pending subscribe is registered and caught up from its
@@ -118,6 +123,7 @@ struct Checked {
     endings: Vec<(ConnectionId, FsPath)>,
     failed_groups: Vec<FailedGroup>,
     groups_read: Vec<(TenantId, Caller)>,
+    over_limit: bool,
     rows_read: usize,
 }
 
@@ -136,8 +142,14 @@ impl Check<'_> {
         for subscribe in pending {
             self.subscribe(tx, hub, subscribe).await?;
         }
-        let rows = new_rows(tx, self.since).await?;
-        self.checked.rows_read += rows.len();
+        let limit = self.state.config.feed.check_row_limit;
+        let read = new_rows(tx, self.since, limit.saturating_add(1)).await?;
+        self.checked.rows_read += read.len();
+        if read.len() > limit {
+            self.checked.over_limit = true;
+            return Ok(());
+        }
+        let rows = with_node_facts(tx, read, |tenant| hub.has_tenant(tenant)).await?;
         let matched = match_rows(hub, &rows);
         let per_tenant: Vec<_> = matched
             .per_tenant
@@ -370,6 +382,7 @@ impl Checked {
                 start_overs: self.start_overs,
                 failed_groups: self.failed_groups,
                 groups_read: self.groups_read,
+                over_limit: self.over_limit,
             },
             rows_read: self.rows_read,
         }

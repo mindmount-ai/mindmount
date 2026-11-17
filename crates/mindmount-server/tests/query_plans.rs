@@ -21,7 +21,7 @@ use mindmount_server::expiry::{
     LOCK_VERSIONS_SQL as EXPIRY_LOCK_VERSIONS_SQL,
 };
 use mindmount_server::feed::rows::{
-    CATCH_UP_SQL, FEED_IN_PROGRESS_QUERY, FEED_NEW_RANGE_QUERY, FEED_NODES_QUERY, FeedSnapshot,
+    CATCH_UP_SQL, FEED_IN_PROGRESS_QUERY, FEED_NEW_RANGE_QUERY, FeedSnapshot, NODE_FACTS_SQL,
     open_check,
 };
 use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
@@ -1680,11 +1680,7 @@ const MIGRATION_0010: &str = include_str!("../../../migrations/0010_change_feed.
 /// generic. Run first inside `hot_queries_use_indexes_as_the_rls_role`, which holds
 /// `NEIGHBOUR_SEEDING`; `seeded` has already seeded its data, so its place changes no plan.
 async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
-    for query in [
-        FEED_NEW_RANGE_QUERY,
-        FEED_IN_PROGRESS_QUERY,
-        FEED_NODES_QUERY,
-    ] {
+    for query in [FEED_NEW_RANGE_QUERY, FEED_IN_PROGRESS_QUERY] {
         assert!(
             MIGRATION_0010.contains(query),
             "mindmount_feed_rows must run this text:\n{query}"
@@ -1716,31 +1712,6 @@ async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
             );
         }
     }
-    // The node lookup of the rows found: `found_rows` is the function's variable.
-    let nodes_query = FEED_NODES_QUERY.replace("found_rows", "$1::public.changes[]");
-    let lookup = feed_rows_plan(owner, &nodes_query).await;
-    assert!(
-        !seq_scans(&lookup, ""),
-        "the node lookup scans a table:\n{lookup:#}"
-    );
-    // Partitions of a few rows tie on cost and may take another index of the tenant; the
-    // tested tenant's large partition must be probed by its primary key.
-    let partition: String = sqlx::query_scalar(
-        "SELECT tableoid::regclass::text FROM nodes WHERE tenant_id = $1 LIMIT 1",
-    )
-    .bind(seeded.tenant)
-    .fetch_one(owner)
-    .await
-    .unwrap();
-    let probes: Vec<String> = index_names(&lookup)
-        .into_iter()
-        .filter(|name| name.starts_with(&format!("{partition}_")))
-        .collect();
-    assert_eq!(
-        probes,
-        [format!("{partition}_pkey")],
-        "the node lookup does not probe the tested tenant's partition by key:\n{lookup:#}"
-    );
 
     let tenant = TenantId::new(seeded.spread_tenant);
     let mut planner = Planner::open_for(app, tenant).await;
@@ -1852,7 +1823,7 @@ async fn feed_rows_plan(owner: &sqlx::PgPool, query: &str) -> Value {
     let mut tx = owner.begin().await.unwrap();
     let settings: Vec<String> = sqlx::query_scalar(
         "SELECT unnest(proconfig) FROM pg_proc
-         WHERE oid = 'mindmount_feed_rows(pg_snapshot)'::regprocedure",
+         WHERE oid = 'mindmount_feed_rows(pg_snapshot, bigint)'::regprocedure",
     )
     .fetch_all(&mut *tx)
     .await
@@ -1887,7 +1858,8 @@ const SKEW_FOLDER: &str = "/skew";
 /// thousands of small tenants in every partition, a generic plan estimates one tenant at a
 /// few rows, and a join by key may then read all of a large tenant's nodes (the issue draft
 /// target/issue-drafts/generic-plan-tenant-skew.md). For the large seeded tenant, the feed's
-/// stat (`FEED_STAT_SQL`) and readable carriers must stay key lookups and range probes.
+/// stat (`FEED_STAT_SQL`), readable carriers and node facts must stay key lookups and range
+/// probes.
 async fn feed_group_reads_probe_by_key_among_many_tenants(seeded: &Seeded) {
     let app = &seeded.app;
     let owner = app.owner_pool().await;
@@ -1958,6 +1930,16 @@ async fn feed_group_reads_probe_by_key_among_many_tenants(seeded: &Seeded) {
             "{label} scans a table:\n{generic:#}"
         );
     }
+    // The node facts, under `mindmount_feed_nodes`'s settings (the same as the group call's).
+    let [_, generic] = planner
+        .check("feed: node facts", NODE_FACTS_SQL, |q| {
+            q.bind(tenant).bind(vec![seeded.doc, seeded.root])
+        })
+        .await;
+    assert!(
+        uses_primary_key(&generic, "nodes") && !seq_scans(&generic, ""),
+        "the node facts are not primary-key probes:\n{generic:#}"
+    );
     let [_, generic] = planner
         .check(
             "feed group: readable carriers",

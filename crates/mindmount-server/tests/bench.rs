@@ -583,7 +583,7 @@ async fn warm_feed_connections(app: &TestApp) {
     let mut opened = join_all((0..connections).map(|_| app.state.db.pool().acquire())).await;
     for conn in &mut opened {
         let conn = conn.as_mut().unwrap();
-        sqlx::query("SELECT count(*) FROM mindmount_feed_rows(pg_current_snapshot())")
+        sqlx::query("SELECT count(*) FROM mindmount_feed_rows(pg_current_snapshot(), 50001)")
             .execute(&mut **conn)
             .await
             .unwrap();
@@ -748,7 +748,7 @@ async fn feed_read_floor(app: &TestApp) -> String {
         sqlx::query("SELECT 1").execute(&mut *conn).await.unwrap();
         round_trips.push(started.elapsed());
         let started = Instant::now();
-        sqlx::query("SELECT * FROM mindmount_feed_rows($1::pg_snapshot)")
+        sqlx::query("SELECT * FROM mindmount_feed_rows($1::pg_snapshot, 50001)")
             .bind(since.as_str())
             .execute(&mut *conn)
             .await

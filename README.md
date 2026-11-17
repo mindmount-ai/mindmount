@@ -359,7 +359,7 @@ with `MINDMOUNT_*` env vars, `__` separating nested keys:
 | `MINDMOUNT_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
 | `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. All are per instance, `db_max_connections` (32) included. `[limits.history]` `max_restore_files` (1,000) caps a folder restore. |
 | `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `MAINTENANCE_INTERVAL_SECS` (300), `OBJECT_DELETE_INTERVAL_SECS` (60), `IDEMPOTENCY_RETENTION_SECS` (86400). |
-| `MINDMOUNT_FEED__*` | `feed.*` | The change feed, per instance: `MAX_CONNECTIONS` (10000; 0 refuses every feed), `MAX_FOLDERS` (2000 per feed), `CHECK_INTERVAL_MS` (250), `IDLE_SECS` (20), `CONNECTION_AGE_MIN_SECS` (600) and `CONNECTION_AGE_MAX_SECS` (900). |
+| `MINDMOUNT_FEED__*` | `feed.*` | The change feed, per instance: `MAX_CONNECTIONS` (10000; 0 refuses every feed), `MAX_FOLDERS` (2000 per feed), `CHECK_INTERVAL_MS` (250), `IDLE_SECS` (20), `CONNECTION_AGE_MIN_SECS` (600), `CONNECTION_AGE_MAX_SECS` (900) and `CHECK_ROW_LIMIT` (50000: a check that would read more rows starts every feed over from a fresh snapshot). |
 | `MINDMOUNT_SHUTDOWN_DRAIN_SECS` | `shutdown_drain_secs` | Default 5, may be 0. After SIGTERM the instance keeps serving this long with `/ready` at 503, then stops. |
 | `MINDMOUNT_MIGRATE_DATABASE_URL` | — | Owner role for `mindmount-server migrate`. |
 | `MINDMOUNT_LOG_FORMAT` | — | `json` for JSON logs. |
