@@ -558,13 +558,16 @@ How it behaves:
 - Change feed: the mount keeps one websocket to the server (`GET /v1/feed`) and subscribes
   the folders it uses (a lookup, `stat`, open, read or write uses the folder that holds the
   path; a listing uses the folder itself), at most 2,000, each until 20 s after its last use.
+  The server takes only folders the token can see; a missing or unreadable folder stays on
+  the 1 s rule and is tried again at a use a second or more later (a folder made through the
+  mount reaches the server when something in it is saved).
   The server sends a line for each change in them and a cursor about every 250 ms. While the
   cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not found" and `ls`
   from the mount's cache with no request, and a change made by another mount or an API
   client still shows within about 1 s: its line updates or drops what the mount holds and the
   kernel's cached name. An access change (a grant, a revoke, an anchor added or removed) ends
-  the subscriptions below it of each token that could read there before or after the change
-  (no other token is told), so newly readable files show within about 1 s too. A link's
+  the subscriptions below it of each token whose view of the folder came through the changed
+  carrier (no other token is told), so newly readable files show within about 1 s too. A link's
   entry, and folders at or below a link, stay on the 1 s rule. Without a feed (the server
   refuses it, or the connection is lost) every answer falls back to the 1 s rule within 1 s;
   the mount reconnects (a random 0–1 s, then 1 s doubling to 30 s) and catches up. The mount

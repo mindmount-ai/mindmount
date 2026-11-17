@@ -277,8 +277,13 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   uses every folder it found. A folder's first use subscribes it, and records the cursor the
   mount holds then (its trust cursor). Subscribes go out batched, at most every 250 ms, each
   batch carrying the oldest trust cursor in it; the server catches the folders up from there
-  and confirms them. A subscription ends 20 s after the folder's last use, or least recently
-  used first past 2,000 folders, with an `unsubscribe`.
+  and confirms them. It confirms only folders the token's stat shows: a missing folder and
+  one the token cannot read are both refused `not_visible`. Such a folder stays on the 1 s
+  rule and is subscribed again at a use at least 1 s after the refusal
+  (`NOT_VISIBLE_RETRY`): a folder this mount created reaches the server only when something
+  in it is saved, and must not stay untrusted after that. A subscription ends 20 s after the
+  folder's last use, or least recently used first past 2,000 folders, with an
+  `unsubscribe`.
 - **One trust check** decides for records, absences, kept listings and recursive reads. An
   answer is valid when its request was sent less than `metadata_freshness` ago; or when it is
   not a link's entry, its request was sent after the mount received the folder's trust
