@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use mindmount_proto::path::FsPath;
 
@@ -135,18 +136,23 @@ pub(crate) enum ListingChange {
 impl MountCore {
     /// The rmdir store (`listings`) keeps each listed folder's names this mount has not
     /// removed; the lookup store (`recent_listings`) is checked against this mount's changes
-    /// when read, so only a change that makes a folder's listing describe another folder
-    /// forgets it there. Forgotten after the change took effect, so a listing sent before it
-    /// is never installed.
+    /// when a lookup reads it, so only a change that makes a folder's listing describe another
+    /// folder forgets it there. `readdir` answers from a kept listing as a whole, so an added
+    /// entry is noted there too: a listing sent before it is not kept. Forgotten or noted
+    /// after the change took effect, so a listing sent before it is never installed or kept.
     pub(crate) fn listings_changed(&self, change: ListingChange) {
         let rmdir_store = &self.inner.listings;
         let lookup_store = &self.inner.recent_listings;
         match change {
-            ListingChange::Added(path) => rmdir_store.added(&path),
+            ListingChange::Added(path) => {
+                rmdir_store.added(&path);
+                lookup_store.added_here(&path, Instant::now());
+            }
             ListingChange::Removed(path) => rmdir_store.removed(&path),
             ListingChange::FolderMoved { from, to } => {
                 lookup_store.forget(&from);
                 lookup_store.forget(&to);
+                lookup_store.added_here(&to, Instant::now());
                 rmdir_store.added(&to);
             }
             ListingChange::FolderForgotten(path) => {

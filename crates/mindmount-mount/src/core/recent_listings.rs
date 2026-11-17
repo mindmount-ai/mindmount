@@ -64,6 +64,10 @@ struct Folder {
     /// A feed `relist` arrived: the next miss lists the folder at once (decision 13), until
     /// a listing that no line raced is installed.
     relist: bool,
+    /// This mount last put an entry in the folder then that its listing did not name. A
+    /// listing sent before it lacks that entry, and the feed never adds it: the line of an
+    /// own save matches the record the save left, so it changes nothing.
+    added_here_at: Option<Instant>,
 }
 
 struct InFlight {
@@ -334,7 +338,10 @@ impl RecentListings {
         let listed = state.folders.get(folder)?.answer.as_ref()?;
         let complete = listed.covers == Covers::All && listed.unknown.is_empty();
         let validity = self.validity(folder, listed, now);
-        if !complete || !validity.is_valid() {
+        let added_since = state.folders[folder]
+            .added_here_at
+            .is_some_and(|at| at >= listed.sent_at);
+        if !complete || added_since || !validity.is_valid() {
             return None;
         }
         Some(KeptListing {
@@ -391,6 +398,28 @@ impl RecentListings {
         if let Some(listed) = state.listing_of_parent(path) {
             listed.names.remove(path.name());
             listed.unknown.insert(path.name().to_owned());
+        }
+    }
+
+    /// This mount put something at `path` (a save, a create, a move): every folder above it
+    /// whose listing does not name the way down holds an entry its listing never had, so no
+    /// listing of it sent before now is kept (`kept`). Lookups check this mount's changes
+    /// against the listing's request time themselves (`Answer::NotListed`).
+    pub fn added_here(&self, path: &FsPath, at: Instant) {
+        let mut state = self.state.lock().unwrap();
+        for entry in path.ancestors_and_self() {
+            let Some(folder) = entry.parent() else {
+                continue;
+            };
+            let names_it = state
+                .folders
+                .get(&folder)
+                .and_then(|known| known.answer.as_ref())
+                .is_some_and(|listed| listed.names.contains(entry.name()));
+            if !names_it {
+                let known = state.touch(&folder);
+                known.added_here_at = known.added_here_at.max(Some(at));
+            }
         }
     }
 
@@ -644,6 +673,29 @@ mod tests {
         let t0 = Instant::now();
         two_misses(&recent, &p("/d"), t0).listed(t0, names(&["a", "b"]), Covers::All, false);
         assert_eq!(recent.answer(&p("/d/a"), t0), Answer::Listed);
+    }
+
+    #[test]
+    fn a_listing_sent_before_an_own_add_it_lacks_is_not_kept() {
+        let recent = RecentListings::new(WINDOW);
+        let t0 = Instant::now();
+        let later = t0 + WINDOW / 4;
+        recent.record(&p("/d"), t0, names(&["a"]), Covers::All, false);
+        recent.added_here(&p("/d/a"), later);
+        assert!(
+            recent.kept(&p("/d"), later).is_some(),
+            "it names the way down"
+        );
+        recent.added_here(&p("/d/sub/new"), later);
+        assert!(recent.kept(&p("/d"), later).is_none());
+        recent.record(&p("/d"), later, names(&["a", "sub"]), Covers::All, false);
+        assert!(
+            recent.kept(&p("/d"), later).is_none(),
+            "sent with the add, not after it"
+        );
+        let after = later + WINDOW / 4;
+        recent.record(&p("/d"), after, names(&["a", "sub"]), Covers::All, false);
+        assert!(recent.kept(&p("/d"), after).is_some());
     }
 
     #[test]

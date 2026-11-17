@@ -150,6 +150,26 @@ async fn readdir_of_a_confirmed_folder_sends_no_request() {
     assert_eq!(h.counts().since(&before).total(), 0);
 }
 
+/// `cp -r` then `rm -rf`: a folder listed while this mount was still saving into it, then
+/// read again once those saves landed. Its kept listing predates them and their lines match
+/// the records the saves left, so only this mount's own changes since the listing tell.
+#[tokio::test]
+async fn readdir_of_a_confirmed_folder_lists_what_this_mount_saved_since_its_listing() {
+    let (h, _feed) = feed_mount().await;
+    h.put("/p/seed", "x").await;
+    let folder = h.ino("/p").await;
+    assert_eq!(h.names_in(folder).await, [".", "..", "seed"]);
+    wait_confirmed(&h, "/p").await;
+    h.write_file("/p/file", b"mine").await.unwrap();
+    h.core.mkdir(folder, "sub").await.unwrap();
+    h.write_file("/p/sub/inner", b"mine").await.unwrap();
+    h.settle().await;
+
+    let mut names = h.names_in(folder).await;
+    names.sort();
+    assert_eq!(names, [".", "..", "file", "seed", "sub"]);
+}
+
 #[tokio::test]
 async fn relist_lists_once_at_next_use() {
     let (h, _feed) = feed_mount().await;

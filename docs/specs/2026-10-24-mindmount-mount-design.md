@@ -329,8 +329,10 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   the kernel takes the folder's lock for `inval_entry`. The kernel's own timeouts stay 1 s.
 - **Listings.** A complete listing of a confirmed folder is kept while the folder is
   subscribed and is updated by lines; `readdir` answers from it with no request while every
-  name in it has a valid record. A name a line left unknown, or a `relist`, makes the next
-  `opendir` list the folder again.
+  name in it has a valid record. A name a line left unknown, a `relist`, or an entry this
+  mount saved, created or moved into the folder after the listing was sent (its line matches
+  the record the change left, so no line adds it), makes the next `opendir` list the folder
+  again.
 - **Losing the feed.** Nothing is cleaned up: trust ends 1 s after the last cursor's
   snapshot, and every answer falls back to the 1 s rule. A "not found" the feed keeps valid
   goes to the kernel only for the trust it has left, so no negative entry outlives it; a
