@@ -249,8 +249,14 @@ reversibility.
      other line on it from that check. When a check sends `relist` for a folder to a caller
      whose stat no longer shows it (a revoke below an implicit folder, say), the connections
      of that caller that hold the folder get `ended {access_changed}` for it and are
-     unsubscribed, instead of a relist that would go nowhere. A folder confirmed and ended
-     by the same check is left out of that check's `confirmed`. The table test
+     unsubscribed, instead of a relist that would go nowhere. The same holds for a held folder
+     with a line in the check whose stat no longer shows it: a delete or a move writes no
+     access row, so the folder ends with that check's lines, and a hidden anchor or link made
+     there later tells the connection nothing. A `policy` row that changed no carrier (a
+     history policy, an anchor made or removed with its carrier) relists the folders above
+     only for callers that can read its carrier; an `acl` row's relists above are not
+     filtered, as they remove a stale implicit entry after an in-place revoke. A folder
+     confirmed and ended by the same check is left out of that check's `confirmed`. The table test
      `feed::endings` checks every kind of change for a caller who can see the folder before
      only, after only, both and neither, staying on its instance, reconnecting to a fresh
      one, or subscribing in the check that reads the change. An access change also changes answers above its path (spec review): the
@@ -267,8 +273,10 @@ reversibility.
      or removed with no carrier change, or a history policy set, writes only a `policy` row: no
      `create` or `delete`, and `policy` rows give no content lines. Such a row ends nothing,
      and sends `relist` to its parent folder and every subscribed folder above, so they learn
-     of the anchor's entry by listing again. Every `relist`, whatever its cause, goes only to
-     tokens whose stat shows the folder.
+     of the anchor's entry by listing again; only to tokens that can read the row's carrier,
+     so a token learns nothing of a policy on something it cannot see (changed during the
+     build). Every `relist`, whatever its cause, goes only to tokens whose stat shows the
+     folder.
    - **A subscribe never tells existence** (proxy pre-review; changed during the build).
      "Not found" and "forbidden" look the same to a token, so a missing folder and an
      unreadable one get the same answer: refused `not_visible`. A subscribe confirms only a
@@ -745,10 +753,12 @@ in the inbox per check interval; past that it stops reading its socket until the
 interval, so a mount that sends too fast is slowed, not refused.
 
 **Subscribe.** Inside the check, under the tenant's row-level security, the instance reads
-the nodes on the way to each folder. It refuses a folder that crosses a link the caller can
-see, that is outside the token's paths, or past `max_folders`; a folder the token cannot read,
-or that does not exist, or under a link the caller cannot see, is accepted and gets no lines
-(decision 6). The accepted folders join the hub, and the catch-up runs inside the check task
+the caller's stat of each folder (with the stat route's own code) and the nodes on the way
+to it. The refusals, in this order: `outside_paths` (outside the token's paths),
+`not_visible` (the stat does not show it: a folder the token cannot read, one that does not
+exist, and one under a link whose carrier or target the caller cannot see get this same
+answer, decision 6), `link` (it crosses a link the caller can follow), and `limit` (past
+`max_folders`). The accepted folders join the hub, and the catch-up runs inside the check task
 (decision 5): register, read from the mount's cursor to the last finished check's snapshot,
 send those lines, then `confirmed`. The catch-up runs once per `subscribe` message, never per
 folder; subscribes of one connection with the same cursor that arrive before the same check
@@ -762,9 +772,9 @@ connection, in sequence:
 1. Open the check's read-only `REPEATABLE READ` transaction with a 1 s statement timeout;
    `S2 = pg_current_snapshot()`, once per check, shared by every tenant.
 2. The waiting subscribes: one call of `mindmount_feed_groups` for every (tenant, Caller)
-   with a subscribe, with all the folders its subscribes name: its readable carriers (which
-   links on the way it can see) and the stat of the folders (which it can see, and each one's
-   Ten connections of one Caller subscribing in one check cost one read. Then each
+   with a subscribe, with all the folders its subscribes name. It reads the Caller's readable
+   carriers (which links on the way it can see) and the stat of the folders (which it can
+   see). Ten connections of one Caller subscribing in one check cost one read. Then each
    subscribe: sort its folders (see "Subscribe"), catch it up from its cursor to `S1` under
    its tenant's row-level security, and register the folders it confirms.
    A Caller whose reads fail is a failed group (`start_over`, then 1011 after three).
@@ -777,7 +787,8 @@ connection, in sequence:
    whose `old_acl_node_id` differs from its `acl_node_id`, every one at or below its path
    (`ended {access_changed}`), for every connection of the tenant (decision 6). The access
    row also sends `relist` to the subscriptions of its parent and of every folder above. Any
-   other `policy` row ends nothing and sends the same `relist`s.
+   other `policy` row ends nothing and sends the same `relist`s, to callers that can read its
+   carrier only (step 6).
 5. Match each remaining row (decision 2): the row's `path` and `old_path` each go to a
    subscription of their parent folder; a path that is itself a subscribed folder gives that
    folder `relist` (decision 14). A row that can make a child appear or vanish (`create`,
@@ -989,7 +1000,7 @@ here:
   per check, one group per (tenant, Caller), whatever the number of connections. The random 0–1 s delay spreads them. The drain test reports the time to reconnect.
 - **The kernel cache stays at 1 s** (note decision 6): after 1 s the kernel asks the mount
   (microseconds), not the server.
-- A connection learns when an access change or a link change happens at or above a folder it can see, even when it cannot read the changed access rule: the change ends its subscription there. It learns the time of the change only, never that a hidden path exists and never any content. The owner approved this behaviour in decision 6; a subscribe confirms only folders the caller can see, so the path named is always one the caller already knows.
+- A connection learns when an access change or a link change happens at or above a folder it can see, and when an access rule changes on something below a folder it can see, even when it cannot read the changed rule. It learns the time of the change, and in the second case that something it cannot see exists below that folder; never its name or path, and never any content.
 - An access edit at a high path ends every subscription below it in the tenant. Those mounts drop their trust there and list again only on use, never eagerly, so the cost is spread over later use.
 - **A found entry can live about 2 s where the feed stopped**, as on main: the kernel keeps
   an entry for a whole `attr_ttl` whatever the age of the mount's record, so a change made
