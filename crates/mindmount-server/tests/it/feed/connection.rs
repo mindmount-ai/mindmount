@@ -570,6 +570,7 @@ async fn refusals_never_tell_existence() {
 async fn a_folder_under_a_link_is_refused_with_link() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/target/f.md", "x").await;
+    app.root().seed_text("/target/sub/f.md", "x").await;
     app.link("/l", "/target", true).await;
     let mut feed = FeedClient::open(&app, Who::Root).await;
     let cursor = feed.hello().await;

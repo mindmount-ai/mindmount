@@ -413,6 +413,7 @@ async fn token_paths_filter_lines() {
 async fn a_subscribe_is_refused_past_a_link_and_past_the_limit() {
     let app = TestApp::spawn_with(|config| config.feed.max_folders = 3).await;
     app.root().seed_text("/real/x.md", "x").await;
+    app.root().seed_text("/real/sub/x.md", "x").await;
     for folder in ["/held", "/a", "/b", "/c"] {
         app.root().seed_text(&format!("{folder}/x.md"), "x").await;
     }
@@ -487,8 +488,9 @@ async fn an_anchor_created_or_removed_under_a_subscribed_folder_relists_it() {
     app.root().seed_text("/p/f.md", "x").await;
     set_acl(&app, "/p", &["alice"]).await;
     let mut feed = Feed::new(&app).await;
-    let alice = feed.connect(reader("alice"), &["/p"]);
-    let carol = feed.connect(reader("carol"), &["/p"]);
+    let alice = feed.connect_seen(reader("alice"), &["/p"]).await;
+    let carol = feed.connect_seen(reader("carol"), &["/p"]).await;
+    assert!(!feed.hub.holds(carol, &p("/p")), "carol cannot see /p");
 
     put_anchor(&app, "/p/new").await;
     let outcome = feed.check().await;
@@ -739,7 +741,7 @@ async fn after_a_check_whose_group_failed_the_connection_has_no_tenant_set() {
 #[tokio::test]
 async fn a_link_the_token_cannot_see_is_refused_not_visible() {
     let app = TestApp::spawn().await;
-    app.root().seed_text("/pub/x.md", "x").await;
+    app.root().seed_text("/pub/x/a.md", "x").await;
     app.root().seed_text("/secret/s.md", "x").await;
     link(&app, "/secret/l", "/pub").await;
     app.db_make_carrier("/secret", &[]).await;

@@ -113,16 +113,6 @@ impl StatRows {
         self.nodes.values().any(is_link)
     }
 
-    /// The carrier at `path`: that of the deepest loaded node on its chain (the path's own
-    /// node, or the nearest existing one above it). `None` when no node on it was loaded.
-    pub fn carrier_at(&self, path: &FsPath) -> Option<CarrierId> {
-        path.ancestors_and_self()
-            .iter()
-            .rev()
-            .find_map(|step| self.nodes.get(step))
-            .map(|node| node.carrier_id)
-    }
-
     /// The loaded rows on `path`'s chain: what `resolve_loaded` reads for that path alone.
     fn chain_of(&self, path: &FsPath) -> HashMap<FsPath, NodeRow> {
         path.ancestors_and_self()

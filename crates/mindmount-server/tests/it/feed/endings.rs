@@ -3,11 +3,12 @@
 //! the change only, after it only, both or neither, and for a connection that stays on its
 //! instance or reconnects to a fresh one between the change and its next check.
 //!
-//! The rule under test: a subscribe confirms only a folder the caller's stat shows (`not
-//! visible` otherwise, missing or unreadable alike), and an `ended` reaches a subscriber
-//! only when the row changes the carrier its view of the folder came through. So a caller
-//! that cannot see the folder is never told anything about it, and one whose view changed
-//! always is.
+//! The rule under test (decision 6): a subscribe confirms only a folder the caller's stat
+//! shows (`not_visible` otherwise, missing or unreadable alike), and an access row or a link
+//! row ends every confirmed subscription at or below it, whatever the carriers. So a caller
+//! that cannot see the folder is never told anything about it, one whose view changed always
+//! is, and one that can see the folder may learn when an access rule above it changed (the
+//! accepted limitation; its rows say so).
 //!
 //! A fresh instance is a fresh hub: the subscribe arrives with the cursor taken before the
 //! change, and the catch-up covers the change. Each row works under its own top folder.
@@ -16,7 +17,7 @@ use crate::common;
 
 use common::{TestApp, p};
 use mindmount_proto::api::{
-    AclEntry, CreateLinkRequest, DeleteFolderRequest, PrincipalType, SetAclRequest,
+    AclEntry, CreateLinkRequest, DeleteFolderRequest, MoveRequest, PrincipalType, SetAclRequest,
 };
 use mindmount_proto::feed::{EndReason, Line, RefuseReason};
 use mindmount_proto::path::FsPath;
@@ -39,6 +40,25 @@ enum Change {
     LinkCreated,
     /// A link at the folder's path is removed and a real folder is made there.
     LinkRemoved,
+    /// The anchor at `top/s` goes with its folder (deleted), the folder is made again under
+    /// the top carrier, and the top carrier is revoked in place: a carrier kept from the
+    /// folder's confirmation would be stale here.
+    AnchorDeletedThenRevoke,
+    /// The same with the anchor moved away instead of deleted.
+    AnchorMovedThenRevoke,
+    /// The folder is seen through the anchor at `top/s` only; the unreadable top carrier is
+    /// edited in place. Told: the accepted limitation.
+    OuterEditDeeperAnchor,
+    /// The folder is `top/s`, seen only as an implicit folder through the readable anchor
+    /// below it; the unreadable top carrier is edited in place. Told: the accepted limitation.
+    OuterEditImplicit,
+    /// The folder `top/s/l/x` is below a link whose target the caller cannot see. No change:
+    /// the subscribe is answered as the stat route answers, `not_visible`.
+    LinkToHiddenTarget,
+    /// The folder is `top/s`, implicit through the readable anchor below it, which is revoked:
+    /// its `relist` would go nowhere, as the caller's stat no longer shows the folder, so it is
+    /// ended instead.
+    RevokeBelowImplicit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +67,9 @@ enum Mode {
     Stays,
     /// The connection reconnects to a fresh instance between the change and its next check.
     Reconnects,
+    /// The subscribe arrives in the check that reads the change (from a cursor before it):
+    /// the folder is confirmed by its stat and ended by the same check's rows.
+    SameCheck,
 }
 
 /// The folder's standing for the caller.
@@ -139,6 +162,19 @@ const TABLE: &[Row] = &[
     row(LinkRemoved, N, N, Stays,      None,   NotVisible,  NotVisible),
     row(LinkRemoved, Y, Y, Reconnects, LINK,   Unconfirmed, Confirmed),
     row(LinkRemoved, N, N, Reconnects, None,   NotVisible,  NotVisible),
+    row(LinkRemoved, Y, Y, SameCheck,  LINK,   Unconfirmed, Confirmed),
+    // The reviewer's rows. "Before" and "after" are the caller's view of the folder.
+    row(AnchorDeletedThenRevoke, Y, N, Stays, ACCESS, Unconfirmed, NotVisible),
+    row(AnchorMovedThenRevoke,   Y, N, Stays, ACCESS, Unconfirmed, NotVisible),
+    // Accepted limitation: told although its view of the folder did not change.
+    row(OuterEditDeeperAnchor,   Y, Y, Stays, ACCESS, Unconfirmed, Confirmed),
+    // Accepted limitation: told although it cannot read the edited carrier.
+    row(OuterEditImplicit,       Y, Y, Stays, ACCESS, Unconfirmed, Confirmed),
+    row(LinkToHiddenTarget,      N, N, Stays, None,   NotVisible,  NotVisible),
+    row(RevokeBelowImplicit,     Y, N, Stays, ACCESS, Unconfirmed, NotVisible),
+    // Not listed: the reviewer's rows for a caller that cannot see the folder before the
+    // change (it is never confirmed, so nothing can reach it: the rows above show it), and
+    // `SameCheck` for access rows (the same path as `LinkRemoved`, `SameCheck`).
 ];
 
 const ALICE: &str = "alice";
@@ -160,21 +196,26 @@ fn readers(caller: bool) -> &'static [&'static str] {
 }
 
 #[tokio::test]
-async fn an_ending_reaches_exactly_the_callers_whose_view_of_the_folder_changed() {
+async fn an_ending_reaches_every_caller_that_can_see_the_folder_and_no_other() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/pub/p.md", "x").await;
+    let mut wrong = Vec::new();
     for (at, row) in TABLE.iter().enumerate() {
         let top = format!("/r{at}");
-        run_row(&app, &top, row).await;
+        if let Err(error) = run_row(&app, &top, row).await {
+            wrong.push(error);
+        }
     }
+    assert!(wrong.is_empty(), "rows that differ:\n{}", wrong.join("\n"));
 }
 
-async fn run_row(app: &TestApp, top: &str, row: &Row) {
+/// Runs one row; the difference from its expected outcome, if any.
+async fn run_row(app: &TestApp, top: &str, row: &Row) -> Result<(), String> {
     let label = format!(
         "{:?} before={} after={} {:?}",
         row.change, row.before, row.after, row.mode
     );
-    let folder = p(&format!("{top}/s/x"));
+    let folder = folder_of(top, row.change);
     set_up(app, top, row).await;
     let (ended, then, next) = match row.mode {
         Stays => {
@@ -184,7 +225,7 @@ async fn run_row(app: &TestApp, top: &str, row: &Row) {
             let initial = state_in(&first, alice, &folder);
             change(app, top, row).await;
             let outcome = feed.check(Vec::new()).await;
-            let ended = ended_for(&outcome, alice, &folder, &label);
+            let ended = ended_for(&outcome, alice, &folder, &label)?;
             let then = if feed.hub.holds(alice, &folder) {
                 Confirmed
             } else if ended.is_some() {
@@ -201,25 +242,72 @@ async fn run_row(app: &TestApp, top: &str, row: &Row) {
             let mut fresh = Feed::new(app).await;
             let alice = fresh.hub_register(reader(ALICE));
             let first = fresh.subscribe(alice, &folder, Some(before)).await;
-            let ended = ended_for(&first, alice, &folder, &label);
+            let ended = ended_for(&first, alice, &folder, &label)?;
             let then = state_in(&first, alice, &folder);
             let next = fresh.subscribe(alice, &folder, None).await;
             (ended, then, state_in(&next, alice, &folder))
         }
+        SameCheck => {
+            let mut feed = Feed::new(app).await;
+            let alice = feed.hub_register(reader(ALICE));
+            change(app, top, row).await;
+            let first = feed.subscribe(alice, &folder, None).await;
+            let ended = ended_for(&first, alice, &folder, &label)?;
+            let then = state_in(&first, alice, &folder);
+            let next = feed.subscribe(alice, &folder, None).await;
+            (ended, then, state_in(&next, alice, &folder))
+        }
     };
-    assert_eq!(
-        (ended, then, next),
-        (row.ended, row.then, row.next),
-        "{label}: (ended, then, next)"
-    );
+    let got = (ended, then, next);
+    let expected = (row.ended, row.then, row.next);
+    if got == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label}: (ended, then, next) {got:?}, expected {expected:?}"
+        ))
+    }
+}
+
+/// The row's folder: `top/s/x`, `top/s` for the implicit rows, `top/s/l/x` below a link.
+fn folder_of(top: &str, change: Change) -> FsPath {
+    match change {
+        OuterEditImplicit | RevokeBelowImplicit => p(&format!("{top}/s")),
+        LinkToHiddenTarget => p(&format!("{top}/s/l/x")),
+        _ => p(&format!("{top}/s/x")),
+    }
 }
 
 /// The ACLs and the folder (or link) before the change. `T` is the top folder's carrier,
-/// `S` the anchor at `top/s`, and the folder is `top/s/x`.
+/// `S` the anchor at `top/s` (`X` at `top/s/x` for the implicit rows).
 async fn set_up(app: &TestApp, top: &str, row: &Row) {
     let s = format!("{top}/s");
     let x = format!("{s}/x");
     match row.change {
+        AnchorDeletedThenRevoke | AnchorMovedThenRevoke => {
+            set_acl(app, top, readers(true)).await;
+            set_acl(app, &s, readers(true)).await;
+            app.root().seed_text(&format!("{x}/f.md"), "x").await;
+        }
+        OuterEditDeeperAnchor => {
+            set_acl(app, top, readers(false)).await;
+            set_acl(app, &s, readers(true)).await;
+            app.root().seed_text(&format!("{x}/f.md"), "x").await;
+        }
+        OuterEditImplicit | RevokeBelowImplicit => {
+            set_acl(app, top, readers(false)).await;
+            app.root().seed_text(&format!("{x}/f.md"), "x").await;
+            set_acl(app, &x, readers(true)).await;
+        }
+        LinkToHiddenTarget => {
+            let hidden = format!("{top}h");
+            set_acl(app, top, readers(true)).await;
+            set_acl(app, &hidden, readers(false)).await;
+            app.root()
+                .seed_text(&format!("{hidden}/d/x/f.md"), "x")
+                .await;
+            link(app, &format!("{s}/l"), &format!("{hidden}/d")).await;
+        }
         Grant => {
             set_acl(app, top, readers(row.before)).await;
             app.root().seed_text(&format!("{x}/f.md"), "x").await;
@@ -251,6 +339,29 @@ async fn change(app: &TestApp, top: &str, row: &Row) {
     let s = format!("{top}/s");
     let x = format!("{s}/x");
     match row.change {
+        AnchorDeletedThenRevoke | AnchorMovedThenRevoke => {
+            if row.change == AnchorDeletedThenRevoke {
+                delete_folder(app, &s).await;
+            } else {
+                let moved = app
+                    .root()
+                    .move_path(&MoveRequest {
+                        from: p(&s),
+                        to: p(&format!("{top}/moved")),
+                        overwrite: false,
+                        target_if_match: None,
+                    })
+                    .await;
+                assert!(moved.status().is_success(), "{}", moved.status());
+            }
+            app.root().seed_text(&format!("{x}/f.md"), "x").await;
+            set_acl(app, top, readers(false)).await;
+        }
+        OuterEditDeeperAnchor | OuterEditImplicit => {
+            set_acl(app, top, &[OTHER, "carol"]).await;
+        }
+        LinkToHiddenTarget => {}
+        RevokeBelowImplicit => set_acl(app, &x, readers(false)).await,
         Grant => set_acl(app, &s, readers(row.after)).await,
         Revoke => {
             let response = app
@@ -269,14 +380,7 @@ async fn change(app: &TestApp, top: &str, row: &Row) {
             set_acl(app, &s, &edited).await;
         }
         LinkCreated => {
-            let response = app
-                .root()
-                .request(Method::POST, "/v1/delete-folder")
-                .json(&DeleteFolderRequest { path: p(&x) })
-                .send()
-                .await
-                .unwrap();
-            assert!(response.status().is_success(), "{}", response.status());
+            delete_folder(app, &x).await;
             link(app, &x, "/pub").await;
         }
         LinkRemoved => {
@@ -300,17 +404,17 @@ fn ended_for(
     conn: ConnectionId,
     folder: &FsPath,
     label: &str,
-) -> Option<EndReason> {
+) -> Result<Option<EndReason>, String> {
     let lines = outcome.lines.get(&conn).map_or(&[][..], Vec::as_slice);
     let ended = lines.iter().find_map(|line| match line {
         Line::Ended { folder: at, reason } if at == folder => Some(*reason),
         _ => None,
     });
     match ended {
-        None => assert!(lines.is_empty(), "{label}: no line, got {lines:?}"),
-        Some(_) => assert_eq!(lines.len(), 1, "{label}: only the ending, got {lines:?}"),
+        None if !lines.is_empty() => Err(format!("{label}: no line expected, got {lines:?}")),
+        Some(_) if lines.len() != 1 => Err(format!("{label}: only the ending, got {lines:?}")),
+        _ => Ok(ended),
     }
-    ended
 }
 
 /// The folder's state in the `confirmed` answer the caller got.
@@ -405,6 +509,17 @@ async fn set_acl(app: &TestApp, path: &str, readers: &[&str]) {
     assert!(response.status().is_success(), "{}", response.status());
 }
 
+async fn delete_folder(app: &TestApp, path: &str) {
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/delete-folder")
+        .json(&DeleteFolderRequest { path: p(path) })
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+}
+
 async fn link(app: &TestApp, path: &str, target: &str) {
     let response = app
         .root()
@@ -447,7 +562,7 @@ async fn an_in_place_revoke_after_an_in_place_grant_reaches_the_caller() {
     let outcome = feed.check(Vec::new()).await;
     assert_eq!(
         ended_for(&outcome, alice, &folder, "revoke"),
-        Some(EndReason::AccessChanged)
+        Ok(Some(EndReason::AccessChanged))
     );
     assert!(!feed.hub.holds(alice, &folder));
 }

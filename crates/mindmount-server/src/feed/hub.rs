@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use mindmount_proto::ids::CarrierId;
 use mindmount_proto::path::FsPath;
 
 use crate::auth::Caller;
@@ -21,9 +20,6 @@ struct Connection {
     /// admin token's answer never reaches a non-admin token of the same principal.
     caller: Caller,
     folders: HashSet<FsPath>,
-    /// Each confirmed folder's carrier when the subscribe confirmed it: the carrier the
-    /// caller's view of the folder came through (`Hub::seen_carrier`).
-    seen: HashMap<FsPath, CarrierId>,
 }
 
 #[derive(Debug, Default)]
@@ -46,7 +42,6 @@ impl Hub {
             tenant,
             caller,
             folders: HashSet::new(),
-            seen: HashMap::new(),
         };
         self.connections.insert(conn, connection);
     }
@@ -75,28 +70,10 @@ impl Hub {
             return;
         };
         for folder in folders {
-            connection.seen.remove(folder);
             if connection.folders.remove(folder) {
                 remove_subscriber(&mut self.folders, connection.tenant, folder, conn);
             }
         }
-    }
-
-    /// Records that a subscribe confirmed `folder`, held by the connection, when its carrier
-    /// was `carrier`. Taken again at every confirmation.
-    pub fn record_seen(&mut self, conn: ConnectionId, folder: &FsPath, carrier: CarrierId) {
-        if let Some(connection) = self.connections.get_mut(&conn)
-            && connection.folders.contains(folder)
-        {
-            connection.seen.insert(folder.clone(), carrier);
-        }
-    }
-
-    /// The carrier `folder` had when a subscribe of the connection last confirmed it. While
-    /// the connection holds the folder this stays its carrier: a change of it writes a row at
-    /// or above the folder naming it, which ends the subscription.
-    pub fn seen_carrier(&self, conn: ConnectionId, folder: &FsPath) -> Option<CarrierId> {
-        self.connections.get(&conn)?.seen.get(folder).copied()
     }
 
     /// Removes every subscription of the connection; it stays registered.

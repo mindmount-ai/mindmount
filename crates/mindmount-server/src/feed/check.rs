@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use mindmount_proto::feed::{Line, RefuseReason, Refused};
-use mindmount_proto::ids::CarrierId;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::{Postgres, Transaction};
@@ -130,8 +129,8 @@ enum View {
         readable: Readable,
         loaded: StatRows,
         paths: Vec<FsPath>,
-        /// Each folder the stat shows, with its carrier then.
-        shown: Option<HashMap<FsPath, CarrierId>>,
+        /// The folders the stat shows.
+        shown: Option<HashSet<FsPath>>,
     },
     Failed {
         sqlstate: String,
@@ -188,6 +187,19 @@ impl Check<'_> {
             .map(|(tenant, matches)| (*tenant, matches))
             .collect();
         let built = check_lines(self.state, tx, hub, &per_tenant).await?;
+        // A folder this check confirmed and its own read then ended (the change came after
+        // the instance's last snapshot) is not confirmed: the mount gets its `ended`, and
+        // subscribes it again at its next use.
+        let ended_now: HashSet<(ConnectionId, &FsPath)> = matched
+            .per_tenant
+            .values()
+            .flat_map(|matches| &matches.endings)
+            .map(|(conn, folder, _)| (*conn, folder))
+            .chain(built.endings.iter().map(|(conn, folder)| (*conn, folder)))
+            .collect();
+        for (conn, folders, _) in &mut self.checked.confirmed {
+            folders.retain(|folder| !ended_now.contains(&(*conn, folder)));
+        }
         self.checked.add(built);
         for matches in matched.per_tenant.values() {
             let endings = matches.endings.iter();
@@ -256,14 +268,12 @@ impl Check<'_> {
         let mut alone = Hub::new();
         alone.register(conn, tenant, caller);
         alone.subscribe(conn, &sorted.accepted);
-        for (folder, carrier) in &sorted.carriers {
-            alone.record_seen(conn, folder, *carrier);
-        }
         let matched = match_rows(&alone, &rows);
         let mut ended: HashSet<FsPath> = HashSet::new();
         if let Some(matches) = matched.per_tenant.get(&tenant) {
             ended.extend(matches.endings.iter().map(|(_, folder, _)| folder.clone()));
             let built = check_lines(self.state, tx, &alone, &[(tenant, matches)]).await?;
+            ended.extend(built.endings.iter().map(|(_, folder)| folder.clone()));
             let failed = !built.failed.is_empty();
             self.checked.add(built);
             if failed {
@@ -286,13 +296,6 @@ impl Check<'_> {
             .cloned()
             .collect();
         hub.subscribe(conn, &new);
-        // The carrier each confirmed folder's view comes through, taken again at every
-        // confirmation (`matching::ends_view`).
-        for folder in &confirmed {
-            if let Some(carrier) = sorted.carriers.get(folder) {
-                hub.record_seen(conn, folder, *carrier);
-            }
-        }
         self.added.push((conn, new));
         self.checked
             .confirmed
@@ -300,16 +303,17 @@ impl Check<'_> {
         Ok(())
     }
 
-    /// The subscribe's folders, accepted or refused. Refused: outside the token's paths, at
-    /// or below a link the caller can see (decision 4), not shown by the caller's stat, or past
+    /// The subscribe's folders, accepted or refused. Refused: outside the token's paths, not
+    /// shown by the caller's stat, at or below a link the caller can see (decision 4), or past
     /// `feed.max_folders`. A folder the connection holds already is accepted and does not
     /// count again.
     ///
     /// "Not shown" (`not_visible`) is one answer for a folder that does not exist and one the
-    /// caller cannot read (decision 6: a refusal never tells which), and a folder below a link
-    /// the caller cannot see gets it too, as the stat route answers "not found" there. So
-    /// every confirmed subscriber could see its folder when it was confirmed: an ending later
-    /// tells it nothing it could not see.
+    /// caller cannot read (decision 6: a refusal never tells which). It is decided before
+    /// `link`, as the stat route does: a path through a link whose carrier or target the
+    /// caller cannot see answers "not found" there, so it gets `not_visible`; a folder through
+    /// a link it can follow is refused `link`. So every confirmed subscriber could see its
+    /// folder when it was confirmed, and an `ended` later names a path it already knew.
     ///
     /// The caller's readable carriers and the stat of the folders come from one call of the
     /// groups' function, so a caller whose reads fail fails only itself: `None`, after it is
@@ -333,21 +337,20 @@ impl Check<'_> {
         else {
             return Ok(None);
         };
-        sorted.carriers = visible.shown.clone();
         let mut held = hub.folders_of(conn).len();
         let max_folders = self.state.config.feed.max_folders;
         for folder in asked {
             let holds = hub.holds(conn, folder);
             let reason = if !paths_allow(caller, &[folder]) {
                 Some(RefuseReason::OutsidePaths)
+            } else if !visible.shown.contains(folder) {
+                Some(RefuseReason::NotVisible)
             } else if folder
                 .ancestors_and_self()
                 .iter()
                 .any(|step| visible.links.contains(step))
             {
                 Some(RefuseReason::Link)
-            } else if !visible.shown.contains_key(folder) {
-                Some(RefuseReason::NotVisible)
             } else if !holds && held >= max_folders {
                 Some(RefuseReason::Limit)
             } else {
@@ -415,8 +418,8 @@ impl Check<'_> {
         Ok(())
     }
 
-    /// What the caller sees of `folders`: the ones its stat shows, with their carriers, and
-    /// the links on the way it can see. `None` when its group's reads failed (recorded as a
+    /// What the caller sees of `folders`: the ones its stat shows, and the links on the way
+    /// it can see. `None` when its group's reads failed (recorded as a
     /// failed group of this connection).
     async fn visible_folders(
         &mut self,
@@ -458,14 +461,15 @@ impl Check<'_> {
         let links = visible_links_on_the_way(tx, tenant, &readable, folders).await?;
         let shown = folders
             .iter()
-            .filter_map(|folder| Some(((*folder).clone(), *shown.get(*folder)?)))
+            .filter(|folder| shown.contains(**folder))
+            .map(|folder| (*folder).clone())
             .collect();
         Ok(Some(Visible { shown, links }))
     }
 }
 
-/// The folders of `paths` the caller's stat shows, each with its carrier: the stat route's
-/// own answer, so "not found" and "cannot read" are one. The tenant must be set.
+/// The folders of `paths` the caller's stat shows: the stat route's own answer, so "not
+/// found" and "cannot read" are one. The tenant must be set.
 async fn shown_folders(
     state: &AppState,
     tx: &mut Transaction<'static, Postgres>,
@@ -473,19 +477,17 @@ async fn shown_folders(
     caller: &Caller,
     paths: &[FsPath],
     loaded: &StatRows,
-) -> AppResult<HashMap<FsPath, CarrierId>> {
+) -> AppResult<HashSet<FsPath>> {
     if loaded.has_link() {
         // The hops through a link; the tenant is set already.
         telemetry::count_feed_statements(1);
     }
     let answers = answer_loaded(state, tx, tenant, caller, paths, loaded).await?;
-    let mut shown = HashMap::new();
+    let mut shown = HashSet::new();
     for (path, answer) in answers {
         match answer {
             Ok(_) => {
-                if let Some(carrier) = loaded.carrier_at(&path) {
-                    shown.insert(path, carrier);
-                }
+                shown.insert(path);
             }
             Err(error) if error.status().is_client_error() => {}
             Err(error) => return Err(error),
@@ -498,14 +500,12 @@ async fn shown_folders(
 struct SortedFolders {
     accepted: Vec<FsPath>,
     refused: Vec<Refused>,
-    /// The carrier of each folder the caller's stat shows.
-    carriers: HashMap<FsPath, CarrierId>,
 }
 
 /// What a caller sees of a subscribe's folders.
 struct Visible {
-    /// The folders its stat shows, with their carriers.
-    shown: HashMap<FsPath, CarrierId>,
+    /// The folders its stat shows.
+    shown: HashSet<FsPath>,
     /// The links at or above them that it can see.
     links: HashSet<FsPath>,
 }
@@ -547,6 +547,7 @@ async fn visible_links_on_the_way(
 impl Checked {
     fn add(&mut self, built: CheckLines) {
         self.add_lines(built.lines);
+        self.endings.extend(built.endings);
         self.failed_groups.extend(built.failed);
         self.groups_read.extend(built.read);
     }

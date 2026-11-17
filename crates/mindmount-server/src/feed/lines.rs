@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mindmount_proto::feed::Line;
+use mindmount_proto::feed::{EndReason, Line};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use sqlx::PgConnection;
@@ -45,6 +45,9 @@ pub struct FailedGroup {
 #[derive(Debug, Default)]
 pub struct CheckLines {
     pub lines: ConnectionLines,
+    /// Subscriptions ended because the caller's stat no longer shows the folder a `relist`
+    /// was for: each got its `ended {access_changed}`.
+    pub endings: Vec<(ConnectionId, FsPath)>,
     pub failed: Vec<FailedGroup>,
     /// The groups whose reads succeeded.
     pub read: Vec<(TenantId, Caller)>,
@@ -56,6 +59,10 @@ pub struct CheckLines {
 /// reaches another token of the same principal. Every group's reads go to the database in
 /// one call (`feed::groups`); a group whose reads fail is reported in `failed` and gets no
 /// lines, and the others get theirs.
+///
+/// A `relist` goes only to a caller whose stat shows the folder. A connection that holds a
+/// folder its caller's stat no longer shows gets `ended {access_changed}` for it instead, and
+/// is unsubscribed: it was confirmed, so it could see the folder, and its view changed.
 pub async fn check_lines(
     state: &AppState,
     conn: &mut PgConnection,
@@ -66,10 +73,10 @@ pub async fn check_lines(
     let mut works: Vec<GroupWork<'_, '_>> = Vec::new();
     // A folder that ends for a connection gets nothing else on it from this check: the
     // mount drops what it held there.
-    let mut ended: HashSet<(ConnectionId, &FsPath)> = HashSet::new();
+    let mut ended: HashSet<(ConnectionId, FsPath)> = HashSet::new();
     for (tenant, matches) in matched {
         for (connection, folder, reason) in &matches.endings {
-            ended.insert((*connection, folder));
+            ended.insert((*connection, folder.clone()));
             out.lines.entry(*connection).or_default().push(Line::Ended {
                 folder: folder.clone(),
                 reason: *reason,
@@ -104,12 +111,26 @@ pub async fn check_lines(
                 });
             }
             GroupRead::Read { readable, loaded } => {
-                let built = work.lines(state, conn, &readable, &loaded).await?;
+                let (built, out_of_view) = work.lines(state, conn, &readable, &loaded).await?;
+                for folder in out_of_view {
+                    for connection in hub.subscribers(work.tenant, &folder) {
+                        let key = (*connection, folder.clone());
+                        if !work.group.conns.contains(connection) || ended.contains(&key) {
+                            continue;
+                        }
+                        out.lines.entry(*connection).or_default().push(Line::Ended {
+                            folder: folder.clone(),
+                            reason: EndReason::AccessChanged,
+                        });
+                        out.endings.push(key.clone());
+                        ended.insert(key);
+                    }
+                }
                 for line in built {
                     let folder = line_folder(&line);
                     for connection in hub.subscribers(work.tenant, &folder) {
                         if work.group.conns.contains(connection)
-                            && !ended.contains(&(*connection, &folder))
+                            && !ended.contains(&(*connection, folder.clone()))
                         {
                             out.lines.entry(*connection).or_default().push(line.clone());
                         }
@@ -206,21 +227,24 @@ impl<'h, 'm> GroupWork<'h, 'm> {
 
     /// Relists of the folders the caller's stat shows, then an `entry` or `gone` for each
     /// candidate that passes the carrier filter, once per (folder, path), collapsed per
-    /// folder.
+    /// folder; and the relist folders its stat no longer shows.
     async fn lines(
         &self,
         state: &AppState,
         conn: &mut PgConnection,
         readable: &Readable,
         loaded: &StatRows,
-    ) -> AppResult<Vec<Line>> {
+    ) -> AppResult<(Vec<Line>, Vec<FsPath>)> {
         let shown = self.visible_entries(state, conn, loaded).await?;
-        let mut lines: Vec<Line> = self
+        let (shown_relists, out_of_view): (Vec<&FsPath>, Vec<&FsPath>) = self
             .relists
             .iter()
-            .filter(|folder| shown.get(**folder).is_some_and(Option::is_some))
+            .copied()
+            .partition(|folder| shown.get(*folder).is_some_and(Option::is_some));
+        let mut lines: Vec<Line> = shown_relists
+            .into_iter()
             .map(|folder| Line::Relist {
-                folder: (*folder).clone(),
+                folder: folder.clone(),
             })
             .collect();
         let mut seen: HashSet<(&FsPath, &FsPath)> = HashSet::new();
@@ -236,7 +260,8 @@ impl<'h, 'm> GroupWork<'h, 'm> {
                 None => Line::Gone { path },
             });
         }
-        Ok(collapse(lines, COLLAPSE_ABOVE))
+        let out_of_view = out_of_view.into_iter().cloned().collect();
+        Ok((collapse(lines, COLLAPSE_ABOVE), out_of_view))
     }
 
     /// What the stat answers the caller for each asked path: the entry, or `None` where it
@@ -341,8 +366,6 @@ pub fn collapse(lines: Vec<Line>, limit: usize) -> Vec<Line> {
 
 #[cfg(test)]
 mod tests {
-    use mindmount_proto::feed::EndReason;
-
     use super::*;
 
     fn p(raw: &str) -> FsPath {
