@@ -10,8 +10,9 @@ import uuid
 
 import pytest
 
-from conftest import (API, MOUNT_A, MOUNT_B, PAST_FRESHNESS_SECONDS, errors_of, get, put,
-                      requests_of, run_bounded, sync_mount, toxiproxy, wait_until)
+from conftest import (API, MOUNT_A, MOUNT_B, PAST_FRESHNESS_SECONDS, answers_trusted_by_feed,
+                      errors_of, get, put, requests_of, run_bounded, status_text, status_value,
+                      sync_mount, toxiproxy, wait_until)
 
 MIB = 1024 * 1024
 # The mount's negative_ttl (1 s) with room for a loaded box.
@@ -278,40 +279,8 @@ CUT_SECONDS = 12
 CONTROL = "/control"
 
 
-_status_folders = {}
-
-
-def status_text(mount):
-    """The mount's status file, read relative to its status folder opened once beforehand.
-
-    A workaround, not a promise: a path walk from the mount root blocks about 30 s while the
-    server hangs, because the root's getattr goes to the server (also on main; issue draft,
-    not opened: root getattr blocks on a hung server). Through the handle, the walk never
-    reaches the root."""
-    if mount not in _status_folders:
-        _status_folders[mount] = os.open(f"{mount}/.mindmount", os.O_RDONLY | os.O_DIRECTORY)
-    folder = _status_folders[mount]
-    try:
-        done = subprocess.run(["cat", "status"], preexec_fn=lambda: os.fchdir(folder),
-                              pass_fds=(folder,), capture_output=True, text=True,
-                              timeout=POLL_DEADLINE_SECONDS)
-    except subprocess.TimeoutExpired:
-        raise TimeoutError(f"reading {mount}'s status passed {POLL_DEADLINE_SECONDS} s") from None
-    assert (done.returncode, done.stderr) == (0, ""), done.stderr
-    return done.stdout
-
-
-def status_value(mount, label):
-    """The value of the `label: value` line of the mount's status file."""
-    text = status_text(mount)
-    prefix = f"{label}:"
-    line = next((line for line in text.splitlines() if line.startswith(prefix)), None)
-    assert line is not None, f"no {label!r} line in the status:\n{text}"
-    return line[len(prefix):].strip()
-
-
 def trusted_by_feed():
-    return int(status_value(MOUNT_A, "answers trusted by feed"))
+    return answers_trusted_by_feed(MOUNT_A)
 
 
 def wait_for_feed_connected(timeout=FEED_CONNECTS_SECONDS):
