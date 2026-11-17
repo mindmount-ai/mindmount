@@ -10,7 +10,6 @@ use clap::{Parser, Subcommand};
 use mindmount_server::config::Config;
 
 mod keys;
-mod lifecycle;
 mod migrate;
 mod token;
 

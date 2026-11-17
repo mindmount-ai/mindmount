@@ -416,8 +416,8 @@ compresses full-page images in the write-ahead log.
    fails with "out of shared memory".
 
 3. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
-   (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
-   `mindmount-server migrate --database-url … --s3-lifecycle --config mindmount.toml`.
+   (env vars, IAM role / IRSA). Every object is written with one plain `PUT`, so the bucket
+   needs no lifecycle rule.
 
 4. **Background jobs** run inside `serve`: `maintenance` (history expiry and idempotency-key
    prune, every `jobs.maintenance_interval_secs`, 5 min) and `object_deletes` (deletes S3

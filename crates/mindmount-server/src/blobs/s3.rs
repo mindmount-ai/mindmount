@@ -25,28 +25,6 @@ pub struct S3BlobStore {
     store: Arc<AmazonS3>,
 }
 
-/// An AWS SDK client for the configured bucket: the endpoint, region and path style of
-/// `config`, credentials from the standard AWS chain (never the config file). Checksums are
-/// sent only where S3 requires them, as `object_store` does, so every S3-compatible store
-/// accepts the requests.
-pub async fn sdk_client(config: &BlobConfig) -> aws_sdk_s3::Client {
-    use aws_sdk_s3::config::{
-        Builder, Region, RequestChecksumCalculation, ResponseChecksumValidation,
-    };
-    let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .region(Region::new(config.region.clone()))
-        .load()
-        .await;
-    let mut builder = Builder::from(&shared)
-        .force_path_style(config.force_path_style)
-        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-        .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
-    if let Some(endpoint) = config.endpoint_str() {
-        builder = builder.endpoint_url(endpoint);
-    }
-    aws_sdk_s3::Client::from_conf(builder.build())
-}
-
 fn map_error(error: object_store::Error) -> BlobError {
     match error {
         object_store::Error::NotFound { .. } => BlobError::NotFound,

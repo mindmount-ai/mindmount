@@ -80,7 +80,7 @@ apps/mindmount/
 | Subcommand | Purpose |
 |---|---|
 | `serve` | Run the API server and its background jobs |
-| `migrate` | Apply database migrations (`--s3-lifecycle` also sets the bucket's abort-incomplete-multipart rule) |
+| `migrate` | Apply database migrations |
 | `keys generate` | Write a development signing key pair |
 | `token mint` | Sign a development JWT (`--tenant --sub --groups --scope --paths --ttl`) |
 | `ls`, `cat`, `put`, `mv`, `rm`, `grep`, `glob`, `log` | Thin CLI over `mindmount-client`, for testing and scripts |
@@ -659,8 +659,7 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
    already queued the key. Identical uploads are not deduplicated: each is its own object.
 6. **Failure or disconnect.** Abort the multipart upload. A refused or failed write moves its key
    from the pending uploads to the delete queue; a pending upload whose heartbeat stopped is
-   moved there by the delete worker. As a safety net, a bucket lifecycle rule aborts incomplete
-   multipart uploads after one day.
+   moved there by the delete worker.
 
 ### Content storage
 

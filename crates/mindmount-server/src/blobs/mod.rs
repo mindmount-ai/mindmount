@@ -9,7 +9,7 @@ use futures::stream::BoxStream;
 use crate::chunks::key::ChunkKey;
 use crate::config::{BlobBackend, BlobConfig};
 use crate::error::AppError;
-pub use s3::{S3BlobStore, sdk_client};
+pub use s3::S3BlobStore;
 
 const STORAGE_UNAVAILABLE: &str = "object storage unavailable";
 
