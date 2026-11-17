@@ -654,6 +654,12 @@ group. The table is the code's.)
 - **A transaction held open** across many checks while 50 unsubscribed tenants write 250 rows
   a check: 2.82 ms at the median in the final gate run (4 statements). The 250 rows of other
   tenants are read and dropped.
+- **A burst in one tenant** (`npm ci` extracting packages): 2,100 new files in 300 packages, 600
+  folders held, about 2,700 paths in one group's stat. The stat is linear in its paths: the
+  chain's files are gathered once and each path is a lookup, and the readable-below array is
+  carried by one row. Measured locally: 79.84 ms at the median, gated at 100 ms. Before, each
+  path was compared with every chain row and the array was copied into every row: 789 ms at the
+  median, and about 1 s for the group call, past the 1 s statement timeout on a loaded box.
 - **Fan-out:** 1,000 real connections of one tenant, 18.24 ms at the median (max 42.19 ms) per
   check in the final gate run, the cursor queued on every connection.
 - **Per tenant and Caller, not per mount.** The hub groups connections by tenant, and lines by Caller
