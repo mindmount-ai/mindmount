@@ -20,9 +20,16 @@ use crate::store::ids::TenantId;
 /// row's carrier, and for each requested path (`$5`, with its `descendant_bounds` in `$6` and
 /// `$7`) whether a node below it is readable to the caller, or exists at all when the caller
 /// bypasses the ACL (`$8`). That last value, an array in the order of `$5`, is `NULL` for a
-/// path whose chain holds a file or a link: its answer then never depends on it (a file or
-/// link at the path is answered from its own carrier, one on the way is an error or a link to
-/// follow). The token's scopes are applied in Rust, as `carrier_perm` applies them.
+/// path whose own row is a file or a link: its answer then never depends on it (it is
+/// answered from its own carrier). A path below a file or a link gets the look below, which its
+/// answer ignores (an error, or a link to follow). The token's scopes are applied in Rust, as
+/// `carrier_perm` applies them.
+///
+/// Linear in the paths, for a check's burst of thousands of new entries: each path's own row
+/// is one probe of the path index, never a scan of the whole chain per path, and the array is
+/// carried by one row only, never copied into every row. The probe's `OFFSET 0` keeps it a
+/// probe: without it, a custom plan for thousands of paths may hash all of the tenant's files
+/// instead.
 pub static STAT_SQL: LazyLock<String> = LazyLock::new(|| stat_sql(&nodes_at_paths_sql()));
 
 /// `STAT_SQL` as the change feed runs it, a generic plan for many tenants in one call
@@ -38,7 +45,8 @@ fn stat_sql(chain: &str) -> String {
          SELECT chain.*,
                 coalesce(perm.can_read, false) AS can_read,
                 coalesce(perm.can_write, false) AS can_write,
-                below.readable_below
+                CASE WHEN row_number() OVER () = 1 THEN below.readable_below END
+                    AS readable_below
          FROM chain
          LEFT JOIN LATERAL (
              SELECT bool_or(a.can_read) AS can_read, bool_or(a.can_write) AS can_write
@@ -48,9 +56,8 @@ fn stat_sql(chain: &str) -> String {
          CROSS JOIN (
              SELECT ARRAY(
                  SELECT CASE WHEN NOT EXISTS (
-                            SELECT 1 FROM chain c
-                            WHERE c.kind <> 'dir'
-                              AND (c.path = t.target OR starts_with(t.target, c.path || '/')))
+                            SELECT 1 FROM nodes f
+                            WHERE f.tenant_id = $1 AND f.path = t.target AND f.kind <> 'dir' OFFSET 0)
                         THEN EXISTS (
                             SELECT 1 FROM nodes d
                             WHERE d.tenant_id = $1 AND d.path > t.lo AND d.path < t.hi
@@ -85,10 +92,15 @@ impl StatRows {
             perms: HashMap::with_capacity(rows.len()),
             readable_below: vec![None; paths],
         };
-        // Every row carries the same array: the statement computes it once for all paths.
-        if let Some(first) = rows.first() {
-            let readable_below: Vec<Option<bool>> =
-                first.try_get("readable_below").db("fetch_stat_rows")?;
+        // One row carries the array, computed once for all paths; the others hold NULL.
+        let mut carried: Option<Vec<Option<bool>>> = None;
+        for row in rows {
+            carried = row.try_get("readable_below").db("fetch_stat_rows")?;
+            if carried.is_some() {
+                break;
+            }
+        }
+        if let Some(readable_below) = carried {
             loaded.readable_below = readable_below
                 .into_iter()
                 .map(|below| below.map(|below| below && (bypass || caller.scopes.read)))

@@ -480,6 +480,32 @@ const FAN_OUT_WINDOW: Duration = Duration::from_secs(7);
 const BURST_GAP: Duration = Duration::from_millis(100);
 const FEED_WAIT: Duration = Duration::from_secs(120);
 
+/// A burst like `npm ci` extracting packages, in one tenant: each check reads this many new
+/// files in `BURST_PACKAGES` packages, a `package.json` in the package folder and the rest in its
+/// `lib` folder, all of them held (about 2,700 paths asked: the folders and the files).
+const BURST_PACKAGES: usize = 300;
+const BURST_LIB_FILES: usize = 6;
+const BURST_WARM_UP_CHECKS: usize = 3;
+const BURST_MEASURED_CHECKS: usize = 10;
+/// A check of a 2,100-file burst, in release on a local Postgres. A stat that compared every
+/// path with every chain row took about 1 s for such a burst, past the 1 s statement timeout.
+const BURST_BUDGET: Duration = Duration::from_millis(100);
+/// One round's files and their `create` rows, written in one transaction: `$1` tenant, `$2`
+/// round, `$3` packages, `$4` lib files per package.
+const SEED_BURST_SQL: &str = "
+    WITH files AS (
+        INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash,
+                           size_bytes, created_by, modified_by)
+        SELECT $1, f.path, 'file', $1, 'x', sha256('x'::bytea), 1, 's', 's'
+        FROM (SELECT '/nm/pkg' || i || '/r' || $2 || '.json' AS path
+              FROM generate_series(1, $3) i
+              UNION ALL
+              SELECT '/nm/pkg' || i || '/lib/r' || $2 || '-' || j || '.js'
+              FROM generate_series(1, $3) i CROSS JOIN generate_series(1, $4) j) f
+        RETURNING tenant_id, id, path, acl_node_id)
+    INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+    SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's' FROM files";
+
 const ROWS_READ_METRIC: &str = "mindmount_feed_rows_read_total";
 /// The most rows a floor read asks for: as a check asks, one more than its default limit.
 #[expect(
@@ -870,6 +896,74 @@ async fn check_cost_gates(
         statements,
     ));
     gates
+}
+
+/// A burst of new files in one tenant, every check: `BURST_MEASURED_CHECKS` checks after
+/// `BURST_WARM_UP_CHECKS` untimed ones. A failed check (the statement timeout) fails the gate.
+async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
+    use mindmount_server::feed::hub::{ConnectionId, Hub};
+    let owner = app.owner_pool().await;
+    let folders: Vec<FsPath> = (1..=BURST_PACKAGES)
+        .flat_map(|i| [p(&format!("/nm/pkg{i}")), p(&format!("/nm/pkg{i}/lib"))])
+        .collect();
+    let mut hub = Hub::new();
+    let conn = ConnectionId(1);
+    hub.register(
+        conn,
+        mindmount_server::store::ids::TenantId::new(tenant),
+        feed_reader(tenant),
+    );
+    hub.subscribe(conn, &folders);
+    let mut since = check_snapshot(app).await;
+    let mut samples = Vec::with_capacity(BURST_MEASURED_CHECKS);
+    let mut failures = 0;
+    let mut rows_before = 0.0;
+    let mut statements_before = 0.0;
+    for round in 0..BURST_WARM_UP_CHECKS + BURST_MEASURED_CHECKS {
+        if round == BURST_WARM_UP_CHECKS {
+            rows_before = metric_total(ROWS_READ_METRIC).await;
+            statements_before = metric_total(STATEMENTS_METRIC).await;
+        }
+        sqlx::query(SEED_BURST_SQL)
+            .bind(tenant)
+            .bind(i32::try_from(round).unwrap())
+            .bind(i32::try_from(BURST_PACKAGES).unwrap())
+            .bind(i32::try_from(BURST_LIB_FILES).unwrap())
+            .execute(owner)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let outcome =
+            mindmount_server::feed::check::run_once(&app.state, &mut hub, &since, Vec::new()).await;
+        let took = started.elapsed();
+        match outcome {
+            Ok(outcome) => since = outcome.snapshot,
+            Err(_) => failures += 1,
+        }
+        if round >= BURST_WARM_UP_CHECKS {
+            samples.push(took);
+        }
+    }
+    let checks = BURST_MEASURED_CHECKS as f64;
+    let rows = (metric_total(ROWS_READ_METRIC).await - rows_before) / checks;
+    let statements = (metric_total(STATEMENTS_METRIC).await - statements_before) / checks;
+    let files = BURST_PACKAGES * (1 + BURST_LIB_FILES);
+    let mut gate = feed_gate(
+        format!(
+            "a burst of {files} new files in {BURST_PACKAGES} packages of one tenant a check, \
+             {} folders held",
+            folders.len()
+        ),
+        samples,
+        BURST_BUDGET,
+        rows,
+        statements,
+    );
+    gate.also = Some((
+        format!("no check failed ({failures} of {BURST_MEASURED_CHECKS} failed)"),
+        failures == 0,
+    ));
+    gate
 }
 
 /// Every `changes_*` index a JSON plan reads, and its execution time when it ran.
@@ -1263,7 +1357,9 @@ async fn feed_check_cost() {
 
     // Each part prints as soon as it is measured, so a later failure keeps the earlier numbers.
     println!("{}", feed_read_floor(&app).await);
-    let gates = check_cost_gates(&app, &tenants, &writer_files).await;
+    let mut gates = check_cost_gates(&app, &tenants, &writer_files).await;
+    // A writer tenant: it has a reader grant, and no hub of the other gates is running.
+    gates.push(burst_gate(&app, tenants[0]).await);
     println!(
         "{:<104} {:>9} {:>9} {:>7} {:>10} {:>11}  gate",
         "feed check", "median", "p99", "budget", "rows/check", "stmts/check"

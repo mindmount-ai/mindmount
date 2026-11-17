@@ -1929,6 +1929,16 @@ async fn feed_group_reads_probe_by_key_among_many_tenants(seeded: &Seeded) {
             !seq_scans(&generic, ""),
             "{label} scans a table:\n{generic:#}"
         );
+        assert!(
+            !scans_a_cte_per_row(&generic),
+            "{label} scans the chain once per path, quadratic in a burst:\n{generic:#}"
+        );
+        assert!(
+            index_conditions(&generic)
+                .iter()
+                .any(|condition| condition.contains("(path = t") && condition.contains(".target)")),
+            "{label} does not probe the path index for each path's own row:\n{generic:#}"
+        );
     }
     // The node facts, under `mindmount_feed_nodes`'s settings (the same as the group call's).
     let [_, generic] = planner
@@ -1956,6 +1966,17 @@ async fn feed_group_reads_probe_by_key_among_many_tenants(seeded: &Seeded) {
         "the readable carriers scan a table:\n{generic:#}"
     );
     planner.assert_indexed();
+}
+
+/// Whether a subplan of `plan` (run once per outer row) scans a CTE: a scan of a whole
+/// statement's rows for each path, which a burst of thousands of paths makes quadratic.
+fn scans_a_cte_per_row(plan: &Value) -> bool {
+    plan_nodes(plan).into_iter().any(|node| {
+        node.get("Parent Relationship").and_then(Value::as_str) == Some("SubPlan")
+            && plan_nodes(&Value::Object(node.clone()))
+                .into_iter()
+                .any(|inner| text_field(inner, "Node Type") == "CTE Scan")
+    })
 }
 
 /// The settings a function runs its statements under (`proconfig`), set on `tx` for the rest

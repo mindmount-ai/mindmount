@@ -193,7 +193,8 @@ WITH chain AS (SELECT n.id, n.path, n.kind, n.target_id, t.path AS target_path, 
          SELECT chain.*,
                 coalesce(perm.can_read, false) AS can_read,
                 coalesce(perm.can_write, false) AS can_write,
-                below.readable_below
+                CASE WHEN row_number() OVER () = 1 THEN below.readable_below END
+                    AS readable_below
          FROM chain
          LEFT JOIN LATERAL (
              SELECT bool_or(a.can_read) AS can_read, bool_or(a.can_write) AS can_write
@@ -203,9 +204,8 @@ WITH chain AS (SELECT n.id, n.path, n.kind, n.target_id, t.path AS target_path, 
          CROSS JOIN (
              SELECT ARRAY(
                  SELECT CASE WHEN NOT EXISTS (
-                            SELECT 1 FROM chain c
-                            WHERE c.kind <> 'dir'
-                              AND (c.path = t.target OR starts_with(t.target, c.path || '/')))
+                            SELECT 1 FROM nodes f
+                            WHERE f.tenant_id = g_tenant AND f.path = t.target AND f.kind <> 'dir' OFFSET 0)
                         THEN EXISTS (
                             SELECT 1 FROM nodes d
                             WHERE d.tenant_id = g_tenant AND d.path > t.lo AND d.path < t.hi

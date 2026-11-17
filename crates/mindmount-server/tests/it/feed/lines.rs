@@ -895,3 +895,59 @@ async fn a_held_folder_ended_by_its_own_catch_up_leaves_the_hub() {
     assert_eq!(outcome.confirmed, [(alice, Vec::new(), Vec::new())]);
     assert!(!feed.hub.holds(alice, &p("/p/team")));
 }
+
+/// A burst like `npm ci` extracting packages: thousands of new files in hundreds of held
+/// folders, all in one check.
+const BURST_FOLDERS: usize = 500;
+const FILES_PER_BURST_FOLDER: usize = 10;
+
+/// The files and their `create` rows of a burst, written in one transaction as the owner.
+const SEED_BURST_SQL: &str = "
+    WITH files AS (
+        INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash,
+                           size_bytes, created_by, modified_by)
+        SELECT $1, '/burst/pkg' || i || '/f' || j || '.js', 'file',
+               (SELECT acl_node_id FROM nodes WHERE tenant_id = $1 AND path = '/'),
+               'x', sha256('x'::bytea), 1, 's', 's'
+        FROM generate_series(1, $2) i CROSS JOIN generate_series(1, $3) j
+        RETURNING tenant_id, id, path, acl_node_id)
+    INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+    SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's' FROM files";
+
+/// The stat of a check is linear in its paths: a burst of thousands of new entries in one
+/// tenant is read in one check, well inside the check's statement timeout. Comparing every
+/// path with every row of its chain made the group call quadratic, and a burst of a few
+/// thousand entries passed the timeout and failed every check that retried it.
+#[tokio::test]
+async fn a_burst_of_thousands_of_new_entries_in_one_tenant_is_read_in_one_check() {
+    let app = TestApp::spawn().await;
+    let mut feed = Feed::new(&app).await;
+    let folders: Vec<String> = (1..=BURST_FOLDERS)
+        .map(|i| format!("/burst/pkg{i}"))
+        .collect();
+    let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
+    let alice = feed.connect(reader("alice"), &folders);
+    sqlx::query(SEED_BURST_SQL)
+        .bind(feed.tenant)
+        .bind(i32::try_from(BURST_FOLDERS).unwrap())
+        .bind(i32::try_from(FILES_PER_BURST_FOLDER).unwrap())
+        .execute(app.owner_pool().await)
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let outcome = run_once(&app.state, &mut feed.hub, &feed.since, Vec::new()).await;
+    let took = started.elapsed();
+
+    let outcome = outcome
+        .unwrap_or_else(|error| panic!("the burst's check failed after {took:?}: {error:?}"));
+    let entries = lines_of(&outcome, alice)
+        .iter()
+        .filter(|line| matches!(line, Line::Entry { .. }))
+        .count();
+    assert_eq!(entries, BURST_FOLDERS * FILES_PER_BURST_FOLDER);
+    assert!(
+        took < mindmount_server::feed::rows::CHECK_STATEMENT_TIMEOUT,
+        "the burst's check took {took:?}"
+    );
+}
