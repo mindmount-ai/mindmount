@@ -125,6 +125,10 @@ fn messages(items: &[Outbound]) -> Vec<ServerMessage> {
         .iter()
         .map(|item| match item {
             Outbound::Frame(bytes) => serde_json::from_str(bytes.as_str()).unwrap(),
+            Outbound::Cursor { cursor, .. } => ServerMessage::Cursor {
+                cursor: cursor.clone(),
+                age_ms: 0,
+            },
             Outbound::Slow | Outbound::Failed => panic!("unexpected end in {items:?}"),
         })
         .collect()
@@ -175,18 +179,15 @@ async fn a_check_queues_lines_then_confirmed_then_cursor_and_shares_the_bytes() 
     assert_eq!(kinds(&second), ["lines", "confirmed", "cursor"]);
     let shared = |items: &[Outbound], at: usize| match &items[at] {
         Outbound::Frame(bytes) => bytes.as_str().as_ptr(),
-        Outbound::Slow | Outbound::Failed => unreachable!(),
+        Outbound::Cursor { .. } | Outbound::Slow | Outbound::Failed => unreachable!(),
     };
     assert_eq!(
         shared(&first, 0),
         shared(&second, 0),
         "one lines frame per caller"
     );
-    assert_eq!(
-        shared(&first, 2),
-        shared(&second, 2),
-        "one cursor frame per check"
-    );
+    // The cursor is serialized by each connection as it writes it, from one snapshot.
+    assert_eq!(first[2], second[2], "one cursor per check");
 
     app.root().seed_text("/p/next.md", "x").await;
     driven.feed.send(Command::Unsubscribe {

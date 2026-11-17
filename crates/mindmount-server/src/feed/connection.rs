@@ -92,6 +92,13 @@ fn closed_queue_end(queue: &mut mpsc::Receiver<Outbound>) -> End {
     End::GoingAway(GoingAwayReason::Slow)
 }
 
+/// The check's `cursor`, serialized as it is written: `age_ms` counts from the snapshot to now,
+/// the wait in the connection's queue and behind its earlier writes included (decision 8).
+fn cursor_frame(cursor: String, taken_at: std::time::Instant) -> Utf8Bytes {
+    let age_ms = u32::try_from(taken_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+    frame(&ServerMessage::Cursor { cursor, age_ms })
+}
+
 /// Serves one feed websocket until it ends.
 pub async fn serve(state: AppState, socket: WebSocket, accepted: Accepted) {
     let conn = state.feed.connection_id();
@@ -181,6 +188,10 @@ impl Connection {
             let handled = match event {
                 Event::End(end) => Err(end),
                 Event::Queued(Some(Outbound::Frame(bytes))) => {
+                    self.write_watched(bytes, &mut queue, &draining).await
+                }
+                Event::Queued(Some(Outbound::Cursor { cursor, taken_at })) => {
+                    let bytes = cursor_frame(cursor, taken_at);
                     self.write_watched(bytes, &mut queue, &draining).await
                 }
                 Event::Queued(Some(Outbound::Slow)) => Err(End::GoingAway(GoingAwayReason::Slow)),

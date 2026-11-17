@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use axum::extract::ws::Utf8Bytes;
 use mindmount_proto::feed::{Line, ServerMessage};
@@ -83,6 +84,10 @@ pub enum Outbound {
     /// A serialized `ServerMessage`, sent as one text frame. The bytes are shared: a frame
     /// serialized once is queued on every connection that gets it.
     Frame(Utf8Bytes),
+    /// The check's `cursor`, serialized by the connection just before it writes it: its
+    /// `age_ms` is the time since `taken_at` then, so the wait in this queue behind the
+    /// check's other frames, and behind a slow write, is part of it (decision 8).
+    Cursor { cursor: String, taken_at: Instant },
     /// The queue was full: the connection is dropped from the hub and gets nothing more. Close
     /// it with 1013 (`close_code::TRY_AGAIN_LATER`).
     Slow,
@@ -364,7 +369,7 @@ impl CheckTask {
             let Some(queue) = self.queues.get(&conn) else {
                 continue;
             };
-            if let Pushed::Dropped = push(queue, start_over.clone()) {
+            if let Pushed::Dropped = push(queue, Outbound::Frame(start_over.clone())) {
                 self.drop_connection(conn);
             }
         }
@@ -504,14 +509,14 @@ impl CheckTask {
 
     /// Queues each connection's frames: its lines (catch-up lines first), its `confirmed`,
     /// a `start_over`, then the check's `cursor`. A `lines` frame is serialized once per
-    /// caller and list of lines, the `cursor` frame once per check. A connection whose queue
-    /// is full gets `Slow` and is dropped; one whose queue is gone is dropped silently.
+    /// caller and list of lines; the `cursor` is serialized by each connection as it writes it
+    /// (`Outbound::Cursor`). A connection whose queue is full gets `Slow` and is dropped; one
+    /// whose queue is gone is dropped silently.
     fn deliver(&mut self, outcome: &CheckOutcome, failed: &HashSet<ConnectionId>) {
-        let age_ms = u32::try_from(outcome.taken_at.elapsed().as_millis()).unwrap_or(u32::MAX);
-        let cursor = frame(&ServerMessage::Cursor {
+        let cursor = Outbound::Cursor {
             cursor: outcome.snapshot.as_str().to_owned(),
-            age_ms,
-        });
+            taken_at: outcome.taken_at,
+        };
         let mut start_overs: HashSet<ConnectionId> = outcome.start_overs.iter().copied().collect();
         start_overs.extend(failed);
         // Counted here, once each: an over-limit check counts its start-overs in `restart`.
@@ -523,18 +528,22 @@ impl CheckTask {
             if let (Some(lines), Some((_, caller))) =
                 (outcome.lines.get(conn), self.hub.connection(*conn))
             {
-                frames.push(lines_frame(&mut lines_frames, caller, lines));
+                frames.push(Outbound::Frame(lines_frame(
+                    &mut lines_frames,
+                    caller,
+                    lines,
+                )));
             }
             for (_, folders, refused) in outcome.confirmed.iter().filter(|c| c.0 == *conn) {
-                frames.push(frame(&ServerMessage::Confirmed {
+                frames.push(Outbound::Frame(frame(&ServerMessage::Confirmed {
                     folders: folders.clone(),
                     refused: refused.clone(),
-                }));
+                })));
             }
             if start_overs.contains(conn) {
-                frames.push(frame(&ServerMessage::StartOver {
+                frames.push(Outbound::Frame(frame(&ServerMessage::StartOver {
                     cursor: outcome.snapshot.as_str().to_owned(),
-                }));
+                })));
             }
             frames.push(cursor.clone());
             for item in frames {
@@ -580,13 +589,13 @@ enum Pushed {
     Dropped,
 }
 
-fn push(queue: &mpsc::Sender<Outbound>, frame: Utf8Bytes) -> Pushed {
+fn push(queue: &mpsc::Sender<Outbound>, item: Outbound) -> Pushed {
     // The last place is kept for an end.
     if queue.capacity() <= 1 {
         end(queue, Outbound::Slow);
         return Pushed::Dropped;
     }
-    match queue.try_send(Outbound::Frame(frame)) {
+    match queue.try_send(item) {
         Ok(()) => Pushed::Sent,
         Err(TrySendError::Full(_)) => {
             end(queue, Outbound::Slow);

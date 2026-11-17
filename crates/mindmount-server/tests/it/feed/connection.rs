@@ -672,6 +672,60 @@ async fn a_full_send_queue_closes_with_1013() {
     assert_eq!(got.last(), Some(&going_away(GoingAwayReason::Slow)));
 }
 
+/// Decision 8: a cursor queued behind a write the mount is slow to read counts that wait in
+/// its `age_ms`: the connection stamps the age as it writes the cursor, not as it is queued.
+/// Building a large `lines` frame takes time too, so the test compares the age with the time
+/// since the rows were written: the check that reads them takes its snapshot within one check
+/// interval after that, and the cursor's age must cover the rest, the stall included.
+#[tokio::test]
+async fn a_cursor_queued_behind_a_slow_write_counts_the_wait_in_its_age() {
+    /// How long the mount stops reading while a large `lines` frame is being written.
+    const STALL: Duration = Duration::from_secs(3);
+    /// Room between the rows' insert and the snapshot of the check that reads them: one check
+    /// interval (250 ms), and the short check that may be running at the insert.
+    const SNAPSHOT_LATER_BY: Duration = Duration::from_millis(500);
+    let app = TestApp::spawn().await;
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(SMALL_RECEIVE_BUFFER).unwrap();
+    let mut feed = FeedClient::try_open(&app, Who::Root, socket).await.unwrap();
+    let cursor = feed.hello().await;
+    let long_segment = format!("/{}", "a".repeat(250));
+    let deep = long_segment.repeat(LONG_PATH_SEGMENTS);
+    let folders: Vec<String> = (0..BIG_FOLDERS).map(|k| format!("{deep}/f{k}")).collect();
+    let folder_refs: Vec<&str> = folders.iter().map(String::as_str).collect();
+    for folder in &folders {
+        app.root()
+            .seed_text(&format!("{folder}/seed.md"), "x")
+            .await;
+    }
+    feed.subscribe(&folder_refs, &cursor).await;
+    feed.until(is_confirmed).await;
+
+    // About 3.5 MB of lines: the next check's frame fills the socket while the mount waits.
+    app.owner_sql(&format!(
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+         SELECT $1, gen_random_uuid(), gen_random_uuid(), 'create',
+                '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(), 't'
+         FROM generate_series(1, {BIG_ROWS}) g"
+    ))
+    .await;
+    let inserted = Instant::now();
+    tokio::time::sleep(STALL).await;
+
+    feed.until(|message| matches!(message, ServerMessage::Lines { lines } if lines.len() > 1))
+        .await;
+    let after = feed.until(is_cursor).await;
+    let since_insert = inserted.elapsed();
+    let Some(ServerMessage::Cursor { age_ms, .. }) = after.last() else {
+        unreachable!("until stops at a cursor")
+    };
+    let least = since_insert.saturating_sub(SNAPSHOT_LATER_BY);
+    assert!(
+        Duration::from_millis((*age_ms).into()) >= least,
+        "the cursor behind the slow write says {age_ms} ms, {since_insert:?} after the insert"
+    );
+}
+
 #[tokio::test]
 async fn the_token_exp_closes_with_1008() {
     let (app, issuer) = TestApp::spawn_jwt().await;

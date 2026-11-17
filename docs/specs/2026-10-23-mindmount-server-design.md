@@ -1105,7 +1105,8 @@ it subscribed, so it can answer from its cache past 1 s.
   in one call of `mindmount_feed_groups` and builds the lines. It queues each connection's
   `lines`, `confirmed`, any `start_over`, then the `cursor` (the check's snapshot), which becomes the
   instance's last finished snapshot. A `lines` frame is serialized once per caller and list
-  of lines, the `cursor` frame once per check. `hello` takes its cursor from a cell that holds
+  of lines; the `cursor` per connection when it is written, so its `age_ms` includes the wait
+  in the connection's send queue. `hello` takes its cursor from a cell that holds
   that snapshot, without the hub; an instance with none takes `pg_current_snapshot()`.
 - **Failures.** A group whose reads fail gets no lines and its connections `start_over`; the
   other groups' lines and the cursor go out. After 3 failures of a group in a row its
