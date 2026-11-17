@@ -45,8 +45,10 @@ rule.
   one else changed. A miss means looking for the next improvement.
 - **Cost gate** (server benchmark, local Postgres; see "Cost of a check"): a check with no
   changes takes at most 2 ms at the median, the same at 1, 1,000 and 10,000 tenants with a
-  subscription; at 1,000 changes a second spread over 100 tenants, at most 20 ms; with no
-  changes, at most 2 ms while one transaction stays open across many checks.
+  subscription. Proposed, owner to confirm at PR review (the approved budgets were 20 ms and
+  2 ms; measured 58.69 ms and 2.93 ms): at 1,000 changes a second spread over 100 tenants, at
+  most 75 ms at the median; while one transaction stays open across many checks, at most
+  2 ms with no writes and at most 3 ms at the median while other tenants write.
 - **Reported:** wall time, total requests, share of answers trusted through the feed, folders
   subscribed per step, feed frames per second, checks per second, feed statements per second,
   milliseconds per check (median and p99), and rows read per check; for `npm ci`, `npm install`, `git status` and `git checkout`, cloud-like, against
@@ -700,9 +702,11 @@ group. The table is the code's.)
   written, so its age includes the queue wait (about 70 bytes each).
 - **Budget, gated in the server benchmark** (`cargo test --release -p mindmount-server --test
   bench`, a new case, local Postgres): a check with no changes takes at most 2 ms at the median,
-  at 1, 1,000 and 10,000 tenants with a subscription; at 1,000 changes a second spread over 100
-  tenants, at most 20 ms; a check with no changes stays at most 2 ms while one transaction is
-  held open across many checks and other tenants write. The tenants' subscriptions are registered in the hub in-process, with
+  at 1, 1,000 and 10,000 tenants with a subscription. Proposed, owner to confirm at PR review:
+  at 1,000 changes a second spread over 100 tenants, at most 75 ms at the median (was 20 ms);
+  while one transaction is held open across many checks, at most 2 ms with no writes and at
+  most 3 ms at the median while other tenants write (was 2 ms). The benchmark still gates the
+  approved budgets until the owner confirms. The tenants' subscriptions are registered in the hub in-process, with
   no sockets: the check's cost does not depend on sockets, and 10,000 websockets do not fit a
   test box. A separate case measures 1,000 real connections of one tenant (the cursor fan-out). **Reported** in the mount benchmark (cloud-like): checks per second,
   feed statements per second, rows read per check and milliseconds per check (median and p99),
