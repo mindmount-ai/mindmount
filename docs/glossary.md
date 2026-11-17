@@ -122,7 +122,7 @@ English. A new internal term is added here first.
 - **Manifest**: the list of a file's chunks in order, as chunk ids (`chunk_ids`) with their
   block hashes (`content_blocks`), stored on the file's row and on each of its versions.
   Chunk i holds bytes i × 4 MiB up to (i + 1) × 4 MiB. One chunk id can appear in many
-  manifests, and more than once in one.
+  manifests.
 - **Mount**: the `mindmount mount` command, and the folder it serves. It shows a tenant's
   files (or one subtree) as an ordinary Linux folder, so any program can read and write
   them. It runs only on Linux, through FUSE.

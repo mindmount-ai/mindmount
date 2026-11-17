@@ -143,8 +143,7 @@ recorded as a `create` change (a `write` when the destination file existed).
   lead's question: a 4 MiB unit made it 4×).
 - **Q5. One check command, two reports:** `mindmount-server chunks check [--tenant T]
   [--queue-orphans]`.
-- **Q6. Design approved**, with: a delta reuses any whole aligned base block, not only the
-  same index; the race test drives the worker's steps directly (no pause seam); the
+- **Q6. Design approved**, with: the race test drives the worker's steps directly (no pause seam); the
   migration's own checks refuse old rows (no extra guard code); `upload_parts_in_flight`
   becomes `upload_chunks_in_flight`; the worker runs the function in a tenant transaction and
   logs an error if none is set.
@@ -298,10 +297,11 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   content (decision 2: never by hash).
 - **A delta write** starts from the base's manifest (read with the node, `FOR UPDATE`) and
   produces the output in 4 MiB blocks:
-  - an output block that is one whole aligned base block (a run of `COPY` commands covering
-    exactly base bytes j × 4 MiB to the end of block j, same length) keeps chunk id j and block
-    hash j, whatever its position. One id may then appear twice in one manifest; release
-    (sets), the GIN index and the check are unaffected;
+  - output block i keeps base chunk id i and block hash i when the delta's `COPY` commands
+    cover exactly base block i at the same position (by reference to the base the delta
+    names, never by comparing hashes). A block shifted by whole blocks is not reused: such
+    shifts are rare, and an insert of N bytes shifts by N (the proxy proposed reuse at any
+    position; the team lead dropped it as YAGNI and as too close to sharing by hash);
   - any other block is built from its literals and base ranges (each read with a ranged GET
     of the base chunks the copies name, only those bytes), hashed, and written as a new chunk.
   The content hash comes from the block hashes, as today (`delta/rehash.rs`). An append touches
@@ -490,8 +490,8 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
 - **Server `it`:**
   - write accounting: object-storage bytes per save ≤ 4 MiB × touched blocks + new bytes, for
     an append, an in-place write, scattered writes and a full upload;
-  - delta: an aligned block shifted by whole blocks keeps its id; one id twice in a manifest is
-    released once and read correctly;
+  - delta: an untouched block keeps its id; a block copied from another position is a new
+    chunk;
   - races, each ending with `chunks::check` finding nothing: a restore (and a folder restore)
     racing expiry of its version; a copy racing a save that drops the source's chunks; expiry
     racing a save of the same file; a re-queue between the worker's check and drop (the test
