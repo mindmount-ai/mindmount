@@ -7,17 +7,17 @@ use bytes::Bytes;
 use mindmount_client::{ClientError, Fetched};
 use mindmount_proto::ids::{ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::EntryMeta;
+use mindmount_proto::types::{EntryMeta, Manifest};
 
 use crate::attr::{Fh, Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::{WriteState, off_runtime};
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 
-use super::file_table::ServedVersion;
+use super::file_table::{FileVersion, ServedVersion};
 use super::{
-    CachedWhole, ChunkFailure, ChunkFetch, Handle, KernelCopy, MountCore, RecordOnFailure,
-    VirtualNode,
+    CachedWhole, FetchFailure, Handle, KernelCopy, Layout, MountCore, Piece, RangeFetch,
+    RecordOnFailure, VirtualNode, manifests,
 };
 
 const RECORD_WITHOUT_VERSION: &str = "the record names no node, version or ETag";
@@ -52,8 +52,8 @@ pub(crate) struct RangedFile {
     pub size: u64,
     /// Where the previous read ended: a read starting here is sequential.
     pub next_sequential: AtomicU64,
-    /// Chunks below this index already had a read-ahead started: at most one per chunk, not
-    /// one per kernel read (the kernel reads a chunk in several smaller pieces).
+    /// Pieces below this number already had a read-ahead started: at most one per piece, not
+    /// one per kernel read (the kernel reads a range in several smaller reads).
     pub read_ahead_below: AtomicU64,
 }
 
@@ -318,7 +318,13 @@ impl MountCore {
             etag: etag.clone(),
             size,
         };
-        let keep_cache = self.keep_kernel_cache_for(ino, key, served);
+        let keep_cache = match key {
+            ContentKey::Whole { node, version } => {
+                self.keep_kernel_cache_for(ino, (node, version), served)
+            }
+            // Never cached whole; nothing is known of the kernel's copy.
+            ContentKey::Range { .. } => false,
+        };
         self.inner.files.set_cached(ino, key, etag);
         let fh = self.insert_handle(Handle::Read {
             ino,
@@ -334,10 +340,10 @@ impl MountCore {
     pub(crate) fn keep_kernel_cache_for(
         &self,
         ino: Ino,
-        key: ContentKey,
+        version: FileVersion,
         served: ServedVersion,
     ) -> bool {
-        match self.inner.files.note_served(ino, key, served) {
+        match self.inner.files.note_served(ino, version, served) {
             KernelCopy::Current => true,
             KernelCopy::Outdated => {
                 self.inner.notifier.inval_inode(ino);
@@ -347,8 +353,8 @@ impl MountCore {
         }
     }
 
-    /// Spec "Large files": nothing is fetched on open; the handle is pinned to the version
-    /// in the record, and every range sends `If-Match` with its ETag.
+    /// Spec "Large files": nothing is fetched on open (not even the manifest); the handle is
+    /// pinned to the version in the record, and every range sends `If-Match` with its ETag.
     fn open_ranged(&self, ino: Ino, meta: &EntryMeta, size: u64) -> Result<Opened, Errno> {
         let (Some(node_id), Some(version), Some(etag)) =
             (meta.node_id, meta.version, meta.etag.clone())
@@ -359,16 +365,8 @@ impl MountCore {
             etag: etag.clone(),
             size,
         };
-        let keep_cache =
-            self.keep_kernel_cache_for(ino, ContentKey::whole(node_id, version), served);
-        let file = RangedFile {
-            node_id,
-            version,
-            etag,
-            size,
-            next_sequential: AtomicU64::new(0),
-            read_ahead_below: AtomicU64::new(0),
-        };
+        let keep_cache = self.keep_kernel_cache_for(ino, (node_id, version), served);
+        let file = RangedFile::new(node_id, version, etag, size);
         let fh = self.insert_handle(Handle::Read {
             ino,
             source: ReadSource::Ranged(Arc::new(file)),
@@ -377,9 +375,10 @@ impl MountCore {
         Ok(Opened::new(fh, keep_cache))
     }
 
-    /// Reads a large file's range chunk by chunk, each chunk pinned to the version opened. A
-    /// read that starts where the previous one ended is sequential and starts read-ahead past
-    /// its last chunk.
+    /// Reads a large file's bytes range by range, each range pinned to the version opened
+    /// and found through the version's manifest (fetched at the first read). A read that
+    /// starts where the previous one ended is sequential and starts read-ahead past its last
+    /// range.
     async fn read_ranged(
         &self,
         ino: Ino,
@@ -391,32 +390,84 @@ impl MountCore {
         if offset >= end {
             return Ok(Bytes::new());
         }
-        let chunk_bytes = self.inner.config.range_chunk_bytes;
-        let (first, last) = (offset / chunk_bytes, (end - 1) / chunk_bytes);
+        let layout = self
+            .layout_of(ino, file)
+            .await
+            .map_err(|failure| self.log_read_failure(ino, failure))?;
+        let (first, last) = (layout.number_at(offset), layout.number_at(end - 1));
         let mut pieces = Vec::with_capacity(usize::try_from(last - first + 1).unwrap_or(0));
-        for index in first..=last {
-            let chunk_start = index * chunk_bytes;
-            let from = offset.max(chunk_start) - chunk_start;
-            let to = end.min(chunk_start + chunk_bytes) - chunk_start;
-            let piece = self.chunk_piece(ino, file, index, from, to).await;
-            pieces.push(piece.map_err(|failure| self.log_read_failure(ino, failure))?);
+        for number in first..=last {
+            let piece = layout.piece(number);
+            let from = offset.max(piece.start) - piece.start;
+            let to = end.min(piece.end) - piece.start;
+            let bytes = self.piece_bytes(ino, file, piece, from, to).await;
+            pieces.push(bytes.map_err(|failure| self.log_read_failure(ino, failure))?);
         }
         let out = match <[Bytes; 1]>::try_from(pieces) {
-            // The usual kernel read lies inside one chunk: no copy.
+            // The usual kernel read lies inside one range: no copy.
             Ok([piece]) => piece,
             Err(pieces) => pieces.concat().into(),
         };
         let sequential = offset > 0 && file.next_sequential.load(Ordering::Relaxed) == offset;
         file.next_sequential.store(end, Ordering::Relaxed);
         if sequential {
-            self.start_read_ahead(ino, file, last + 1);
+            self.start_read_ahead(ino, file, &layout, last + 1);
         }
         Ok(out)
     }
 
+    /// The layout of the version `file` is pinned to, from its manifest (see `manifest_for`).
+    pub(crate) async fn layout_of(
+        &self,
+        ino: Ino,
+        file: &RangedFile,
+    ) -> Result<Layout, FetchFailure> {
+        let manifest = self
+            .manifest_for(ino, file.node_id, file.version, &file.etag)
+            .await?;
+        Layout::new(manifest, file.node_id, file.version, file.size).map_err(|detail| {
+            FetchFailure {
+                errno: Errno::EIO,
+                detail,
+            }
+        })
+    }
+
+    /// The version's manifest: kept in the bounded map, else one `GET ?manifest` pinned to
+    /// `etag`, which concurrent reads of the version join. A `412` means another writer saved
+    /// a new version since open: `ESTALE`, as for a range. A manifest of another chunk size is
+    /// `EIO` (`manifests::check`), and is not kept. Not logged here: only the foreground read
+    /// that fails logs it.
+    pub(crate) async fn manifest_for(
+        &self,
+        ino: Ino,
+        node_id: NodeId,
+        version: Version,
+        etag: &ETag,
+    ) -> Result<Arc<Manifest>, FetchFailure> {
+        let slot = self.inner.manifests.slot(node_id, version);
+        slot.get_or_try_init(|| self.fetch_manifest(ino, etag))
+            .await
+            .cloned()
+    }
+
+    async fn fetch_manifest(&self, ino: Ino, etag: &ETag) -> Result<Arc<Manifest>, FetchFailure> {
+        let path = self.path_of(ino).map_err(file_gone)?;
+        match self.inner.remote.manifest(&path, etag).await {
+            Ok(manifest) => {
+                manifests::check(&manifest, manifest.size).map_err(|detail| FetchFailure {
+                    errno: Errno::EIO,
+                    detail,
+                })?;
+                Ok(Arc::new(manifest))
+            }
+            Err(error) => Err(self.ranged_fetch_failure(&path, etag, &error)),
+        }
+    }
+
     /// Only reads the program made are logged; joined readers of one failed fetch repeat
     /// the same line, which the error log drops.
-    fn log_read_failure(&self, ino: Ino, failure: ChunkFailure) -> Errno {
+    fn log_read_failure(&self, ino: Ino, failure: FetchFailure) -> Errno {
         let path = self.path_for_log(ino);
         self.log_failure(Op::Read, &path, failure.errno, &failure.detail)
     }
@@ -429,161 +480,162 @@ impl MountCore {
         self.log_failure(Op::Read, &path, Errno::EIO, &detail)
     }
 
-    /// Bytes `from..to` of one chunk: only those bytes from a cached chunk, else a slice of
-    /// the fetched chunk (no copy).
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "`to - from` is at most one chunk, and the config caps `range_chunk_bytes` at \
-                  `MAX_RANGE_CHUNK_BYTES` (64 MiB)"
-    )]
-    async fn chunk_piece(
+    /// Bytes `from..to` of one piece: only those bytes from a cached piece, else a slice of
+    /// the fetched piece (no copy).
+    async fn piece_bytes(
         &self,
         ino: Ino,
         file: &RangedFile,
-        index: u64,
+        piece: Piece,
         from: u64,
         to: u64,
-    ) -> Result<Bytes, ChunkFailure> {
-        let key = ContentKey::chunk(file.node_id, file.version, index);
-        if let Some(cached) = self.inner.content.get(&key) {
-            return read_at(&cached, from, (to - from) as u32).map_err(unreadable_cached_chunk);
+    ) -> Result<Bytes, FetchFailure> {
+        if let Some(cached) = self.inner.content.get(&piece.key) {
+            return read_piece(&cached, from, to - from);
         }
-        let chunk = self.fetch_chunk(ino, file, index).await?;
-        let len = chunk.len();
+        let bytes = self.fetch_piece(ino, file, piece).await?;
+        let len = bytes.len();
         let clamp = |at: u64| usize::try_from(at).map_or(len, |at| at.min(len));
-        Ok(chunk.slice(clamp(from)..clamp(to)))
+        Ok(bytes.slice(clamp(from)..clamp(to)))
     }
 
-    /// Keeps `read_ahead_chunks` chunks from `next` on fetched or being fetched, starting only
-    /// those that never had a read-ahead (at most one per chunk).
-    fn start_read_ahead(&self, ino: Ino, file: &Arc<RangedFile>, next: u64) {
-        let chunk_bytes = self.inner.config.range_chunk_bytes;
-        let window = self.inner.config.read_ahead_chunks as u64;
-        let window_end = (next + window).min(file.size.div_ceil(chunk_bytes));
+    /// Keeps `read_ahead_ranges` pieces from `next` on fetched or being fetched, starting
+    /// only those that never had a read-ahead (at most one per piece).
+    fn start_read_ahead(&self, ino: Ino, file: &Arc<RangedFile>, layout: &Layout, next: u64) {
+        let window = self.inner.config.read_ahead_ranges as u64;
+        let window_end = (next + window).min(layout.count());
         let started_below = file
             .read_ahead_below
             .fetch_max(window_end, Ordering::Relaxed);
-        for index in started_below.max(next)..window_end {
-            let (core, file) = (self.clone(), file.clone());
+        for number in started_below.max(next)..window_end {
+            let (core, file, piece) = (self.clone(), file.clone(), layout.piece(number));
             tokio::spawn(async move {
-                core.read_ahead(ino, &file, index).await;
+                if !core.inner.content.contains(&piece.key) {
+                    let _ = core.fetch_piece(ino, &file, piece).await;
+                }
             });
         }
     }
 
-    /// Fetches a chunk the reader will probably want next, unless it is cached already.
-    async fn read_ahead(&self, ino: Ino, file: &RangedFile, index: u64) {
-        let key = ContentKey::chunk(file.node_id, file.version, index);
-        if !self.inner.content.contains(&key) {
-            let _ = self.fetch_chunk(ino, file, index).await;
-        }
-    }
-
-    /// One chunk of the pinned version: from the cache, else a ranged `GET` with `If-Match`.
-    /// Concurrent reads of the same chunk (the kernel's pieces in flight, a read-ahead) join
-    /// one request: the first caller sends it, the rest wait for its result. A foreground
-    /// read joined to a read-ahead that fails fails too.
-    pub(crate) async fn fetch_chunk(
+    /// One piece of the pinned version: from the cache, else a ranged `GET` with `If-Match`.
+    /// Concurrent reads of the same piece (the kernel's reads in flight, a read-ahead, a hole
+    /// read) join one request: the first caller sends it, the rest wait for its result. A
+    /// foreground read joined to a read-ahead that fails fails too.
+    pub(crate) async fn fetch_piece(
         &self,
         ino: Ino,
         file: &RangedFile,
-        index: u64,
-    ) -> Result<Bytes, ChunkFailure> {
-        let key = ContentKey::chunk(file.node_id, file.version, index);
-        let fetch = self.inner.chunk_fetches.join(key);
-        let _forget = ForgetChunkFetch {
+        piece: Piece,
+    ) -> Result<Bytes, FetchFailure> {
+        let fetch = self.inner.range_fetches.join(piece.key);
+        let _forget = ForgetRangeFetch {
             core: self,
-            key,
+            key: piece.key,
             fetch: &fetch,
         };
         fetch
             .get_or_init(|| async {
                 // A fetch that settled between the caller's cache check and joining left
-                // the chunk cached.
-                match self.cached_chunk(&key) {
-                    Some(cached) => cached,
-                    None => self.download_chunk(ino, file, index, &fetch).await,
+                // the piece cached.
+                match self.inner.content.get(&piece.key) {
+                    Some(cached) => read_piece(&cached, 0, piece.len()),
+                    None => self.download_piece(ino, file, piece, &fetch).await,
                 }
             })
             .await
             .clone()
     }
 
-    /// Stores a downloaded chunk off the reader's path (a temp file, a 1 MiB write and a
-    /// rename). Its fetch stays joinable until the chunk is cached, so a read in between
-    /// joins it instead of downloading the chunk again.
-    fn cache_chunk_in_background(&self, key: ContentKey, bytes: Bytes, fetch: Arc<ChunkFetch>) {
+    /// Stores a downloaded piece off the reader's path (a temp file, a 1 MiB write and a
+    /// rename). Its fetch stays joinable until the piece is cached, so a read in between
+    /// joins it instead of downloading the piece again.
+    fn cache_piece_in_background(&self, key: ContentKey, bytes: Bytes, fetch: Arc<RangeFetch>) {
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
             if let Err(error) = core.inner.content.insert(key, &bytes) {
-                // Only the next read of this chunk pays: it fetches the chunk again.
-                tracing::debug!(%error, ?key, "caching a range chunk failed");
+                // Only the next read of this piece pays: it fetches the piece again.
+                tracing::debug!(%error, ?key, "caching a range failed");
             }
-            core.inner.chunk_fetches.finish(&key, &fetch);
+            core.inner.range_fetches.finish(&key, &fetch);
         });
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the config caps `range_chunk_bytes` at `MAX_RANGE_CHUNK_BYTES` (64 MiB)"
-    )]
-    fn cached_chunk(&self, key: &ContentKey) -> Option<Result<Bytes, ChunkFailure>> {
-        let chunk_bytes = self.inner.config.range_chunk_bytes;
-        let cached = self.inner.content.get(key)?;
-        Some(read_at(&cached, 0, chunk_bytes as u32).map_err(unreadable_cached_chunk))
-    }
-
-    /// A ranged `GET` with `If-Match`. A `412` means another writer saved a new version since
-    /// open: `ESTALE`. Not logged here: only the foreground read that fails logs it.
-    async fn download_chunk(
+    /// A ranged `GET` with `If-Match`, inside one chunk. An answer of another length is not
+    /// the piece its key names: it is never cached. Not logged here: only the foreground read
+    /// that fails logs it.
+    async fn download_piece(
         &self,
         ino: Ino,
         file: &RangedFile,
-        index: u64,
-        fetch: &Arc<ChunkFetch>,
-    ) -> Result<Bytes, ChunkFailure> {
-        let chunk_bytes = self.inner.config.range_chunk_bytes;
-        let path = self.path_of(ino).map_err(|errno| ChunkFailure {
-            errno,
-            detail: "the file is gone".to_owned(),
-        })?;
-        let start = index * chunk_bytes;
-        let end = (start + chunk_bytes).min(file.size);
-        match self
+        piece: Piece,
+        fetch: &Arc<RangeFetch>,
+    ) -> Result<Bytes, FetchFailure> {
+        let path = self.path_of(ino).map_err(file_gone)?;
+        let bytes = self
             .inner
             .remote
-            .read_range(&path, start..end, &file.etag)
+            .read_range(&path, piece.start..piece.end, &file.etag)
             .await
-        {
-            Ok(bytes) => {
-                let key = ContentKey::chunk(file.node_id, file.version, index);
-                self.cache_chunk_in_background(key, bytes.clone(), fetch.clone());
-                Ok(bytes)
-            }
-            Err(error) => {
-                let errno = errno_for(&error, Op::Read);
-                let detail = if errno == Errno::ESTALE {
-                    self.inner.meta.lock().invalidate(&path);
-                    format!("changed since open (opened at {})", file.etag)
-                } else {
-                    error.to_string()
-                };
-                Err(ChunkFailure { errno, detail })
-            }
+            .map_err(|error| self.ranged_fetch_failure(&path, &file.etag, &error))?;
+        if bytes.len() as u64 != piece.len() {
+            self.inner.meta.lock().invalidate(&path);
+            return Err(FetchFailure {
+                errno: Errno::ESTALE,
+                detail: format!(
+                    "range {}..{} answered {} bytes, expected {}",
+                    piece.start,
+                    piece.end,
+                    bytes.len(),
+                    piece.len()
+                ),
+            });
+        }
+        self.cache_piece_in_background(piece.key, bytes.clone(), fetch.clone());
+        Ok(bytes)
+    }
+
+    /// A failed request pinned to `etag`. A `412` means another writer saved a new version
+    /// since open: `ESTALE`, and the record is dropped so the next open sees the new version.
+    fn ranged_fetch_failure(
+        &self,
+        path: &FsPath,
+        etag: &ETag,
+        error: &ClientError,
+    ) -> FetchFailure {
+        let errno = errno_for(error, Op::Read);
+        let detail = if errno == Errno::ESTALE {
+            self.inner.meta.lock().invalidate(path);
+            format!("changed since open (opened at {etag})")
+        } else {
+            error.to_string()
+        };
+        FetchFailure { errno, detail }
+    }
+}
+
+impl RangedFile {
+    pub(crate) fn new(node_id: NodeId, version: Version, etag: ETag, size: u64) -> Self {
+        Self {
+            node_id,
+            version,
+            etag,
+            size,
+            next_sequential: AtomicU64::new(0),
+            read_ahead_below: AtomicU64::new(0),
         }
     }
 }
 
-/// Removes a chunk's fetch from `chunk_fetches` once it failed or its chunk is cached (a
-/// downloaded chunk is removed by its background insert), or once no reader waits for it
+/// Removes a piece's fetch from `range_fetches` once it failed or its piece is cached (a
+/// downloaded piece is removed by its background insert), or once no reader waits for it
 /// any more (every reader cancelled), so the entry never outlives its readers.
-struct ForgetChunkFetch<'a> {
+struct ForgetRangeFetch<'a> {
     core: &'a MountCore,
     key: ContentKey,
-    fetch: &'a Arc<ChunkFetch>,
+    fetch: &'a Arc<RangeFetch>,
 }
 
-impl Drop for ForgetChunkFetch<'_> {
+impl Drop for ForgetRangeFetch<'_> {
     fn drop(&mut self) {
         let settled = match self.fetch.get() {
             Some(Ok(_)) => self.core.inner.content.contains(&self.key),
@@ -592,16 +644,26 @@ impl Drop for ForgetChunkFetch<'_> {
         };
         self.core
             .inner
-            .chunk_fetches
+            .range_fetches
             .leave(&self.key, self.fetch, settled);
     }
 }
 
-fn unreadable_cached_chunk(error: io::Error) -> ChunkFailure {
-    ChunkFailure {
-        errno: Errno::EIO,
-        detail: format!("the cached chunk could not be read: {error}"),
+fn file_gone(errno: Errno) -> FetchFailure {
+    FetchFailure {
+        errno,
+        detail: "the file is gone".to_owned(),
     }
+}
+
+/// `len` bytes at `from` of a cached piece.
+pub(crate) fn read_piece(file: &std::fs::File, from: u64, len: u64) -> Result<Bytes, FetchFailure> {
+    let unreadable = |detail: String| FetchFailure {
+        errno: Errno::EIO,
+        detail: format!("the cached range could not be read: {detail}"),
+    };
+    let len = u32::try_from(len).map_err(|_| unreadable(format!("{len} bytes in one read")))?;
+    read_at(file, from, len).map_err(|error| unreadable(error.to_string()))
 }
 
 /// Up to `size` bytes at `offset`, fewer at the end of the file. An interrupted read is

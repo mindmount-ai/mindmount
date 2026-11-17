@@ -1203,6 +1203,7 @@ impl MountCore {
             result,
             sent_hash: Some(put.hash),
             kind: SaveKind::Put,
+            manifest: None,
         };
         // Any item may be a put back after a lost answer, sent again with its key: an answer
         // for other bytes than these is that earlier attempt's (rule 4).
@@ -1224,7 +1225,7 @@ impl MountCore {
             _ => None,
         };
         let result = self
-            .apply_upload_outcome(&mut state, &put.path, outcome)
+            .apply_upload_outcome(&mut state, &put.path, outcome, None)
             .await;
         if let Some(etag) = new_etag {
             self.inner.group_commit.rebase_put(&put.entry.path, etag);

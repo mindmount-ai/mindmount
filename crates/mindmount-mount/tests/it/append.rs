@@ -281,13 +281,16 @@ async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
         .await
         .unwrap();
     h.put("/f.txt", "rewritten\n").await;
-    // The read fetches the appender's hole from the old version, held mid-fetch.
-    let hold = h.core.hold_requests(RequestKind::Range);
+    // The read fetches the appender's hole from the old version: its first request, for the
+    // version's manifest, is held mid-fetch.
+    let hold = h.core.hold_requests(RequestKind::Manifest);
     let reader = tokio::spawn({
         let core = h.core.clone();
         async move { core.read(appender.fh, 0, 64).await }
     });
-    hold.entered().await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered())
+        .await
+        .expect("the hole read's manifest request");
     // Readable: it saves over the version it shows, the current one.
     let read_write = OpenMode {
         read: true,

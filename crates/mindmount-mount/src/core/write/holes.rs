@@ -1,17 +1,16 @@
 //! Hole reads of the partial buffer (large-file writes spec, "Reading and writing"): the
 //! ranges of the base a write handle has not fetched yet are fetched when a read or a save
-//! needs them, pinned to the base version.
+//! needs them, pinned to the base version, through the chunk cache.
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use mindmount_proto::path::FsPath;
 
 use crate::buffer::{WriteState, off_runtime};
-use crate::content::ContentKey;
-use crate::core::read::{RangedFile, read_at};
-use crate::core::{ChunkFailure, MountCore};
+use crate::content::{ContentKey, RANGE_BYTES};
+use crate::core::read::{RangedFile, read_piece};
+use crate::core::{FetchFailure, Layout, MountCore};
 use crate::errno::{Errno, Op};
 use crate::locks::InodeGuard;
 
@@ -19,10 +18,35 @@ const BASE_WITHOUT_VERSION: &str = "the write state's base names no version to r
 
 /// Where a fill reads the base from.
 enum BaseSource {
-    /// The whole version, in the content cache.
-    Cached(Arc<std::fs::File>),
-    /// Version-pinned range chunks: from the content cache, or fetched.
-    Chunks(RangedFile),
+    /// The whole version, in the content cache, `size` long.
+    Cached { file: Arc<std::fs::File>, size: u64 },
+    /// The version's pieces, by its manifest: from the content cache, or fetched.
+    Pieces { file: RangedFile, layout: Layout },
+}
+
+impl BaseSource {
+    /// The number of the piece that holds byte `offset`. A whole cached copy is read in
+    /// `RANGE_BYTES` pieces.
+    fn number_at(&self, offset: u64) -> u64 {
+        match self {
+            BaseSource::Cached { .. } => offset / RANGE_BYTES,
+            BaseSource::Pieces { layout, .. } => layout.number_at(offset),
+        }
+    }
+
+    /// The bytes of the base piece `number` holds.
+    fn bounds(&self, number: u64) -> Range<u64> {
+        match self {
+            BaseSource::Cached { size, .. } => {
+                let start = number * RANGE_BYTES;
+                start..(start + RANGE_BYTES).min(*size)
+            }
+            BaseSource::Pieces { layout, .. } => {
+                let piece = layout.piece(number);
+                piece.start..piece.end
+            }
+        }
+    }
 }
 
 impl MountCore {
@@ -54,10 +78,11 @@ impl MountCore {
     }
 
     /// Fetches the holes of `range`, pinned to the base version: from the content cache when
-    /// it holds that version whole, else chunk by chunk (`range_chunk_bytes`, aligned), each
-    /// chunk shared with any read of it in flight and kept in the content cache. A fetched
-    /// chunk is written only into holes. A base another writer replaced answers `412`:
-    /// `ESTALE`, and the state is lost (spec decision 3), as a rejected save's is.
+    /// it holds that version whole, else piece by piece through the base's manifest (fetched
+    /// at the first hole read; chunked-storage spec, "6. The mount"), each piece shared with
+    /// any read of it in flight and kept in the content cache. A fetched piece is written
+    /// only into holes. A base another writer replaced answers `412`: `ESTALE`, and the state
+    /// is lost (spec decision 3), as a rejected save's is.
     pub(super) async fn fill_from_base(
         &self,
         state: &mut WriteState,
@@ -68,14 +93,13 @@ impl MountCore {
             return Ok(());
         }
         let path = self.path_for_log(state.ino());
-        let source = self.base_source(state, &path)?;
-        let chunk_bytes = self.inner.config.range_chunk_bytes;
+        let source = self.base_source(state, &path).await?;
         let mut filled_below = 0;
         for hole in holes {
-            let first = (hole.start / chunk_bytes).max(filled_below);
-            let last = (hole.end - 1) / chunk_bytes;
-            for index in first..=last {
-                self.fill_chunk(state, &path, &source, index).await?;
+            let first = source.number_at(hole.start).max(filled_below);
+            let last = source.number_at(hole.end - 1);
+            for number in first..=last {
+                self.fill_piece(state, &path, &source, number).await?;
             }
             filled_below = last + 1;
         }
@@ -84,7 +108,11 @@ impl MountCore {
 
     /// The base version to read holes from. Holes exist only below bytes kept from a base on
     /// the server, so that base has a version and a size.
-    fn base_source(&self, state: &WriteState, path: &FsPath) -> Result<BaseSource, Errno> {
+    async fn base_source(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+    ) -> Result<BaseSource, Errno> {
         let base = state.base_etag().zip(state.base_size());
         let Some((etag, size)) = base else {
             return Err(self.log_failure(Op::Load, path, Errno::EIO, BASE_WITHOUT_VERSION));
@@ -93,46 +121,39 @@ impl MountCore {
             return Err(self.log_failure(Op::Load, path, Errno::EIO, BASE_WITHOUT_VERSION));
         };
         if let Some(file) = self.inner.content.get(&ContentKey::whole(node_id, version)) {
-            return Ok(BaseSource::Cached(Arc::new(file)));
+            return Ok(BaseSource::Cached {
+                file: Arc::new(file),
+                size,
+            });
         }
-        Ok(BaseSource::Chunks(RangedFile {
-            node_id,
-            version,
-            etag: etag.clone(),
-            size,
-            next_sequential: AtomicU64::new(0),
-            read_ahead_below: AtomicU64::new(0),
-        }))
+        let file = RangedFile::new(node_id, version, etag.clone(), size);
+        match self.layout_of(state.ino(), &file).await {
+            Ok(layout) => Ok(BaseSource::Pieces { file, layout }),
+            Err(failure) => Err(self.hole_read_failed(state, path, failure)),
+        }
     }
 
-    /// Fetches chunk `index` of the base and writes it into the holes it covers. A chunk of
+    /// Fetches piece `number` of the base and writes it into the holes it covers. A piece of
     /// another length than the base's size gives is another version: `ESTALE`.
-    async fn fill_chunk(
+    async fn fill_piece(
         &self,
         state: &mut WriteState,
         path: &FsPath,
         source: &BaseSource,
-        index: u64,
+        number: u64,
     ) -> Result<(), Errno> {
-        let chunk_bytes = self.inner.config.range_chunk_bytes;
-        let start = index * chunk_bytes;
-        let end = state
-            .base_size()
-            .map_or(start, |size| size.min(start + chunk_bytes));
+        let Range { start, end } = source.bounds(number);
         let fetched = match source {
-            BaseSource::Cached(file) => {
+            BaseSource::Cached { file, .. } => {
                 let file = file.clone();
-                let len = u32::try_from(end.saturating_sub(start)).map_err(|_| {
-                    self.log_failure(Op::Load, path, Errno::EIO, "range chunk over 4 GiB")
-                })?;
-                off_runtime(move || read_at(&file, start, len))
+                off_runtime(move || Ok(read_piece(&file, start, end.saturating_sub(start))))
                     .await
-                    .map_err(|error| ChunkFailure {
-                        errno: Errno::EIO,
-                        detail: format!("the cached copy could not be read: {error}"),
-                    })
+                    .map_err(|error| self.buffer_failure(path, &error))?
             }
-            BaseSource::Chunks(file) => self.fetch_chunk(state.ino(), file, index).await,
+            BaseSource::Pieces { file, layout } => {
+                self.fetch_piece(state.ino(), file, layout.piece(number))
+                    .await
+            }
         };
         let bytes = match fetched {
             Ok(bytes) => bytes,
@@ -140,7 +161,7 @@ impl MountCore {
         };
         if bytes.len() as u64 != end.saturating_sub(start) {
             self.inner.meta.lock().invalidate(path);
-            let failure = ChunkFailure {
+            let failure = FetchFailure {
                 errno: Errno::ESTALE,
                 detail: format!(
                     "range {start}..{end} answered {} bytes, expected {}",
@@ -160,7 +181,7 @@ impl MountCore {
         &self,
         state: &mut WriteState,
         path: &FsPath,
-        failure: ChunkFailure,
+        failure: FetchFailure,
     ) -> Errno {
         if failure.errno == Errno::ESTALE {
             state.mark_lost();

@@ -15,14 +15,13 @@ use bytes::Bytes;
 use fast_rsync::{DiffError, Signature};
 use mindmount_client::reqwest;
 use mindmount_proto::content_hash::{ContentHash, ContentHasher};
-use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::path::FsPath;
 
 use crate::buffer::{
     MappedBuffer, SignatureSlot, SignatureTask, WriteBuffer, WriteState, off_runtime,
 };
 use crate::content::ContentKey;
-use crate::core::MountCore;
+use crate::core::{Layout, MountCore};
 use crate::errno::Errno;
 use crate::signature::{SignatureBuilder, block_size_for};
 
@@ -48,40 +47,23 @@ pub(super) enum Rewrite {
     HalfTheFile {
         hash: ContentHash,
     },
-    /// The signature was cancelled (a chunk evicted): a full upload.
+    /// The signature was cancelled (a range evicted): a full upload.
     NoSignature,
 }
 
-/// A base version whose bytes are all in the content cache, to sign.
-#[derive(Debug, Clone, Copy)]
-struct CachedBase {
-    node_id: NodeId,
-    version: Version,
-    size: u64,
-    chunk_bytes: u64,
-}
-
-impl CachedBase {
-    fn whole_key(&self) -> ContentKey {
-        ContentKey::whole(self.node_id, self.version)
-    }
-
-    fn chunk_keys(&self) -> impl Iterator<Item = (u64, ContentKey)> + '_ {
-        (0..self.size.div_ceil(self.chunk_bytes))
-            .map(|index| (index, ContentKey::chunk(self.node_id, self.version, index)))
-    }
-
-    /// Chunk `index`'s length: the last one may be short.
-    fn chunk_len(&self, index: u64) -> u64 {
-        let start = index * self.chunk_bytes;
-        self.chunk_bytes.min(self.size - start)
-    }
+/// A base version whose bytes are all in the content cache, to sign: whole, or every piece
+/// by its manifest.
+#[derive(Clone)]
+enum CachedBase {
+    Whole { key: ContentKey, size: u64 },
+    Pieces(Layout),
 }
 
 impl MountCore {
     /// Starts the signature of the state's base, for a rewrite (`O_TRUNC` or a cut to 0),
     /// when the base is over the inline limit and every byte of it is in the content cache:
-    /// the whole version, or every range chunk. Otherwise the rewrite is a full upload. A
+    /// the whole version, or every range of its kept manifest (no manifest is fetched here:
+    /// opens stay free). Otherwise the rewrite is a full upload. A
     /// signature already kept or being computed is of the same base, and stays.
     pub(super) fn start_signature(&self, state: &mut WriteState) {
         if state.has_signature() {
@@ -96,10 +78,10 @@ impl MountCore {
         #[cfg(any(test, feature = "test-seams"))]
         let hold = self.inner.signature_hold.lock().unwrap().take();
         let handle = tokio::task::spawn_blocking(move || {
-            core.sign_cached_base(base, &cancelled, |_index| {
+            core.sign_cached_base(base, &cancelled, |_number| {
                 #[cfg(any(test, feature = "test-seams"))]
                 if let Some(hold) = &hold {
-                    hold.pass(_index);
+                    hold.pass(_number);
                 }
             })
         });
@@ -113,46 +95,51 @@ impl MountCore {
         if size <= self.inner.group_commit.inline_limit() {
             return None;
         }
-        let base = CachedBase {
-            node_id,
-            version,
-            size,
-            chunk_bytes: self.inner.config.range_chunk_bytes,
-        };
         let content = &self.inner.content;
-        let cached = content.contains(&base.whole_key())
-            || base.chunk_keys().all(|(_, key)| content.contains(&key));
-        cached.then_some(base)
+        let whole = ContentKey::whole(node_id, version);
+        if content.contains(&whole) {
+            return Some(CachedBase::Whole { key: whole, size });
+        }
+        let manifest = self.inner.manifests.kept(node_id, version)?;
+        let layout = Layout::new(manifest, node_id, version, size).ok()?;
+        let cached = (0..layout.count()).all(|number| content.contains(&layout.piece(number).key));
+        cached.then_some(CachedBase::Pieces(layout))
     }
 
     /// Signs the cached base in order, on the blocking pool: the whole version, else its
-    /// chunks one by one. A chunk evicted before it is opened (or of another length) cancels
-    /// the signature: `None`, as does `cancelled` (checked once per piece), set once nobody
-    /// needs the signature. `before_chunk` runs before each chunk is opened (a test seam's
+    /// pieces one by one. A piece evicted before it is opened (or of another length) cancels
+    /// the signature: `None`, as does `cancelled` (checked once per read), set once nobody
+    /// needs the signature. `before_piece` runs before each piece is opened (a test seam's
     /// hook). Opening a cached file counts as a read of it for the cache's recency.
     fn sign_cached_base(
         &self,
         base: CachedBase,
         cancelled: &AtomicBool,
-        before_chunk: impl Fn(u64),
+        before_piece: impl Fn(u64),
     ) -> Option<Signature> {
         let content = &self.inner.content;
-        let mut builder = SignatureBuilder::new(block_size_for(base.size));
-        if let Some(file) = content.get(&base.whole_key()) {
-            push_file(&mut builder, &file, base.size, cancelled).ok()?;
-            return Some(builder.finish());
-        }
-        for (index, key) in base.chunk_keys() {
-            before_chunk(index);
-            let Some(file) = content.get(&key) else {
+        let layout = match base {
+            CachedBase::Whole { key, size } => {
+                let mut builder = SignatureBuilder::new(block_size_for(size));
+                let file = content.get(&key)?;
+                push_file(&mut builder, &file, size, cancelled).ok()?;
+                return Some(builder.finish());
+            }
+            CachedBase::Pieces(layout) => layout,
+        };
+        let mut builder = SignatureBuilder::new(block_size_for(layout.size()));
+        for number in 0..layout.count() {
+            before_piece(number);
+            let piece = layout.piece(number);
+            let Some(file) = content.get(&piece.key) else {
                 tracing::debug!(
-                    ?key,
-                    "a base chunk was evicted: the rewrite is a full upload"
+                    key = ?piece.key,
+                    "a base range was evicted: the rewrite is a full upload"
                 );
                 return None;
             };
-            if let Err(error) = push_file(&mut builder, &file, base.chunk_len(index), cancelled) {
-                tracing::debug!(%error, ?key, "a base chunk could not be signed");
+            if let Err(error) = push_file(&mut builder, &file, piece.len(), cancelled) {
+                tracing::debug!(%error, key = ?piece.key, "a base range could not be signed");
                 return None;
             }
         }
@@ -357,19 +344,19 @@ pub(super) fn delta_body(delta: &RewriteDelta) -> io::Result<reqwest::Body> {
 mod seam {
     use std::sync::{Arc, Condvar, Mutex};
 
-    /// Test seam: pauses the next signature task before it opens chunk `chunk` of its base,
-    /// until released, so a test can evict that chunk meanwhile.
+    /// Test seam: pauses the next signature task before it opens piece `range` of its base,
+    /// until released, so a test can evict that range meanwhile.
     pub struct SignatureHold {
-        chunk: u64,
+        range: u64,
         released: Mutex<bool>,
         wake: Condvar,
         entered: tokio::sync::Notify,
     }
 
     impl SignatureHold {
-        pub(crate) fn new(chunk: u64) -> Arc<Self> {
+        pub(crate) fn new(range: u64) -> Arc<Self> {
             Arc::new(Self {
-                chunk,
+                range,
                 released: Mutex::new(false),
                 wake: Condvar::new(),
                 entered: tokio::sync::Notify::new(),
@@ -386,9 +373,9 @@ mod seam {
             self.wake.notify_all();
         }
 
-        /// Blocks the signature task (on the blocking pool) at chunk `index` until released.
-        pub(super) fn pass(&self, index: u64) {
-            if index != self.chunk {
+        /// Blocks the signature task (on the blocking pool) at piece `number` until released.
+        pub(super) fn pass(&self, number: u64) {
+            if number != self.range {
                 return;
             }
             self.entered.notify_one();

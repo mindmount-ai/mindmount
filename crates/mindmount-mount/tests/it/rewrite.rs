@@ -65,7 +65,7 @@ fn one_line_inserted(base: &[u8]) -> (Vec<u8>, usize) {
     (out, line.len())
 }
 
-/// Seeds `/data.csv` through the API and reads it once through the mount, so every chunk of
+/// Seeds `/data.csv` through the API and reads it once through the mount, so every range of
 /// its version is in the content cache.
 async fn seeded_and_read(h: &Harness, base: &[u8]) {
     h.put("/data.csv", base.to_vec()).await;
@@ -73,12 +73,12 @@ async fn seeded_and_read(h: &Harness, base: &[u8]) {
 }
 
 /// Reads `/data.csv` through the mount, checks it holds `expected`, and waits until the
-/// read-ahead's chunks are stored.
+/// read-ahead's ranges are stored.
 async fn read_and_cache(h: &Harness, expected: &[u8]) {
     let read = h.read_file("/data.csv").await.unwrap();
     assert!(read == expected, "read back the file");
-    wait_until("the read chunks are cached", || {
-        h.core.chunk_fetches_in_flight() == 0
+    wait_until("the read ranges are cached", || {
+        h.core.range_fetches_in_flight() == 0
     })
     .await;
 }
@@ -204,21 +204,22 @@ async fn a_rewrite_without_a_cached_base_is_a_full_upload() {
     assert_same_bytes(&h.server_bytes("/data.csv").await, &model, "server");
 }
 
-/// Review focus: a chunk evicted between `O_TRUNC` and the signature's read of it cancels the
+/// Review focus: a range evicted between `O_TRUNC` and the signature's read of it cancels the
 /// signature: the save is a full upload, never a delta against a partly read base.
 #[tokio::test]
-async fn an_evicted_chunk_cancels_the_signature() {
+async fn an_evicted_range_cancels_the_signature() {
     let h = Harness::new().await;
     let base = csv();
     seeded_and_read(&h, &base).await;
-    let meta = h.api().stat(&p("/data.csv")).await.unwrap();
-    let (node_id, version) = (meta.node_id.unwrap(), meta.version.unwrap());
+    let etag = h.api().stat(&p("/data.csv")).await.unwrap().etag.unwrap();
+    let manifest = h.api().manifest(&p("/data.csv"), &etag).await.unwrap();
+    // Range 1 of the file: range 1 of chunk 0.
     let hold = h.core.hold_signature_at(1);
     let fh = open_truncated(&h).await;
     hold.entered().await;
     assert!(
-        h.core.remove_cached_chunk(node_id, version, 1),
-        "chunk 1 was cached"
+        h.core.remove_cached_range(manifest.chunks[0].id, 1),
+        "range 1 was cached"
     );
     hold.release();
     let (model, _) = one_line_changed(&base);
@@ -397,19 +398,5 @@ async fn a_lost_rewrite_answer_with_a_matching_hash_needs_no_extra_save() {
             Some(expected.as_str())
         );
     }
-    assert_same_bytes(&h.server_bytes("/data.csv").await, &model, "server");
-}
-
-/// Cache chunks whose size is not a multiple of the signature's block size still give the
-/// signature of the whole base: the delta applies.
-#[tokio::test]
-async fn range_chunk_bytes_not_a_multiple_of_the_block_size() {
-    let h = Harness::with_config(|config| config.range_chunk_bytes = 3 * MIB as u64 + 1).await;
-    let base = csv();
-    seeded_and_read(&h, &base).await;
-    let (model, _) = one_line_inserted(&base);
-    let before = h.counts();
-    rewrite(&h, &model).await.unwrap();
-    assert_eq!(saves_since(&h, &before), (1, 0), "one delta");
     assert_same_bytes(&h.server_bytes("/data.csv").await, &model, "server");
 }

@@ -1,4 +1,5 @@
-//! Range chunks being fetched right now, joined by every read of the same chunk.
+//! Ranges (and inline files read by range) being fetched right now, joined by every read of
+//! the same one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -6,32 +7,32 @@ use std::sync::{Arc, Mutex};
 use crate::content::ContentKey;
 use crate::errno::Errno;
 
-/// One chunk's fetch, shared by the reads that wait for it.
-pub(crate) type ChunkFetch = tokio::sync::OnceCell<Result<bytes::Bytes, ChunkFailure>>;
+/// One range's fetch, shared by the reads that wait for it.
+pub(crate) type RangeFetch = tokio::sync::OnceCell<Result<bytes::Bytes, FetchFailure>>;
 
-/// A chunk fetch that failed, with the detail a foreground read logs (a read-ahead nobody
-/// reads is not an error worth a line).
+/// A range or manifest fetch that failed, with the detail a foreground read logs (a
+/// read-ahead nobody reads is not an error worth a line).
 #[derive(Debug, Clone)]
-pub(crate) struct ChunkFailure {
+pub(crate) struct FetchFailure {
     pub errno: Errno,
     pub detail: String,
 }
 
-/// The fetches in flight by chunk, behind one lock that is never held while another is taken.
+/// The fetches in flight by key, behind one lock that is never held while another is taken.
 #[derive(Default)]
-pub(crate) struct ChunkFetches {
-    fetches: Mutex<HashMap<ContentKey, Arc<ChunkFetch>>>,
+pub(crate) struct RangeFetches {
+    fetches: Mutex<HashMap<ContentKey, Arc<RangeFetch>>>,
 }
 
-impl ChunkFetches {
-    /// The chunk's fetch in flight, or a new one that later readers join.
-    pub fn join(&self, key: ContentKey) -> Arc<ChunkFetch> {
+impl RangeFetches {
+    /// The range's fetch in flight, or a new one that later readers join.
+    pub fn join(&self, key: ContentKey) -> Arc<RangeFetch> {
         self.fetches.lock().unwrap().entry(key).or_default().clone()
     }
 
-    /// The chunk of `fetch` is cached: readers find it there, so the fetch is not joined any
-    /// more (unless a newer fetch of the chunk replaced it).
-    pub fn finish(&self, key: &ContentKey, fetch: &Arc<ChunkFetch>) {
+    /// The range of `fetch` is cached: readers find it there, so the fetch is not joined any
+    /// more (unless a newer fetch of the range replaced it).
+    pub fn finish(&self, key: &ContentKey, fetch: &Arc<RangeFetch>) {
         let mut fetches = self.fetches.lock().unwrap();
         if fetches
             .get(key)
@@ -41,9 +42,9 @@ impl ChunkFetches {
         }
     }
 
-    /// A reader of `fetch` is done with it: it is removed once `settled` (failed, or its chunk
+    /// A reader of `fetch` is done with it: it is removed once `settled` (failed, or its range
     /// cached) or once no other reader waits for it (every reader cancelled).
-    pub fn leave(&self, key: &ContentKey, fetch: &Arc<ChunkFetch>, settled: bool) {
+    pub fn leave(&self, key: &ContentKey, fetch: &Arc<RangeFetch>, settled: bool) {
         let mut fetches = self.fetches.lock().unwrap();
         let Some(current) = fetches.get(key) else {
             return;
@@ -56,7 +57,7 @@ impl ChunkFetches {
         }
     }
 
-    /// Chunks whose fetch is still tracked.
+    /// Ranges whose fetch is still tracked.
     #[cfg(any(test, feature = "test-seams"))]
     pub fn in_flight(&self) -> usize {
         self.fetches.lock().unwrap().len()
@@ -65,18 +66,17 @@ impl ChunkFetches {
 
 #[cfg(test)]
 mod tests {
-    use mindmount_proto::ids::{NodeId, Version};
     use uuid::Uuid;
 
     use super::*;
 
     fn key() -> ContentKey {
-        ContentKey::chunk(NodeId::new(Uuid::nil()), Version::new(1), 0)
+        ContentKey::range(Uuid::nil(), 0)
     }
 
     #[test]
-    fn readers_of_one_chunk_join_one_fetch() {
-        let fetches = ChunkFetches::default();
+    fn readers_of_one_range_join_one_fetch() {
+        let fetches = RangeFetches::default();
         let first = fetches.join(key());
         let second = fetches.join(key());
         assert!(Arc::ptr_eq(&first, &second));
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn an_unsettled_fetch_stays_while_another_reader_waits() {
-        let fetches = ChunkFetches::default();
+        let fetches = RangeFetches::default();
         let first = fetches.join(key());
         let second = fetches.join(key());
         fetches.leave(&key(), &first, false);
@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn a_settled_fetch_is_removed_when_its_reader_leaves() {
-        let fetches = ChunkFetches::default();
+        let fetches = RangeFetches::default();
         let first = fetches.join(key());
         let _second = fetches.join(key());
         fetches.leave(&key(), &first, true);
@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn finishing_an_older_fetch_keeps_the_newer_one() {
-        let fetches = ChunkFetches::default();
+        let fetches = RangeFetches::default();
         let older = fetches.join(key());
         fetches.leave(&key(), &older, true);
         let _newer = fetches.join(key());

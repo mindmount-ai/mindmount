@@ -23,6 +23,7 @@ mod open;
 mod release;
 mod rewrite;
 mod upload;
+mod warm;
 
 #[cfg(any(test, feature = "test-seams"))]
 pub use rewrite::SignatureHold;

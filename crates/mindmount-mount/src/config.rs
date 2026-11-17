@@ -12,12 +12,8 @@ pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(1);
 pub const DEFAULT_METADATA_FRESHNESS: Duration = Duration::from_secs(1);
 pub const DEFAULT_CACHE_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_WHOLE_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
-pub const DEFAULT_RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
-/// Largest ranged read. Chunk lengths are handled as `u32` (`core/read.rs`), and a chunk is
-/// held in memory while it is served.
-pub const MAX_RANGE_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
-/// Range chunks fetched ahead of a sequential reader.
-pub const DEFAULT_READ_AHEAD_CHUNKS: usize = 4;
+/// Ranges fetched ahead of a sequential reader.
+pub const DEFAULT_READ_AHEAD_RANGES: usize = 4;
 pub const DEFAULT_PREFETCH_INLINE_MAX_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 64;
 pub const DEFAULT_SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(20);
@@ -36,8 +32,6 @@ pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub enum ConfigError {
     /// The setting must be greater than 0.
     Zero(&'static str),
-    /// `range_chunk_bytes` is above `MAX_RANGE_CHUNK_BYTES`.
-    RangeChunkTooLarge,
     /// A `rejected_names` pattern is not a valid glob.
     RejectedNames(globset::Error),
 }
@@ -46,12 +40,6 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigError::Zero(setting) => write!(f, "{setting} must be greater than 0"),
-            ConfigError::RangeChunkTooLarge => {
-                write!(
-                    f,
-                    "range_chunk_bytes must be at most {MAX_RANGE_CHUNK_BYTES}"
-                )
-            }
             ConfigError::RejectedNames(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -63,7 +51,7 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ConfigError::RejectedNames(error) => std::error::Error::source(error),
-            ConfigError::Zero(_) | ConfigError::RangeChunkTooLarge => None,
+            ConfigError::Zero(_) => None,
         }
     }
 }
@@ -96,9 +84,8 @@ pub struct MountConfig {
     pub cache_dir: PathBuf,
     pub cache_capacity_bytes: u64,
     pub whole_file_max_bytes: u64,
-    pub range_chunk_bytes: u64,
-    /// Chunks fetched ahead of a sequential reader of a large file (0: none).
-    pub read_ahead_chunks: usize,
+    /// Ranges fetched ahead of a sequential reader of a large file (0: none).
+    pub read_ahead_ranges: usize,
     pub prefetch_inline_max_bytes: u64,
     pub max_in_flight: usize,
     pub shutdown_flush_deadline: Duration,
@@ -130,8 +117,7 @@ impl MountConfig {
             cache_dir,
             cache_capacity_bytes: DEFAULT_CACHE_CAPACITY_BYTES,
             whole_file_max_bytes: DEFAULT_WHOLE_FILE_MAX_BYTES,
-            range_chunk_bytes: DEFAULT_RANGE_CHUNK_BYTES,
-            read_ahead_chunks: DEFAULT_READ_AHEAD_CHUNKS,
+            read_ahead_ranges: DEFAULT_READ_AHEAD_RANGES,
             prefetch_inline_max_bytes: DEFAULT_PREFETCH_INLINE_MAX_BYTES,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             shutdown_flush_deadline: DEFAULT_SHUTDOWN_FLUSH_DEADLINE,
@@ -167,15 +153,8 @@ impl MountConfig {
         if let Some(bytes) = settings.whole_file_max_bytes {
             self.whole_file_max_bytes = bytes;
         }
-        if let Some(bytes) = settings.range_chunk_bytes {
-            let bytes = greater_than_zero("range_chunk_bytes", bytes)?;
-            if bytes > MAX_RANGE_CHUNK_BYTES {
-                return Err(ConfigError::RangeChunkTooLarge);
-            }
-            self.range_chunk_bytes = bytes;
-        }
-        if let Some(chunks) = settings.read_ahead_chunks {
-            self.read_ahead_chunks = chunks;
+        if let Some(ranges) = settings.read_ahead_ranges {
+            self.read_ahead_ranges = ranges;
         }
         if let Some(n) = settings.max_in_flight {
             self.max_in_flight = n.max(1);
@@ -217,10 +196,8 @@ pub struct MountSettings {
     pub cache_capacity_bytes: Option<u64>,
     /// 0: every non-empty file is read by ranges.
     pub whole_file_max_bytes: Option<u64>,
-    /// Above 0 and at most `MAX_RANGE_CHUNK_BYTES` (one ranged read is held in memory).
-    pub range_chunk_bytes: Option<u64>,
     /// 0: no read-ahead.
-    pub read_ahead_chunks: Option<usize>,
+    pub read_ahead_ranges: Option<usize>,
     /// 0 counts as 1: at least one request must be able to go out.
     pub max_in_flight: Option<usize>,
     /// 0: dirty buffers get no time to upload when the mount stops.
@@ -248,35 +225,13 @@ mod tests {
     }
 
     #[test]
-    fn range_chunk_bytes_must_fit_one_read() {
-        let mut c = config();
-        let too_big = MountSettings {
-            range_chunk_bytes: Some(MAX_RANGE_CHUNK_BYTES + 1),
-            ..Default::default()
-        };
-        let refused = c.apply(too_big).unwrap_err();
-        assert!(matches!(refused, ConfigError::RangeChunkTooLarge));
-        assert_eq!(
-            refused.to_string(),
-            format!("range_chunk_bytes must be at most {MAX_RANGE_CHUNK_BYTES}")
-        );
-        c.apply(MountSettings {
-            range_chunk_bytes: Some(MAX_RANGE_CHUNK_BYTES),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(c.range_chunk_bytes, MAX_RANGE_CHUNK_BYTES);
-    }
-
-    #[test]
     fn defaults_match_the_spec() {
         let c = config();
         assert_eq!(c.attr_ttl, Duration::from_secs(1));
         assert_eq!(c.negative_ttl, Duration::from_secs(1));
         assert_eq!(c.cache_capacity_bytes, 1 << 30);
         assert_eq!(c.whole_file_max_bytes, 8 << 20);
-        assert_eq!(c.range_chunk_bytes, 1 << 20);
-        assert_eq!(c.read_ahead_chunks, 4);
+        assert_eq!(c.read_ahead_ranges, 4);
         assert_eq!(c.max_in_flight, 64);
         assert_eq!(c.shutdown_flush_deadline, Duration::from_secs(20));
         assert_eq!(c.error_log_capacity, 100);

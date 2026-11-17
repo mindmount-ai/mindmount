@@ -3,7 +3,7 @@ use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::EntryMeta;
+use mindmount_proto::types::{EntryMeta, Manifest};
 use uuid::Uuid;
 
 use crate::attr::file_size;
@@ -17,7 +17,7 @@ use crate::core::write::rewrite::{Rewrite, RewriteDelta, delta_body};
 use crate::core::{Binding, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op, errno_for, is_no_answer};
 use crate::locks::InodeGuard;
-use crate::remote::Fresh;
+use crate::remote::{Fresh, RemoteResult};
 
 /// A commit sends at most this many requests: a replay of a lost upload plus the current
 /// content (Concurrency model rule 4).
@@ -40,6 +40,8 @@ pub(in crate::core) struct Attempt {
     /// The content hash of the file it sent: a full upload's. A range delta sends none.
     pub sent_hash: Option<ContentHash>,
     pub kind: SaveKind,
+    /// The written version's manifest, when the save asked for it (a large file).
+    pub manifest: Option<Manifest>,
 }
 
 /// What an upload did to the file on the server.
@@ -77,6 +79,16 @@ impl Attempt {
             Err(error) if outcome_unknown(&error) => UploadOutcome::OutcomeUnknown(error),
             Err(error) => UploadOutcome::Failed(error),
         }
+    }
+}
+
+/// A save's answer with `?manifest`, split into the record's result and the manifest.
+fn split_manifest(
+    answer: RemoteResult<(Fresh<EntryMeta>, Manifest)>,
+) -> (Result<Fresh<EntryMeta>, ClientError>, Option<Manifest>) {
+    match answer {
+        Ok((meta, manifest)) => (Ok(meta), Some(manifest)),
+        Err(error) => (Err(error), None),
     }
 }
 
@@ -129,7 +141,7 @@ impl MountCore {
         let retrying = state.pending();
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
         let inline_max = Some(self.inner.group_commit.inline_limit());
-        let attempt = match choose_save(state, inline_max) {
+        let mut attempt = match choose_save(state, inline_max) {
             SaveChoice::Full => self.send_full(state, path, key, None).await?,
             SaveChoice::RangeDelta(delta) => self.send_range_delta(state, path, delta, key).await?,
             SaveChoice::Rewrite => match self.rewrite_delta(state, path).await? {
@@ -151,6 +163,7 @@ impl MountCore {
         };
         // A full upload after a refused delta used a new key: not a retry.
         let retried = retrying.is_some_and(|pending| pending.kind == attempt.kind);
+        let manifest = attempt.manifest.take();
         let outcome = attempt.outcome(retried);
         if let (Some(pending), UploadOutcome::ReplayedOlder(meta, _)) = (retrying, &outcome) {
             tracing::debug!(
@@ -161,21 +174,24 @@ impl MountCore {
                 "a retried save's answer may be the earlier attempt's: one more save follows"
             );
         }
-        self.apply_upload_outcome(state, path, outcome).await
+        self.apply_upload_outcome(state, path, outcome, manifest)
+            .await
     }
 
     /// Applies what an upload did, under the file's InodeLock: a direct upload's and a batch
-    /// item's results take the same path (spec "The sender").
+    /// item's results take the same path (spec "The sender"). `manifest`: the saved
+    /// version's, when the save asked for it (a batch item never does).
     pub(in crate::core) async fn apply_upload_outcome(
         &self,
         state: &mut WriteState,
         path: &FsPath,
         outcome: UploadOutcome,
+        manifest: Option<Manifest>,
     ) -> Result<(), Errno> {
         match outcome {
-            UploadOutcome::Saved(meta) => self.after_upload(state, path, meta, None),
+            UploadOutcome::Saved(meta) => self.after_upload(state, path, meta, None, manifest),
             UploadOutcome::ReplayedOlder(meta, kind) => {
-                self.after_upload(state, path, meta, Some(kind))
+                self.after_upload(state, path, meta, Some(kind), manifest)
             }
             UploadOutcome::Conflict => {
                 state.mark_lost();
@@ -237,15 +253,24 @@ impl MountCore {
             sent_len: result_len,
             kind: SaveKind::Patch,
         });
-        let result = self
-            .inner
-            .remote
-            .patch(path, body, result_len, &if_match, Some(delta.hash), key)
-            .await;
+        let remote = &self.inner.remote;
+        let (result, manifest) = if self.wants_manifest(result_len) {
+            split_manifest(
+                remote
+                    .patch_with_manifest(path, body, result_len, &if_match, Some(delta.hash), key)
+                    .await,
+            )
+        } else {
+            let answer = remote
+                .patch(path, body, result_len, &if_match, Some(delta.hash), key)
+                .await;
+            (answer, None)
+        };
         Ok(Attempt {
             result,
             sent_hash: Some(delta.hash),
             kind: SaveKind::Patch,
+            manifest,
         })
     }
 
@@ -301,15 +326,24 @@ impl MountCore {
             sent_len: state.size(),
             kind: SaveKind::Put,
         });
-        let result = self
-            .inner
-            .remote
-            .put(path, body, Some(state.size()), condition, key, Some(hash))
-            .await;
+        let (remote, len) = (&self.inner.remote, state.size());
+        let (result, manifest) = if self.wants_manifest(len) {
+            split_manifest(
+                remote
+                    .put_with_manifest(path, body, Some(len), condition, key, Some(hash))
+                    .await,
+            )
+        } else {
+            let answer = remote
+                .put(path, body, Some(len), condition, key, Some(hash))
+                .await;
+            (answer, None)
+        };
         Ok(Attempt {
             result,
             sent_hash: Some(hash),
             kind: SaveKind::Put,
+            manifest,
         })
     }
 
@@ -333,22 +367,39 @@ impl MountCore {
             sent_len: delta.result_len,
             kind: SaveKind::Patch,
         });
-        let result = self
-            .inner
-            .remote
-            .patch(path, body, delta.result_len, &if_match, None, key)
-            .await;
+        let (remote, len) = (&self.inner.remote, delta.result_len);
+        let (result, manifest) = if self.wants_manifest(len) {
+            split_manifest(
+                remote
+                    .patch_with_manifest(path, body, len, &if_match, None, key)
+                    .await,
+            )
+        } else {
+            (
+                remote.patch(path, body, len, &if_match, None, key).await,
+                None,
+            )
+        };
         Ok(Attempt {
             result,
             sent_hash: None,
             kind: SaveKind::Patch,
+            manifest,
         })
+    }
+
+    /// A save of a file over `whole_file_max_bytes` asks for the written version's manifest:
+    /// the file is read by ranges, and the save warms them (`warm`).
+    fn wants_manifest(&self, result_len: u64) -> bool {
+        result_len > self.inner.config.whole_file_max_bytes
     }
 
     /// The save's answer `meta` becomes the buffer's base (`WriteState::rebase`, spec
     /// "Saving"). `replayed`: the kind of a retried request whose answer may be an older
     /// attempt's (`WriteState::rebase_after_replay`), so neither the content cache nor the
-    /// kernel's pages hold `meta`'s version. An answer
+    /// kernel's pages hold `meta`'s version (its `manifest` is kept all the same: it
+    /// describes that version). A large file's save warms the ranges it holds (`warm`). An
+    /// answer
     /// that names no version leaves nothing a later save or hole read could be pinned to: the
     /// save is shown (it happened), and the state is lost, so this call fails with `EIO`
     /// (logged) and every later one on these handles with `ESTALE`.
@@ -358,6 +409,7 @@ impl MountCore {
         path: &FsPath,
         meta: Fresh<EntryMeta>,
         replayed: Option<SaveKind>,
+        manifest: Option<Manifest>,
     ) -> Result<(), Errno> {
         let changed_at = state.facts().unsaved_change_at();
         state.mark_saved();
@@ -367,7 +419,8 @@ impl MountCore {
             return Err(self.log_failure(Op::Save, path, Errno::EIO, SAVED_WITHOUT_ETAG));
         };
         let size = file_size(&meta);
-        let version = ContentKey::whole_of(&meta);
+        let version = meta.node_id.zip(meta.version);
+        let saved_layout = manifest.and_then(|manifest| self.keep_saved_manifest(&meta, manifest));
         let served = ServedVersion {
             etag: etag.clone(),
             size,
@@ -376,8 +429,13 @@ impl MountCore {
             state.rebase_after_replay(etag, size, kind);
             self.inner.files.set_served(state.ino(), Some(served));
         } else {
+            // Planned on the base the buffer's holes are of, before the rebase.
+            let warm = saved_layout.map(|layout| self.plan_warm(state, &layout));
             state.rebase(etag, size);
-            self.cache_saved(state, &meta);
+            match warm {
+                Some(plan) => self.warm_saved(state, plan),
+                None => self.cache_saved(state, &meta),
+            }
             if let Some(changed_at) = changed_at {
                 self.inner.files.remember_saved_change(
                     state.ino(),

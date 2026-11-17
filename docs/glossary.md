@@ -42,8 +42,11 @@ English. A new internal term is added here first.
   `{prefix}/tenants/{tenant}/chunks/{chunk id}`. Anyone who can read the file can see its
   chunk ids; no route takes a chunk id.
 - **Content cache**: the mount's copy of file content on local disk, kept under
-  `--cache-dir` and checked against the file's ETag before use, so a file read twice is
-  downloaded once.
+  `--cache-dir`, so a file read twice is downloaded once. A file up to 8 MiB is kept whole,
+  keyed by its version (node id and version, from its ETag). A larger file is kept by 1 MiB
+  ranges of its chunks, keyed by (chunk id, range index) through the file's manifest, so a
+  chunk another save did not change is not downloaded again. Content for a key never
+  changes, so a cached copy needs no check.
 - **Content hash**: a file's identity (`content_hash`): the Dropbox content hash, SHA-256 of
   each 4 MiB block, then SHA-256 of those block digests in order. It is not the `sha256sum` of
   the file. The server computes it for every write; a write that sends the expected hash

@@ -587,9 +587,14 @@ How it behaves:
 - Names and attributes are cached for 1 s (longer in a subscribed folder, see above), folder
   listings are fetched on every `opendir` (except in a subscribed folder the feed keeps up to
   date), and file content is cached on disk, validated by the file's ETag. Files
-  larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
-  fetched whole; a sequential reader keeps four chunks fetched ahead
-  (`read_ahead_chunks`). A file that grows past 8 MiB just before it is opened is still
+  larger than 8 MiB are read with ranged requests instead of being fetched whole, and
+  cached by chunk: 1 MiB ranges of the file's 4 MiB chunks, keyed by chunk id. Opening
+  such a file fetches nothing; its first read fetches the file's manifest (which chunk
+  holds which bytes) once per version. A range of a chunk another mount's save did not
+  change is never downloaded again, so re-reading a large file after a small change
+  elsewhere fetches only the changed chunk. This mount's own save of a large file leaves
+  the ranges it holds in the cache. A sequential reader keeps four ranges fetched ahead
+  (`read_ahead_ranges`). A file that grows past 8 MiB just before it is opened is still
   read by ranges, never downloaded whole. If another writer saves a new version of a
   large file while it is open, reads fail rather than mix versions: `EIO` for ordinary
   (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
@@ -598,7 +603,8 @@ How it behaves:
 - Opening a file for writing downloads nothing (one metadata lookup), however large it is.
   The file's write buffer holds only what was written or read: a read of a part not held (a
   hole) fetches it first as 1 MiB ranges of the version the buffer started from (from the
-  content cache when it has them), never over written bytes. If another writer replaced that
+  content cache when it has them; the first hole read fetches the file's manifest), never
+  over written bytes. If another writer replaced that
   version, the read fails with `ESTALE` and the buffer is lost, as a lost save is. Handles
   that read it through this mount's write buffer (opened while it is being written) share
   it, so one's save never makes another's reads fail; a read-only handle opened before the
@@ -608,8 +614,8 @@ How it behaves:
 - A change to a file over the inline limit is sent as a delta write (`PATCH`): an append or
   writes at offsets (`>>`, `dd conv=notrunc`, a database) send about the bytes written, with
   nothing downloaded; a rewrite of the whole file (`O_TRUNC`, as an editor or an agent
-  saves) sends a librsync delta against the version this mount read, when every chunk of it
-  is still in the content cache. A new file, a file within the inline limit, a delta of half
+  saves) sends a librsync delta against the version this mount read or saved, when every
+  range of it is still in the content cache. A new file, a file within the inline limit, a delta of half
   the file or more, and a rewrite of a file not read here send the whole file. Full uploads
   and rewrites carry the expected content hash; a delta the server refuses with
   `422 content_mismatch` is listed in `/.mindmount/errors` as a mount bug and sent again whole.
@@ -765,8 +771,7 @@ Unknown keys are an error.
 | `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted without the change feed, and how long after the feed's last cursor it stays trusted with it (must be above 0) |
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
-| `range_chunk_bytes` | `1048576` | Size of a ranged read (above 0, at most 67108864) |
-| `read_ahead_chunks` | `4` | Chunks fetched ahead of a sequential reader of a large file (0: none) |
+| `read_ahead_ranges` | `4` | 1 MiB ranges fetched ahead of a sequential reader of a large file (0: none) |
 | `max_in_flight` | `64` | Requests to the server at the same time |
 | `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |
 | `group_commit_window_ms` | `10` | How long saves wait in the queue before they are sent as one batch; `0` sends as soon as no batch is in flight |
@@ -878,9 +883,10 @@ spec:
 - A write-only open after another writer's change shows the old version through the buffer
   (its content and size) until its save fails with `ESTALE`.
 - A rewrite is sent whole when the file was not read through this mount, when one of its
-  chunks was evicted from the cache before the `O_TRUNC`, or when it is rewritten in place
-  without truncation. A second rewrite of a large file right after the first downloads it
-  again: the mount keeps its own saves in the cache only up to `whole_file_max_bytes`.
+  ranges was evicted from the cache before the `O_TRUNC`, or when it is rewritten in place
+  without truncation.
+- Files of 8 MiB or less are cached by version: after a small change by another mount, the
+  next read downloads such a file whole again (at most 8 MiB).
 - Each save of a large file writes a full new object on the server (copied inside object
   storage, not sent by the mount), so a database committing often costs object-storage work,
   not network.
@@ -926,8 +932,8 @@ the cold read 0.75 s.
 
 What the request counts rest on:
 
-- A range chunk is fetched once: concurrent reads of the same chunk (the kernel's 128 KiB
-  pieces in flight, a read-ahead) join one request, and each chunk gets at most one
+- A range is fetched once: concurrent reads of the same range (the kernel's 128 KiB
+  pieces in flight, a read-ahead) join one request, and each range gets at most one
   read-ahead. Before this, a cold 50 MB read sent 166–182 ranges for 50 chunks.
 - A repeat recursive walk leaves content out of its subtree pages while the content cache
   has evicted nothing since the walk that brought the content; unchanged files open from

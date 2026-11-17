@@ -13,7 +13,7 @@ use mindmount_mount::{OpenMode, SetAttr};
 
 const MIB: usize = 1024 * 1024;
 
-/// Three range chunks of a pattern with no zero byte, so a zero read back is never a base
+/// Three 1 MiB ranges of a pattern with no zero byte, so a zero read back is never a base
 /// byte. Over the inline limit, so a save is a direct `PUT`; written through the API, so
 /// never in the mount's content cache.
 fn base_bytes() -> Vec<u8> {
@@ -84,7 +84,7 @@ async fn reads_fill_holes_and_never_overwrite_writes() {
     assert_eq!(
         h.counts().since(&before)[RequestKind::Range],
         1,
-        "one range chunk"
+        "one range"
     );
     let mut expected = base.clone();
     expected[MIB + 10..MIB + 13].copy_from_slice(b"XYZ");

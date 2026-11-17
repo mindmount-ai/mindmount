@@ -19,7 +19,7 @@ use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::error::ApiError;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::{EntryMeta, ListResponse};
+use mindmount_proto::types::{EntryMeta, ListResponse, Manifest, WrittenWithManifest};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -108,6 +108,7 @@ request_kinds! {
     List => "list",
     Get => "get",
     Range => "range",
+    Manifest => "manifest",
     Put => "put",
     Patch => "patch",
     Delete => "delete",
@@ -227,6 +228,11 @@ pub struct BatchAnswer {
     pub items: Vec<RemoteResult<Option<Fresh<EntryMeta>>>>,
 }
 
+/// A write's answer with `?manifest`: its record, fresh, and the manifest.
+fn written(answer: WrittenWithManifest) -> (Fresh<EntryMeta>, Manifest) {
+    (Fresh(answer.meta), answer.manifest)
+}
+
 fn item_result(item: BatchItemResult) -> RemoteResult<Option<Fresh<EntryMeta>>> {
     if (200..300).contains(&item.status) {
         return Ok(item.entry.map(Fresh));
@@ -315,6 +321,8 @@ pub struct Remote {
     hold: Mutex<Option<Arc<Hold>>>,
     #[cfg(any(test, feature = "test-seams"))]
     refusal: Mutex<Option<Refusal>>,
+    #[cfg(any(test, feature = "test-seams"))]
+    next_manifest: Mutex<Option<Manifest>>,
 }
 
 /// Test seam: the next request of `kind` is answered with this error without being sent.
@@ -336,6 +344,8 @@ impl Remote {
             hold: Mutex::new(None),
             #[cfg(any(test, feature = "test-seams"))]
             refusal: Mutex::new(None),
+            #[cfg(any(test, feature = "test-seams"))]
+            next_manifest: Mutex::new(None),
         }
     }
 
@@ -376,6 +386,13 @@ impl Remote {
             status,
             error,
         });
+    }
+
+    /// Test seam: the next manifest request is sent, and answered with `manifest` instead of
+    /// the server's (a manifest the test server would not give).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn replace_next_manifest(&self, manifest: Manifest) {
+        *self.next_manifest.lock().unwrap() = Some(manifest);
     }
 
     /// The refusal waiting for a request of `kind`, taken.
@@ -531,6 +548,18 @@ impl Remote {
         .await
     }
 
+    /// The version's manifest (`GET ?manifest`), pinned to it with `If-Match`.
+    pub async fn manifest(&self, path: &FsPath, if_match: &ETag) -> RemoteResult<Manifest> {
+        let answer = self
+            .call(RequestKind::Manifest, self.client.manifest(path, if_match))
+            .await;
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some(replaced) = self.next_manifest.lock().unwrap().take() {
+            return answer.map(|_| replaced);
+        }
+        answer
+    }
+
     /// `content_length` must be set for a streamed body (its upload deadline comes from it).
     /// `content_hash`, the hash of the body, is checked by the server (`422` on a mismatch).
     pub async fn put(
@@ -554,6 +583,31 @@ impl Remote {
             .map(Fresh)
     }
 
+    /// `put`, answered with the written version's manifest too (`?manifest`).
+    pub async fn put_with_manifest(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        content_length: Option<u64>,
+        condition: WriteCondition,
+        key: Uuid,
+        content_hash: Option<ContentHash>,
+    ) -> RemoteResult<(Fresh<EntryMeta>, Manifest)> {
+        let options = WriteOptions {
+            condition,
+            idempotency_key: Some(key),
+            media_type: None,
+            content_length,
+            content_hash,
+        };
+        self.call(
+            RequestKind::Put,
+            self.client.put_with_manifest(path, body, &options),
+        )
+        .await
+        .map(written)
+    }
+
     /// A delta write (`PATCH`) onto `if_match`, building a `result_len`-byte file. The body
     /// is a stream, sent once: a lost answer is retried by the next commit with the same
     /// key.
@@ -573,6 +627,25 @@ impl Remote {
         )
         .await
         .map(Fresh)
+    }
+
+    /// `patch`, answered with the written version's manifest too (`?manifest`).
+    pub async fn patch_with_manifest(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        result_len: u64,
+        if_match: &ETag,
+        expected_hash: Option<ContentHash>,
+        key: Uuid,
+    ) -> RemoteResult<(Fresh<EntryMeta>, Manifest)> {
+        self.call(
+            RequestKind::Patch,
+            self.client
+                .patch_with_manifest(path, body, result_len, if_match, expected_hash, key),
+        )
+        .await
+        .map(written)
     }
 
     pub async fn delete(
@@ -660,7 +733,7 @@ mod tests {
         counters.record(RequestKind::ReadBatch);
         assert_eq!(
             counters.snapshot().to_string(),
-            "stat=0 list=0 get=0 range=0 put=0 patch=0 delete=0 move=2 read_batch=1 batch=0 total=3"
+            "stat=0 list=0 get=0 range=0 manifest=0 put=0 patch=0 delete=0 move=2 read_batch=1 batch=0 total=3"
         );
     }
 

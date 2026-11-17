@@ -1,14 +1,15 @@
 mod binding;
-mod chunk_fetches;
 mod dir;
 mod feed_lines;
 mod file_table;
 mod group_commit;
 mod listings;
 mod lookup;
+mod manifests;
 mod namespace;
 mod own_changes;
 mod prefetcher;
+mod range_fetches;
 mod read;
 mod recent_listings;
 mod rename_gate;
@@ -19,13 +20,14 @@ mod virtual_node;
 mod write;
 
 pub(crate) use binding::Binding;
-pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use feed_lines::KernelCall;
 pub(crate) use file_table::{CachedWhole, FileTable, HandleEpoch, InstalledWrite, KernelCopy};
 use group_commit::GroupCommit;
 use listings::LastListings;
+pub(crate) use manifests::{Layout, Manifests, Piece};
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
+pub(crate) use range_fetches::{FetchFailure, RangeFetch, RangeFetches};
 use recent_listings::RecentListings;
 use rename_gate::{PathPass, RenameGate};
 pub use shutdown::ShutdownReport;
@@ -66,6 +68,8 @@ const BUFFERS_DIR_NAME: &str = "buffers";
 /// A `stat` whose answer was outdated by this mount's own change while in flight is sent
 /// once more.
 const STAT_ATTEMPTS: usize = 2;
+/// Saves whose ranges are copied into the content cache at the same time; more wait.
+const SAVE_WARMS_IN_FLIGHT: usize = 2;
 
 /// All behaviour of the mount, without FUSE types. Cheap to clone.
 #[derive(Clone)]
@@ -84,14 +88,18 @@ pub(crate) struct Inner {
     pub errors: ErrorLog,
     pub next_fh: AtomicU64,
     pub handles: HandleTable<Handle>,
-    /// Whole versions and range chunks, inside `work_dir` (Concurrency model rule 5).
+    /// Whole versions and ranges of chunks, inside `work_dir` (Concurrency model rule 5).
     pub content: ContentCache,
     pub files: FileTable,
     /// Open directories: the listing taken at `opendir`, paged by `readdir`.
     pub dirs: HandleTable<Vec<DirItem>>,
     /// Concurrency model rule 1.
     pub locks: InodeLocks,
-    pub chunk_fetches: ChunkFetches,
+    pub range_fetches: RangeFetches,
+    /// Manifests of large files' versions (chunked-storage spec, "6. The mount").
+    pub manifests: Manifests,
+    /// Bounds the saves whose ranges are being copied into the content cache at once.
+    pub save_warms: tokio::sync::Semaphore,
     pub prefetcher: SubtreePrefetcher,
     /// A background refresh of the root's record is in flight (see `getattr_root`).
     pub refreshing_root: AtomicBool,
@@ -179,7 +187,9 @@ impl MountCore {
             files: FileTable::default(),
             dirs: HandleTable::default(),
             locks: InodeLocks::default(),
-            chunk_fetches: ChunkFetches::default(),
+            range_fetches: RangeFetches::default(),
+            manifests: Manifests::default(),
+            save_warms: tokio::sync::Semaphore::new(SAVE_WARMS_IN_FLIGHT),
             prefetcher: SubtreePrefetcher::new(
                 Arc::clone(&feed),
                 RecursiveDetector::new(config.recursive_window, config.recursive_min_opendirs),
@@ -282,26 +292,35 @@ impl MountCore {
         self.inner.remote.answer_status(kind, status)
     }
 
-    /// Test seam: the next rewrite's signature task pauses before it opens chunk `chunk` of
-    /// its base, until the hold is released.
+    /// Test seam: the next rewrite's signature task pauses before it opens piece `range` of
+    /// its base (numbered from the start of the file), until the hold is released.
     #[cfg(any(test, feature = "test-seams"))]
-    pub fn hold_signature_at(&self, chunk: u64) -> Arc<write::SignatureHold> {
-        let hold = write::SignatureHold::new(chunk);
+    pub fn hold_signature_at(&self, range: u64) -> Arc<write::SignatureHold> {
+        let hold = write::SignatureHold::new(range);
         *self.inner.signature_hold.lock().unwrap() = Some(hold.clone());
         hold
     }
 
-    /// Test seam: evicts chunk `index` of a version from the content cache; whether it was
-    /// cached.
+    /// Test seam: evicts range `index` of chunk `chunk` from the content cache; whether it
+    /// was cached.
     #[cfg(any(test, feature = "test-seams"))]
-    pub fn remove_cached_chunk(
-        &self,
-        node_id: mindmount_proto::ids::NodeId,
-        version: mindmount_proto::ids::Version,
-        index: u64,
-    ) -> bool {
-        let key = crate::content::ContentKey::chunk(node_id, version, index);
+    pub fn remove_cached_range(&self, chunk: uuid::Uuid, index: u8) -> bool {
+        let key = crate::content::ContentKey::range(chunk, index);
         self.inner.content.remove(&key)
+    }
+
+    /// Test seam: whether range `index` of chunk `chunk` is in the content cache.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn range_is_cached(&self, chunk: uuid::Uuid, index: u8) -> bool {
+        let key = crate::content::ContentKey::range(chunk, index);
+        self.inner.content.contains(&key)
+    }
+
+    /// Test seam (see `Remote::replace_next_manifest`): the next manifest request is
+    /// answered with `manifest`.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn replace_next_manifest(&self, manifest: mindmount_proto::types::Manifest) {
+        self.inner.remote.replace_next_manifest(manifest);
     }
 
     /// Test seam (see `Remote::refuse_next`): the next request of `kind` is answered with
@@ -327,10 +346,10 @@ impl MountCore {
         self.inner.remote.counts()
     }
 
-    /// Test seam: range chunks whose fetch is still tracked.
+    /// Test seam: ranges whose fetch is still tracked.
     #[cfg(any(test, feature = "test-seams"))]
-    pub fn chunk_fetches_in_flight(&self) -> usize {
-        self.inner.chunk_fetches.in_flight()
+    pub fn range_fetches_in_flight(&self) -> usize {
+        self.inner.range_fetches.in_flight()
     }
 
     /// Test seam: subtree pages read without inline content (repeat walks).
