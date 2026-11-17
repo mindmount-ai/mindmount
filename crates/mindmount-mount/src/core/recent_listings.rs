@@ -401,9 +401,10 @@ impl RecentListings {
         }
     }
 
-    /// This mount put something at `path` (a save, a create, a move): every folder above it
-    /// whose listing does not name the way down holds an entry its listing never had, so no
-    /// listing of it sent before now is kept (`kept`). Lookups check this mount's changes
+    /// An entry is now at `path`: this mount put it there (a save, a create, a move), or a
+    /// feed line applied it (after `line_added` named it in its folder's listing). Every folder
+    /// above it whose listing does not name the way down holds an entry its listing never had,
+    /// so no listing of it sent before `at` is kept (`kept`). Lookups check this mount's changes
     /// against the listing's request time themselves (`Answer::NotListed`).
     pub fn added_here(&self, path: &FsPath, at: Instant) {
         let mut state = self.state.lock().unwrap();

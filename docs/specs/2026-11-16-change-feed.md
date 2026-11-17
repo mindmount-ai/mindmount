@@ -916,8 +916,9 @@ record, as it does over server answers today.
 
 **Listings.** A listing of a confirmed folder is kept with its entries while the folder is
 subscribed and updated by lines; `readdir` answers from it with no request. A listing sent
-before this mount put an entry in the folder that it does not name is not kept: the line of
-that own change matches the record it left and adds nothing (found during the build: `rm -rf`
+before an entry was put in the folder that it does not name is not kept, whether this mount
+put it there or an applied line did at a depth the listing does not name; the line of an own
+change matches the record it left and adds nothing (found during the build: `rm -rf`
 right after `cp -r` missed the last folders copied). After a `relist`
 the next use of the folder lists it again (decision 13), and that listing replaces the folder's
 listing and every record in it.

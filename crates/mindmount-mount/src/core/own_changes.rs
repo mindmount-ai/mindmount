@@ -76,6 +76,9 @@ impl MountCore {
                 ListingChange::Added(to.clone())
             }
         };
+        // Before the inodes change: from then on the entry is no longer a local one that
+        // `readdir` merges in, so a kept listing without it must already be refused.
+        self.note_added_entry(&listing_change);
         let orphaned = self.apply_to_inodes(path, &change);
         self.apply_to_meta(path, change, &changed);
         if may_empty_folders {
