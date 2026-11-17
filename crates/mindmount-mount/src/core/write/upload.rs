@@ -390,7 +390,7 @@ impl MountCore {
 
     /// A save of a file over `whole_file_max_bytes` asks for the written version's manifest:
     /// the file is read by ranges, and the save warms them (`warm`).
-    fn wants_manifest(&self, result_len: u64) -> bool {
+    pub(in crate::core) fn wants_manifest(&self, result_len: u64) -> bool {
         result_len > self.inner.config.whole_file_max_bytes
     }
 

@@ -6,6 +6,7 @@ mod common;
 
 mod append;
 mod chunk_cache;
+mod copy;
 mod delta;
 mod dirs;
 mod emptied_folders;

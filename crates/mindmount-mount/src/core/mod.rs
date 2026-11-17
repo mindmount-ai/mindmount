@@ -1,4 +1,5 @@
 mod binding;
+mod copy;
 mod dir;
 mod feed_lines;
 mod file_table;

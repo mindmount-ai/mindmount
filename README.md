@@ -659,6 +659,12 @@ How it behaves:
   lost exclusive create). For a new file's queued save, an error reaches `close` only for a descriptor
   opened before the failure, and once; otherwise the next `fsync` of the file reports it. There are no conflict
   copies.
+- `cp a b` (coreutils 9.0+; also Node `fs.copyFile` and Python 3.14 `shutil`) copies a whole
+  file by reference with `copy_file_range`: one request, no bytes sent or downloaded, for any
+  file up to about 4 GiB. The source's unsaved edits are saved first, and `cp` over an
+  existing file replaces the version it truncated. Any other copy call (an offset, part of a
+  file), or a copy the server refuses (the source changed or is gone), is copied by the
+  kernel through read and write.
 - Within one mount, a reader sees writes that are not saved yet.
 - A file replaced by a folder (or the reverse) on another client shows as the new kind;
   descriptors already open on the old file keep reading it and save nothing. A folder made
@@ -887,6 +893,9 @@ spec:
   without truncation.
 - Files of 8 MiB or less are cached by version: after a small change by another mount, the
   next read downloads such a file whole again (at most 8 MiB).
+- A file over about 4 GiB is copied through read and write (a full upload), not by
+  reference: one `copy_file_range` reply cannot carry its size. git, rsync and Python 3.13
+  and older always write their copies.
 - Each save of a large file writes a full new object on the server (copied inside object
   storage, not sent by the mount), so a database committing often costs object-storage work,
   not network.

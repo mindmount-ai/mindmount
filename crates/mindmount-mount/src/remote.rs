@@ -113,6 +113,7 @@ request_kinds! {
     Patch => "patch",
     Delete => "delete",
     Move => "move",
+    Copy => "copy",
     ReadBatch => "read_batch",
     Batch => "batch",
 }
@@ -608,6 +609,31 @@ impl Remote {
         .map(written)
     }
 
+    /// A copy of `source` (at `source_if_match`) to `dest` by reference, with no body,
+    /// answered with the written version's manifest. `condition` guards `dest`; the key lets
+    /// the client retry a transient failure.
+    pub async fn copy(
+        &self,
+        source: &FsPath,
+        source_if_match: &ETag,
+        dest: &FsPath,
+        condition: WriteCondition,
+        key: Uuid,
+    ) -> RemoteResult<(Fresh<EntryMeta>, Manifest)> {
+        let options = WriteOptions {
+            condition,
+            idempotency_key: Some(key),
+            ..WriteOptions::default()
+        };
+        self.call(
+            RequestKind::Copy,
+            self.client
+                .copy(source, Some(source_if_match), dest, &options),
+        )
+        .await
+        .map(written)
+    }
+
     /// A delta write (`PATCH`) onto `if_match`, building a `result_len`-byte file. The body
     /// is a stream, sent once: a lost answer is retried by the next commit with the same
     /// key.
@@ -733,7 +759,7 @@ mod tests {
         counters.record(RequestKind::ReadBatch);
         assert_eq!(
             counters.snapshot().to_string(),
-            "stat=0 list=0 get=0 range=0 manifest=0 put=0 patch=0 delete=0 move=2 read_batch=1 batch=0 total=3"
+            "stat=0 list=0 get=0 range=0 manifest=0 put=0 patch=0 delete=0 move=2 copy=0 read_batch=1 batch=0 total=3"
         );
     }
 

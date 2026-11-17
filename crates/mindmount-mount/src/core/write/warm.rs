@@ -56,7 +56,7 @@ impl BasePieces {
 impl MountCore {
     /// Keeps the manifest a save answered as its version's, if it describes that version;
     /// the version's layout, to warm the cache with.
-    pub(super) fn keep_saved_manifest(
+    pub(in crate::core) fn keep_saved_manifest(
         &self,
         meta: &EntryMeta,
         manifest: Manifest,

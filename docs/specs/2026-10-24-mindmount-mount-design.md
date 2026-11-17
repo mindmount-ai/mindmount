@@ -703,9 +703,47 @@ Request counts:
 | Editor-style save (temp file, fsync, rename) | 1 batch (the `fsync` sends it) + 1 move; no extra `PUT` for an exclusive temp file unless its name is on the immediate-claim list |
 | `touch new` | one save in a batch (empty) |
 | `rm -r` of a server tree | no request per file: the deletes go in batches; `rmdir` answers locally |
+| `cp a b` (coreutils 9.0+, any size up to about 4 GiB) | 1 copy request by reference (see "Copies"); no bytes sent or downloaded |
 | `ls`, `cat`, `stat` of a name in a folder just made | no request for a name the mount does not know |
 
 A batch is one request, however many files it carries (up to 1,000 or 64 MiB of bodies).
+
+### Copies
+
+`copy_file_range` (FUSE, kernel 4.20+) copies a whole file by reference: the server copies
+the source's manifest (or its inline content), and no byte goes through the mount. `cp`
+(coreutils 9.0+), Node `fs.copyFile` (libuv 1.39+) and Python 3.14 `shutil` reach it; git,
+rsync and Python 3.13 and older write the copy through read and write.
+
+- **A whole-file copy** is a call with `off_in = off_out = 0`, a destination of size 0 with
+  no unsaved bytes (nothing written; a pending `O_TRUNC` or create counts as empty), a `len`
+  of at least the source's size, and a size that fits `u32` (`fuser` 0.18's
+  `ReplyWrite::written`). The kernel caps one call at `u32::MAX` rounded down to the page
+  size (`fuse_write_out.size` is 32 bits), so a file over about 4 GiB arrives with a short
+  `len` and is not a whole-file copy. There is no continuation across calls.
+- **Then the mount**, for a source that is a file: saves the source's unsaved edits first;
+  waits, holding nothing, for the queue's pending create, save or delete of the destination
+  path (as an immediate claim waits for a queued delete); sends one `PUT` with
+  `x-mindmount-copy-source` and `x-mindmount-copy-source-if-match` (the version the source's
+  handle shows, or the one just saved), no body, `?manifest`, and `If-None-Match: *` when the
+  destination is not on the server, else `If-Match` of the version its empty state replaces
+  (for `cp` over an existing file, the version its pending `O_TRUNC` would replace; the
+  pending truncate is dropped). The destination's write state becomes the copied version,
+  clean: its `close` and last release save nothing, so `cp`'s release never uploads an empty
+  file over the copy. Its ranges have the source's chunk ids, so nothing new is cached; its
+  manifest is kept. The call answers the source's size.
+- **Every other call** (an offset, a short `len`, a destination with bytes, a source that is
+  not a file), and every failure before the copy commits (`412`: the source changed; `404`:
+  it is gone or unreadable; a failed save of the source; the network), answers
+  `EOPNOTSUPP`. The kernel then copies that call itself through FUSE read and write
+  (`fuse_copy_file_range` falls back to a splice copy), so the program's call succeeds and
+  unsaved source bytes are read from this mount. The handler never answers `ENOSYS`, which
+  would turn copies off for the whole connection.
+- **The 64-bit request.** Kernels with `FUSE_COPY_FILE_RANGE_64` send it first; `fuser` 0.18
+  does not know the opcode and answers `ENOSYS`, and the kernel then sends the 32-bit
+  request for this and every later call on the connection (checked against Linux 7.0's
+  `fs/fuse/file.c`).
+- The handler uses the source's and the destination's folders, as open, read and write do.
 
 ### The base ETag
 
@@ -1021,6 +1059,9 @@ has no fixed capacity, and tools that check free space before writing then go ah
   can diff: the first save warmed the cache with every range it held.
 - **A database-like file writes a full new object per save** on the server (copied inside
   object storage, so it costs no network from the mount); chunked storage would fix it.
+- **A file over about 4 GiB is not copied by reference**: one `copy_file_range` reply cannot
+  carry its size, so the kernel copies it through read and write, a full upload. Only a call
+  that covers the whole file is a copy by reference; other tools write the copy.
 - **`>>` onto a file within the inline limit** reads it (from the cache, or one ranged read) and
   saves it whole through group commit: deltas are for files over the inline limit.
 
