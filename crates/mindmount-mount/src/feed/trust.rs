@@ -32,7 +32,10 @@ pub struct RecordFacts {
 /// - **The folder is confirmed on a connection whose last cursor's snapshot is younger than
 ///   `metadata_freshness`.** A confirmation means the catch-up ran on that connection, and its
 ///   cursor means every row up to the snapshot arrived; counting from the snapshot (arrival −
-///   `age_ms`), not the arrival, keeps a slow check from stretching trust (decision 8). A
+///   `age_ms` − the transit bound, `FeedState::on_cursor`), not the arrival, keeps a slow
+///   check or a slow network from stretching trust (decision 8). The transit bound is the
+///   largest round trip of the connection's last pings, or its connect round trip before the
+///   first pong. A
 ///   setting below about the check interval plus a check's age lets trust lapse between
 ///   heartbeats: the user's choice. The connection is the current one or, during a reconnect,
 ///   the previous one: a new connection's cursors do not cover a folder before it confirmed it
@@ -199,6 +202,60 @@ mod tests {
         feed.on_cursor("slow check".into(), ms(600), t0 + ms(2_000));
         assert!(valid(&answer(t0), &feed, t0 + ms(2_300)));
         assert!(!valid(&answer(t0), &feed, t0 + ms(2_500)));
+    }
+
+    /// `/a` confirmed as in `confirmed_with`, with these round trips measured on its connection
+    /// before its cursor arrived at `t0 + 2 s` with `age_ms` 0.
+    fn confirmed_after(t0: Instant, connect: Duration, pings: &[u64]) -> FeedState {
+        let mut feed = FeedState::new(FRESHNESS);
+        feed.on_reconnect(1);
+        feed.on_connect_round_trip(connect);
+        feed.on_hello("hello".into(), 2_000, 20, t0);
+        feed.subscribe_on_use(&folder(), t0);
+        feed.take_subscribes();
+        feed.on_confirmed(&[folder()], &[], t0);
+        for ping in pings {
+            feed.on_ping_round_trip(ms(*ping));
+        }
+        feed.on_cursor("c".into(), Duration::ZERO, t0 + ms(2_000));
+        feed
+    }
+
+    #[test]
+    fn the_transit_counts_into_the_snapshot_age() {
+        let t0 = Instant::now();
+        let feed = confirmed_after(t0, ms(5), &[300]);
+        let arrival = t0 + ms(2_000);
+        // 900 ms after arrival − age, but the cursor may have spent up to 300 ms on the way.
+        assert!(valid(&answer(t0), &feed, arrival + ms(699)));
+        assert!(!valid(&answer(t0), &feed, arrival + ms(900)));
+    }
+
+    #[test]
+    fn the_largest_of_the_last_round_trips_bounds_the_transit() {
+        let t0 = Instant::now();
+        let arrival = t0 + ms(2_000);
+        // A fast ping after a slow one: the slow one still counts.
+        let feed = confirmed_after(t0, ms(5), &[300, 10]);
+        assert!(!valid(&answer(t0), &feed, arrival + ms(900)));
+        // Once ROUND_TRIPS_KEPT fast pings followed it, the slow one is gone.
+        let fast = [10; crate::feed::state::ROUND_TRIPS_KEPT];
+        let feed = confirmed_after(t0, ms(5), &[[300].as_slice(), &fast].concat());
+        assert!(valid(&answer(t0), &feed, arrival + ms(900)));
+    }
+
+    #[test]
+    fn before_the_first_pong_the_connect_round_trip_bounds_the_transit() {
+        let t0 = Instant::now();
+        let arrival = t0 + ms(2_000);
+        let feed = confirmed_after(t0, ms(300), &[]);
+        assert!(valid(&answer(t0), &feed, arrival + ms(699)));
+        assert!(!valid(&answer(t0), &feed, arrival + ms(900)));
+        let feed = confirmed_after(t0, ms(300), &[10]);
+        assert!(
+            valid(&answer(t0), &feed, arrival + ms(900)),
+            "a pong replaces it"
+        );
     }
 
     #[test]

@@ -249,7 +249,12 @@ impl Runner {
 
     /// One connection, from `hello` to its end.
     async fn session(&mut self, mut connection: FeedConnection) -> Outcome {
-        let resubscribes = self.feed.state().on_reconnect(self.connection);
+        let resubscribes = {
+            let mut state = self.feed.state();
+            let resubscribes = state.on_reconnect(self.connection);
+            state.on_connect_round_trip(connection.connect_round_trip());
+            resubscribes
+        };
         let hello = tokio::select! {
             biased;
             _ = self.stopped.changed() => Event::Stop,
@@ -341,6 +346,8 @@ impl Runner {
                     return self.failed(connection, error, going_away, true).await;
                 }
                 Event::Message(Some(Ok(message))) => {
+                    // A pong read before this message bounds its transit (`on_cursor`).
+                    self.note_round_trips(&mut connection);
                     if let ServerMessage::GoingAway { reason } = message {
                         going_away = Some(reason);
                         continue;
@@ -362,6 +369,18 @@ impl Runner {
                     }
                 }
             }
+        }
+    }
+
+    /// Hands the ping round trips the connection measured to the feed state.
+    fn note_round_trips(&self, connection: &mut FeedConnection) {
+        let round_trips = connection.take_ping_round_trips();
+        if round_trips.is_empty() {
+            return;
+        }
+        let mut state = self.feed.state();
+        for round_trip in round_trips {
+            state.on_ping_round_trip(round_trip);
         }
     }
 

@@ -1,7 +1,7 @@
 //! Which folders the mount subscribed, on which connection and from which cursor (spec "5. The
 //! mount", "Subscribing"; decisions 5, 7 and 12).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use mindmount_proto::feed::{EndReason, RefuseReason, Refused};
@@ -12,6 +12,11 @@ pub const DEFAULT_MAX_FOLDERS: usize = 2_000;
 /// A subscription ends this long after its folder's last use, until `hello` names the server's
 /// `idle_secs`.
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(20);
+
+/// The ping round trips a connection keeps; the largest bounds the transit delay of a cursor.
+/// Several, so one fast ping after a slow one does not shrink the margin while the network may
+/// still be slow.
+pub const ROUND_TRIPS_KEPT: usize = 4;
 
 /// A folder refused `not_visible` is subscribed again at a use this long after the refusal,
 /// not sooner. A folder this mount just created may reach the server's subscribe before its
@@ -68,9 +73,15 @@ pub struct ConnectionFeed {
     /// The last cursor received on this connection (`hello` or `cursor`): folders confirmed
     /// here have every row up to it, so they resubscribe from it after a reconnect.
     pub last_cursor: Option<String>,
-    /// When the snapshot of the last `cursor` message was taken: its arrival − `age_ms`
-    /// (decision 8). `None` until the first `cursor` message.
+    /// When the snapshot of the last `cursor` message was taken, at the latest: its arrival −
+    /// `age_ms` − the transit bound (decision 8). `age_ms` covers the server's side only; the
+    /// message also spent its transit on the network, which the transit bound covers. `None`
+    /// until the first `cursor` message.
     pub last_snapshot_at: Option<Instant>,
+    /// The round trip of the websocket connect (TCP, TLS and the upgrade).
+    pub connect_round_trip: Duration,
+    /// The round trips of the last `ROUND_TRIPS_KEPT` pings, oldest first.
+    pub ping_round_trips: VecDeque<Duration>,
 }
 
 impl ConnectionFeed {
@@ -79,7 +90,19 @@ impl ConnectionFeed {
             id,
             last_cursor: None,
             last_snapshot_at: None,
+            connect_round_trip: Duration::ZERO,
+            ping_round_trips: VecDeque::with_capacity(ROUND_TRIPS_KEPT),
         }
+    }
+
+    /// An upper bound on a message's one-way transit: the largest of the last pings' round
+    /// trips, or the connect's round trip before the first pong.
+    pub fn transit_bound(&self) -> Duration {
+        self.ping_round_trips
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.connect_round_trip)
     }
 }
 
@@ -306,14 +329,33 @@ impl FeedState {
         self.hold(cursor, now);
     }
 
-    /// A `cursor` message arrived at `now`; its snapshot was taken `age` before.
+    /// A `cursor` message arrived at `now`; the server took its snapshot `age` before it sent
+    /// it. The snapshot time also subtracts the current connection's transit bound, so a slow
+    /// network never stretches trust past `metadata_freshness` after the real snapshot.
     pub fn on_cursor(&mut self, cursor: String, age: Duration, now: Instant) {
         if let Some(current) = &mut self.current {
             current.last_cursor = Some(cursor.clone());
             // No instant that far back: no trust rather than trust counted from a later time.
-            current.last_snapshot_at = now.checked_sub(age);
+            current.last_snapshot_at = now.checked_sub(age + current.transit_bound());
         }
         self.hold(cursor, now);
+    }
+
+    /// The current connection opened after a connect round trip of `round_trip`.
+    pub fn on_connect_round_trip(&mut self, round_trip: Duration) {
+        if let Some(current) = &mut self.current {
+            current.connect_round_trip = round_trip;
+        }
+    }
+
+    /// A pong on the current connection ended a ping round trip of `round_trip`.
+    pub fn on_ping_round_trip(&mut self, round_trip: Duration) {
+        if let Some(current) = &mut self.current {
+            if current.ping_round_trips.len() == ROUND_TRIPS_KEPT {
+                current.ping_round_trips.pop_front();
+            }
+            current.ping_round_trips.push_back(round_trip);
+        }
     }
 
     /// A `confirmed` message arrived on the current connection at `now`.
