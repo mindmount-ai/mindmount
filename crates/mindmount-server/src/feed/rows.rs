@@ -15,6 +15,7 @@ use sqlx::{AssertSqlSafe, PgExecutor, PgPool, Postgres, Transaction};
 use crate::db::scope_to_tenant;
 use crate::error::{AppResult, DbContext};
 use crate::store::ids::TenantId;
+use crate::telemetry;
 
 /// How long one statement of a check may run. A check stuck on a lock fails, sends no cursor,
 /// and the next one retries from the same snapshot.
@@ -34,6 +35,7 @@ impl FeedSnapshot {
     /// refuses it: a cursor the mount sent that is not a snapshot is answered `start_over`,
     /// and never reaches a read.
     pub async fn parse(conn: impl PgExecutor<'_>, text: &str) -> AppResult<Option<Self>> {
+        telemetry::count_feed_statements(1);
         let parsed = sqlx::query_scalar("SELECT $1::pg_snapshot::text")
             .bind(text)
             .fetch_one(conn)
@@ -48,6 +50,7 @@ impl FeedSnapshot {
     /// The database's snapshot now, outside any check: the starting snapshot of an instance
     /// that has none (spec decision 12).
     pub async fn current(conn: impl PgExecutor<'_>) -> AppResult<Self> {
+        telemetry::count_feed_statements(1);
         sqlx::query_scalar("SELECT pg_current_snapshot()::text")
             .fetch_one(conn)
             .await
@@ -124,6 +127,7 @@ fn open_check_sql() -> AssertSqlSafe<String> {
 pub async fn open_check(
     pool: &PgPool,
 ) -> AppResult<(Transaction<'static, Postgres>, FeedSnapshot)> {
+    telemetry::count_feed_statements(1);
     let mut tx = pool
         .begin_with(open_check_sql())
         .await
@@ -155,6 +159,7 @@ pub async fn new_rows(
     tx: &mut Transaction<'static, Postgres>,
     since: &FeedSnapshot,
 ) -> AppResult<Vec<FeedRow>> {
+    telemetry::count_feed_statements(1);
     sqlx::query_as("SELECT * FROM mindmount_feed_rows($1::pg_snapshot)")
         .bind(since.as_str())
         .fetch_all(&mut **tx)
@@ -229,6 +234,8 @@ pub async fn tenant_rows_between(
     if from.xmax() > until.xmax() {
         return Ok(CatchUp::StartOver);
     }
+    telemetry::count_feed_statements(2);
+    telemetry::count_feed_catch_up();
     scope_to_tenant(tx, tenant).await?;
     let one_over_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
     let rows: Vec<FeedRow> = sqlx::query_as(CATCH_UP_SQL)

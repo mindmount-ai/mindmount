@@ -608,7 +608,9 @@ it with 1013 and drops its subscriptions.
 **Metrics** (the existing telemetry): `mindmount_feed_connections`, `mindmount_feed_folders`,
 `mindmount_feed_lines_total{kind}` (the report's `relist` count, decision 13), `mindmount_feed_frames_total`,
 `mindmount_feed_start_overs_total`, `mindmount_feed_check_seconds` (histogram, per check),
-`mindmount_feed_rows_read_total`.
+`mindmount_feed_rows_read_total`, `mindmount_feed_statements_total` (statements sent to Postgres:
+the checks', the catch-ups' and the feeds' opening snapshots) and `mindmount_feed_catch_ups_total`
+(catch-up reads).
 
 ### 4. The client
 

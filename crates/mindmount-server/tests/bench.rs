@@ -434,3 +434,864 @@ async fn server_side_targets() {
         .collect();
     assert!(missed.is_empty(), "missed targets: {}", missed.join(", "));
 }
+
+// --- the change feed's check (spec `docs/specs/2026-11-16-change-feed.md`, "Cost of a check") --
+
+/// Tenants with a root; the hubs below subscribe one folder in the first 1, 1,000 or all of
+/// them, each with its own caller.
+const FEED_TENANTS: usize = 10_000;
+const SUBSCRIBED_TENANT_COUNTS: [usize; 3] = [1, 1_000, FEED_TENANTS];
+/// The hub of the long-transaction case.
+const LONG_TRANSACTION_HUB: usize = 1_000;
+/// Tenants whose files change in the 1,000-changes case; the first tenants of the list.
+const WRITER_TENANTS: usize = 100;
+const FILES_PER_WRITER: usize = 25;
+/// Tenants with no subscription that write in the long-transaction case; the last tenants of
+/// the list, so never in a hub.
+const UNSUBSCRIBED_WRITERS: usize = 50;
+/// Committed transactions of one change per tenant before measuring, so every partition of
+/// `changes` holds rows and `xid` many values.
+const HISTORY_ROUNDS: usize = 10;
+/// 1,000 changes a second at the 250 ms check interval.
+const ROWS_PER_CHECK: usize = 250;
+const MEASURED_CHECKS: usize = 100;
+/// Untimed checks after the pool's connections are warm, so each has run a check's
+/// statements a few times and settled its plans.
+const WARM_UP_CHECKS: usize = 40;
+const NO_CHANGE_BUDGET: Duration = Duration::from_millis(2);
+const CHANGES_BUDGET: Duration = Duration::from_millis(20);
+/// The subscribed folder: the writers' files are in it.
+const WATCHED_FOLDER: &str = "/w";
+/// A tenant holding most of its partition: rounds of rows, one transaction each.
+const LARGE_TENANT_ROUNDS: usize = 30;
+const LARGE_TENANT_ROWS_PER_ROUND: usize = 10_000;
+const CATCH_UP_CALLS: usize = 10;
+const CATCH_UP_STATEMENT: &str = "bench_catch_up";
+/// Rounds over the three index sets, each round timing batches and small writes per set.
+const INDEX_COST_ROUNDS: usize = 3;
+const INDEX_COST_BATCHES: usize = 3;
+const INDEX_COST_WRITES: usize = 30;
+const FAN_OUT_CONNECTIONS: usize = 1_000;
+const FAN_OUT_CURSORS: usize = 20;
+const FAN_OUT_FOLDER: &str = "/fan";
+/// How long cursors are collected once every connection is confirmed: about 28 checks.
+const FAN_OUT_WINDOW: Duration = Duration::from_secs(7);
+/// Less than half the 250 ms check interval: arrivals closer than this are one check's.
+const BURST_GAP: Duration = Duration::from_millis(100);
+const FEED_WAIT: Duration = Duration::from_secs(120);
+
+const ROWS_READ_METRIC: &str = "mindmount_feed_rows_read_total";
+const STATEMENTS_METRIC: &str = "mindmount_feed_statements_total";
+
+/// Owner-run seeding statements; `$1` is an array of tenants.
+const SEED_ROOTS_SQL: &str =
+    "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+     SELECT u, u, '/', 'dir', u, 's', 's'
+     FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, $1)) g
+     RETURNING tenant_id";
+const SEED_WRITER_FILES_SQL: &str =
+    "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text,
+                        content_hash, size_bytes, created_by, modified_by)
+     SELECT t, '/w/f' || i || '.md', 'file', t, 'x', sha256(int8send(i)), 1, 's', 's'
+     FROM unnest($1::uuid[]) t CROSS JOIN generate_series(1, $2) i
+     RETURNING tenant_id, id, path";
+const SEED_READERS_SQL: &str =
+    "INSERT INTO acl_entries (tenant_id, acl_node_id, principal_type, principal_id,
+                              can_read, can_write, granted_by)
+     SELECT t, t, 'user', 'reader-' || t, true, false, 's' FROM unnest($1::uuid[]) t";
+const SEED_HISTORY_SQL: &str =
+    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+     SELECT t, gen_random_uuid(), t, 'write', '/', t, 's' FROM unnest($1::uuid[]) t";
+/// One transaction of change rows: (tenant, node, path); the carrier is the tenant's root.
+const INSERT_CHANGES_SQL: &str =
+    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+     SELECT t, gen_random_uuid(), n, 'write', p, t, 'bench'
+     FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS r(t, n, p)";
+const SEED_LARGE_TENANT_SQL: &str =
+    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+     SELECT $1, gen_random_uuid(), $1, 'write', '/big/' || i, $1, 's'
+     FROM generate_series(1, $2) i";
+
+/// A change row to write: tenant, node, path.
+type ChangeRow = (uuid::Uuid, uuid::Uuid, String);
+
+async fn insert_changes(owner: &sqlx::PgPool, rows: &[ChangeRow]) {
+    let tenants: Vec<uuid::Uuid> = rows.iter().map(|row| row.0).collect();
+    let nodes: Vec<uuid::Uuid> = rows.iter().map(|row| row.1).collect();
+    let paths: Vec<&str> = rows.iter().map(|row| row.2.as_str()).collect();
+    sqlx::query(INSERT_CHANGES_SQL)
+        .bind(&tenants)
+        .bind(&nodes)
+        .bind(&paths)
+        .execute(owner)
+        .await
+        .unwrap();
+}
+
+/// The caller of a seeded tenant: a reader of its root, so each tenant is its own group and
+/// the check reads its readable carriers, as for an ordinary token.
+fn feed_reader(tenant: uuid::Uuid) -> mindmount_server::auth::Caller {
+    mindmount_server::auth::Caller {
+        principal: format!("reader-{tenant}"),
+        groups: Vec::new(),
+        scopes: mindmount_server::auth::Scopes::parse("fs:read fs:write"),
+        paths: None,
+    }
+}
+
+/// One connection per tenant, each subscribing `WATCHED_FOLDER`.
+fn hub_of(tenants: &[uuid::Uuid]) -> mindmount_server::feed::hub::Hub {
+    use mindmount_server::feed::hub::{ConnectionId, Hub};
+    let mut hub = Hub::new();
+    for (n, tenant) in (1_u64..).zip(tenants) {
+        let conn = ConnectionId(n);
+        hub.register(
+            conn,
+            mindmount_server::store::ids::TenantId::new(*tenant),
+            feed_reader(*tenant),
+        );
+        hub.subscribe(conn, &[p(WATCHED_FOLDER)]);
+    }
+    hub
+}
+
+/// The sum of a counter's samples in the process's metrics.
+async fn metric_total(name: &str) -> f64 {
+    mindmount_server::telemetry::render_metrics()
+        .await
+        .lines()
+        .filter(|line| {
+            line.strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with([' ', '{']))
+        })
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum()
+}
+
+/// A check's snapshot, taken as the check takes it.
+async fn check_snapshot(app: &TestApp) -> mindmount_server::feed::rows::FeedSnapshot {
+    let (tx, snapshot) = mindmount_server::feed::rows::open_check(app.state.db.pool())
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    snapshot
+}
+
+/// Every pooled connection runs the check's read once, so each has its generic plan.
+async fn warm_feed_connections(app: &TestApp) {
+    let connections = app.state.config.limits.database.db_max_connections as usize;
+    let mut opened = join_all((0..connections).map(|_| app.state.db.pool().acquire())).await;
+    for conn in &mut opened {
+        let conn = conn.as_mut().unwrap();
+        sqlx::query("SELECT count(*) FROM mindmount_feed_rows(pg_current_snapshot())")
+            .execute(&mut **conn)
+            .await
+            .unwrap();
+    }
+}
+
+/// What a measured case does between two checks.
+enum BetweenChecks<'a> {
+    Nothing,
+    /// `ROWS_PER_CHECK` rows spread over these tenants' files, `(tenant, node, path)` each.
+    WriteFiles(&'a [Vec<ChangeRow>]),
+    /// `ROWS_PER_CHECK` rows spread over these tenants, none subscribed.
+    WriteUnsubscribed(&'a [uuid::Uuid]),
+}
+
+impl BetweenChecks<'_> {
+    fn rows(&self, round: usize) -> Vec<ChangeRow> {
+        match self {
+            Self::Nothing => Vec::new(),
+            Self::WriteFiles(files) => (0..ROWS_PER_CHECK)
+                .map(|i| {
+                    let tenant_files = &files[i % files.len()];
+                    let file = (round * 3 + i / files.len()) % tenant_files.len();
+                    tenant_files[file].clone()
+                })
+                .collect(),
+            Self::WriteUnsubscribed(tenants) => (0..ROWS_PER_CHECK)
+                .map(|i| {
+                    let path = format!("/x/r{round}-{i}.md");
+                    (tenants[i % tenants.len()], uuid::Uuid::new_v4(), path)
+                })
+                .collect(),
+        }
+    }
+}
+
+struct FeedGate {
+    name: String,
+    median: Duration,
+    p99: Duration,
+    budget: Duration,
+    rows_per_check: f64,
+    statements_per_check: f64,
+    /// A condition besides the budget, such as nothing rescanned.
+    also: Option<(String, bool)>,
+}
+
+impl FeedGate {
+    fn passed(&self) -> bool {
+        self.median <= self.budget && self.also.as_ref().is_none_or(|(_, ok)| *ok)
+    }
+}
+
+/// `MEASURED_CHECKS` checks of `hub` after `WARM_UP_CHECKS` untimed ones, `between` before
+/// each; returns the samples, rows read per check and statements per check.
+async fn measure_checks(
+    app: &TestApp,
+    hub: &mut mindmount_server::feed::hub::Hub,
+    between: &BetweenChecks<'_>,
+) -> (Vec<Duration>, f64, f64) {
+    let owner = app.owner_pool().await;
+    let mut since = check_snapshot(app).await;
+    let mut samples = Vec::with_capacity(MEASURED_CHECKS);
+    let mut rows_before = 0.0;
+    let mut statements_before = 0.0;
+    for round in 0..WARM_UP_CHECKS + MEASURED_CHECKS {
+        if round == WARM_UP_CHECKS {
+            rows_before = metric_total(ROWS_READ_METRIC).await;
+            statements_before = metric_total(STATEMENTS_METRIC).await;
+        }
+        let rows = between.rows(round);
+        if !rows.is_empty() {
+            insert_changes(owner, &rows).await;
+        }
+        let started = Instant::now();
+        let outcome = mindmount_server::feed::check::run_once(&app.state, hub, &since, Vec::new())
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        since = outcome.snapshot;
+        if round >= WARM_UP_CHECKS {
+            samples.push(took);
+        }
+    }
+    let checks = MEASURED_CHECKS as f64;
+    let rows = (metric_total(ROWS_READ_METRIC).await - rows_before) / checks;
+    let statements = (metric_total(STATEMENTS_METRIC).await - statements_before) / checks;
+    (samples, rows, statements)
+}
+
+fn feed_gate(
+    name: String,
+    mut samples: Vec<Duration>,
+    budget: Duration,
+    rows_per_check: f64,
+    statements_per_check: f64,
+) -> FeedGate {
+    FeedGate {
+        name,
+        median: percentile(&mut samples, 0.5),
+        p99: percentile(&mut samples, 0.99),
+        budget,
+        rows_per_check,
+        statements_per_check,
+        also: None,
+    }
+}
+
+/// The seeded tenants: roots for all, files and a reader grant for the writers (the first
+/// `WRITER_TENANTS`), and `HISTORY_ROUNDS` committed changes each. Returns the tenants and
+/// each writer's files as change rows.
+async fn seed_feed_tenants(app: &TestApp) -> (Vec<uuid::Uuid>, Vec<Vec<ChangeRow>>) {
+    let owner = app.owner_pool().await;
+    let tenants: Vec<uuid::Uuid> = sqlx::query_scalar(SEED_ROOTS_SQL)
+        .bind(i64::try_from(FEED_TENANTS).unwrap())
+        .fetch_all(owner)
+        .await
+        .unwrap();
+    let writers = &tenants[..WRITER_TENANTS];
+    let files: Vec<(uuid::Uuid, uuid::Uuid, String)> = sqlx::query_as(SEED_WRITER_FILES_SQL)
+        .bind(writers)
+        .bind(i64::try_from(FILES_PER_WRITER).unwrap())
+        .fetch_all(owner)
+        .await
+        .unwrap();
+    let writer_files = writers
+        .iter()
+        .map(|writer| {
+            files
+                .iter()
+                .filter(|file| file.0 == *writer)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    sqlx::query(SEED_READERS_SQL)
+        .bind(&tenants)
+        .execute(owner)
+        .await
+        .unwrap();
+    for _ in 0..HISTORY_ROUNDS {
+        sqlx::query(SEED_HISTORY_SQL)
+            .bind(&tenants)
+            .execute(owner)
+            .await
+            .unwrap();
+    }
+    app.owner_raw("ANALYZE nodes; ANALYZE changes; ANALYZE acl_entries;")
+        .await;
+    (tenants, writer_files)
+}
+
+/// What a check's statements cost alone on a warm pooled connection: a `SELECT 1` round trip
+/// and the check's read with nothing new, for reading the gates against this machine.
+async fn feed_read_floor(app: &TestApp) -> String {
+    let mut conn = app.state.db.pool().acquire().await.unwrap();
+    let since = check_snapshot(app).await;
+    let mut round_trips = Vec::with_capacity(POINT_SAMPLES);
+    let mut reads = Vec::with_capacity(POINT_SAMPLES);
+    for _ in 0..POINT_SAMPLES {
+        let started = Instant::now();
+        sqlx::query("SELECT 1").execute(&mut *conn).await.unwrap();
+        round_trips.push(started.elapsed());
+        let started = Instant::now();
+        sqlx::query("SELECT * FROM mindmount_feed_rows($1::pg_snapshot)")
+            .bind(since.as_str())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        reads.push(started.elapsed());
+    }
+    format!(
+        "floor on a warm connection: SELECT 1 p50 {:.2?}, mindmount_feed_rows with nothing new p50 {:.2?} p99 {:.2?}",
+        percentile(&mut round_trips, 0.5),
+        percentile(&mut reads, 0.5),
+        percentile(&mut reads, 0.99)
+    )
+}
+
+/// The statements other roles than the owner (the app) ran since the last reset, by total time: what a check with
+/// changes spends its time on.
+async fn print_statement_breakdown(app: &TestApp) {
+    let rows: Vec<(String, i64, f64, f64)> = sqlx::query_as(
+        "SELECT regexp_replace(left(query, 70), '\\s+', ' ', 'g'), calls,
+                mean_exec_time, total_exec_time
+         FROM pg_stat_statements
+         WHERE userid <> (SELECT oid FROM pg_roles WHERE rolname = current_user)
+         ORDER BY total_exec_time DESC LIMIT 8",
+    )
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    println!("  statements of the 1,000-changes case, by total time (calls, mean ms in Postgres):");
+    for (query, calls, mean, _) in rows {
+        println!("    {calls:>7} {mean:>8.3}  {query}");
+    }
+}
+
+/// The no-change, long-transaction and 1,000-changes gates.
+async fn check_cost_gates(
+    app: &TestApp,
+    tenants: &[uuid::Uuid],
+    writer_files: &[Vec<ChangeRow>],
+) -> Vec<FeedGate> {
+    let mut gates = Vec::new();
+    for count in SUBSCRIBED_TENANT_COUNTS {
+        let mut hub = hub_of(&tenants[..count]);
+        let (samples, rows, statements) =
+            measure_checks(app, &mut hub, &BetweenChecks::Nothing).await;
+        gates.push(feed_gate(
+            format!("no changes, {count} tenants subscribed"),
+            samples,
+            NO_CHANGE_BUDGET,
+            rows,
+            statements,
+        ));
+    }
+
+    let unsubscribed = &tenants[tenants.len() - UNSUBSCRIBED_WRITERS..];
+    // Its own connection: the owner pool is small, and the case writes through it meanwhile.
+    let long_pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+    let mut long = long_pool.begin().await.unwrap();
+    sqlx::query(INSERT_CHANGES_SQL)
+        .bind(&unsubscribed[..1])
+        .bind(vec![uuid::Uuid::new_v4()])
+        .bind(vec!["/x/long.md"])
+        .execute(&mut *long)
+        .await
+        .unwrap();
+    let mut hub = hub_of(&tenants[..LONG_TRANSACTION_HUB]);
+    let (samples, rows, statements) = measure_checks(
+        app,
+        &mut hub,
+        &BetweenChecks::WriteUnsubscribed(unsubscribed),
+    )
+    .await;
+    long.commit().await.unwrap();
+    long_pool.close().await;
+    let mut gate = feed_gate(
+        format!(
+            "one transaction open, {UNSUBSCRIBED_WRITERS} unsubscribed tenants write \
+             {ROWS_PER_CHECK} rows a check, {LONG_TRANSACTION_HUB} tenants subscribed"
+        ),
+        samples,
+        NO_CHANGE_BUDGET,
+        rows,
+        statements,
+    );
+    // Each check reads the rows written since the last one, never the open transaction's
+    // window again.
+    let rescanned = rows > ROWS_PER_CHECK as f64;
+    gate.also = Some((
+        format!("rows read per check at most {ROWS_PER_CHECK} (nothing rescanned)"),
+        !rescanned,
+    ));
+    gates.push(gate);
+
+    let mut hub = hub_of(tenants);
+    sqlx::query("SELECT pg_stat_statements_reset()")
+        .execute(app.owner_pool().await)
+        .await
+        .unwrap();
+    let (samples, rows, statements) =
+        measure_checks(app, &mut hub, &BetweenChecks::WriteFiles(writer_files)).await;
+    print_statement_breakdown(app).await;
+    gates.push(feed_gate(
+        format!(
+            "{ROWS_PER_CHECK} rows a check over {WRITER_TENANTS} subscribed tenants \
+             (1,000 a second), {FEED_TENANTS} tenants subscribed"
+        ),
+        samples,
+        CHANGES_BUDGET,
+        rows,
+        statements,
+    ));
+    gates
+}
+
+/// Every `changes_*` index a JSON plan reads, and its execution time when it ran.
+fn plan_indexes(plan: &serde_json::Value, into: &mut BTreeSet<String>) {
+    match plan {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                match (key.as_str(), value) {
+                    ("Index Name", serde_json::Value::String(name))
+                        if name.starts_with("changes_") =>
+                    {
+                        into.insert(name.clone());
+                    }
+                    _ => plan_indexes(value, into),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|item| plan_indexes(item, into)),
+        _ => {}
+    }
+}
+
+fn describe_plan(plan: &serde_json::Value) -> String {
+    let mut indexes = BTreeSet::new();
+    plan_indexes(plan, &mut indexes);
+    // Partition indexes differ only by partition; one name per kind reads better.
+    let kinds: BTreeSet<String> = indexes
+        .iter()
+        .map(|name| {
+            match name
+                .split_once('_')
+                .and_then(|(_, rest)| rest.split_once('_'))
+            {
+                Some((_, kind)) => kind.to_owned(),
+                None => name.clone(),
+            }
+        })
+        .collect();
+    let time = plan[0]["Execution Time"].as_f64().unwrap_or(f64::NAN);
+    format!(
+        "{} in {time:.2} ms",
+        kinds.into_iter().collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// A catch-up of a tenant that holds most of its partition: which index it reads, custom
+/// and generic as executed, and what the real call costs. Reported, not gated: either index
+/// gives the same rows.
+async fn large_tenant_catch_up(app: &TestApp, tenant: uuid::Uuid) -> Vec<String> {
+    use mindmount_server::feed::check::CATCH_UP_ROW_LIMIT;
+    use mindmount_server::feed::rows::{CATCH_UP_SQL, CatchUp, open_check, tenant_rows_between};
+    use mindmount_server::store::ids::TenantId;
+
+    let owner = app.owner_pool().await;
+    let before_all = check_snapshot(app).await;
+    for _ in 0..LARGE_TENANT_ROUNDS {
+        sqlx::query(SEED_LARGE_TENANT_SQL)
+            .bind(tenant)
+            .bind(i64::try_from(LARGE_TENANT_ROWS_PER_ROUND).unwrap())
+            .execute(owner)
+            .await
+            .unwrap();
+    }
+    app.owner_raw("ANALYZE changes;").await;
+    let recent = check_snapshot(app).await;
+    let rows: Vec<ChangeRow> = (0..ROWS_PER_CHECK)
+        .map(|i| (tenant, tenant, format!("/big/new{i}")))
+        .collect();
+    insert_changes(owner, &rows).await;
+    let until = check_snapshot(app).await;
+    let (own, partition): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE tenant_id = $1), count(*) FROM changes
+         WHERE tableoid = (SELECT tableoid FROM changes WHERE tenant_id = $1 LIMIT 1)",
+    )
+    .bind(tenant)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    let share = own as f64 / partition as f64 * 100.0;
+    let mut lines = vec![format!(
+        "large-tenant catch-up: the tenant holds {own} of its partition's {partition} rows ({share:.1}%)"
+    )];
+    let limit = i64::try_from(CATCH_UP_ROW_LIMIT + 1).unwrap();
+    for (label, from) in [
+        (format!("{ROWS_PER_CHECK} new rows"), &recent),
+        (
+            format!(
+                "from before {} rows (start_over)",
+                LARGE_TENANT_ROUNDS * LARGE_TENANT_ROWS_PER_ROUND
+            ),
+            &before_all,
+        ),
+    ] {
+        let mut samples = Vec::with_capacity(CATCH_UP_CALLS);
+        let mut answer = String::new();
+        for _ in 0..CATCH_UP_CALLS {
+            let (mut tx, _) = open_check(app.state.db.pool()).await.unwrap();
+            let started = Instant::now();
+            let read = tenant_rows_between(
+                &mut tx,
+                TenantId::new(tenant),
+                from,
+                &until,
+                CATCH_UP_ROW_LIMIT,
+            )
+            .await
+            .unwrap();
+            samples.push(started.elapsed());
+            tx.rollback().await.unwrap();
+            answer = match read {
+                CatchUp::Rows(rows) => format!("{} rows", rows.len()),
+                CatchUp::StartOver => "start_over".to_owned(),
+            };
+        }
+
+        let (mut tx, _) = open_check(app.state.db.pool()).await.unwrap();
+        sqlx::query("SELECT set_config('mindmount.tenant', $1, true)")
+            .bind(tenant.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let custom: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {CATCH_UP_SQL}"
+        )))
+        .bind(tenant)
+        .bind(from.as_str())
+        .bind(until.as_str())
+        .bind(limit)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        // The values are a uuid and two snapshots Postgres printed: no quote inside.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE {CATCH_UP_STATEMENT} AS {CATCH_UP_SQL}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let generic: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {CATCH_UP_STATEMENT}('{tenant}', '{}', '{}', {limit})",
+            from.as_str(),
+            until.as_str()
+        )))
+        .fetch_one(&mut *tx)
+        .await
+        .map(|row| sqlx::Row::get(&row, 0))
+        .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DEALLOCATE {CATCH_UP_STATEMENT}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        lines.push(format!(
+            "  {label}: {answer}, call median {:.2?}; custom plan reads {}; generic plan reads {}",
+            percentile(&mut samples, 0.5),
+            describe_plan(&custom),
+            describe_plan(&generic)
+        ));
+    }
+    lines
+}
+
+/// Which feed indexes exist while timing writes.
+#[derive(Clone, Copy)]
+enum FeedIndexes {
+    None,
+    XidOnly,
+    Both,
+}
+
+impl FeedIndexes {
+    const ALL: [Self; 3] = [Self::None, Self::XidOnly, Self::Both];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "no feed index",
+            Self::XidOnly => "changes_xid",
+            Self::Both => "changes_xid + changes_tenant_xid",
+        }
+    }
+
+    fn sql(self) -> &'static str {
+        match self {
+            Self::None => {
+                "DROP INDEX IF EXISTS changes_tenant_xid; DROP INDEX IF EXISTS changes_xid;"
+            }
+            Self::XidOnly => {
+                "DROP INDEX IF EXISTS changes_tenant_xid;
+                 CREATE INDEX IF NOT EXISTS changes_xid ON changes (xid);"
+            }
+            Self::Both => {
+                "CREATE INDEX IF NOT EXISTS changes_xid ON changes (xid);
+                 CREATE INDEX IF NOT EXISTS changes_tenant_xid ON changes (tenant_id, xid);"
+            }
+        }
+    }
+}
+
+/// The write cost of the feed's indexes, from the existing write targets (batch 1000 p50,
+/// a small inline write p50), with each index set in turn, alternating so that drift spreads
+/// over all three. Leaves both indexes in place.
+async fn index_cost_line(app: &TestApp) -> String {
+    let mut batches: Vec<Vec<Duration>> = vec![Vec::new(); FeedIndexes::ALL.len()];
+    let mut writes: Vec<Vec<Duration>> = vec![Vec::new(); FeedIndexes::ALL.len()];
+    let batch = |round: usize| {
+        app.root()
+            .request(Method::POST, "/v1/batch")
+            .multipart(batch_form(batch_paths(round, |r, i| {
+                format!("/index-cost/r{r}/f{}/doc{i}.md", i % SHALLOW_BATCH_FOLDERS)
+            })))
+    };
+    let mut round = 0;
+    for _ in 0..INDEX_COST_ROUNDS {
+        for (slot, set) in FeedIndexes::ALL.into_iter().enumerate() {
+            sqlx::raw_sql(set.sql())
+                .execute(app.owner_pool().await)
+                .await
+                .unwrap();
+            // Untimed: the first batch after the index change plans its statements again.
+            round += 1;
+            time(app, vec![batch(round).build().unwrap()]).await;
+            for _ in 0..INDEX_COST_BATCHES {
+                round += 1;
+                batches[slot].extend(time(app, vec![batch(round).build().unwrap()]).await);
+            }
+            let put = |i: usize| {
+                app.root()
+                    .request(
+                        Method::PUT,
+                        &Actor::file_url(&format!("/index-cost/w{round}-{i}.md")),
+                    )
+                    .body(format!("write {i}"))
+            };
+            writes[slot].extend(time(app, build(INDEX_COST_WRITES, put)).await);
+        }
+    }
+    sqlx::raw_sql(FeedIndexes::Both.sql())
+        .execute(app.owner_pool().await)
+        .await
+        .unwrap();
+    let parts: Vec<String> = FeedIndexes::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(slot, set)| {
+            format!(
+                "{}: batch 1000 p50 {:.1?}, small write p50 {:.2?}",
+                set.label(),
+                percentile(&mut batches[slot], 0.5),
+                percentile(&mut writes[slot], 0.5)
+            )
+        })
+        .collect();
+    format!("index cost (write targets): {}", parts.join(" → "))
+}
+
+/// Cursor fan-out: `FAN_OUT_CONNECTIONS` real websockets of one tenant subscribe one folder;
+/// for `FAN_OUT_CURSORS` cursors, the time from the first connection receiving it to the
+/// last. Reported, not gated.
+async fn cursor_fan_out(app: &TestApp) -> String {
+    use futures::{SinkExt, StreamExt};
+    use mindmount_proto::feed::{MountMessage, ServerMessage};
+    use mindmount_proto::wire::{TENANT_HEADER, routes};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    enum Event {
+        Confirmed,
+        Cursor(Instant),
+    }
+    let address = app.base_url.trim_start_matches("http://").to_owned();
+    let url = format!("{}{}", app.base_url.replacen("http", "ws", 1), routes::FEED);
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mut readers = Vec::with_capacity(FAN_OUT_CONNECTIONS);
+    for _ in 0..FAN_OUT_CONNECTIONS {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(TENANT_HEADER, HeaderValue::from_str(&app.tenant).unwrap());
+        let stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .unwrap();
+        let hello = loop {
+            let Some(Ok(Message::Text(text))) = socket.next().await else {
+                panic!("the feed closed before hello");
+            };
+            if let ServerMessage::Hello { cursor, .. } =
+                serde_json::from_str(text.as_str()).unwrap()
+            {
+                break cursor;
+            }
+        };
+        let subscribe = MountMessage::Subscribe {
+            folders: vec![p(FAN_OUT_FOLDER)],
+            cursor: hello,
+        };
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&subscribe).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let events = events.clone();
+        readers.push(tokio::spawn(async move {
+            while let Some(Ok(message)) = socket.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let event = match serde_json::from_str(text.as_str()).unwrap() {
+                    ServerMessage::Confirmed { .. } => Event::Confirmed,
+                    ServerMessage::Cursor { .. } => Event::Cursor(Instant::now()),
+                    _ => continue,
+                };
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    let deadline = tokio::time::Instant::now() + FEED_WAIT;
+    async fn next<T>(
+        received: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+        deadline: tokio::time::Instant,
+    ) -> T {
+        tokio::time::timeout_at(deadline, received.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the fan-out did not finish in {FEED_WAIT:?}"))
+            .expect("a reader is running")
+    }
+    let mut confirmed = 0;
+    while confirmed < FAN_OUT_CONNECTIONS {
+        if let Event::Confirmed = next(&mut received, deadline).await {
+            confirmed += 1;
+        }
+    }
+    // An idle database gives every check the same snapshot, so cursors are told apart by
+    // time: a check's deliveries are one burst, and bursts are a check interval apart.
+    let mut arrivals: Vec<Instant> = Vec::new();
+    let collect_until = Instant::now() + FAN_OUT_WINDOW;
+    while Instant::now() < collect_until {
+        if let Event::Cursor(at) = next(&mut received, deadline).await {
+            arrivals.push(at);
+        }
+    }
+    arrivals.sort();
+    let mut bursts: Vec<Vec<Instant>> = Vec::new();
+    for at in arrivals {
+        match bursts.last_mut() {
+            Some(burst) if at.duration_since(*burst.last().unwrap()) < BURST_GAP => burst.push(at),
+            _ => bursts.push(vec![at]),
+        }
+    }
+    let seen = bursts.len();
+    let mut spreads: Vec<Duration> = bursts
+        .iter()
+        .filter(|burst| burst.len() == FAN_OUT_CONNECTIONS)
+        .map(|burst| burst.last().unwrap().duration_since(burst[0]))
+        .collect();
+    assert!(
+        spreads.len() >= FAN_OUT_CURSORS,
+        "{} of {seen} cursor bursts reached every connection",
+        spreads.len()
+    );
+    for reader in readers {
+        reader.abort();
+    }
+    format!(
+        "cursor fan-out to {FAN_OUT_CONNECTIONS} connections of one tenant, first to last \
+         receipt over {} cursors ({seen} bursts): median {:.2?}, max {:.2?}",
+        spreads.len(),
+        percentile(&mut spreads, 0.5),
+        percentile(&mut spreads, 1.0)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture feed_check_cost"]
+async fn feed_check_cost() {
+    mindmount_server::telemetry::metrics_handle();
+    let app = TestApp::spawn().await;
+    let (tenants, writer_files) = seed_feed_tenants(&app).await;
+    warm_feed_connections(&app).await;
+
+    // Each part prints as soon as it is measured, so a later failure keeps the earlier numbers.
+    println!("{}", feed_read_floor(&app).await);
+    let gates = check_cost_gates(&app, &tenants, &writer_files).await;
+    println!(
+        "{:<104} {:>9} {:>9} {:>7} {:>10} {:>11}  gate",
+        "feed check", "median", "p99", "budget", "rows/check", "stmts/check"
+    );
+    for gate in &gates {
+        println!(
+            "{:<104} {:>9.2?} {:>9.2?} {:>7?} {:>10.1} {:>11.1}  {}",
+            gate.name,
+            gate.median,
+            gate.p99,
+            gate.budget,
+            gate.rows_per_check,
+            gate.statements_per_check,
+            if gate.passed() { "PASS" } else { "FAIL" }
+        );
+        if let Some((condition, ok)) = &gate.also {
+            println!("    and {condition}: {}", if *ok { "yes" } else { "no" });
+        }
+    }
+    println!();
+    for line in large_tenant_catch_up(&app, tenants[tenants.len() / 2]).await {
+        println!("{line}");
+    }
+    println!("{}", index_cost_line(&app).await);
+
+    let failed: Vec<&str> = gates
+        .iter()
+        .filter(|gate| !gate.passed())
+        .map(|gate| gate.name.as_str())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "feed gates failed: {}",
+        failed.join("; ")
+    );
+}
+
+/// The cursor fan-out, apart from the gates: a fresh instance with only its 1,000 sockets. The
+/// name starts like the gates' so one filter runs both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture feed_check_cost"]
+async fn feed_check_cost_fan_out() {
+    let app = TestApp::spawn().await;
+    println!("{}", cursor_fan_out(&app).await);
+}

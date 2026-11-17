@@ -28,10 +28,14 @@ const FEED_FRAMES: &str = "mindmount_feed_frames_total";
 const FEED_START_OVERS: &str = "mindmount_feed_start_overs_total";
 const FEED_CHECK_DURATION: &str = "mindmount_feed_check_seconds";
 const FEED_ROWS_READ: &str = "mindmount_feed_rows_read_total";
+const FEED_STATEMENTS: &str = "mindmount_feed_statements_total";
+const FEED_CATCH_UPS: &str = "mindmount_feed_catch_ups_total";
 /// A check with no changes takes about a millisecond and one past the interval (250 ms) is
-/// late, so the buckets are finer at the low end than the request buckets.
-const FEED_CHECK_BUCKETS: [f64; 11] = [
-    0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0,
+/// late, so the buckets are finer at the low end than the request buckets: fine enough
+/// around the 2 ms and 20 ms budgets that the benchmark's median and p99 read close to them.
+const FEED_CHECK_BUCKETS: [f64; 20] = [
+    0.000_25, 0.000_5, 0.000_75, 0.001, 0.001_5, 0.002, 0.003, 0.004, 0.005, 0.007_5, 0.01, 0.015,
+    0.02, 0.03, 0.05, 0.075, 0.1, 0.25, 0.5, 1.0,
 ];
 const DURATION_BUCKETS: [f64; 11] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0,
@@ -145,6 +149,17 @@ pub fn set_feed_size(connections: usize, folders: usize) {
 pub fn record_feed_check(seconds: f64, rows_read: usize) {
     metrics::histogram!(FEED_CHECK_DURATION).record(seconds);
     metrics::counter!(FEED_ROWS_READ).increment(rows_read as u64);
+}
+
+/// Statements the feed sent to Postgres: a check's, its catch-ups' and a feed's opening
+/// snapshot. A stat through a link counts as one statement.
+pub fn count_feed_statements(statements: usize) {
+    metrics::counter!(FEED_STATEMENTS).increment(statements as u64);
+}
+
+/// One catch-up read: a subscribe's rows from its cursor, inside a check.
+pub fn count_feed_catch_up() {
+    metrics::counter!(FEED_CATCH_UPS).increment(1);
 }
 
 /// Lines queued for mounts, by kind (`entry`, `gone`, `relist`, `ended`).

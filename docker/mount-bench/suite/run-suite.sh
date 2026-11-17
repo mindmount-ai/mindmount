@@ -45,6 +45,8 @@ SAVE_ROUTES='["PUT /v1/files/{*path}","PATCH /v1/files/{*path}","POST /v1/files/
 MICROS_PER_SECOND=1000000
 # Where the mount's root is in the runner, and how long a file put through the API may take to show.
 MOUNT_ROOT=/share/fs
+# The mount's status file: its change feed lines are read before and after each mount step.
+STATUS_FILE=$MOUNT_ROOT/.mindmount/status
 VISIBLE_LIMIT_SECONDS=60
 
 fail() { echo "run-suite.sh: $*" >&2; exit 1; }
@@ -191,6 +193,45 @@ settle() {
   ' "$BENCH_METRICS_URL" "$1" "$2" "$SETTLE_INTERVAL_MS" "$SETTLE_MAX_MS"
 }
 
+# feed_snapshot FILE: the server's change feed metrics and the mount's status lines, with the
+# time they were read, into FILE. Read before the step's request counts and after they settled,
+# so the status read's own requests count in no step.
+feed_snapshot() {
+  # shellcheck disable=SC2016  # JavaScript template strings
+  METRICS_MJS="$suite/metrics.mjs" node --input-type=module -e '
+    const [url, statusFile, out] = process.argv.slice(1);
+    const { fetchFeed, parseMountStatus } = await import(process.env.METRICS_MJS);
+    const { readFileSync, writeFileSync } = await import("node:fs");
+    const atMicros = (performance.timeOrigin + performance.now()) * 1000;
+    let status = null;
+    try {
+      status = parseMountStatus(readFileSync(statusFile, "utf8"));
+    } catch (error) {
+      console.error(`cannot read ${statusFile}: ${error.message}`);
+    }
+    try {
+      writeFileSync(out, JSON.stringify({ atMicros, feed: await fetchFeed(url), status }));
+    } catch (error) {
+      console.error(`cannot read the feed metrics from ${url}: ${error.cause?.code ?? error.message}`);
+      process.exit(1);
+    }
+  ' "$BENCH_METRICS_URL" "$STATUS_FILE" "$1"
+}
+
+# feed_fields BEFORE AFTER: the log field feed, what the change feed did between two snapshots.
+feed_fields() {
+  # shellcheck disable=SC2016  # JavaScript template strings
+  METRICS_MJS="$suite/metrics.mjs" node --input-type=module -e '
+    const [beforeFile, afterFile] = process.argv.slice(1);
+    const { diffFeed, diffMountStatus } = await import(process.env.METRICS_MJS);
+    const { readFileSync } = await import("node:fs");
+    const [before, after] = [beforeFile, afterFile].map((file) => JSON.parse(readFileSync(file, "utf8")));
+    const seconds = (after.atMicros - before.atMicros) / 1e6;
+    const feed = { ...diffFeed(before.feed, after.feed, seconds), mount: diffMountStatus(before.status, after.status) };
+    console.log(`"feed":${JSON.stringify(feed)}`);
+  ' "$1" "$2"
+}
+
 # log_line STEP FIELDS: one JSON line; FIELDS is the rest of the object, without braces.
 log_line() {
   printf '{"place":"%s","pass":%s,"profile":%s,"group":"%s","step":"%s",%s}\n' \
@@ -248,6 +289,7 @@ step() {
     return
   fi
   if [[ $place == mount ]]; then
+    feed_snapshot "$work/feed-before.json" || fail "$group / $name: cannot read the feed before the step"
     node "$suite/metrics.mjs" "$BENCH_METRICS_URL" > "$work/before.json" \
       || fail "$group / $name: cannot read $BENCH_METRICS_URL before the step"
   fi
@@ -264,6 +306,8 @@ step() {
     settled=$(settle "$work/before.json" "$start") \
       || fail "$group / $name: cannot read $BENCH_METRICS_URL after the step"
     fields+=",$settled"
+    feed_snapshot "$work/feed-after.json" || fail "$group / $name: cannot read the feed after the step"
+    fields+=",$(feed_fields "$work/feed-before.json" "$work/feed-after.json")"
   fi
   if [[ -n $step_finish ]]; then
     finished=$("$step_finish" "${settled:-}" "$exit_code") || fail "$group / $name: $step_finish failed"

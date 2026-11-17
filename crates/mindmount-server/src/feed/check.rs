@@ -79,6 +79,7 @@ pub async fn run_once(
     };
     let ran = check.run(&mut tx, hub, pending).await;
     // Read-only: ending it either way only releases the snapshot and the tenant setting.
+    telemetry::count_feed_statements(1);
     let ended = tx.rollback().await.db("end feed check");
     if let Err(error) = ran.and(ended) {
         for (conn, folders) in &check.added {
@@ -131,6 +132,7 @@ impl Check<'_> {
         self.checked.rows_read += rows.len();
         let matched = match_rows(hub, &rows);
         for (tenant, matches) in &matched.per_tenant {
+            telemetry::count_feed_statements(1);
             scope_to_tenant(tx, *tenant).await?;
             let lines = tenant_lines(self.state, tx, hub, *tenant, matches).await?;
             self.checked.add_lines(lines);
@@ -167,6 +169,7 @@ impl Check<'_> {
             self.checked.start_overs.push(conn);
             return Ok(());
         }
+        telemetry::count_feed_statements(1);
         scope_to_tenant(tx, tenant).await?;
         let sorted = self
             .sort_folders(tx, hub, tenant, &caller, conn, &folders)
@@ -292,6 +295,7 @@ async fn visible_links_on_the_way(
     }
     chain.sort_unstable();
     chain.dedup();
+    telemetry::count_feed_statements(1);
     let links: Vec<NodeRow> = fetch_nodes_at(tx, tenant, &chain)
         .await?
         .into_iter()
@@ -300,6 +304,7 @@ async fn visible_links_on_the_way(
     if links.is_empty() {
         return Ok(HashSet::new());
     }
+    telemetry::count_feed_statements(carrier_statements(caller));
     let readable = readable_carrier_ids(tx, tenant, caller).await?;
     Ok(links
         .into_iter()
@@ -360,4 +365,10 @@ fn count_lines(lines: &HashMap<ConnectionId, Vec<Line>>) {
     telemetry::count_feed_lines("gone", gones);
     telemetry::count_feed_lines("relist", relists);
     telemetry::count_feed_lines("ended", endings);
+}
+
+/// The statements `readable_carrier_ids` sends: none for a caller that bypasses the ACL or
+/// cannot read, one otherwise.
+pub(crate) fn carrier_statements(caller: &Caller) -> usize {
+    usize::from(!caller.bypasses_acl() && caller.scopes.read)
 }

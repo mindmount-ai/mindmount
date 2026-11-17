@@ -102,6 +102,23 @@ after it ended is marked "(work after the sync)". The suite also prints `startin
 <group> / <step>` before each step. Before and after come from the same harness: a "before" run
 is made with this harness at the base commit, never with an older copy of it.
 
+**The change feed.** Around each mount step the suite also reads the server's feed metrics
+(`/metrics`) and the mount's status file (`/.mindmount/status`): before the step's request counts,
+and after they settled, so the status read's own requests count in no step. The step line gets a
+`feed` field, and the report a table per profile, "Change feed, per step":
+
+- from the mount's status lines: folders subscribed at the end of the step (`feed folders`),
+  `answers trusted by feed` and `repeat requests in subscribed folders` during the step, and the
+  repeats as a share of the step's requests. A remount restarts the mount's counters; such a step
+  shows no mount numbers.
+- from the server, over the step and its settle wait: feed frames, checks, feed statements
+  (`mindmount_feed_statements_total`) and catch-up queries (`mindmount_feed_catch_ups_total`) per
+  second; rows read per check; the check time's median and p99, read from the
+  `mindmount_feed_check_seconds` buckets (linear inside a bucket); and `relist` lines.
+
+Below the table, the spec's goal for `npm ci` and `npm install`, measured and not gated: at most 1%
+of a step's requests are repeat requests in subscribed folders (`met` or `missed`).
+
 Exit 0 means every expected step ran and succeeded. Exit 1 means a step failed, was skipped or
 is missing (the report is still written), or the set-up failed. Exit 2 is a usage error, or, for
 `compare`, a missing or unreadable `results.json`.
@@ -119,8 +136,9 @@ docker/mount-bench/run.sh compare target/bench/<before> target/bench/<after>
 ```
 
 Prints, for each benchmark profile both runs have (and the real-S3 run when both have it), a
-table of `Step | Before | After | After ÷ before | Requests before → after` for the mount, and
-for the large group a table of the bytes sent before → after.
+table of `Step | Before | After | After ÷ before | Requests before → after` for the mount, each
+step's requests per route before → after, the change feed's numbers before → after when either
+run has them, and for the large group a table of the bytes sent before → after.
 When the two headers differ in anything but the commit, the dirty flag, the start time and the
 real-S3 prefix, a `Header differences:` section comes first: a comparison across different
 machines or settings is not a comparison of the code. It runs in a throwaway runner container,
@@ -159,7 +177,7 @@ many that is for each group.
 
 Each run writes `target/bench/<UTC time>/`: `results.json` (what `compare` reads), `report.md`
 (the header as a list, then one table per benchmark profile with times, ratios, requests and
-server time, and a detail list per route), `steps.jsonl`, `header.json`, and the server and mount
+server time, a detail list per route, and the change feed's table), `steps.jsonl`, `header.json`, and the server and mount
 logs. `run.sh` prints `report.md` and the folder when it ends.
 
 ## Things to know

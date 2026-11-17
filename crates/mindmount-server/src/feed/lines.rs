@@ -13,11 +13,13 @@ use sqlx::PgConnection;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::AppResult;
+use crate::feed::check::carrier_statements;
 use crate::feed::hub::{ConnectionId, Hub};
 use crate::feed::matching::{Candidate, Side, TenantMatches};
 use crate::store::access::{Readable, paths_allow, readable_carrier_ids};
 use crate::store::ids::TenantId;
 use crate::store::stat::stat_many;
+use crate::telemetry;
 
 /// More `entry` and `gone` lines than this for one folder in one check become one `relist`
 /// (decision 13): one listing costs the mount less than hundreds of line updates.
@@ -157,6 +159,7 @@ async fn passing_candidates<'c>(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
+    telemetry::count_feed_statements(carrier_statements(caller));
     let readable = readable_carrier_ids(conn, tenant, caller).await?;
     let mut seen: HashSet<(&FsPath, &FsPath)> = HashSet::new();
     Ok(candidates
@@ -194,6 +197,8 @@ async fn visible_entries(
     caller: &Caller,
     paths: &[FsPath],
 ) -> AppResult<HashMap<FsPath, Option<EntryMeta>>> {
+    // One statement for paths with no link on their chain; a path through a link counts as one.
+    telemetry::count_feed_statements(usize::from(!paths.is_empty()));
     let answers = stat_many(state, conn, tenant, caller, paths).await?;
     let mut shown = HashMap::with_capacity(answers.len());
     for (path, answer) in answers {

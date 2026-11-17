@@ -1,12 +1,13 @@
 // Compares two benchmark runs.
 //   node compare.mjs BEFORE/results.json AFTER/results.json
 // Prints the header differences (when there are any), then one table per benchmark profile both
-// runs have, with the real-S3 run when both have it. Exit 0; exit 2 for a missing or unreadable file.
+// runs have, with the real-S3 run when both have it, each step's requests per route and, when
+// either run has them, the change feed's numbers. Exit 0; exit 2 for a missing or unreadable file.
 // No gate: it shows times and ratios, never a verdict on them.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { REAL_S3 } from "./steps.mjs";
-import { bytesGate, formatBytes, historyLine, largeEntries } from "./report.mjs";
+import { bytesGate, formatBytes, historyLine, largeEntries, repeatShare } from "./report.mjs";
 
 const USAGE_EXIT = 2;
 // The commit, the dirty flag, the start time and the real-S3 prefix differ between any two runs.
@@ -78,6 +79,65 @@ function profileTable(profile, beforeEntries, afterEntries) {
   return [...lines, ""];
 }
 
+// Each step's requests per route, before → after, routes by the after run's count.
+function routesList(beforeEntries, afterEntries) {
+  const key = (entry) => `${entry.group}\t${entry.step}`;
+  const afterByKey = new Map(afterEntries.map((entry) => [key(entry), entry]));
+  const lines = ["Requests per route, before → after:", ""];
+  for (const before of beforeEntries) {
+    const after = afterByKey.get(key(before));
+    const routes = [...new Set([...Object.keys(before.routes ?? {}), ...Object.keys(after?.routes ?? {})])];
+    const count = (entry, route) => entry?.routes?.[route]?.count ?? 0;
+    routes.sort((a, b) => count(after, b) - count(after, a) || count(before, b) - count(before, a));
+    const parts = routes.map((route) => `\`${route}\` ${formatCount(count(before, route))} → ${formatCount(count(after, route))}`);
+    lines.push(`- \`${before.step}\`: ${parts.length ? parts.join("; ") : "no requests"}`);
+  }
+  return [...lines, ""];
+}
+
+// The change feed's numbers per step, before → after, when either run has them.
+const FEED_COLUMNS = [
+  ["Answers trusted by feed", (feed) => feed.mount?.trusted, 0],
+  ["Repeat share", null, 2],
+  ["Frames/s", (feed) => feed.frames_per_second, 1],
+  ["Checks/s", (feed) => feed.checks_per_second, 1],
+  ["Feed statements/s", (feed) => feed.statements_per_second, 1],
+  ["Catch-ups/s", (feed) => feed.catch_ups_per_second, 2],
+  ["Rows read per check", (feed) => feed.rows_read_per_check, 1],
+  ["ms per check, median", (feed) => feed.check_ms_median, 2],
+  ["ms per check, p99", (feed) => feed.check_ms_p99, 2],
+  ["`relist` lines", (feed) => feed.lines?.relist, 0],
+];
+
+function feedCell(entry, [, read, decimals]) {
+  if (!entry?.feed) return NO_VALUE;
+  if (read === null) {
+    const share = repeatShare(entry);
+    return share === null ? NO_VALUE : `${(share * 100).toFixed(decimals)}%`;
+  }
+  const value = read(entry.feed);
+  if (value === null || value === undefined) return NO_VALUE;
+  return decimals === 0 ? formatCount(value) : value.toFixed(decimals);
+}
+
+function feedTable(beforeEntries, afterEntries) {
+  if (![...beforeEntries, ...afterEntries].some((entry) => entry.feed)) return [];
+  const key = (entry) => `${entry.group}\t${entry.step}`;
+  const afterByKey = new Map(afterEntries.map((entry) => [key(entry), entry]));
+  const lines = [
+    "Change feed, before → after:",
+    "",
+    `| Step | ${FEED_COLUMNS.map(([title]) => title).join(" | ")} |`,
+    `|---|${FEED_COLUMNS.map(() => "---").join("|")}|`,
+  ];
+  for (const before of beforeEntries) {
+    const after = afterByKey.get(key(before));
+    const cells = FEED_COLUMNS.map((column) => `${feedCell(before, column)} → ${feedCell(after, column)}`);
+    lines.push(`| \`${before.step}\` | ${cells.join(" | ")} |`);
+  }
+  return [...lines, ""];
+}
+
 // Sent before and after, for the large group's steps both runs measured.
 function sentTable(beforeEntries, afterEntries) {
   const key = (entry) => `${entry.group}\t${entry.step}`;
@@ -106,6 +166,8 @@ export function renderComparison(before, after) {
   }
   for (const profile of shared) {
     lines.push(...profileTable(profile, before.profiles[profile], after.profiles[profile]));
+    lines.push(...routesList(before.profiles[profile], after.profiles[profile]));
+    lines.push(...feedTable(before.profiles[profile], after.profiles[profile]));
     lines.push(...sentTable(before.profiles[profile], after.profiles[profile]));
   }
   return lines.join("\n");
