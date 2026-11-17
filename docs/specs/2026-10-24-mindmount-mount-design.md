@@ -289,10 +289,13 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   not a link's entry, its request was sent after the mount received the folder's trust
   cursor, no line covering the path arrived while it was in flight, and the folder is
   confirmed on a connection whose last cursor's snapshot is less than `metadata_freshness`
-  old. The snapshot is taken as the cursor's arrival − its `age_ms` − the largest round trip
-  of the connection's last 4 pings (the connect round trip before the first pong), so
-  neither a slow check nor a slow network stretches trust. So while the cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not
-  found" and listings with no request. A link's entry stays on the 1 s rule: a change of its
+  old. The snapshot is taken as the cursor's arrival (when its frame is read) − its `age_ms`
+  (counted by the server up to the write, its send queue included) − the longest time it may
+  have spent on the network: the largest round trip of the connection's last 4 pings (the
+  connect round trip before the first pong), or how long the ping in flight has been out, if
+  longer. So neither a slow check, a server queue nor a slow network stretches trust. While
+  the cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not found" and
+  listings with no request. A link's entry stays on the 1 s rule: a change of its
   target writes nothing at the link's path. Folders at or below a link are refused by the
   server and stay on the 1 s rule too.
 - **Requests in flight.** Each `stat`, listing (counted from its first page) and recursive
@@ -900,7 +903,8 @@ mount root is hidden from the mount and cannot be created through it.
   `batch in flight: <items or 0>`, cache usage, and the change feed's lines:
   `feed: connected|reconnecting|refused` (`refused`: the server answered the last attempt
   `503`), `feed folders: N` (folders subscribed), `feed cursor age: N ms` (since the last
-  cursor's snapshot; `none` before the first), `answers trusted by feed: N` (answers used past
+  cursor's snapshot as trust counts it, the longest network time included; `none` before the
+  first), `answers trusted by feed: N` (answers used past
   the 1 s freshness because the feed kept them) and `repeat requests in subscribed folders: N`
   (`stat`s and listings for a path whose answer the mount held, in a confirmed folder: the
   repeats the feed did not save). Health checks read it; if the mount process is dead,

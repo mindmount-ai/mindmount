@@ -325,14 +325,17 @@ reversibility.
    an instance's 10,000-connection cap. The report measures it.
    - **Trust counts from the snapshot, not from the arrival** (spec review). A check that runs
      long, or a catch-up inside it, makes a cursor's snapshot older than its arrival. The
-     `cursor` message carries `age_ms`, the time from taking the snapshot to sending the
-     message, and the mount trusts until arrival − `age_ms` − the transit bound +
-     `metadata_freshness` (1 s). The transit bound is the largest round trip of the
-     connection's last 4 pings (several, so one fast ping does not shrink it), or the connect
-     round trip (TCP, TLS and the upgrade) before the first pong: `age_ms` covers only the
-     server's side, and a slow network must not stretch trust either (changed during the
-     build). A
-     failed check sends no `cursor` message at all, so every mount's trust runs out. A failure
+     `cursor` message carries `age_ms`, the time from taking the snapshot to writing the
+     message on the socket: each connection serializes its cursor just before it writes it,
+     so the wait in its send queue, behind the check's other frames and a slow write, is part
+     of it. The mount takes the cursor's arrival when it reads the frame, and trusts until
+     arrival − `age_ms` − the longest time the message may have spent on the network +
+     `metadata_freshness` (1 s). That network time is bounded by the largest round trip of the
+     connection's last 4 pings (several, so one fast ping does not shrink it), the connect
+     round trip (TCP, TLS and the upgrade) before the first pong, or how long the ping in
+     flight has been out, whichever is longest (changed during the build). Accepted residual:
+     bytes already in the kernel's send buffers behind a large frame, written before the
+     cursor and not yet read by the mount, are in neither. A failed check sends no `cursor` message at all, so every mount's trust runs out. A failure
      inside one (tenant, Caller) group fails only that group: the check's other lines and its
      cursor still go out (changed during the build; see "One snapshot per instance").
 9. **JSON text frames with a `type` field** (tech lead; proxy accepted), in the style of
@@ -658,10 +661,10 @@ group. The table is the code's.)
 - **Per socket.** A `cursor` frame is about 70 bytes of JSON (`{"type":"cursor","cursor":
   "812345:812350:812347","age_ms":3}`; the snapshot grows by about 8 bytes per transaction in
   progress) plus 2 bytes of websocket header: about 300 bytes a second per mount, 3 MB a second
-  at an instance's 10,000-connection cap. The cursor is the same snapshot for every tenant, so
-  the frame is serialized once per check and the same bytes are queued on every connection
-  (axum's `Message::Text` holds shared `Bytes`). `lines` frames are serialized once per Caller
-  and list of lines.
+  at an instance's 10,000-connection cap. `lines` frames are serialized once per Caller group
+  and list of lines, and the same bytes are queued on every connection that gets them (axum's
+  `Message::Text` holds shared `Bytes`); the cursor is serialized per connection when it is
+  written, so its age includes the queue wait (about 70 bytes each).
 - **Budget, gated in the server benchmark** (`cargo test --release -p mindmount-server --test
   bench`, a new case, local Postgres): a check with no changes takes at most 2 ms at the median,
   at 1, 1,000 and 10,000 tenants with a subscription; at 1,000 changes a second spread over 100
@@ -815,8 +818,8 @@ connection, in sequence:
 **Delivery.** For each connection the check task queues, in order: its `lines` (catch-up
 lines first), its `confirmed`, a `start_over` when it has one, then the check's `cursor`
 (`S2`). `S2` becomes the instance's last finished snapshot. A `lines` frame is serialized once
-per Caller and list of lines, the `cursor` frame once per check, and the same bytes are queued
-on every connection that gets them. A queue with no room left gets the end the task keeps a
+per Caller group and list of lines, and the same bytes are queued on every connection that
+gets them; the cursor per connection when it is written, so its age includes the queue wait. A queue with no room left gets the end the task keeps a
 place for: the connection sends `going_away {slow}` and closes with 1013, and its folders
 leave the hub.
 
@@ -887,8 +890,8 @@ sends `unsubscribe` and its records there return to the 1 s rule.
 - it is not a link's entry (decision 4), the request was sent after the mount received the
   folder's trust cursor (decision 5), no line covering the path arrived while the request was
   in flight, and the folder is confirmed on a connection whose last `cursor` message's
-  snapshot is less than `metadata_freshness` old (arrival − `age_ms` − the largest recent
-  ping round trip, decision 8). That
+  snapshot is less than `metadata_freshness` old (arrival − `age_ms` − the longest network
+  time, decision 8). That
   connection is the current one, or, during a reconnect, the previous one (decision 7).
 
 One window bounds both ages: the mount's `metadata_freshness` (default 1 s). The feed never
