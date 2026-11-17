@@ -2,6 +2,7 @@ pub mod api;
 pub mod app;
 pub mod auth;
 pub mod blobs;
+pub mod chunks;
 pub mod config;
 pub mod db;
 pub mod delta;
