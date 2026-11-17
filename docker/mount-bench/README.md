@@ -46,9 +46,32 @@ header's `groups` says what ran.
 
 Five steps of an agent writing into big files, each named by what it does: "append 1 KB to a
 1 GiB log", "SQLite single-row commits on a 100 MB database", "256 random 4 KiB writes across
-1 GiB", "rewrite a 200 MB CSV, one line changed", "rewrite a 200 MB CSV, one line inserted". The
-scripts are in `suite/large/` (Node, SQLite through the built-in `node:sqlite`). With `--smoke`
-every size divides by 64.
+1 GiB", "rewrite a 200 MB CSV, one line changed", "rewrite a 200 MB CSV, one line inserted". Then
+five steps that are reported only, never gated (chunked storage):
+
+- "a second mount re-reads the 1 GiB file after a small commit" and "re-read a 6 MiB file after a
+  small commit": the file arrives through the API, the mount reads it once and its content cache
+  settles (its `cache_bytes` stops growing), then another writer commits one 4 KiB page in a
+  chunk in the middle of the file, as a delta write through the API (`PATCH`, what a second
+  mount sends; the benchmark has one mount, which plays the second one here). The set-up waits
+  past the mount's 1 s freshness window; the timed step reads the whole file and fails if it does
+  not see the commit. The step's received bytes are what the mount downloaded: a large file's
+  changed chunk and the new manifest, a file under 8 MiB whole. On local disk the commit is a
+  write in place.
+- "cp a 1 GiB file": `cp` of a file that arrived through the API. On the mount a whole-file
+  `copy_file_range` is one copy request (the step line's `copy_requests`, from the mount's status
+  file) and writes no chunk.
+- "cold random 4 KiB reads across 1 GiB": 256 timed reads at seeded offsets of a file the mount
+  has not read; the step line has the median and the p99 in ms (a p99 only with at least 100
+  reads).
+- "SQLite, 50 commits with history on": the SQLite step with 50 commits, in a folder with history
+  on (30 days, set on the folder through the API, which creates it). On the mount it samples the
+  rows of `object_deletes` every 10 commits through the request channel (`object-deletes`, which
+  `run.sh` answers from Postgres). The compared SQLite step keeps `BENCH_SQLITE_COMMITS` with
+  history off.
+
+The scripts are in `suite/large/` (Node, SQLite through the built-in `node:sqlite`). With `--smoke`
+every size divides by 64, except the 6 MiB file (a smaller one would fall under the inline limit).
 
 - **Files** are made once per run on the runner's disk, from a fixed seed, and copied into the
   step's folder before the step (untimed, then synced and settled). The CSV of the rewrites is
@@ -85,6 +108,31 @@ every size divides by 64.
   and bytes divided by its commits), so a 3-commit run and a 100-commit run compare. A step's
   time leaves out the waits for the counters (the step line keeps them as `channel_seconds`).
   `compare` adds `Sent before → after` for the group.
+- **Object storage per save.** Each step line also records `object_requests`, the change of the
+  server's `mindmount_object_requests_total` by operation (`put`, `get`, `delete`), and
+  `manifest_bytes`, the size of the step's file's manifest as `GET ?manifest` answers it after
+  the step (the manifest a save's answer carries; null for a file with none). The bytes table
+  shows the requests per save and the manifest; the reported-only steps have their own table.
+- **After the large group** (each benchmark profile), `run.sh` records, without timing:
+  - Postgres sizes: `pg_relation_size` summed over the partition tree of `nodes`, `versions`,
+    their GIN indexes and `object_deletes` (a partitioned parent alone is 0);
+  - the GIN pending list: `pgstatginindex` of every partition of those indexes, with its
+    reloptions. `pgstattuple` is not a trusted extension, so `run.sh` installs it in the
+    benchmark's own database as the superuser at each reset; the server's migrations never do.
+    The indexes have `fastupdate` off, so the list stays empty; the report says so;
+  - the rows of `object_deletes`;
+  - `mindmount-server chunks check` in the server container (`chunks-check-PROFILE-before-release.*`);
+  - the delete worker, timed: every queued row is made due at once, as if its hour of grace had
+    ended, and Postgres is read every 0.1 s until the worker's pass has finished (its first
+    claim, dated by the claim lease, to its finish in `job_runs`; a pass that claims and settles
+    between two reads has no measured start, and a pass that does not finish within 180 s is
+    reported as timed out). The wait for the job's turn (tried every 30 s, run 60 s after its
+    last finish) is shown apart;
+  - `chunks check` again, after the worker's deletes (`chunks-check-PROFILE-after-release.*`).
+
+  The files are `storage-PROFILE.json`, `release-PROFILE.json` and the checks' `.jsonl`, `.stderr`
+  and `.exit`; the report lists them under "After the large group". A check that does not exit
+  0 fails the run (exit 1), and the report says what it found.
 - **A failed scenario** is logged as a failed step with no byte fields; the suite goes on.
 - **Object storage on disk.** With `--group large`, RustFS keeps its objects on a disk volume
   instead of memory (`large-data.yaml`, removed with the run's `down -v`): a full-size run writes
@@ -126,7 +174,8 @@ Below the table, the spec's goal for `npm ci` and `npm install`, measured and no
 of a step's requests are repeat requests in subscribed folders (`met` or `missed`).
 
 Exit 0 means every expected step ran and succeeded. Exit 1 means a step failed, was skipped or
-is missing (the report is still written), or the set-up failed. Exit 2 is a usage error, or, for
+is missing, a `chunks check` after the large group found something or failed (the report is
+still written), or the set-up failed. Exit 2 is a usage error, or, for
 `compare`, a missing or unreadable `results.json`.
 
 A full run is long: each request through the remote-mount profile carries 50 ms, and a step

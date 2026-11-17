@@ -13,9 +13,14 @@ export const LOG_BYTES = GIB / divisor;
 export const RANDOM_BYTES = GIB / divisor;
 export const SQLITE_BYTES = (100 * MIB) / divisor;
 export const CSV_BYTES = 200_000_000 / divisor;
+// Not divided under --smoke: the step measures a file below the mount's 8 MiB whole-file limit
+// and over the server's 4 MiB chunk, and a smoke size would fall under the inline limit.
+export const SMALL_BYTES = 6 * MIB;
+// The server's chunk size: a small commit changes one chunk.
+export const CHUNK_BYTES = 4 * MIB;
 
 // The step's file inside the scenario's folder, by fixture kind.
-export const FIXTURE_FILES = { log: "log.txt", random: "random.bin", sqlite: "data.db", csv: "data.csv" };
+export const FIXTURE_FILES = { log: "log.txt", random: "random.bin", small: "small.bin", sqlite: "data.db", csv: "data.csv" };
 
 // Set by run.sh, which owns the default.
 export function sqliteCommits() {
@@ -49,4 +54,17 @@ export function fillRandom(buffer, next) {
 // The one JSON line a scenario prints, which run-suite.sh reads.
 export function printResult({ changed_bytes, saves_expected, file_bytes, open_rx_bytes = null, ...rest }) {
   console.log(JSON.stringify({ changed_bytes, saves_expected, file_bytes, open_rx_bytes, ...rest, channel_seconds: channelSeconds() }));
+}
+
+// The small commit of the re-read steps: one page, written by another writer before the step,
+// inside a chunk in the middle of the file (a chunk boundary plus two pages), from a fixed seed.
+const COMMIT_SEED = 4242;
+const COMMIT_PAGES_INTO_CHUNK = 2;
+export const commitOffset = (size) => Math.floor(size / 2 / CHUNK_BYTES) * CHUNK_BYTES + COMMIT_PAGES_INTO_CHUNK * PAGE_BYTES;
+export const commitPage = () => fillRandom(Buffer.alloc(PAGE_BYTES), seeded(COMMIT_SEED));
+
+// The mount's request counters by kind, from the `requests:` line of its status file.
+export function mountRequests(statusText) {
+  const line = statusText.split("\n").find((text) => text.startsWith("requests:")) ?? "";
+  return Object.fromEntries([...line.matchAll(/(\w+)=(\d+)/g)].map((match) => [match[1], Number(match[2])]));
 }

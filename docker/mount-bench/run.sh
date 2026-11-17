@@ -79,6 +79,15 @@ INSTANCE_TYPE_FILE=/sys/devices/virtual/dmi/id/product_name
 # grace period (30 s) plus its health check's start period (120 s), and must answer within the
 # 300 s the suite waits, so the suite reads "failed" rather than timing out itself.
 WAIT_TIMEOUT_SECONDS=240
+# After the large group (storage_report): the delete worker's job is tried every 30 s and runs
+# 60 s after its last finish, so the drain of the queue it is timed on may wait about 90 s for
+# its turn; past this limit the drain is reported as timed out. The queue is read every
+# RELEASE_POLL_SECONDS; a pass that claims and settles between two reads has no measured start.
+RELEASE_LIMIT_SECONDS=180
+RELEASE_POLL_SECONDS=0.1
+# The worker's claim lease (DELETE_CLAIM_LEASE in store/object_queue.rs): a claimed row is due
+# again this long after its claim, which dates the claim.
+DELETE_CLAIM_LEASE_SECONDS=300
 
 compose_files=(-f "$here/docker-compose.yaml")
 run_dir=""
@@ -103,6 +112,8 @@ server_started_for=""
 mount_started_for=""
 # Set once the server started with the real bucket, so the exit prints how to remove the objects.
 real_s3_used=false
+# Set when a `chunks check` after the large group did not exit 0: the run then exits 1.
+chunks_check_failed=false
 
 fail() { echo "run.sh: $*" >&2; exit 1; }
 usage() {
@@ -246,6 +257,9 @@ reset_database() {
   compose up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" postgres
   compose run --rm -T migrate
   psql_owner -c "CREATE ROLE mindmount_server LOGIN PASSWORD 'bench' IN ROLE mindmount_app"
+  # The GIN pending list is read with pgstatginindex. pgstattuple is not a trusted extension, so
+  # the benchmark's own database installs it as the superuser; the server's migrations never do.
+  psql_owner -c "CREATE EXTENSION pgstattuple"
   [[ $server_blobs != real ]] || real_s3_used=true
   server_started_for="benchmark profile $current_profile"
   compose up -d --force-recreate --no-deps mindmount
@@ -339,6 +353,7 @@ serve_request() {
     remount) answer=ok; recreate_mount "for the cold grep" || answer=failed ;;
     drop-caches) answer=$(drop_page_cache) ;;
     counters) answer=$(mount_counters) ;;
+    object-deletes) answer=$(psql_owner -tAc 'SELECT count(*) FROM object_deletes') || answer=failed ;;
     *) echo "run.sh: unknown request '$request'" >&2; answer=failed ;;
   esac
   # Renamed into place, so the suite never reads a half-written answer.
@@ -386,6 +401,130 @@ measure_profile() {
   toxics_json+="${toxics_json:+,}\"$profile\":$toxics"
   recreate_mount "from the start"
   run_suite BENCH_PLACE=mount BENCH_PROFILE="$profile" BENCH_ROOT="/share/fs/$profile" BENCH_METRICS_URL="$METRICS_URL" BENCH_API_URL="$API_URL"
+  [[ ,$run_groups, != *,large,* ]] || storage_report "$profile"
+}
+
+# --- after the large group: Postgres sizes, the check and the delete worker -------------------
+
+# Postgres's view after the group, as one JSON object: pg_relation_size summed over each
+# relation's partition tree (a partitioned parent alone is 0) for nodes, versions, their GIN
+# indexes and object_deletes; pgstatginindex and the reloptions of every partition of those
+# GIN indexes; and the rows of object_deletes.
+STORAGE_SQL="
+WITH gin AS (
+  SELECT c.oid, c.relname::text AS name
+  FROM pg_index i
+  JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_class t ON t.oid = i.indrelid
+  JOIN pg_am am ON am.oid = c.relam
+  WHERE t.relname IN ('nodes', 'versions') AND am.amname = 'gin' AND c.relkind = 'I'
+), relations AS (
+  SELECT name::regclass AS rel, name FROM unnest(ARRAY['nodes', 'versions', 'object_deletes']) AS name
+  UNION ALL SELECT oid::regclass, name FROM gin
+)
+SELECT json_build_object(
+  'sizes', (SELECT json_object_agg(name, bytes) FROM (
+      SELECT name, coalesce((SELECT sum(pg_relation_size(relid)) FROM pg_partition_tree(rel)), 0)::bigint AS bytes
+      FROM relations) s),
+  'gin_partitions', (SELECT coalesce(json_agg(json_build_object(
+          'index', c.relname, 'parent', gin.name, 'pending_pages', g.pending_pages,
+          'pending_tuples', g.pending_tuples, 'reloptions', coalesce(array_to_string(c.reloptions, ','), ''))
+        ORDER BY c.relname), '[]'::json)
+      FROM gin
+      CROSS JOIN LATERAL pg_partition_tree(gin.oid) AS tree
+      JOIN pg_class c ON c.oid = tree.relid
+      CROSS JOIN LATERAL pgstatginindex(tree.relid) AS g
+      WHERE tree.isleaf),
+  'object_deletes_rows', (SELECT count(*) FROM object_deletes))"
+
+# release_sql: times the delete worker on the queue as the large group left it. Every row is made
+# due now, as if its grace had ended; then, every RELEASE_POLL_SECONDS (each read in its own
+# transaction), the earliest claim (a claimed row is due again one lease after its claim), the
+# job's last finish (job_runs) and the rows still due. Done at once with no rows, else once no
+# row is still due and the job finished after the rows were made due (and after the claim, when
+# one was seen); the limit stops the wait. Prints one JSON object as a NOTICE.
+release_sql() {
+  cat << SQL
+DO \$\$
+DECLARE
+  made_due timestamptz;
+  deadline timestamptz;
+  rows_due bigint;
+  first_claim timestamptz;
+  claim timestamptz;
+  finished timestamptz;
+  still_due bigint;
+  timed_out boolean := false;
+BEGIN
+  made_due := clock_timestamp();
+  UPDATE object_deletes SET next_attempt_at = made_due;
+  GET DIAGNOSTICS rows_due = ROW_COUNT;
+  COMMIT;
+  deadline := clock_timestamp() + make_interval(secs => $RELEASE_LIMIT_SECONDS);
+  LOOP
+    SELECT min(next_attempt_at) - make_interval(secs => $DELETE_CLAIM_LEASE_SECONDS) INTO claim
+      FROM object_deletes WHERE next_attempt_at > made_due;
+    IF claim > made_due AND (first_claim IS NULL OR claim < first_claim) THEN
+      first_claim := claim;
+    END IF;
+    SELECT last_finished_at INTO finished FROM job_runs WHERE job = 'object_deletes';
+    SELECT count(*) INTO still_due FROM object_deletes WHERE next_attempt_at <= made_due;
+    EXIT WHEN rows_due = 0
+      OR (still_due = 0 AND finished > made_due AND (first_claim IS NULL OR finished > first_claim));
+    IF clock_timestamp() > deadline THEN
+      timed_out := true;
+      EXIT;
+    END IF;
+    COMMIT;
+    PERFORM pg_sleep($RELEASE_POLL_SECONDS);
+  END LOOP;
+  RAISE NOTICE '%', json_build_object(
+    'rows_due', rows_due,
+    'timed_out', timed_out,
+    'poll_seconds', $RELEASE_POLL_SECONDS,
+    'claim_seen', first_claim IS NOT NULL,
+    'seconds', CASE WHEN NOT timed_out AND first_claim IS NOT NULL
+                    THEN extract(epoch FROM finished - first_claim) END,
+    'waited_seconds', extract(epoch FROM clock_timestamp() - made_due),
+    'rows_left', (SELECT count(*) FROM object_deletes));
+END
+\$\$;
+SQL
+}
+
+# chunks_check PROFILE WHEN: `mindmount-server chunks check` in the server container (its
+# settings: the database as the server's role, the run's bucket). Its JSON lines go to
+# chunks-check-PROFILE-WHEN.jsonl, its stderr beside them, its exit status to .exit. A non-zero
+# exit marks the run failed, and the report shows it.
+chunks_check() {
+  local profile=$1 when=$2 status=0 base
+  base="$run_dir/chunks-check-$profile-$when"
+  echo "== chunks check ($when)"
+  compose exec -T mindmount mindmount-server chunks check > "$base.jsonl" 2> "$base.stderr" || status=$?
+  echo "$status" > "$base.exit"
+  tail -n 1 "$base.jsonl" || true
+  ((status == 0)) || { echo "run.sh: chunks check ($when) exited $status" >&2; chunks_check_failed=true; }
+}
+
+# storage_report PROFILE: after the large group, Postgres's sizes, GIN pending lists and delete
+# queue (storage-PROFILE.json); the check; the delete worker timed on the queue
+# (release-PROFILE.json, and the object-storage counters around it); and the check again once
+# the worker deleted what it found unused.
+storage_report() {
+  local profile=$1 release
+  echo "== Postgres sizes and the delete queue after the large group"
+  psql_owner -tAc "$STORAGE_SQL" > "$run_dir/storage-$profile.json"
+  chunks_check "$profile" before-release
+  echo "== the delete worker on the queue, every row made due"
+  runner node "$SUITE/metrics.mjs" --object-storage "$METRICS_URL" > "$run_dir/release-$profile-before.json"
+  release_sql | psql_owner -q > /dev/null 2> "$run_dir/release-$profile.log" \
+    || fail "timing the delete worker failed: $(cat "$run_dir/release-$profile.log")"
+  release=$(sed -n 's/^NOTICE:  //p' "$run_dir/release-$profile.log")
+  [[ -n $release ]] || fail "the delete worker's timing printed nothing"
+  echo "$release" > "$run_dir/release-$profile.json"
+  echo "$release"
+  runner node "$SUITE/metrics.mjs" --object-storage "$METRICS_URL" > "$run_dir/release-$profile-after.json"
+  chunks_check "$profile" after-release
 }
 
 # Postgres's settings for each key of postgres-profile.conf, one "setting<TAB>value" line each.
@@ -559,6 +698,7 @@ main() {
   echo "== report"
   write_header "$smoke"
   runner node "$SUITE/report.mjs" build /out/header.json /out/steps.jsonl /out
+  ! $chunks_check_failed || fail "a chunks check after the large group found something or failed (see the report)"
   if $smoke; then
     # Proves compare runs on real output: a run against itself has no difference and ratios of 1.
     echo "== compare (the smoke run against itself)"

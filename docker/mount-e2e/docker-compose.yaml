@@ -94,6 +94,8 @@ services:
     init: true
     environment:
       MINDMOUNT_URL: http://mindmount:7070
+      # The server's metrics listener, over the compose network; no port is published.
+      MINDMOUNT_METRICS_URL: http://mindmount:9464/metrics
       TOXIPROXY_URL: http://toxiproxy:8474
     volumes:
       - type: bind

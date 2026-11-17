@@ -19,8 +19,23 @@ export const STEPS = {
     "256 random 4 KiB writes across 1 GiB",
     "rewrite a 200 MB CSV, one line changed",
     "rewrite a 200 MB CSV, one line inserted",
+    "a second mount re-reads the 1 GiB file after a small commit",
+    "cp a 1 GiB file",
+    "cold random 4 KiB reads across 1 GiB",
+    "re-read a 6 MiB file after a small commit",
+    "SQLite, 50 commits with history on",
   ],
 };
+
+// Large steps with no limit to gate on: reads, a copy by reference and the long-history SQLite
+// run. The report lists them in their own table, reported only, never against the bytes gate.
+export const REPORTED_ONLY_STEPS = [
+  "a second mount re-reads the 1 GiB file after a small commit",
+  "cp a 1 GiB file",
+  "cold random 4 KiB reads across 1 GiB",
+  "re-read a 6 MiB file after a small commit",
+  "SQLite, 50 commits with history on",
+];
 
 export const GROUPS = ["npm", "git", "grep"];
 

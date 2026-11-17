@@ -17,7 +17,7 @@ import urllib.parse
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      answers_trusted_by_feed, delta, editor_save, errors_of, get, put,
+                      answers_trusted_by_feed, cache_bytes, delta, editor_save, errors_of, get, put,
                       requests_of, run_bounded, status_value, sync_mount, toxiproxy,
                       wait_until, wait_until_visible, batch_put)
 
@@ -669,13 +669,6 @@ def large_file(folder, name):
     data = os.urandom(LARGE_FILE_BYTES)
     put(f"{folder}/{name}", data)
     return data
-
-
-def cache_bytes(mount):
-    """The bytes the mount's content cache holds, from its status file."""
-    with open(f"{mount}/.mindmount/status") as status:
-        line = next(line for line in status.read().splitlines() if line.startswith("cache_bytes:"))
-    return int(line.split()[1].split("/")[0])
 
 
 def test_append_to_a_large_file_sends_a_delta(folder):

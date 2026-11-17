@@ -4,7 +4,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { CSV_BYTES, FIXTURE_FILES, LOG_BYTES, PAGE_BYTES, RANDOM_BYTES, SQLITE_BYTES, fillRandom, seeded } from "./common.mjs";
+import { CSV_BYTES, FIXTURE_FILES, LOG_BYTES, PAGE_BYTES, RANDOM_BYTES, SMALL_BYTES, SQLITE_BYTES, fillRandom, seeded } from "./common.mjs";
 
 const SEED = 20261115;
 const CHUNK_BYTES = 8 * 2 ** 20;
@@ -60,6 +60,12 @@ function makeRandom(path) {
   writeChunks(path, RANDOM_BYTES, (chunk) => fillRandom(chunk, next));
 }
 
+// Its own seed, so its blocks are not the random file's.
+function makeSmall(path) {
+  const next = seeded(SEED + 1);
+  writeChunks(path, SMALL_BYTES, (chunk) => fillRandom(chunk, next));
+}
+
 function makeSqlite(path) {
   const next = seeded(SEED);
   const database = new DatabaseSync(path);
@@ -95,7 +101,7 @@ function makeCsv(path) {
   }
 }
 
-const MAKERS = { log: makeLog, random: makeRandom, sqlite: makeSqlite, csv: makeCsv };
+const MAKERS = { log: makeLog, random: makeRandom, small: makeSmall, sqlite: makeSqlite, csv: makeCsv };
 
 const [kind, dir] = process.argv.slice(2);
 if (!Object.hasOwn(MAKERS, kind ?? "") || !dir) {
