@@ -458,11 +458,12 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   bytes, plus base bytes it holds in the cache for the holes. A range it does not hold is not
   cached. The new manifest replaces the old one in the map.
 - **`copy_file_range`** (FUSE, kernel 4.20+, `fuser` 0.18). A call is a **whole-file copy**
-  when `off_in = off_out = 0`, the destination has size 0 and no unsaved bytes, `len` is at
-  least the source's size, and that size fits one reply: at most the kernel's cap for one call
-  (`u32::MAX` rounded down to the page size, 0xFFFFF000 on 4 KiB pages, because
-  `fuse_write_out.size` and fuser 0.18's `ReplyWrite::written` are 32 bits). Owner decision on
-  #61: no continuation across calls. Then the mount:
+  when `off_in = off_out = 0`, the destination has size 0 and no unsaved bytes, `len` covers the
+  whole file (at least the source's size), and the size fits `u32` (fuser 0.18's
+  `ReplyWrite::written`). A kernel that caps one call at `u32::MAX` rounded down to the page
+  size (0xFFFFF000 on 4 KiB pages, because `fuse_write_out.size` is 32 bits) sends a short
+  `len` for a larger file, which is then not a whole-file copy. Owner decision on #61: no
+  continuation across calls. Then the mount:
   1. saves unsaved edits to the source (decision 2's note);
   2. waits for the group-commit queue's pending create or delete of the destination path (as
      `claim_now` does with `hides`, `core/write/open.rs:44-48`), then sends the copy:
@@ -473,7 +474,7 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
      `?manifest`;
   3. resets the destination's write state to the copied version, caches nothing new (the
      source's ranges are already keyed by the same chunk ids), and answers the source's size.
-  Every other call (an offset, a short `len`, a source over the cap), and any failure before
+  Every other call (an offset, a short `len`), and any failure before
   the copy commits (`412`, `404`, the network), answers `EOPNOTSUPP`, never `ENOSYS` (which
   turns copies off for the whole connection). On `EOPNOTSUPP` the kernel itself copies that
   call through FUSE read and write (`fuse_copy_file_range` falls back to a splice copy), so the
