@@ -328,7 +328,7 @@ async fn the_heartbeat_runs_until_the_write_ends() {
     let beats = tokio::spawn(upload::heartbeat(
         app.state.db.clone(),
         tenant,
-        vec![id],
+        Arc::new(Mutex::new(vec![id])),
         TEST_HEARTBEAT,
     ));
     common::wait_until("the heartbeat moves", async || {

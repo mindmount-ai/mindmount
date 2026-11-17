@@ -10,7 +10,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::blobs::BlobStore;
 use crate::chunks::manifest::{CHUNK_BYTES, Manifest};
-use crate::chunks::upload::{ChunkUploads, ChunkWriter};
+use crate::chunks::upload::{ChunkUploads, ChunkWriter, UPLOAD_HEARTBEAT};
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -109,6 +109,8 @@ pub struct IngestLimits {
     pub max_file_bytes: u64,
     /// Chunk `PUT`s in flight per upload (`upload_chunks_in_flight`).
     pub chunks_in_flight: usize,
+    /// How often the upload's pending rows are refreshed (`UPLOAD_HEARTBEAT`).
+    pub upload_heartbeat: Duration,
     pub key_prefix: String,
     /// How long a large upload waits for an upload slot before it is told to retry.
     pub slot_wait: Duration,
@@ -123,6 +125,7 @@ impl IngestLimits {
             inline_max,
             max_file_bytes: config.limits.upload.max_file_bytes,
             chunks_in_flight: config.limits.upload.upload_chunks_in_flight,
+            upload_heartbeat: UPLOAD_HEARTBEAT,
             key_prefix: config.blobs.prefix.clone(),
             slot_wait: config.limits.upload.upload_slot_wait,
         }
@@ -290,6 +293,7 @@ where
         &limits.key_prefix,
         tenant,
         limits.chunks_in_flight,
+        limits.upload_heartbeat,
     );
     cut_into_chunks(&mut writer, &head, overflow, &mut body, &mut progress).await?;
     let (ids, upload) = writer.finish().await?;

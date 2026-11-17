@@ -6,6 +6,7 @@ use crate::common;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -13,8 +14,11 @@ use common::{Actor, TestApp};
 use mindmount_proto::content_hash::ContentHasher;
 use mindmount_proto::wire::routes::{LIST, STAT};
 use mindmount_server::app::AppState;
-use mindmount_server::blobs::{BlobError, BlobMeta, BlobStore, ByteRange, ByteStream};
+use mindmount_server::blobs::{
+    BlobError, BlobMeta, BlobStore, ByteRange, ByteStream, build_blob_store,
+};
 use mindmount_server::chunks::key::ChunkKey;
+use mindmount_server::chunks::upload::ChunkWriter;
 use mindmount_server::db::Db;
 use mindmount_server::store::ids::TenantId;
 use reqwest::Method;
@@ -306,4 +310,57 @@ async fn a_missing_chunk_is_500_before_the_first_byte() {
         "{line}"
     );
     assert!(!line.contains(&common::env().s3_endpoint), "{line}");
+}
+
+/// When the chunk's pending upload was last refreshed.
+async fn heartbeat_at(db: &Db, tenant: TenantId, id: Uuid) -> chrono::DateTime<chrono::Utc> {
+    let mut tx = db.tenant_tx(tenant).await.unwrap();
+    sqlx::query_scalar("SELECT heartbeat_at FROM object_uploads WHERE chunk_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+}
+
+/// An upload that registers a new batch of ids faster than its heartbeat beats keeps
+/// refreshing its first ids: a new batch extends the heartbeat's ids, it does not restart its
+/// wait. (Otherwise a client sending over 16 MiB a minute would never refresh any row, and an
+/// upload longer than `UPLOAD_STALE_AFTER` would lose its first chunks to the stale pass.)
+#[tokio::test]
+async fn a_long_upload_keeps_its_first_chunks_fresh() {
+    const BEAT: Duration = Duration::from_millis(200);
+    const TEST_LIMIT: Duration = Duration::from_secs(30);
+    let db = Db::connect(&common::env().app_db_url, 2).await.unwrap();
+    let blobs = build_blob_store(&mindmount_testkit::test_config().blobs).unwrap();
+    let tenant = TenantId::new_v4();
+    tokio::time::timeout(TEST_LIMIT, async {
+        // One id per batch: every chunk registers a new batch.
+        let mut writer = ChunkWriter::new(&db, blobs, "heartbeat-test", tenant, 1, BEAT);
+        writer
+            .write(Bytes::from_static(b"first"), false)
+            .await
+            .unwrap();
+        let mut tx = db.tenant_tx(tenant).await.unwrap();
+        let first: Uuid = sqlx::query_scalar("SELECT chunk_id FROM object_uploads")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let registered = heartbeat_at(&db, tenant, first).await;
+
+        let until = Instant::now() + 3 * BEAT;
+        while Instant::now() < until {
+            writer
+                .write(Bytes::from_static(b"next"), false)
+                .await
+                .unwrap();
+            tokio::time::sleep(BEAT / 4).await;
+        }
+        assert!(
+            heartbeat_at(&db, tenant, first).await > registered,
+            "the first chunk's row was not refreshed in three beats"
+        );
+    })
+    .await
+    .expect("the upload finishes");
 }

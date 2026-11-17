@@ -32,6 +32,7 @@ fn limits(inline_max: usize, max_file_bytes: u64) -> IngestLimits {
         inline_max,
         max_file_bytes,
         chunks_in_flight: CHUNKS_IN_FLIGHT,
+        upload_heartbeat: mindmount_server::chunks::upload::UPLOAD_HEARTBEAT,
         key_prefix: KEY_PREFIX.into(),
         slot_wait: SLOT_WAIT,
     }

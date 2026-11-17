@@ -4,7 +4,7 @@
 //! request that ends otherwise queues them for deletion like any dropped id.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -36,15 +36,19 @@ const TAKE_UPLOADS_SQL: &str = "DELETE FROM object_uploads
      RETURNING chunk_id";
 
 /// The pending uploads of one request: every chunk id it registered, used or not. While it
-/// lives, one statement refreshes all of their rows every `UPLOAD_HEARTBEAT` (`heartbeat`). The write that
-/// stores the chunks removes the rows in its transaction (`adopt`) and then calls `adopted`.
+/// lives, one task refreshes all of their rows in one statement per beat (`heartbeat`); it
+/// starts with the first batch, and later batches join its list without restarting its wait.
+/// The write that stores the chunks removes the rows in its transaction (`adopt`) and then
+/// calls `adopted`.
 /// Dropped otherwise, it removes the rows and queues every id (`queue_dropped`) in one small
 /// transaction, whatever the write's outcome: an id a committed write holds is queued
 /// harmlessly, as the delete worker deletes only ids no row holds.
 pub struct ChunkUploads {
     db: Db,
     tenant: TenantId,
-    ids: Vec<Uuid>,
+    /// Shared with the heartbeat task.
+    ids: Arc<Mutex<Vec<Uuid>>>,
+    heartbeat_every: Duration,
     heartbeat: Option<AbortOnDropHandle<()>>,
     adopted: bool,
 }
@@ -52,31 +56,38 @@ pub struct ChunkUploads {
 impl fmt::Debug for ChunkUploads {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChunkUploads")
-            .field("ids", &self.ids)
+            .field("ids", &self.ids())
             .field("adopted", &self.adopted)
             .finish_non_exhaustive()
     }
 }
 
 impl ChunkUploads {
-    fn new(db: Db, tenant: TenantId) -> Self {
+    fn new(db: Db, tenant: TenantId, heartbeat_every: Duration) -> Self {
         Self {
             db,
             tenant,
-            ids: Vec::new(),
+            ids: Arc::default(),
+            heartbeat_every,
             heartbeat: None,
             adopted: false,
         }
     }
 
     /// Every id registered, in order.
-    pub fn ids(&self) -> &[Uuid] {
-        &self.ids
+    pub fn ids(&self) -> Vec<Uuid> {
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    /// Registers `ids` in one statement, in a short transaction on a pool connection taken
-    /// before any locked transaction of the request (so a request never waits for a second
-    /// connection while it holds locks), and restarts the heartbeat over every id so far.
+    /// Registers `ids` in one statement, in a short transaction on a pool connection, and adds
+    /// them to the heartbeat's list (starting the heartbeat with the first batch). A request
+    /// registers before any locked transaction of its own, so it never waits for a second
+    /// connection while it holds locks. An edit ingests inside its locked transaction, but
+    /// only content within the inline limit, which registers nothing: a larger edit uploads
+    /// after its transaction ends (`edit::edit_file`).
     async fn register(&mut self, ids: &[Uuid]) -> AppResult<()> {
         let mut tx = self.db.tenant_tx(self.tenant).await?;
         sqlx::query(REGISTER_UPLOADS_SQL)
@@ -86,14 +97,19 @@ impl ChunkUploads {
             .await
             .db("register_uploads")?;
         tx.commit().await?;
-        self.ids.extend_from_slice(ids);
-        let beats = heartbeat(
-            self.db.clone(),
-            self.tenant,
-            self.ids.clone(),
-            UPLOAD_HEARTBEAT,
-        );
-        self.heartbeat = Some(AbortOnDropHandle::new(tokio::spawn(beats)));
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(ids);
+        if self.heartbeat.is_none() {
+            let beats = heartbeat(
+                self.db.clone(),
+                self.tenant,
+                self.ids.clone(),
+                self.heartbeat_every,
+            );
+            self.heartbeat = Some(AbortOnDropHandle::new(tokio::spawn(beats)));
+        }
         Ok(())
     }
 
@@ -102,13 +118,14 @@ impl ChunkUploads {
     /// locked by the delete. A row gone means the delete worker found the upload stale and
     /// queued it, so the write fails (retry): it may have deleted the object.
     pub async fn adopt(&self, conn: &mut PgConnection) -> AppResult<()> {
+        let ids = self.ids();
         let taken: Vec<Uuid> = sqlx::query_scalar(TAKE_UPLOADS_SQL)
             .bind(self.tenant)
-            .bind(&self.ids)
+            .bind(&ids)
             .fetch_all(&mut *conn)
             .await
             .db("adopt_uploads")?;
-        if taken.len() == self.ids.len() {
+        if taken.len() == ids.len() {
             return Ok(());
         }
         Err(AppError::unavailable(
@@ -126,10 +143,10 @@ impl ChunkUploads {
 impl Drop for ChunkUploads {
     fn drop(&mut self) {
         self.heartbeat.take();
-        if self.adopted || self.ids.is_empty() {
+        let ids = self.ids();
+        if self.adopted || ids.is_empty() {
             return;
         }
-        let ids = std::mem::take(&mut self.ids);
         let tenant = self.tenant;
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             tracing::warn!(%tenant, "no runtime to queue an upload that did not commit; the delete worker queues it once it is stale");
@@ -159,13 +176,14 @@ async fn queue_unadopted(db: &Db, tenant: TenantId, ids: &[Uuid]) -> AppResult<(
 }
 
 /// Refreshes the pending uploads' `heartbeat_at` every `every`, in one statement for all of
-/// `ids`, until none of their rows is left (adopted or queued). A failed refresh is logged
-/// and tried again at the next beat: the rows go stale only after `UPLOAD_STALE_AFTER`
-/// without one.
-pub async fn heartbeat(db: Db, tenant: TenantId, ids: Vec<Uuid>, every: Duration) {
+/// `ids` as they are at that beat (batches registered meanwhile join the list), until none of
+/// their rows is left (adopted or queued). A failed refresh is logged and tried again at the
+/// next beat: the rows go stale only after `UPLOAD_STALE_AFTER` without one.
+pub async fn heartbeat(db: Db, tenant: TenantId, ids: Arc<Mutex<Vec<Uuid>>>, every: Duration) {
     loop {
         tokio::time::sleep(every).await;
-        match refresh_uploads(&db, tenant, &ids).await {
+        let current = ids.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        match refresh_uploads(&db, tenant, &current).await {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
@@ -214,13 +232,14 @@ impl ChunkWriter {
         prefix: &str,
         tenant: TenantId,
         in_flight: usize,
+        heartbeat_every: Duration,
     ) -> Self {
         Self {
             blobs,
             prefix: prefix.to_owned(),
             tenant,
             in_flight: in_flight.max(1),
-            uploads: ChunkUploads::new(db.clone(), tenant),
+            uploads: ChunkUploads::new(db.clone(), tenant, heartbeat_every),
             spare: Vec::new().into_iter(),
             written: Vec::new(),
             puts: JoinSet::new(),
