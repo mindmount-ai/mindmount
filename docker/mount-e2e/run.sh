@@ -16,11 +16,23 @@ compose=(docker compose -f "$here/docker-compose.yaml")
 # at most 25 s and must be gone before the 30 s stop grace period.
 SHUTDOWN_LIMIT_SECONDS=27
 
+# The one service the control loop may stop and start (see `control_loop`).
+SERVER_SERVICE=mindmount
+# How long a stopped server may take to exit: its 5 s drain plus the close of open connections.
+SERVER_EXIT_LIMIT_SECONDS=60
+
 binary_dir=""
+# The run's temp directory. Its `control/` folder is shared with the runner (`/control`).
+run_dir="$(mktemp -d)"
+export MINDMOUNT_E2E_CONTROL_DIR="$run_dir/control"
+mkdir "$MINDMOUNT_E2E_CONTROL_DIR"
+control_pid=""
 cleanup() {
+  [ -z "$control_pid" ] || { kill "$control_pid" 2>/dev/null; wait "$control_pid" 2>/dev/null; } || true
   "${compose[@]}" down -v --remove-orphans || true
   "$here/../mount/cleanup-share.sh" "$MINDMOUNT_SHARE_DIR/e2e" || true
   [ -z "$binary_dir" ] || rm -rf "$binary_dir"
+  rm -rf "$run_dir"
 }
 trap cleanup EXIT
 
@@ -51,8 +63,56 @@ if [[ "${1:-}" == "--bench" ]]; then
     -e BENCH_ASSERT_TIME="${BENCH_ASSERT_TIME:-0}" runner python3 /tests/bench.py
 fi
 
+# Stops the server with `signal` and waits until it has exited; prints its exit code.
+stop_server() {
+  local signal="$1" id
+  id="$("${compose[@]}" ps -a -q "$SERVER_SERVICE")"
+  "${compose[@]}" kill -s "$signal" "$SERVER_SERVICE" >&2 || return 1
+  timeout "$SERVER_EXIT_LIMIT_SECONDS" docker wait "$id"
+}
+
+# The drain and kill tests stop and start the server, which the runner cannot do: it has no
+# Docker socket, since that would give it root on the host. A test writes `<name>.request`
+# into the shared control folder, holding one action; this loop runs it and answers in
+# `<name>.done` (`ok …` or `failed …`). Only `sigterm`, `sigkill` and `start`, for
+# SERVER_SERVICE, are run; any other request is logged and deleted, never passed to docker.
+control_loop() {
+  set +e
+  local request name action result
+  while true; do
+    for request in "$MINDMOUNT_E2E_CONTROL_DIR"/*.request; do
+      [ -f "$request" ] || continue
+      name="$(basename "$request" .request)"
+      action="$(head -c 16 "$request")"
+      rm -f "$request"
+      if [[ ! "$name" =~ ^[a-z0-9-]{1,64}$ ]]; then
+        echo "control: ignored a request with a bad name: $(printf '%q' "$name")"
+        continue
+      fi
+      case "$action" in
+        sigterm) result="$(stop_server TERM)" && result="ok exit=$result" || result="failed" ;;
+        sigkill) result="$(stop_server KILL)" && result="ok exit=$result" || result="failed" ;;
+        start) "${compose[@]}" start "$SERVER_SERVICE" >&2 && result="ok" || result="failed" ;;
+        *)
+          echo "control: ignored request $name: $(printf '%q' "$action")"
+          continue
+          ;;
+      esac
+      echo "control: $name: $action: $result"
+      echo "$result" > "$MINDMOUNT_E2E_CONTROL_DIR/.$name.done"
+      mv "$MINDMOUNT_E2E_CONTROL_DIR/.$name.done" "$MINDMOUNT_E2E_CONTROL_DIR/$name.done"
+    done
+    sleep 0.1
+  done
+}
+
 echo "== pytest"
+control_loop &
+control_pid=$!
 runner pytest -q -p no:cacheprovider /tests "$@"
+kill "$control_pid"
+wait "$control_pid" 2>/dev/null || true
+control_pid=""
 
 echo "== SIGTERM while a process holds the mount: it exits in time and saves the open write"
 held="/e2e-sigterm-$$"

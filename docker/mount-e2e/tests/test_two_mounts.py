@@ -1,13 +1,17 @@
 import errno
+import json
 import mmap
 import os
+import subprocess
 import threading
 import time
+import urllib.request
+import uuid
 
 import pytest
 
-from conftest import (MOUNT_A, MOUNT_B, PAST_FRESHNESS_SECONDS, errors_of, get, put,
-                      requests_of, run_bounded, sync_mount, wait_until)
+from conftest import (API, MOUNT_A, MOUNT_B, PAST_FRESHNESS_SECONDS, errors_of, get, put,
+                      requests_of, run_bounded, sync_mount, toxiproxy, wait_until)
 
 MIB = 1024 * 1024
 # The mount's negative_ttl (1 s) with room for a loaded box.
@@ -242,3 +246,396 @@ def test_rm_of_a_file_rewritten_elsewhere_shows_it_again(folder):
         assert f"{folder}/f" in errors_of(MOUNT_A)
         return
     pytest.fail("the rm never ran inside the kernel's trust of the name")
+
+
+
+# ---- The change feed (spec 2026-11-16-change-feed, "Done when"). Mount A reaches the server
+# through toxiproxy; mount B goes straight to it.
+
+# "No answer older than 1 s", with 0.1 s for a loaded box.
+HAND_OFF_SECONDS = 1.1
+# A hand-off after a short wait, and after a folder stayed quiet for a minute.
+SHORT_QUIET_SECONDS = 3
+LONG_QUIET_SECONDS = 60
+# Bounds on the child processes, so a call stuck in a mount fails the test instead of hanging it.
+POLL_DEADLINE_SECONDS = 30
+SCRIPT_DEADLINE_SECONDS = 90
+COUNTER_DEADLINE_SECONDS = 300
+STOP_DEADLINE_SECONDS = 60
+# The counter runs this long before and after a disruption; the reader runs on after the
+# writer stops, so the last value has time to arrive.
+STEADY_SECONDS = 3
+SETTLE_SECONDS = 2
+# Read-then-write rounds handed between the mounts.
+HAND_OFF_ROUNDS = 10
+# The control loop waits up to 60 s for the server to exit; its drain alone is 5 s.
+SERVER_CONTROL_SECONDS = 90
+SERVER_STARTS_SECONDS = 60
+# The mount's reconnect backoff tops out at 30 s.
+FEED_CONNECTS_SECONDS = 60
+# Longer than the mount's 10 s silence limit, so the cut is noticed while it lasts.
+CUT_SECONDS = 12
+# Answers stay on the 1 s rule until a subscription is confirmed; a few rounds of
+# "stat, wait past the freshness, stat" show one trusted answer.
+TRUSTED_ANSWER_SECONDS = 30
+CONTROL = "/control"
+
+
+_status_folders = {}
+
+
+def status_text(mount):
+    """The mount's status file, read relative to its status folder opened once beforehand.
+    A path from the mount root makes the kernel ask the mount for the root's attributes, which
+    waits on the server; through a cut that takes the request timeout."""
+    if mount not in _status_folders:
+        _status_folders[mount] = os.open(f"{mount}/.mindmount", os.O_RDONLY | os.O_DIRECTORY)
+    folder = _status_folders[mount]
+    try:
+        done = subprocess.run(["cat", "status"], preexec_fn=lambda: os.fchdir(folder),
+                              pass_fds=(folder,), capture_output=True, text=True,
+                              timeout=POLL_DEADLINE_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"reading {mount}'s status passed {POLL_DEADLINE_SECONDS} s") from None
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    return done.stdout
+
+
+def status_value(mount, label):
+    """The value of the `label: value` line of the mount's status file."""
+    text = status_text(mount)
+    prefix = f"{label}:"
+    line = next((line for line in text.splitlines() if line.startswith(prefix)), None)
+    assert line is not None, f"no {label!r} line in the status:\n{text}"
+    return line[len(prefix):].strip()
+
+
+def trusted_by_feed():
+    return int(status_value(MOUNT_A, "answers trusted by feed"))
+
+
+def wait_for_feed_connected(timeout=FEED_CONNECTS_SECONDS):
+    """Seconds until mount A's feed shows `connected`."""
+    started = time.time()
+    while time.time() - started < timeout:
+        if status_value(MOUNT_A, "feed") == "connected":
+            return time.time() - started
+        time.sleep(0.05)
+    pytest.fail(f"mount A's feed not connected after {timeout} s: "
+                f"feed: {status_value(MOUNT_A, 'feed')}")
+
+
+def assert_feed_in_use(folder, trusted_before):
+    """Mount A's feed is connected and kept answers past the 1 s rule: without that, these
+    tests would pass on the 1 s rule alone. When the test itself made no trusted answer, a
+    file of `folder` is asked twice, more than the freshness apart."""
+    wait_for_feed_connected()
+    if trusted_by_feed() > trusted_before:
+        return
+    started = time.time()
+    while time.time() - started < TRUSTED_ANSWER_SECONDS:
+        run_bounded(POLL_DEADLINE_SECONDS, ["stat", f"{MOUNT_A}{folder}/.keep"])
+        if trusted_by_feed() > trusted_before:
+            return
+        time.sleep(PAST_FRESHNESS_SECONDS)
+    pytest.fail(f"no answer trusted by feed on mount A in {TRUSTED_ANSWER_SECONDS} s")
+
+
+SAVE_SCRIPT = """
+import sys, time
+sys.path.insert(0, "/tests")
+from feed_counter import save
+save(sys.argv[1], sys.argv[2])
+print(time.time())
+"""
+
+
+def save_on(path, content):
+    """Saves through a mount with an fsync, so the server has it; returns when that was."""
+    return float(run_bounded(POLL_DEADLINE_SECONDS, ["python3", "-c", SAVE_SCRIPT, path, content]))
+
+
+def stop_child(child, deadline):
+    try:
+        return child.communicate(timeout=deadline)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+def hand_off_seconds(folder, quiet_seconds):
+    """Mount A polls for `done` like a waiting agent; mount B saves it after `quiet_seconds`.
+    Returns how long after B's save A's loop saw the file."""
+    put(f"{folder}/.keep", "")
+    poll = subprocess.Popen(
+        ["sh", "-c", 'cd "$1" && while [ ! -f done ]; do sleep 0.02; done; date +%s.%N',
+         "poll", f"{MOUNT_A}{folder}"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        time.sleep(quiet_seconds)
+        assert poll.poll() is None, "the polling loop ended before the hand-off"
+        saved = save_on(f"{MOUNT_B}{folder}/done", "done")
+    finally:
+        out, err = stop_child(poll, POLL_DEADLINE_SECONDS)
+    assert poll.returncode == 0, err
+    return float(out) - saved
+
+
+def test_a_polling_loop_sees_the_other_mounts_file_within_1s(folder):
+    trusted_before = trusted_by_feed()
+    took = hand_off_seconds(folder, SHORT_QUIET_SECONDS)
+    print(f"\npolling loop: seen {took:.3f} s after the save")
+    assert took <= HAND_OFF_SECONDS, took
+    assert_feed_in_use(folder, trusted_before)
+
+
+def test_a_folder_quiet_for_60s_shows_a_change_within_1s(folder):
+    trusted_before = trusted_by_feed()
+    took = hand_off_seconds(folder, LONG_QUIET_SECONDS)
+    print(f"\nquiet folder: seen {took:.3f} s after the save")
+    assert took <= HAND_OFF_SECONDS, took
+    assert_feed_in_use(folder, trusted_before)
+
+
+# One side of a read-then-write hand-off: wait until `f` holds the other side's turn, then
+# read it and write this side's turn over it. Prints `seen <round> <time>` and
+# `written <round> <time>`.
+HAND_OFF_SCRIPT = r"""
+cd "$1"; me=$2; other=$3; rounds=$4; first_round_offset=$5; deadline=$((SECONDS + $6))
+for i in $(seq 1 "$rounds"); do
+  want="$((i - first_round_offset)) $other"
+  while [ "$(cat f 2>/dev/null)" != "$want" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || { echo "waited too long for '$want'" >&2; exit 1; }
+    sleep 0.02
+  done
+  echo "seen $i $(date +%s.%N)"
+  turn=$(cut -d' ' -f1 f)
+  echo "$((turn + first_round_offset)) $me" > f
+  echo "written $i $(date +%s.%N)"
+done
+"""
+
+
+def hand_off_log(out):
+    """{(kind, round): time} from a hand-off script's output."""
+    return {(kind, int(round_)): float(at)
+            for kind, round_, at in (line.split() for line in out.splitlines())}
+
+
+def refused_saves(mount, folder):
+    return [line for line in errors_of(mount).splitlines() if folder in line]
+
+
+def test_a_read_then_write_script_has_no_refused_save(folder):
+    """B and A take turns on one file. Each writes only after it has read the other's turn,
+    so a refused save would mean it wrote over a version it should no longer have shown."""
+    put(f"{folder}/.keep", "")
+    put(f"{folder}/f", "0 a\n")
+    trusted_before = trusted_by_feed()
+
+    def side(mount, me, other, offset):
+        return subprocess.Popen(
+            ["bash", "-c", HAND_OFF_SCRIPT, "hand-off", f"{mount}{folder}", me, other,
+             str(HAND_OFF_ROUNDS), str(offset), str(SCRIPT_DEADLINE_SECONDS)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    # B starts each round after A's previous turn (round 0 is the file put above).
+    b, a = side(MOUNT_B, "b", "a", 1), side(MOUNT_A, "a", "b", 0)
+    b_out, b_err = stop_child(b, SCRIPT_DEADLINE_SECONDS + 10)
+    a_out, a_err = stop_child(a, SCRIPT_DEADLINE_SECONDS + 10)
+    assert (b.returncode, a.returncode) == (0, 0), (b_err, a_err)
+    b_log, a_log = hand_off_log(b_out), hand_off_log(a_out)
+    a_lags = [a_log["seen", i] - b_log["written", i] for i in range(1, HAND_OFF_ROUNDS + 1)]
+    b_lags = [b_log["seen", i + 1] - a_log["written", i] for i in range(1, HAND_OFF_ROUNDS)]
+    print(f"\nread-then-write: max lag A {max(a_lags):.3f} s, B {max(b_lags):.3f} s")
+    assert refused_saves(MOUNT_A, folder) == []
+    assert refused_saves(MOUNT_B, folder) == []
+    assert get(f"{folder}/f") == f"{HAND_OFF_ROUNDS} a\n".encode()
+    assert max(a_lags) <= HAND_OFF_SECONDS, a_lags
+    assert max(b_lags) <= HAND_OFF_SECONDS, b_lags
+    assert_feed_in_use(folder, trusted_before)
+
+
+def server_control(action):
+    """Asks run.sh's control loop to `sigterm`, `sigkill` or `start` the server, and waits for
+    its answer. A stop answers once the server has exited."""
+    name = f"{action}-{uuid.uuid4().hex[:12]}"
+    with open(f"{CONTROL}/.{name}.writing", "w") as request:
+        request.write(action)
+    os.rename(f"{CONTROL}/.{name}.writing", f"{CONTROL}/{name}.request")
+    done = f"{CONTROL}/{name}.done"
+    started = time.time()
+    while not os.path.exists(done):
+        if time.time() - started > SERVER_CONTROL_SECONDS:
+            pytest.fail(f"no answer to {action} in {SERVER_CONTROL_SECONDS} s (is run.sh's control loop running?)")
+        time.sleep(0.1)
+    with open(done) as answer:
+        result = answer.read().strip()
+    os.remove(done)
+    assert result.startswith("ok"), f"{action}: {result}"
+    return result
+
+
+def wait_for_server():
+    """Seconds until the server answers /health."""
+    started = time.time()
+    while time.time() - started < SERVER_STARTS_SECONDS:
+        try:
+            with urllib.request.urlopen(f"{API}/health", timeout=2) as response:
+                if response.status == 200:
+                    return time.time() - started
+        except OSError:
+            pass
+        time.sleep(0.1)
+    pytest.fail(f"the server did not answer /health within {SERVER_STARTS_SECONDS} s")
+
+
+def read_log(path):
+    with open(path) as log:
+        return [json.loads(line) for line in log]
+
+
+def staleness(seen, asked, saved_at):
+    """How long before `asked` a value above `seen` had been saved (0 when none had)."""
+    later = saved_at.get(seen + 1)
+    return max(0.0, asked - later) if later is not None else 0.0
+
+
+def analyse_counter(write_log, read_log_):
+    """Checks the counter run and returns its numbers: every saved value arrived on mount A,
+    in order, and no answer of A lagged B's latest save by more than HAND_OFF_SECONDS."""
+    saves = [entry for entry in write_log if "saved" in entry]
+    saved_at = {entry["n"]: entry["saved"] for entry in saves}
+    value_saved_at = {entry["n"]: entry["value_saved"] for entry in saves}
+    last = len(saves)
+    assert sorted(saved_at) == list(range(1, last + 1)), "the writer skipped a value"
+    reads = [entry for entry in read_log_ if "n" in entry]
+    listings = [entry for entry in read_log_ if "values" in entry]
+    assert reads and listings, "mount A answered no read"
+    lags = [staleness(entry["n"], entry["asked"], saved_at) for entry in reads]
+    listing_lags = []
+    for listing in listings:
+        values = listing["values"]
+        top = max(values, default=0)
+        missing = sorted(set(range(1, top + 1)) - set(values))
+        assert not missing, f"mount A listed up to {top} without {missing[:10]}"
+        listing_lags.append(staleness(top, listing["asked"], value_saved_at))
+    worst = max(range(len(lags)), key=lags.__getitem__)
+    report = {
+        "values": last,
+        "reads": len(reads),
+        "read_errors": sum("error" in entry for entry in read_log_),
+        "listing_errors": sum("listing_error" in entry for entry in read_log_),
+        "write_errors": sum("error" in entry for entry in write_log),
+        "max_lag": round(lags[worst], 3),
+        "max_listing_lag": round(max(listing_lags), 3),
+    }
+    assert lags[worst] <= HAND_OFF_SECONDS, (report, reads[worst])
+    assert max(listing_lags) <= HAND_OFF_SECONDS, report
+    assert reads[-1]["n"] == last, ("the last value never arrived", reads[-1], last)
+    assert listings[-1]["values"] == list(range(1, last + 1)), "the last listing lacks values"
+    return report
+
+
+def run_counter(folder, disrupt):
+    """Mount B saves a counter every 100 ms while mount A reads it in a loop; `disrupt()`
+    runs in between, after STEADY_SECONDS of normal running and before as many again."""
+    put(f"{folder}/.keep", "")
+    base = f"/tmp/{folder.strip('/')}"
+    logs = {"write": f"{base}-write.log", "read": f"{base}-read.log"}
+    stops = {"write": f"{base}-write.stop", "read": f"{base}-read.stop"}
+    mounts = {"write": MOUNT_B, "read": MOUNT_A}
+    children = {
+        mode: subprocess.Popen(["python3", "/tests/feed_counter.py", mode,
+                                f"{mounts[mode]}{folder}", logs[mode], stops[mode],
+                                str(COUNTER_DEADLINE_SECONDS)])
+        for mode in ("write", "read")
+    }
+    try:
+        time.sleep(STEADY_SECONDS)
+        disrupt()
+        time.sleep(STEADY_SECONDS)
+        for mode in ("write", "read"):
+            open(stops[mode], "w").close()
+            children[mode].wait(timeout=STOP_DEADLINE_SECONDS)
+            if mode == "write":
+                time.sleep(SETTLE_SECONDS)
+    finally:
+        for child in children.values():
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    return analyse_counter(read_log(logs["write"]), read_log(logs["read"]))
+
+
+def restart_server(signal_action):
+    """Stops the server with `signal_action`, starts it again, and returns the timings."""
+    times = {}
+    started = time.time()
+    times["stop"] = server_control(signal_action)
+    times["down_after_s"] = round(time.time() - started, 3)
+    server_control("start")
+    times["serving_after_start_s"] = round(wait_for_server(), 3)
+    times["feed_reconnect_s"] = round(wait_for_feed_connected(), 3)
+    return times
+
+
+def test_a_drained_server_loses_no_change(folder):
+    wait_for_feed_connected()
+    trusted_before = trusted_by_feed()
+    times = {}
+    report = run_counter(folder, lambda: times.update(restart_server("sigterm")))
+    print(f"\ndrain: {times} {report}")
+    assert times["stop"] == "ok exit=0", "a drained server exits cleanly"
+    assert_feed_in_use(folder, trusted_before)
+
+
+def test_a_killed_server_loses_no_change(folder):
+    wait_for_feed_connected()
+    trusted_before = trusted_by_feed()
+    times = {}
+    report = run_counter(folder, lambda: times.update(restart_server("sigkill")))
+    print(f"\nkill: {times} {report}")
+    assert times["stop"] == "ok exit=137", "SIGKILL ends the server at once"
+    assert_feed_in_use(folder, trusted_before)
+
+
+CUT_TOXICS = [{"name": f"cut-{stream}", "type": "timeout", "stream": stream,
+               "attributes": {"timeout": 0}} for stream in ("upstream", "downstream")]
+
+
+def remove_cut():
+    present = {toxic["name"] for toxic in json.loads(toxiproxy("GET", "/proxies/mindmount/toxics"))}
+    for toxic in CUT_TOXICS:
+        if toxic["name"] in present:
+            toxiproxy("DELETE", f"/proxies/mindmount/toxics/{toxic['name']}")
+
+
+def test_a_cut_connection_loses_no_change(folder):
+    """A `timeout` toxic with no timeout stops every byte between mount A and the server and
+    never closes the connection: a network cut, which the mount notices only by silence."""
+    wait_for_feed_connected()
+    trusted_before = trusted_by_feed()
+    times = {}
+
+    def cut():
+        try:
+            for toxic in CUT_TOXICS:
+                toxiproxy("POST", "/proxies/mindmount/toxics", toxic)
+            time.sleep(CUT_SECONDS)
+            times["feed_at_cut_end"] = status_value(MOUNT_A, "feed")
+            times["feed_lines_at_cut_end"] = [line for line in status_text(MOUNT_A).splitlines()
+                                              if "feed" in line]
+        finally:
+            remove_cut()
+        times["feed_reconnect_s"] = round(wait_for_feed_connected(), 3)
+
+    try:
+        report = run_counter(folder, cut)
+    finally:
+        remove_cut()
+    print(f"\ncut: {times} {report}")
+    assert times["feed_at_cut_end"] != "connected", \
+        f"the feed still shows connected after a {CUT_SECONDS} s cut: {times['feed_lines_at_cut_end']}"
+    assert_feed_in_use(folder, trusted_before)
