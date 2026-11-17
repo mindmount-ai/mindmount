@@ -102,6 +102,14 @@ impl KernelNotifier for FuseNotifier {
             tracing::debug!(%error, ino = ino.0, "inval_inode");
         }
     }
+
+    fn inval_entry(&self, parent: Ino, name: &std::ffi::OsStr) {
+        if let Some(notifier) = self.0.get()
+            && let Err(error) = notifier.inval_entry(parent.into(), name)
+        {
+            tracing::debug!(%error, parent = parent.0, ?name, "inval_entry");
+        }
+    }
 }
 
 fn file_type(kind: Kind) -> FileType {

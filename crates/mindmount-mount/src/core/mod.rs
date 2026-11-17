@@ -1,6 +1,7 @@
 mod binding;
 mod chunk_fetches;
 mod dir;
+mod feed_lines;
 mod file_table;
 mod group_commit;
 mod listings;
@@ -19,6 +20,7 @@ mod write;
 
 pub(crate) use binding::Binding;
 pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
+pub(crate) use feed_lines::KernelCall;
 pub(crate) use file_table::{CachedWhole, FileTable, HandleEpoch, InstalledWrite, KernelCopy};
 use group_commit::GroupCommit;
 use listings::LastListings;
@@ -45,9 +47,10 @@ use crate::buffer::WriteState;
 use crate::config::MountConfig;
 use crate::content::ContentCache;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
+use crate::feed::{Asks, Feed};
 use crate::inodes::{InodeTable, Origin};
 use crate::locks::{InodeGuard, InodeLocks};
-use crate::meta::MetaCache;
+use crate::meta::{Cached, MetaCache};
 use crate::notify::KernelNotifier;
 use crate::prefetch::RecursiveDetector;
 use crate::remote::{Fresh, Remote, RequestCounts};
@@ -104,6 +107,8 @@ pub(crate) struct Inner {
     pub listings: LastListings,
     /// Spec "Folder prefetch": recent folder listings and lookup-miss counts.
     pub recent_listings: RecentListings,
+    /// Spec "5. The mount": the change feed's state, which every cache's trust check reads.
+    pub feed: Arc<Feed>,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -160,15 +165,13 @@ impl MountCore {
             work_dir.path().join(CONTENT_DIR_NAME),
             config.cache_capacity_bytes,
         )?;
+        let feed = Arc::new(Feed::new(config.metadata_freshness));
         let inner = Inner {
             work_dir,
             remote: Remote::new(client, config.max_in_flight),
             notifier,
             inodes: Inodes::new(InodeTable::new(config.root.clone())),
-            meta: Metadata::new(MetaCache::new(
-                config.metadata_freshness,
-                config.root.clone(),
-            )),
+            meta: Metadata::new(MetaCache::with_feed(config.root.clone(), Arc::clone(&feed))),
             errors: ErrorLog::new(config.error_log_capacity),
             next_fh: AtomicU64::new(1),
             handles: HandleTable::default(),
@@ -178,7 +181,7 @@ impl MountCore {
             locks: InodeLocks::default(),
             chunk_fetches: ChunkFetches::default(),
             prefetcher: SubtreePrefetcher::new(
-                config.metadata_freshness,
+                Arc::clone(&feed),
                 RecursiveDetector::new(config.recursive_window, config.recursive_min_opendirs),
             ),
             refreshing_root: AtomicBool::new(false),
@@ -188,7 +191,8 @@ impl MountCore {
             #[cfg(any(test, feature = "test-seams"))]
             signature_hold: std::sync::Mutex::default(),
             listings: LastListings::default(),
-            recent_listings: RecentListings::new(config.metadata_freshness),
+            recent_listings: RecentListings::with_feed(Arc::clone(&feed)),
+            feed,
             config,
         };
         Ok(Self {
@@ -404,19 +408,28 @@ impl MountCore {
     /// Stores the server's answer to a request sent at `sent_at` (spec "Metadata": newest
     /// answer wins) and returns the attributes of the record that wins, assigning the inode.
     /// An answer older than this mount's own change, with no newer record, is shown but not
-    /// stored.
+    /// stored. `raced` says, under the record lock, whether a feed line raced the request: the
+    /// feed task marks a request before it changes any record.
     pub(crate) fn record_meta(
         &self,
         path: &FsPath,
         meta: Fresh<EntryMeta>,
         sent_at: Instant,
+        raced: &dyn Fn() -> bool,
     ) -> Attr {
-        let winner = self
-            .inner
-            .meta
-            .lock()
-            .put_at(path.clone(), meta.clone(), sent_at);
+        let winner = {
+            let mut cache = self.inner.meta.lock();
+            cache.put_answer(path.clone(), meta.clone(), sent_at, raced())
+        };
         self.attr_of(path, winner.as_ref().unwrap_or(&meta))
+    }
+
+    /// The mount used `ino`'s entry (an open, a read, a write): the folder that holds it is
+    /// used (spec "Subscribing").
+    pub(crate) fn use_folder_of(&self, ino: Ino) {
+        if let Ok(path) = self.path_of(ino) {
+            self.inner.feed.use_parent(&path);
+        }
     }
 
     /// The attributes of an entry this mount answers for without a server record: writable,
@@ -560,17 +573,32 @@ impl MountCore {
         self.fetch_meta(path).await?.ok_or(Errno::ENOENT)
     }
 
+    /// A `stat` uses the folder that holds the path (spec "Subscribing"). A request for a
+    /// path whose answer this mount held, in a confirmed folder, counts as a repeat; one a feed
+    /// line raced while in flight is stored on the freshness window only.
     async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
-        {
+        let feed = &self.inner.feed;
+        feed.use_parent(path);
+        let held = {
             let meta = self.inner.meta.lock();
-            if let Some(found) = meta.fresh(path) {
-                return Ok(Some(found.clone()));
+            if let Some((cached, validity)) = meta.cached(path) {
+                feed.count_trusted(validity);
+                return Ok(match cached {
+                    Cached::Found(found) => Some(found.clone()),
+                    Cached::Absent => None,
+                });
             }
-            if meta.fresh_absent(path).is_some() {
-                return Ok(None);
-            }
+            meta.has_answer(path)
+        };
+        if held
+            && path
+                .parent()
+                .is_some_and(|folder| feed.is_confirmed(&folder))
+        {
+            feed.count_repeat();
         }
         for attempt in 1..=STAT_ATTEMPTS {
+            let in_flight = feed.track(Asks::Path(path.clone()));
             let sent_at = Instant::now();
             let answer = match self.inner.remote.stat(path).await {
                 Ok(meta) => Some(meta),
@@ -586,9 +614,12 @@ impl MountCore {
             };
             let settled = {
                 let mut cache = self.inner.meta.lock();
+                let raced = in_flight.raced();
                 match answer.clone() {
-                    Some(meta) => cache.put_at(path.clone(), meta, sent_at).map(Some),
-                    None if cache.absent_at(path, sent_at) => Some(None),
+                    Some(meta) => cache
+                        .put_answer(path.clone(), meta, sent_at, raced)
+                        .map(Some),
+                    None if cache.absent_answer(path, sent_at, raced) => Some(None),
                     None => cache.latest(path).cloned().map(Some),
                 }
             };

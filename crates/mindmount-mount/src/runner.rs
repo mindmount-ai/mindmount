@@ -63,6 +63,11 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     let filesystem = Mindmount::new(core.clone(), runtime.handle().clone());
     let session = fuser::Session::new(filesystem, mountpoint, &options)?;
     let _ = notifier_slot.set(session.notifier());
+    // Started once the kernel session exists: its lines drop kernel caches.
+    let feed = {
+        let _context = runtime.enter();
+        core.start_feed()
+    };
     let (loop_ended, loop_end) = oneshot::channel::<()>();
     let fuse_loop = std::thread::Builder::new()
         .name("mindmount-fuse".into())
@@ -89,6 +94,9 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
         deadlines,
         termination(),
     ));
+    if matches!(shutdown, Shutdown::Completed(_)) {
+        runtime.block_on(feed.stop());
+    }
     match shutdown {
         Shutdown::Completed(FuseLoop::Ended) => fuse_loop
             .join()

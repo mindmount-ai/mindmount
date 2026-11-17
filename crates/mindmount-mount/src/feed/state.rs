@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use mindmount_proto::feed::Refused;
+use mindmount_proto::feed::{EndReason, Refused};
 use mindmount_proto::path::FsPath;
 
 /// Folders subscribed at once, until `hello` names the server's `max_folders`.
@@ -108,6 +108,10 @@ struct Folder {
     /// A `subscribe` naming it went out: the server knows it, so dropping it sends
     /// `unsubscribe`.
     sent: bool,
+    /// `subscribe` messages naming it that the current connection has not answered yet. Only
+    /// the answer to the last one confirms it: an earlier answer may be about a subscription
+    /// the mount dropped and started again since, whose catch-up the server has not run.
+    unanswered: u32,
 }
 
 impl FeedState {
@@ -167,6 +171,7 @@ impl FeedState {
                 continue;
             }
             folder.sent = true;
+            folder.unanswered += 1;
             paths.push(path.clone());
             let feed = &folder.feed;
             if oldest
@@ -231,6 +236,7 @@ impl FeedState {
         let mut oldest: Option<(Instant, String)> = None;
         for (path, folder) in &mut self.folders {
             let feed = &folder.feed;
+            folder.unanswered = 0;
             match (feed.status, &last_cursor) {
                 (FolderStatus::Refused, _) => continue,
                 (FolderStatus::Confirmed { connection }, Some((previous, _)))
@@ -249,6 +255,7 @@ impl FeedState {
                 }
             }
             folder.sent = true;
+            folder.unanswered = 1;
         }
         let groups = [
             last_cursor.map(|(_, cursor)| cursor).zip(Some(caught_up)),
@@ -300,7 +307,15 @@ impl FeedState {
                     .map(|refused| (&refused.path, FolderStatus::Refused)),
             );
         for (path, status) in statuses {
-            if let Some(folder) = self.folders.get_mut(path) {
+            // A folder the mount dropped, or one with a later `subscribe` still unanswered.
+            let Some(folder) = self.folders.get_mut(path) else {
+                continue;
+            };
+            if folder.unanswered == 0 {
+                continue;
+            }
+            folder.unanswered -= 1;
+            if folder.unanswered == 0 {
                 folder.feed.status = status;
             }
         }
@@ -321,8 +336,73 @@ impl FeedState {
             folder.feed.trust_cursor_at = now;
             folder.feed.status = FolderStatus::Requested;
             folder.sent = false;
+            folder.unanswered = 0;
         }
         self.hold(cursor, now);
+    }
+
+    /// A `relist` line for `folder` arrived at `now`: answers there sent before it may miss
+    /// changes the line stands for, so they fall back to the freshness window. Moving the
+    /// trust point forward only narrows trust; the catch-up cursor stays the folder's own.
+    pub fn on_relist(&mut self, folder: &FsPath, now: Instant) {
+        if let Some(folder) = self.folders.get_mut(folder) {
+            folder.feed.trust_cursor_at = folder.feed.trust_cursor_at.max(now);
+        }
+    }
+
+    /// An `ended` line for `folder`. After `link` the folder stays on the freshness window
+    /// until its use starts afresh, like a refused one (decision 4). After `access_changed`
+    /// its subscription is gone, and its next use subscribes it again (decision 6).
+    pub fn on_ended(&mut self, folder: &FsPath, reason: EndReason) {
+        match reason {
+            EndReason::Link => {
+                if let Some(folder) = self.folders.get_mut(folder) {
+                    folder.feed.status = FolderStatus::Refused;
+                }
+            }
+            EndReason::AccessChanged => {
+                if let Some(removed) = self.folders.remove(folder) {
+                    self.oldest_first.remove(&removed.number);
+                }
+            }
+        }
+    }
+
+    /// The cursor the mount holds now and when it arrived: the trust cursor of a folder whose
+    /// use starts now, kept by a caller whose use began now and is recorded later.
+    pub fn held_cursor(&self) -> Option<(String, Instant)> {
+        self.cursor
+            .as_ref()
+            .map(|held| (held.cursor.clone(), held.received_at))
+    }
+
+    /// `subscribe_on_use` for a use that began when the mount held `held` (a subtree read
+    /// records the folders it found once its pages are in). Without a held cursor the use
+    /// waits for `hello` like any other.
+    pub fn subscribe_since(
+        &mut self,
+        folder: &FsPath,
+        held: Option<&(String, Instant)>,
+        now: Instant,
+    ) -> bool {
+        let Some((cursor, received_at)) = held else {
+            return self.subscribe_on_use(folder, now);
+        };
+        if self.folders.contains_key(folder) {
+            self.touch(folder, now);
+            return false;
+        }
+        let held = HeldCursor {
+            cursor: cursor.clone(),
+            received_at: *received_at,
+        };
+        self.start(folder.clone(), &held, now);
+        true
+    }
+
+    /// Folders subscribed, requested or refused (not those waiting for `hello`).
+    pub fn folder_count(&self) -> usize {
+        self.folders.len()
     }
 
     /// The mount now holds `cursor`; folders waiting for a first cursor start with it.
@@ -354,6 +434,7 @@ impl FeedState {
                 feed,
                 number,
                 sent: false,
+                unanswered: 0,
             },
         );
     }

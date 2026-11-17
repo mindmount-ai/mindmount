@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 
+use crate::feed::line_rule::Held;
+use crate::feed::{Feed, RecordFacts, Validity};
 use crate::own_change_log::{ANSWER_WINDOW, OwnChangeLog};
 use crate::prune_schedule::PruneSchedule;
 use crate::remote::Fresh;
@@ -27,6 +30,10 @@ use crate::remote::Fresh;
 /// reads it (`fresh_folder_attrs`), since this mount's own changes never make a folder stop
 /// being one in its view. Every other reader sees no record, as the folder may have vanished
 /// or appeared on the server.
+///
+/// Whether a record is still valid is the feed's trust check (`Feed::validity`): within
+/// `metadata_freshness` of its request, or longer while the folder that holds it is
+/// subscribed and the feed keeps it (spec "5. The mount", "One trust check").
 pub struct MetaCache {
     records: HashMap<FsPath, Record>,
     /// How many of `records` are absences: `drop_absences_above` walks nothing while none is
@@ -36,12 +43,16 @@ pub struct MetaCache {
     freshness: Duration,
     root: FsPath,
     prune_schedule: PruneSchedule,
+    feed: Arc<Feed>,
 }
 
 /// A server answer and when its request was *sent*: the time an answer is compared by.
 struct Record {
     answer: Answer,
     asked_at: Instant,
+    /// A feed line covering the path arrived while its request was in flight: it may hold the
+    /// state from before that line's change, so only the freshness window keeps it valid.
+    raced: bool,
 }
 
 /// What the server answered about a path.
@@ -73,6 +84,24 @@ impl Record {
     fn is_absence(&self) -> bool {
         matches!(self.answer, Answer::Absent)
     }
+
+    fn facts(&self) -> RecordFacts {
+        let is_link = match &self.answer {
+            Answer::Found(meta) | Answer::FolderAttributes(meta) => meta.link_target.is_some(),
+            Answer::Absent => false,
+        };
+        RecordFacts {
+            sent_at: self.asked_at,
+            is_link,
+            raced: self.raced,
+        }
+    }
+}
+
+/// A valid record that answers whether its path exists.
+pub enum Cached<'a> {
+    Found(&'a EntryMeta),
+    Absent,
 }
 
 /// How far one of this mount's own changes reaches.
@@ -85,7 +114,14 @@ pub enum Scope {
 }
 
 impl MetaCache {
+    /// A cache with a feed of its own that never connects: records follow `freshness` only.
+    #[cfg(test)]
     pub fn new(freshness: Duration, root: FsPath) -> Self {
+        Self::with_feed(root, Arc::new(Feed::new(freshness)))
+    }
+
+    pub fn with_feed(root: FsPath, feed: Arc<Feed>) -> Self {
+        let freshness = feed.freshness();
         Self {
             records: HashMap::new(),
             absences: 0,
@@ -94,6 +130,7 @@ impl MetaCache {
             freshness,
             root,
             prune_schedule: PruneSchedule::new(),
+            feed,
         }
     }
 
@@ -104,8 +141,8 @@ impl MetaCache {
         ANSWER_WINDOW.max(self.freshness)
     }
 
-    /// Drops records older than the retention (never the mount root's), when the schedule
-    /// says it is due.
+    /// Drops records older than the retention (never the mount root's, nor those in a
+    /// subscribed folder, which the feed may keep valid), when the schedule says it is due.
     fn prune(&mut self, now: Instant) {
         if !self.prune_schedule.is_due(self.records.len(), now) {
             return;
@@ -113,8 +150,13 @@ impl MetaCache {
         if let Some(oldest_kept) = now.checked_sub(self.record_retention()) {
             let root = &self.root;
             let absences = &mut self.absences;
+            let feed = self.feed.state();
+            let subscribed = |path: &FsPath| {
+                path.parent()
+                    .is_some_and(|folder| feed.folder(&folder).is_some())
+            };
             self.records.retain(|path, record| {
-                let keep = path == root || record.asked_at >= oldest_kept;
+                let keep = path == root || record.asked_at >= oldest_kept || subscribed(path);
                 if !keep && record.is_absence() {
                     *absences -= 1;
                 }
@@ -139,6 +181,7 @@ impl MetaCache {
                 Record {
                     answer: Answer::Found(meta.into_inner()),
                     asked_at: sent_at,
+                    raced: false,
                 },
             );
             self.drop_absences_above(&path, sent_at);
@@ -156,10 +199,110 @@ impl MetaCache {
         let absence = Record {
             answer: Answer::Absent,
             asked_at: sent_at,
+            raced: false,
         };
         self.insert_record(path.clone(), absence);
         self.prune(sent_at);
         true
+    }
+
+    /// `put_at` for a request a feed line raced (`raced`): the answer, if it is stored, stays
+    /// valid only within the freshness window.
+    pub fn put_answer(
+        &mut self,
+        path: FsPath,
+        meta: Fresh<EntryMeta>,
+        sent_at: Instant,
+        raced: bool,
+    ) -> Option<EntryMeta> {
+        let winner = self.put_at(path.clone(), meta, sent_at);
+        if raced {
+            self.mark_raced(&path, sent_at);
+        }
+        winner
+    }
+
+    /// `absent_at` for a request a feed line raced (`raced`), as `put_answer`.
+    pub fn absent_answer(&mut self, path: &FsPath, sent_at: Instant, raced: bool) -> bool {
+        let stands = self.absent_at(path, sent_at);
+        if stands && raced {
+            self.mark_raced(path, sent_at);
+        }
+        stands
+    }
+
+    /// The record at `path`, if it is the answer to the request sent at `sent_at`, is raced.
+    fn mark_raced(&mut self, path: &FsPath, sent_at: Instant) {
+        if let Some(record) = self.records.get_mut(path)
+            && record.asked_at == sent_at
+        {
+            record.raced = true;
+        }
+    }
+
+    /// What a feed line for `path` finds held here, for the line rule. `None`: this mount
+    /// changed the path, or a folder above it, within the answer window and holds no answer
+    /// about it, so a line built before that change could undo it (an own delete, then a line
+    /// with the entry it removed): the line must only drop.
+    pub fn held_for_line(&self, path: &FsPath, now: Instant) -> Option<Held> {
+        match self.records.get(path).map(|record| &record.answer) {
+            Some(Answer::Found(meta)) => return Some(Held::entry(meta)),
+            Some(Answer::Absent) => return Some(Held::Absent),
+            Some(Answer::FolderAttributes(_)) => return None,
+            None => {}
+        }
+        let window_start = now.checked_sub(ANSWER_WINDOW);
+        let changed_here =
+            window_start.is_none_or(|start| self.own_changes.changed_since(path, start));
+        (!changed_here).then_some(Held::Nothing)
+    }
+
+    /// A feed `entry` line applied at `now`: the record of `path`, as of its arrival.
+    pub fn put_line(&mut self, path: FsPath, meta: EntryMeta, now: Instant) {
+        self.drop_absences_above(&path, now);
+        let record = Record {
+            answer: Answer::Found(meta),
+            asked_at: now,
+            raced: false,
+        };
+        self.insert_record(path, record);
+        self.prune(now);
+    }
+
+    /// A feed `gone` line applied at `now`: `path` is kept as absent, and nothing below it is
+    /// held any more.
+    pub fn absent_line(&mut self, path: &FsPath, now: Instant) {
+        self.drop_below(path);
+        let record = Record {
+            answer: Answer::Absent,
+            asked_at: now,
+            raced: false,
+        };
+        self.insert_record(path.clone(), record);
+        self.prune(now);
+    }
+
+    /// Drops every record strictly below `path`.
+    pub fn drop_below(&mut self, path: &FsPath) {
+        let absences = &mut self.absences;
+        self.records.retain(|record_path, record| {
+            let keep = record_path == path || !record_path.is_same_or_descendant_of(path);
+            if !keep && record.is_absence() {
+                *absences -= 1;
+            }
+            keep
+        });
+    }
+
+    /// Drops the record at `path` and every record below it.
+    pub fn drop_at_and_below(&mut self, path: &FsPath) {
+        self.drop_below(path);
+        self.remove_record(path);
+    }
+
+    /// Whether any answer about `path` is held, valid or not.
+    pub fn has_answer(&self, path: &FsPath) -> bool {
+        self.records.get(path).is_some_and(Record::is_answer)
     }
 
     /// This mount changed `path` on the server at `at`, within `scope`: those records go,
@@ -212,6 +355,7 @@ impl MetaCache {
         let record = Record {
             answer: Answer::Found(meta.into_inner()),
             asked_at: at,
+            raced: false,
         };
         self.drop_absences_above(&path, at);
         self.insert_record(path, record);
@@ -253,23 +397,49 @@ impl MetaCache {
         &self.own_changes
     }
 
-    /// A record younger than the freshness window.
+    /// A valid record.
     pub fn fresh(&self, path: &FsPath) -> Option<&EntryMeta> {
         self.fresh_record(path).and_then(Record::found)
     }
 
-    /// The server answered `404` for `path` within the freshness window: the time that
-    /// absence has left, so a kernel cache of it never outlives it.
+    /// The server answered `404` for `path` and the answer is valid: the time that absence
+    /// has left, so a kernel cache of it never outlives it. One the feed keeps valid has a
+    /// whole freshness window left: the feed says at once when it ends.
     pub fn fresh_absent(&self, path: &FsPath) -> Option<Duration> {
-        self.fresh_record(path)
-            .filter(|record| matches!(record.answer, Answer::Absent))
-            .map(|record| self.freshness.saturating_sub(record.asked_at.elapsed()))
+        let (record, validity) = self.valid_record(path)?;
+        if !record.is_absence() {
+            return None;
+        }
+        Some(match validity {
+            Validity::Feed => self.freshness,
+            Validity::Recent | Validity::Invalid => {
+                self.freshness.saturating_sub(record.asked_at.elapsed())
+            }
+        })
+    }
+
+    /// A valid record that says whether `path` exists, and why it is valid.
+    pub fn cached(&self, path: &FsPath) -> Option<(Cached<'_>, Validity)> {
+        let (record, validity) = self.valid_record(path)?;
+        let cached = match &record.answer {
+            Answer::Found(meta) => Cached::Found(meta),
+            Answer::Absent => Cached::Absent,
+            Answer::FolderAttributes(_) => return None,
+        };
+        Some((cached, validity))
     }
 
     fn fresh_record(&self, path: &FsPath) -> Option<&Record> {
-        self.records
-            .get(path)
-            .filter(|record| record.asked_at.elapsed() < self.freshness)
+        self.valid_record(path).map(|(record, _)| record)
+    }
+
+    fn valid_record(&self, path: &FsPath) -> Option<(&Record, Validity)> {
+        let record = self.records.get(path)?;
+        let folder = path.parent();
+        let validity = self
+            .feed
+            .validity(&record.facts(), folder.as_ref(), Instant::now());
+        validity.is_valid().then_some((record, validity))
     }
 
     /// A folder record kept for attributes only (`own_change_above`), younger than the

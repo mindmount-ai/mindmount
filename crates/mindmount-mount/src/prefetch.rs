@@ -6,6 +6,7 @@ use mindmount_proto::api::ReadBatchItem;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 
+use crate::feed::RecordFacts;
 use crate::remote::Fresh;
 
 /// After a subtree read is abandoned or fails, walks under that root list folder by folder
@@ -63,6 +64,9 @@ impl RecursiveDetector {
 pub struct SubtreeSnapshot {
     pub root: FsPath,
     taken: Instant,
+    /// A feed line inside the subtree arrived while it was read: only the freshness window
+    /// keeps it valid.
+    pub raced: bool,
     folders: HashMap<FsPath, Vec<Fresh<EntryMeta>>>,
     /// Folders this mount changed since the read: they are listed again, the rest of the
     /// snapshot stays usable.
@@ -107,9 +111,15 @@ impl SubtreeSnapshot {
         Self {
             root,
             taken,
+            raced: false,
             folders,
             stale: Mutex::default(),
         }
+    }
+
+    /// The folders the read found, the root included.
+    pub fn folders(&self) -> impl Iterator<Item = &FsPath> {
+        self.folders.keys()
     }
 
     /// When the server answered: every entry is exactly this old.
@@ -117,8 +127,13 @@ impl SubtreeSnapshot {
         self.taken
     }
 
-    pub fn is_fresh(&self, freshness: Duration) -> bool {
-        self.taken.elapsed() < freshness
+    /// What the trust check needs: the read was sent at `taken`.
+    pub fn facts(&self) -> RecordFacts {
+        RecordFacts {
+            sent_at: self.taken,
+            is_link: false,
+            raced: self.raced,
+        }
     }
 
     pub fn covers(&self, path: &FsPath) -> bool {
@@ -143,6 +158,16 @@ impl SubtreeSnapshot {
             .extend(changed.ancestors().into_iter().filter(|a| self.covers(a)));
         if self.folders.contains_key(changed) {
             stale.subtrees.push(changed.clone());
+        }
+    }
+
+    /// A feed line arrived for a name in `folder` (spec "Subtree snapshot": a line drops its
+    /// folder); with `below`, for `folder` itself as a whole, so everything below goes too.
+    pub fn drop_folder(&self, folder: &FsPath, below: bool) {
+        let mut stale = self.stale.lock().unwrap();
+        stale.folders.insert(folder.clone());
+        if below {
+            stale.subtrees.push(folder.clone());
         }
     }
 

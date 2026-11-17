@@ -133,6 +133,7 @@ impl MountCore {
                     .record(LoggedOp::Write, &path, Errno::EBADF, WRITE_AFTER_RELEASE);
             }
         })?;
+        self.use_folder_of(ino);
         let mut state = lock_live(&shared).await?;
         state
             .write_at(offset, &data)

@@ -64,6 +64,7 @@ impl MountCore {
             Some(file) => return self.open_virtual(file, mode),
             None => {}
         }
+        self.use_folder_of(ino);
         if mode.write || mode.truncate {
             return self.open_for_write(ino, mode).await;
         }
@@ -107,7 +108,11 @@ impl MountCore {
     }
 
     pub async fn read(&self, fh: Fh, offset: u64, size: u32) -> Result<Bytes, Errno> {
-        match self.handle(fh)? {
+        let handle = self.handle(fh)?;
+        if let Some(ino) = handle.ino() {
+            self.use_folder_of(ino);
+        }
+        match handle {
             Handle::Virtual(bytes) => {
                 let start =
                     usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));

@@ -5,12 +5,15 @@ use mindmount_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Fh, Ino, Kind, ROOT_INO};
 use crate::errno::{Errno, Op, is_no_answer, is_not_found};
+use crate::feed::Asks;
 use crate::inodes::Origin;
 use crate::names::STATUS_DIR_NAME;
 use crate::remote::Fresh;
 
 use super::recent_listings::{Covers, ListTicket};
 use super::{Binding, MountCore, RecordOnFailure, VirtualNode};
+use crate::feed::InFlightGuard;
+use crate::prefetch::SubtreeSnapshot;
 
 /// One entry of a folder listing, before `opendir` numbers it.
 struct Listed {
@@ -125,8 +128,15 @@ impl MountCore {
         let mut entries = if local_only {
             Vec::new()
         } else {
-            self.prefetch_for_walk(&path).await;
-            self.list_server_folder(&path).await?
+            // A listing uses the folder itself (spec "Subscribing").
+            self.inner.feed.use_folder(&path);
+            match self.entries_from_kept_listing(&path) {
+                Some(entries) => entries,
+                None => {
+                    self.prefetch_for_walk(&path).await;
+                    self.list_server_folder(&path).await?
+                }
+            }
         };
         if !local_only {
             self.remember_listing(&path, &entries);
@@ -175,6 +185,8 @@ impl MountCore {
         folder: &FsPath,
         ticket: ListTicket,
     ) -> Result<(), Errno> {
+        self.count_repeat_listing(folder);
+        let in_flight = self.inner.feed.track(Asks::Listing(folder.clone()));
         let sent_at = Instant::now();
         let page = match self.inner.remote.list_page(folder, None).await {
             Ok(page) => page,
@@ -184,7 +196,8 @@ impl MountCore {
                 return Err(errno);
             }
             Err(error) if is_not_found(&error) => {
-                ticket.listed(sent_at, Vec::new(), Covers::All);
+                ticket.listed(sent_at, Vec::new(), Covers::All, in_flight.raced());
+                self.mark_listing_raced(folder, sent_at, &in_flight);
                 return Ok(());
             }
             Err(_) => {
@@ -200,15 +213,67 @@ impl MountCore {
         let mut entries = Vec::with_capacity(names.len());
         for meta in page.map(|page| page.entries) {
             if self
-                .push_listed(folder, meta, sent_at, &mut entries)
+                .push_listed(folder, meta, sent_at, &in_flight, &mut entries)
                 .is_err()
             {
                 ticket.failed();
                 return Ok(());
             }
         }
-        ticket.listed(sent_at, names, covers);
+        ticket.listed(sent_at, names, covers, in_flight.raced());
+        self.mark_listing_raced(folder, sent_at, &in_flight);
         Ok(())
+    }
+
+    /// Whether a line raced the listing of `folder` sent at `sent_at` is read again once it
+    /// is installed: a line marked before the install is seen here, one marked after it
+    /// changed the installed listing.
+    fn mark_listing_raced(&self, folder: &FsPath, sent_at: Instant, in_flight: &InFlightGuard) {
+        if in_flight.raced() {
+            self.inner.recent_listings.mark_raced(folder, sent_at);
+        }
+    }
+
+    /// A listing request for a confirmed folder whose listing this mount held: a repeat the
+    /// feed did not save.
+    fn count_repeat_listing(&self, folder: &FsPath) {
+        if self.inner.feed.is_confirmed(folder) && self.inner.recent_listings.has_listing(folder) {
+            self.inner.feed.count_repeat();
+        }
+    }
+
+    /// Spec "Listings": a confirmed folder's listing that the feed kept valid, with a valid
+    /// record for each name, answers `readdir` with no request. `None` when any of it is
+    /// missing: the folder is listed from the server.
+    fn entries_from_kept_listing(&self, folder: &FsPath) -> Option<Vec<Listed>> {
+        if !self.inner.feed.is_confirmed(folder) {
+            return None;
+        }
+        let kept = self.inner.recent_listings.kept(folder, Instant::now())?;
+        let validity = kept.validity;
+        let mut entries = Vec::with_capacity(kept.names.len());
+        for name in kept.names {
+            if self.is_status_folder(folder, &name) {
+                continue;
+            }
+            let child = folder.join(&name).ok()?;
+            if self.inner.group_commit.hides(&child) {
+                continue;
+            }
+            let meta = self.inner.meta.lock().fresh(&child).cloned()?;
+            let server_kind = Some(Kind::of(&meta));
+            let attr = match self.local_entry(&child) {
+                Some(local) if Some(local.attr.kind) != server_kind => local.attr,
+                _ => self.attr_of(&child, &meta),
+            };
+            entries.push(Listed {
+                name,
+                attr,
+                server_kind,
+            });
+        }
+        self.inner.feed.count_trusted(validity);
+        Some(entries)
     }
 
     /// Every entry of a server folder, page by page, recording metadata (READDIRPLUS). A
@@ -220,8 +285,11 @@ impl MountCore {
         if let Some(snapshot) = self.inner.prefetcher.fresh_snapshot(path)
             && let Some(children) = snapshot.children(path)
         {
-            return self.entries_from_snapshot(path, children, snapshot.taken());
+            return self.entries_from_snapshot(path, children, &snapshot);
         }
+        self.count_repeat_listing(path);
+        // A listing of several pages counts from its first page's request (decision 5).
+        let in_flight = self.inner.feed.track(Asks::Listing(path.clone()));
         let mut entries = Vec::new();
         let mut names = Vec::new();
         let mut cursor: Option<String> = None;
@@ -238,7 +306,9 @@ impl MountCore {
                             first_sent_at,
                             Vec::new(),
                             Covers::All,
+                            in_flight.raced(),
                         );
+                        self.mark_listing_raced(path, first_sent_at, &in_flight);
                     }
                     return Ok(entries);
                 }
@@ -249,14 +319,19 @@ impl MountCore {
             let next_cursor = page.next_cursor.clone();
             names.extend(page.entries.iter().map(|meta| meta.name.clone()));
             for meta in page.map(|page| page.entries) {
-                self.push_listed(path, meta, sent_at, &mut entries)?;
+                self.push_listed(path, meta, sent_at, &in_flight, &mut entries)?;
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => {
-                    self.inner
-                        .recent_listings
-                        .record(path, first_sent_at, names, Covers::All);
+                    self.inner.recent_listings.record(
+                        path,
+                        first_sent_at,
+                        names,
+                        Covers::All,
+                        in_flight.raced(),
+                    );
+                    self.mark_listing_raced(path, first_sent_at, &in_flight);
                     return Ok(entries);
                 }
             }
@@ -267,16 +342,26 @@ impl MountCore {
         &self,
         path: &FsPath,
         children: &[Fresh<EntryMeta>],
-        taken: Instant,
+        snapshot: &SubtreeSnapshot,
     ) -> Result<Vec<Listed>, Errno> {
+        let taken = snapshot.taken();
+        let validity = self
+            .inner
+            .feed
+            .validity(&snapshot.facts(), Some(path), Instant::now());
+        self.inner.feed.count_trusted(validity);
         let mut entries = Vec::with_capacity(children.len());
+        // A line for the folder after this point drops it from the snapshot before it changes
+        // a record, so a record stored from the snapshot is checked against that under the
+        // record lock.
+        let raced = || snapshot.raced || snapshot.children(path).is_none();
         for meta in children.iter().cloned() {
-            self.push_listed(path, meta, taken, &mut entries)?;
+            self.push_listed_answer(path, meta, taken, &raced, &mut entries)?;
         }
         let names = children.iter().map(|meta| meta.name.clone()).collect();
         self.inner
             .recent_listings
-            .record(path, taken, names, Covers::All);
+            .record(path, taken, names, Covers::All, snapshot.raced);
         Ok(entries)
     }
 
@@ -289,6 +374,20 @@ impl MountCore {
         folder: &FsPath,
         meta: Fresh<EntryMeta>,
         sent_at: Instant,
+        in_flight: &InFlightGuard,
+        entries: &mut Vec<Listed>,
+    ) -> Result<(), Errno> {
+        self.push_listed_answer(folder, meta, sent_at, &|| in_flight.raced(), entries)
+    }
+
+    /// `push_listed` for an answer whose race with a feed line `raced` tells, asked under the
+    /// record lock as the record is stored.
+    fn push_listed_answer(
+        &self,
+        folder: &FsPath,
+        meta: Fresh<EntryMeta>,
+        sent_at: Instant,
+        raced: &dyn Fn() -> bool,
         entries: &mut Vec<Listed>,
     ) -> Result<(), Errno> {
         if self.is_status_folder(folder, &meta.name) {
@@ -312,7 +411,7 @@ impl MountCore {
             });
             return Ok(());
         }
-        let attr = self.record_meta(&child, meta, sent_at);
+        let attr = self.record_meta(&child, meta, sent_at, raced);
         entries.push(Listed {
             name,
             attr,
