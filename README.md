@@ -565,9 +565,11 @@ How it behaves:
   cursor keeps arriving, a subscribed folder answers lookups, `stat`s, "not found" and `ls`
   from the mount's cache with no request, and a change made by another mount or an API
   client still shows within about 1 s: its line updates or drops what the mount holds and the
-  kernel's cached name. An access change (a grant, a revoke, an anchor added or removed) ends
-  the subscriptions below it of each token whose view of the folder came through the changed
-  carrier (no other token is told), so newly readable files show within about 1 s too. A link's
+  kernel's cached name. An access change (a grant, a revoke, an anchor added or removed) or a
+  link change ends every subscription below it (the server confirms only folders a token can
+  see, so it names only paths the token knows), so newly readable files show within about
+  1 s too. A token learns when such a change happens above a folder it can see, never what
+  it hides; an access edit high up makes the mounts below list again on their next use. A link's
   entry, and folders at or below a link, stay on the 1 s rule. Without a feed (the server
   refuses it, or the connection is lost) every answer falls back to the 1 s rule within 1 s;
   the mount reconnects (a random 0–1 s, then 1 s doubling to 30 s) and catches up. The mount

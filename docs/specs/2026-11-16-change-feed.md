@@ -165,9 +165,9 @@ reversibility.
    and restores carry links (`store/moves.rs:34-47`). So any row about a link node (`link` and
    `unlink` rows, and any row whose node is a link, which the check reads through
    `mindmount_feed_nodes` under row-level security) ends the subscriptions at or below its path and its old path (`ended`, reason
-   `link`), whatever other rows the same change wrote (spec review). Which subscribers are
-   told follows the rule of "Access changes end subscriptions", with the link node's carrier
-   (changed during the build). A link's own entry also
+   `link`), whatever other rows the same change wrote (spec review): every confirmed
+   subscription there, for every connection of the tenant, as for access changes. A link's
+   own entry also
    depends on its target: it shows only when the caller can see the target
    (`store/stat.rs:157-178`), and a change of the target writes no row at the link's path. So
    the mount never trusts a link's entry beyond 1 s.
@@ -239,38 +239,21 @@ reversibility.
      `ended {folder, access_changed}`, one reason for a grant and a revoke. The mount drops
      what it cached there and subscribes again at the next use. No stream of `gone` lines,
      and no per-connection logic about whether access got better or worse.
-     **An ending goes only to a subscriber whose view of the folder went through the
-     changed carrier** (changed during the build: `ended` must not tell a token about a path
-     it cannot see, decision 6, as `GET /v1/changes` shows `acl` and `policy` rows to admins
-     only). A subscribe confirms only a folder the caller's stat shows (see "A subscribe never
-     tells existence"), and the hub keeps, per confirmed folder, its carrier then: the carrier
-     the caller's view of the folder came through. A row at or above the folder (an access
-     change, or a row about a link node) ends it for a connection only when that kept carrier
-     is the row's carrier (an ACL edited in place, or the carrier at a new link) or its old
-     carrier (the carrier the row moved the folder away from). Every other subscriber gets
-     nothing and keeps its subscription: its view of the folder came through another carrier
-     (a deeper anchor governs it), which the row did not change, and its later lines are
-     filtered by carrier as usual.
-     - Why this is enough: the caller's view of a folder changes only when the entries of its
-       carrier change (a row naming that carrier, in place) or the folder stops inheriting
-       it (a row naming it as old carrier), and either row is at or above the folder. The
-       kept carrier stays right while the folder is held, because any change of it is such a
-       row, which ends the subscription; it is taken again at every confirmation, so a
-       reconnect to a fresh instance re-checks visibility and takes it afresh.
-     - Why nothing more: "the caller can read the row's carrier or old carrier now" adds no
-       case that changed the caller's view of the folder. If the view went through the old
-       carrier, the kept carrier is it; if not, the row did not touch the view, and telling
-       the caller would only say that the row exists. So the rule reads no carriers at all,
-       and a group read is needed for endings never.
-     - A grant moves the folder to a new carrier (old carrier = the kept one) or edits the
-       kept carrier in place, so the caller who could already see the folder is told; a
-       caller who could not was never confirmed, and is confirmed at its next subscribe. A
-       revoke, moved or in place, names the kept carrier, so the caller who loses access is
-       told and drops its trust; its next subscribe is refused `not_visible`.
-     The table test `feed::endings` checks every kind of change for a caller who can see the
-     folder before only, after only, both and neither, staying on its instance or
-     reconnecting to a fresh one. A folder that ends for a connection gets no other line on
-     it from that check. An access change also changes answers above its path (spec review): the
+     **Every confirmed subscription below ends** (decision 6 as the owner approved it;
+     restated during the build). The ending goes to every connection of the tenant that holds
+     a confirmed subscription at or below the row's path (and, for a link row, its old path),
+     with no filter by carriers. This is safe because a subscribe confirms only folders the
+     caller can see (see "A subscribe never tells existence"), and a resubscribe on a fresh
+     instance checks visibility again: the path in `ended` is the subscriber's own folder,
+     which it already knows, never a hidden one. A folder that ends for a connection gets no
+     other line on it from that check. When a check sends `relist` for a folder to a caller
+     whose stat no longer shows it (a revoke below an implicit folder, say), the connections
+     of that caller that hold the folder get `ended {access_changed}` for it and are
+     unsubscribed, instead of a relist that would go nowhere. A folder confirmed and ended
+     by the same check is left out of that check's `confirmed`. The table test
+     `feed::endings` checks every kind of change for a caller who can see the folder before
+     only, after only, both and neither, staying on its instance, reconnecting to a fresh
+     one, or subscribing in the check that reads the change. An access change also changes answers above its path (spec review): the
      anchor's own entry (an unreadable anchor shows as an implicit folder,
      `store/stat.rs:180-191`), the write bit, and whether an implicit folder above it is
      visible (`store/listing.rs:253-275`). So the same row sends `relist` to the subscription
@@ -781,21 +764,20 @@ connection, in sequence:
 2. The waiting subscribes: one call of `mindmount_feed_groups` for every (tenant, Caller)
    with a subscribe, with all the folders its subscribes name: its readable carriers (which
    links on the way it can see) and the stat of the folders (which it can see, and each one's
-   carrier). Ten connections of one Caller subscribing in one check cost one read. Then each
+   Ten connections of one Caller subscribing in one check cost one read. Then each
    subscribe: sort its folders (see "Subscribe"), catch it up from its cursor to `S1` under
-   its tenant's row-level security, and register the folders it confirms with their carriers.
+   its tenant's row-level security, and register the folders it confirms.
    A Caller whose reads fail is a failed group (`start_over`, then 1011 after three).
 3. One call of `mindmount_feed_rows(S1, feed.check_row_limit + 1)`. Over the limit, nothing
    else is done and every connection starts over (see "One snapshot per instance"). The rows
    come back with their tenant; rows of tenants with no subscription on this instance are
    dropped; one call of `mindmount_feed_nodes` reads the kept rows' node facts.
-4. Endings first. A row about a link node ends the subscriptions at or below its path and
-   its old path (`ended {link}`, decision 4), and an `acl` row, or a `policy` row whose
-   `old_acl_node_id` differs from its `acl_node_id`, those at or below its path (`ended
-   {access_changed}`), each for a connection only when the folder's carrier at its
-   confirmation is the row's carrier or old carrier (decision 6). The access row also sends
-   `relist` to the subscriptions of its parent and of every folder above. Any other `policy`
-   row ends nothing and sends the same `relist`s.
+4. Endings first. A row about a link node ends every confirmed subscription at or below its
+   path and its old path (`ended {link}`, decision 4), and an `acl` row, or a `policy` row
+   whose `old_acl_node_id` differs from its `acl_node_id`, every one at or below its path
+   (`ended {access_changed}`), for every connection of the tenant (decision 6). The access
+   row also sends `relist` to the subscriptions of its parent and of every folder above. Any
+   other `policy` row ends nothing and sends the same `relist`s.
 5. Match each remaining row (decision 2): the row's `path` and `old_path` each go to a
    subscription of their parent folder; a path that is itself a subscribed folder gives that
    folder `relist` (decision 14). A row that can make a child appear or vanish (`create`,
@@ -805,8 +787,11 @@ connection, in sequence:
    readable carriers, read fresh in every check, and the batched stat of its paths. Filter
    by carriers and token paths (decision 6): an ancestor's child path passes only when its
    row passes. Then build `entry` or `gone` lines from the stat for the paths that passed. A
-   `relist` goes only to a Caller whose stat shows the folder. A connection whose folder
-   ended in step 4 is unsubscribed from it and gets no other line for it in this check.
+   `relist` goes only to a Caller whose stat shows the folder; a connection of a Caller
+   whose stat no longer shows a folder it holds gets `ended {access_changed}` for it
+   instead. A connection whose folder ended is unsubscribed from it and gets no other line
+   for it in this check, and a folder this check confirmed and ended is left out of its
+   `confirmed`.
 7. Collapse more than 100 lines (counted after step 6, catch-up lines included) for one
    folder into `relist`. Roll the read-only transaction back.
 
@@ -1004,6 +989,8 @@ here:
   per check, one group per (tenant, Caller), whatever the number of connections. The random 0–1 s delay spreads them. The drain test reports the time to reconnect.
 - **The kernel cache stays at 1 s** (note decision 6): after 1 s the kernel asks the mount
   (microseconds), not the server.
+- A connection learns when an access change or a link change happens at or above a folder it can see, even when it cannot read the changed access rule: the change ends its subscription there. It learns the time of the change only, never that a hidden path exists and never any content. The owner approved this behaviour in decision 6; a subscribe confirms only folders the caller can see, so the path named is always one the caller already knows.
+- An access edit at a high path ends every subscription below it in the tenant. Those mounts drop their trust there and list again only on use, never eagerly, so the cost is spread over later use.
 - **A found entry can live about 2 s where the feed stopped**, as on main: the kernel keeps
   an entry for a whole `attr_ttl` whatever the age of the mount's record, so a change made
   elsewhere can take up to about 2 s to show (1 s of record, 1 s of kernel entry). A "not

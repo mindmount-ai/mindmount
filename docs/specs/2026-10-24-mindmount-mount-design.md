@@ -315,9 +315,11 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
     it, or a change at the folder's own path): every answer in the folder sent before the
     line falls back to the 1 s rule, its listing goes, and the next lookup miss there lists
     the folder at once; that listing answers for every name again.
-  - `ended`: everything cached at and below the folder goes. After `link` the folder is not
-    subscribed again until its use starts afresh (after it went idle); after
-    `access_changed` its next use subscribes it again.
+  - `ended`: everything cached at and below the folder goes. The server sends it for every
+    access change or link change at or above the folder, and when the token's stat no
+    longer shows a folder it holds. After `link` the folder is not subscribed again until
+    its use starts afresh (after it went idle), and an answer to a subscribe still in flight
+    does not confirm it; after `access_changed` its next use subscribes it again.
   - A line for a folder the mount no longer subscribes is ignored.
   A file's content is not touched: the content cache is keyed by version, so the next open
   fetches the new one.
