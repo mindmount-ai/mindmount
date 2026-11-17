@@ -19,6 +19,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_server::chunks::manifest::{LOAD_NODE_MANIFEST_SQL, LOAD_VERSION_MANIFEST_SQL};
 use mindmount_server::chunks::release::CHECK_CLAIMED_SQL;
 use mindmount_server::chunks::release::UNUSED_CHUNKS_QUERY;
+use mindmount_server::chunks::upload::{TAKE_UPLOADS_SQL, UPLOAD_HEARTBEAT_SQL};
 use mindmount_server::expiry::{
     EXPIRED_VERSIONS_SQL, EXPIRY_BATCH, LOCK_NODES_SQL,
     LOCK_VERSIONS_SQL as EXPIRY_LOCK_VERSIONS_SQL,
@@ -1200,6 +1201,7 @@ async fn queue_statements_probe_by_key(planner: &mut Planner, tenant: TenantId, 
         );
     }
     plans.extend(settled);
+    pending_uploads_probe_by_key(planner, tenant, app).await;
     let partition: String = sqlx::query_scalar(
         "SELECT tableoid::regclass::text FROM object_deletes WHERE tenant_id = $1 LIMIT 1",
     )
@@ -1212,6 +1214,45 @@ async fn queue_statements_probe_by_key(planner: &mut Planner, tenant: TenantId, 
             !seq_scans_relation(plan, &partition),
             "a queue statement reads the tenant's queue ({partition}):\n{plan:#}"
         );
+    }
+}
+
+/// A request's heartbeat and adopt (or drop) reach each of its pending uploads by key
+/// (`object_uploads_pN_pkey`), never through the stale index or by reading the tenant's
+/// pending uploads. The ids are real rows of the tenant's pending uploads.
+async fn pending_uploads_probe_by_key(planner: &mut Planner, tenant: TenantId, app: &TestApp) {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT chunk_id FROM object_uploads WHERE tenant_id = $1 ORDER BY chunk_id LIMIT $2",
+    )
+    .bind(tenant)
+    .bind(i64::try_from(QUEUED_IDS).unwrap())
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), QUEUED_IDS);
+    let partition: String = sqlx::query_scalar(
+        "SELECT tableoid::regclass::text FROM object_uploads WHERE tenant_id = $1 LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+    let statements = [
+        ("refresh pending uploads", UPLOAD_HEARTBEAT_SQL),
+        ("take pending uploads", TAKE_UPLOADS_SQL),
+    ];
+    for (label, sql) in statements {
+        let plans = planner
+            .check(label, sql, |q| q.bind(tenant).bind(ids.clone()))
+            .await;
+        for plan in &plans {
+            assert!(
+                uses_primary_key(plan, "object_uploads")
+                    && !uses_index(plan, STALE_INDEX)
+                    && !seq_scans_relation(plan, &partition),
+                "{label} does not probe the pending uploads by key ({partition}):\n{plan:#}"
+            );
+        }
     }
 }
 

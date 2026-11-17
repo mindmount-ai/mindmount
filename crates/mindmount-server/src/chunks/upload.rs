@@ -28,10 +28,10 @@ pub const UPLOAD_HEARTBEAT: Duration = Duration::from_secs(60);
 const REGISTER_UPLOADS_SQL: &str = "INSERT INTO object_uploads (tenant_id, chunk_id)
      SELECT $1, u.id FROM unnest($2::uuid[]) AS u(id)";
 /// Refreshes every pending upload of a request in one statement.
-const UPLOAD_HEARTBEAT_SQL: &str = "UPDATE object_uploads SET heartbeat_at = now()
+pub const UPLOAD_HEARTBEAT_SQL: &str = "UPDATE object_uploads SET heartbeat_at = now()
      WHERE tenant_id = $1 AND chunk_id = ANY($2::uuid[])";
 /// Removes a request's pending uploads, the rows still there.
-const TAKE_UPLOADS_SQL: &str = "DELETE FROM object_uploads
+pub const TAKE_UPLOADS_SQL: &str = "DELETE FROM object_uploads
      WHERE tenant_id = $1 AND chunk_id = ANY($2::uuid[])
      RETURNING chunk_id";
 
