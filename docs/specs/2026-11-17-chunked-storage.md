@@ -3,7 +3,8 @@
 **Status:** designed on 2026-11-17 by the tech lead with the owner proxy, from the scope the
 owner agreed on 2026-11-16/17 (initiative note `docs/product/initiatives/16-chunked-storage.md`,
 decisions 1–7, the defaults accepted with them, the out-of-scope list and the "For the spec"
-list). Owner answers on #61 (2026-11-17) are recorded under "Owner decisions on the issue".
+list). The owner approved the design on #61 (2026-11-17); his answers are recorded under
+"Owner decisions on the issue".
 Built on main at ba7d1e9 (the change feed, #60), because it needs the change feed's migration
 0010, its definer-function rules and its generic-plan guards.
 
@@ -34,8 +35,8 @@ reported, not a goal.
     A's rows: "unused". That is the only answer that leaks nothing: answering "in use" would
     need B's rows, the cross-tenant existence check the gate forbids. Its S3 key is built under
     A's prefix, so nothing of B's can be deleted, and ids reach the worker only from A's own
-    rows, so it takes a bug to happen at all. This reading of the gate is listed for the
-    owner.)
+    rows, so it takes a bug to happen at all. The owner accepted this
+    reading on #61.)
   - `copy_file_range`: `cp` of a 1 GiB file in the mount writes no chunk and reads back
     identical; other ranges are copied by the kernel through read and write, and never turn
     copies off.
@@ -145,8 +146,13 @@ recorded as a `create` change (a `write` when the destination file existed).
   per save with 4 MiB chunks). The miss is accepted; the number is reported.
 - **The manifest JSON fields and the copy headers** stay as written in sections 4 and 5 for
   now. The owner confirms the names before the first release.
-- Still open with the owner: the isolation gate's reading ("Done when") and the
-  `copy_file_range` rule for files over 4 GiB (section 6).
+- **The isolation gate reads as written in "Done when"**: an id of another tenant is answered
+  "unused" from the caller's rows only, because answering "in use" would need the other
+  tenant's rows. Accepted.
+- **`copy_file_range` uses the simple rule** (section 6): only a call that covers the whole
+  file counts. Files over about 4 GiB copy normally, as an accepted limitation with its own
+  issue. The proxy's continuation for the kernel's 4 GiB cap is dropped.
+- The owner approved the design on #61 on 2026-11-17.
 
 ### Design session (owner proxy, 2026-11-17)
 
@@ -160,9 +166,9 @@ recorded as a `create` change (a `write` when the destination file existed).
   `EntryMeta` plus `manifest`. The mount cannot compute the new manifest (the server chooses
   the ids), and a second request per save would be waste.
 - **Q3. Copy route:** `PUT /v1/files/{dest}` with `x-mindmount-copy-source` and
-  `x-mindmount-copy-source-if-match`, no body (S3 `CopyObject`'s shape). The mount treats a
-  call as a whole-file copy by the rule in section 6, with a continuation for the kernel's
-  4 GiB cap and a truncate on release when a copy stops early.
+  `x-mindmount-copy-source-if-match`, no body (S3 `CopyObject`'s shape). The proxy's mount
+  rule (a continuation for the kernel's 4 GiB cap, a truncate on release when a copy stops
+  early) was overridden by the owner: only a call covering the whole file counts.
 - **Q4. Mount cache:** only files over 8 MiB use it; its unit is a 1 MiB range of a chunk,
   keyed (chunk id, range index). A cold random 4 KiB read downloads 1 MiB, as today (team
   lead's question: a 4 MiB unit made it 4×).
@@ -452,10 +458,11 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   bytes, plus base bytes it holds in the cache for the holes. A range it does not hold is not
   cached. The new manifest replaces the old one in the map.
 - **`copy_file_range`** (FUSE, kernel 4.20+, `fuser` 0.18). A call is a **whole-file copy**
-  when `off_in = off_out = 0`, the destination has size 0 and no unsaved bytes, and `len` is at
-  least the source's size, or `len` equals the kernel's cap for one call (`u32::MAX` rounded
-  down to the page size, 0xFFFFF000 on 4 KiB pages, because `fuse_write_out.size` is 32 bits):
-  the program asked for more than one call can carry. Then the mount:
+  when `off_in = off_out = 0`, the destination has size 0 and no unsaved bytes, `len` is at
+  least the source's size, and that size fits one reply: at most the kernel's cap for one call
+  (`u32::MAX` rounded down to the page size, 0xFFFFF000 on 4 KiB pages, because
+  `fuse_write_out.size` and fuser 0.18's `ReplyWrite::written` are 32 bits). Owner decision on
+  #61: no continuation across calls. Then the mount:
   1. saves unsaved edits to the source (decision 2's note);
   2. waits for the group-commit queue's pending create or delete of the destination path (as
      `claim_now` does with `hides`, `core/write/open.rs:44-48`), then sends the copy:
@@ -465,25 +472,15 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
      `x-mindmount-copy-source-if-match` of the source version it saved or holds, with
      `?manifest`;
   3. resets the destination's write state to the copied version, caches nothing new (the
-     source's ranges are already keyed by the same chunk ids), and answers
-     k = min(`len`, size, the cap): fuser 0.18's reply is a `u32` (`ReplyWrite::written`), and
-     a kernel without the clamp passes the program's full length in one call;
-  4. remembers (destination, source node, source version, k). A next call (k, k, `len2`) on the
-     same pair, with nothing changed, answers min(`len2`, size − k) with no request and moves k.
-     While k is below the source's size the destination shows size k. If the destination is
-     released with k below the size (a program that asked for exactly the cap and stopped), the
-     mount saves a truncate to k (a delta that drops tail chunks).
-  Every other call, and any failure before the copy commits (`412`, `404`, the network),
-  answers `EOPNOTSUPP`, never `ENOSYS` (which turns copies off for the whole connection). On
-  `EOPNOTSUPP` the kernel itself copies that call through FUSE read and write
-  (`fuse_copy_file_range` falls back to a splice copy), so the program sees a successful
-  call. The design is not tied to a kernel version: the cap rule holds whether or not the
-  kernel clamps, and the plan confirms the fallback and the 64-bit copy request (which fuser
-  0.18 answers `ENOSYS`, and the kernel then retries with the 32-bit one) against the e2e
-  image's kernel source. The handler subscribes the source's and the destination's folders (`use_folder_of`), as
-  open, read and write do. If the truncate guard proves messy in `core/write`, the plan's
-  fallback is "only `len` ≥ size counts" (files over 4 GiB copy normally), written as an
-  accepted limitation with an issue; never shipped silently.
+     source's ranges are already keyed by the same chunk ids), and answers the source's size.
+  Every other call (an offset, a short `len`, a source over the cap), and any failure before
+  the copy commits (`412`, `404`, the network), answers `EOPNOTSUPP`, never `ENOSYS` (which
+  turns copies off for the whole connection). On `EOPNOTSUPP` the kernel itself copies that
+  call through FUSE read and write (`fuse_copy_file_range` falls back to a splice copy), so the
+  program sees a successful call. The plan confirms that fallback and the 64-bit copy request
+  (which fuser 0.18 answers `ENOSYS`, and the kernel then retries with the 32-bit one) against
+  the e2e image's kernel source. The handler subscribes the source's and the destination's
+  folders (`use_folder_of`), as open, read and write do.
   `cp` (coreutils 9.0+), Node `fs.copyFile` (libuv 1.39+) and Python 3.14 `shutil` reach it;
   git, rsync and Python 3.13 and older write normally.
 
@@ -553,6 +550,10 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
 ## Accepted limitations
 
 - **Inserts near the top cost as today**: every later block is rewritten (decision 1).
+- **Files over about 4 GiB are not copied by reference** (owner decision on #61): one
+  `copy_file_range` reply cannot carry their size, so the kernel copies them through read and
+  write, a full upload. An issue draft records it (a continuation across calls is the
+  possible fix).
 - **Files of 8 MiB or less are cached by version**: a small commit to one makes another mount
   re-read it whole (at most 8 MiB).
 - **A full upload writes every chunk**, even where the old content had the same block (never by
@@ -610,15 +611,14 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   another mount fetches only the changed ranges; own save warms the cache (no request on the
   next read of a written range); an `r+` open fetches nothing and its first hole read fetches
   the manifest once; a manifest with another `chunk_bytes` fails with `EIO`;
-  `copy_file_range`: a 5 GiB copy in two calls, and in one call (a kernel without the clamp),
-  a lone cap-sized call that truncates on release, `cp` over an existing file with a pending
-  truncate, a source changed between calls (`EOPNOTSUPP`), a non-zero offset (`EOPNOTSUPP`), a
-  failed copy request (`EOPNOTSUPP`).
+  `copy_file_range`: a whole-file copy, `cp` over an existing file with a pending truncate, a
+  source over the cap (`EOPNOTSUPP`), a short `len` (`EOPNOTSUPP`), a non-zero offset
+  (`EOPNOTSUPP`), a failed copy request (`EOPNOTSUPP`).
 - **e2e** (`docker/mount-e2e/tests/`): `cp` of a 1 GiB file reads back identical, and the
   server's chunk write counter does not move; a range copy (`copy_file_range` with an offset,
   from Python) succeeds with identical bytes and the server's copy counter does not move, and a
   later whole-file `cp` still copies by reference; a second mount sees a small commit and
-  re-reads only the changed ranges. Files over 4 GiB are covered by the core test only.
+  re-reads only the changed ranges.
 - **Benchmark:** section 8.
 
 ## Out of scope
