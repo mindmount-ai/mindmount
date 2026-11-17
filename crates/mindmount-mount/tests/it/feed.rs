@@ -170,6 +170,98 @@ async fn readdir_of_a_confirmed_folder_lists_what_this_mount_saved_since_its_lis
     assert_eq!(names, [".", "..", "file", "seed", "sub"]);
 }
 
+/// Folders of the walk tree: `/tree/d{a}`, `/tree/d{a}/d{b}` and the leaves
+/// `/tree/d{a}/d{b}/d{c}`, `WALK_FAN_OUT` of each.
+const WALK_FAN_OUT: usize = 4;
+
+/// Every folder of the walk tree below `/tree`, the leaves first and the top last: listed in
+/// this order, no `opendir` follows one of its own folder's, so no recursive walk is seen.
+fn walk_tree_bottom_up() -> Vec<String> {
+    let mut leaves = Vec::new();
+    let mut middles = Vec::new();
+    let mut tops = Vec::new();
+    for a in 0..WALK_FAN_OUT {
+        tops.push(format!("/tree/d{a}"));
+        for b in 0..WALK_FAN_OUT {
+            middles.push(format!("/tree/d{a}/d{b}"));
+            for c in 0..WALK_FAN_OUT {
+                leaves.push(format!("/tree/d{a}/d{b}/d{c}"));
+            }
+        }
+    }
+    [leaves, middles, tops].concat()
+}
+
+/// `rm -r`: depth first, `opendir` and `readdir` each folder, unlink its files, remove each
+/// folder after its content.
+fn remove_tree<'a>(
+    h: &'a Harness,
+    folder: Ino,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    use mindmount_mount::attr::Kind;
+    Box::pin(async move {
+        let fh = h.core.opendir(folder).await.unwrap();
+        let items = h.core.readdir(fh, 0).unwrap();
+        h.core.releasedir(fh);
+        for item in items.into_iter().skip(2) {
+            match item.attr.kind {
+                Kind::Dir => {
+                    remove_tree(h, item.attr.ino).await;
+                    h.core.rmdir(folder, &item.name).await.unwrap();
+                }
+                _ => h.core.unlink(folder, &item.name).await.unwrap(),
+            }
+        }
+    })
+}
+
+/// `git checkout` then `rm -rf`: the checkout's own saves refuse the leaves' kept listings
+/// until they are listed again, while the folders above still answer from theirs. The walk
+/// detector sees every `opendir` of a server folder, answered from a kept listing or not, so
+/// the walk is one read of the whole tree, not one listing per leaf.
+#[tokio::test]
+async fn a_walk_through_kept_and_refused_listings_reads_the_tree_in_one_go() {
+    let (h, _feed) = feed_mount().await;
+    let folders = walk_tree_bottom_up();
+    let leaves: Vec<&String> = folders
+        .iter()
+        .filter(|f| f.matches('/').count() == 4)
+        .collect();
+    h.put_many(
+        leaves
+            .iter()
+            .map(|leaf| (p(&format!("{leaf}/seed")), "x".to_owned()))
+            .collect(),
+    )
+    .await;
+    let before = h.counts();
+    for folder in folders.iter().chain(std::iter::once(&"/tree".to_owned())) {
+        h.names_at(folder).await;
+        wait_confirmed(&h, folder).await;
+    }
+    assert_eq!(h.counts().since(&before)[RequestKind::ReadBatch], 0);
+    for leaf in &leaves {
+        h.write_file(&format!("{leaf}/mine"), b"mine")
+            .await
+            .unwrap();
+    }
+    h.settle().await;
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+
+    let before = h.counts();
+    remove_tree(&h, h.ino("/tree").await).await;
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert!(
+        used[RequestKind::ReadBatch] >= 1,
+        "a read of the tree: {used:?}"
+    );
+    assert!(
+        used[RequestKind::List] < u64::try_from(leaves.len() / 4).unwrap(),
+        "not one listing per leaf: {used:?}"
+    );
+}
+
 #[tokio::test]
 async fn relist_lists_once_at_next_use() {
     let (h, _feed) = feed_mount().await;

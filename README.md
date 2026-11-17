@@ -625,6 +625,8 @@ How it behaves:
 - A `404` from `stat` is kept for 1 s like a found record, so the checks right after a lookup send no second `stat`; a lookup it answers is cached by the kernel only for the time it has left.
 - During `rm -r`, a folder's attributes come from its record (less than 1 s old) through this mount's deletes below it: about one `stat` per folder per second.
 - A recursive read does not start while this mount has a delete queued or in flight at or below its root.
+  Every `opendir` counts toward the walk, also one a kept listing answers, so a walk is
+  recognised before its first delete even when its upper folders answer from kept listings.
 - Saves are grouped. Written data is queued on `close`, and `close()` of a queued new file returns
   before the save, while `close()` of an edited file waits for its save and fails with `ESTALE` if another mount saved first; a file saved directly (see below: over the inline limit, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see

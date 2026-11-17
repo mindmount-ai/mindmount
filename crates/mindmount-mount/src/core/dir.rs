@@ -130,12 +130,13 @@ impl MountCore {
         } else {
             // A listing uses the folder itself (spec "Subscribing").
             self.inner.feed.use_folder(&path);
+            // Every opendir of a server folder counts toward a recursive walk, a kept listing's
+            // or not: a walk whose upper folders answer from kept listings is still one walk, and
+            // its read must start before the walk's first delete (spec "Recursive reads").
+            self.prefetch_for_walk(&path).await;
             match self.entries_from_kept_listing(&path) {
                 Some(entries) => entries,
-                None => {
-                    self.prefetch_for_walk(&path).await;
-                    self.list_server_folder(&path).await?
-                }
+                None => self.list_server_folder(&path).await?,
             }
         };
         if !local_only {
