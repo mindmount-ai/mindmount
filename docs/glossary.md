@@ -36,6 +36,14 @@ English. A new internal term is added here first.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
+- **Chunk**: one 4 MiB block of a file over the inline limit, stored as its own S3 object
+  (the last chunk of a file can be shorter). A chunk never changes: a save writes new chunks
+  for the blocks it changes and keeps the others by reference. Chunks are shared only by
+  reference (a version, a restore, a copy), never by hash and never across tenants. A chunk is
+  deleted only after no file and no version holds its chunk id (see "Delete queue").
+- **Chunk id**: a chunk's random identity (UUID v4), never reused. Its S3 key is
+  `{prefix}/tenants/{tenant}/chunks/{chunk id}`. Anyone who can read the file can see its
+  chunk ids; no route takes a chunk id.
 - **Change feed**: the one websocket a mount keeps to the server (`GET /v1/feed`). The
   server sends a line for each change in the mount's subscribed folders, and a feed cursor
   about every 250 ms. While it is connected, the mount answers from its cache in those folders
@@ -111,6 +119,10 @@ English. A new internal term is added here first.
     state, upload or name changes.
   File locks a program takes on the mount (`flock`, `fcntl`) are not sent to the server, so
   they do not reach other mounts or API clients.
+- **Manifest**: the list of a file's chunks in order, as chunk ids (`chunk_ids`) with their
+  block hashes (`content_blocks`), stored on the file's row and on each of its versions.
+  Chunk i holds bytes i × 4 MiB up to (i + 1) × 4 MiB. One chunk id can appear in many
+  manifests, and more than once in one.
 - **Mount**: the `mindmount mount` command, and the folder it serves. It shows a tenant's
   files (or one subtree) as an ordinary Linux folder, so any program can read and write
   them. It runs only on Linux, through FUSE.
