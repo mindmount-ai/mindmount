@@ -139,8 +139,14 @@ impl FeedConnection {
         }
     }
 
-    /// Closes with `code` and waits briefly for the server's close frame.
+    /// Closes with `code` and waits briefly for the server's close frame. After the server's
+    /// own close frame (`next` returned `FeedClosed`), it sends tungstenite's reply instead,
+    /// which echoes the server's code: a close message cannot be sent once closing started.
     pub async fn close(mut self, code: u16) {
+        if self.ended {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, SinkExt::close(&mut self.socket)).await;
+            return;
+        }
         let frame = CloseFrame {
             code: code.into(),
             reason: "".into(),
