@@ -66,9 +66,11 @@ const SCOPED_TENANT_SQL: &str =
 
 /// Of the claimed rows, the ids the worker may delete the objects of now: no row of the
 /// transaction's tenant holds them and no remover re-queued them since the claim
-/// (`CHECK_CLAIMED_SQL`). With no tenant set the function would answer nothing, which would
-/// look like "all in use" and drop every row unchecked (a leak): that is logged as an error
-/// and answered as a failure instead, so the batch is tried again after its lease.
+/// (`CHECK_CLAIMED_SQL`). With no tenant set (`mindmount.tenant` unset or empty) the function
+/// would answer nothing, which `settle_claimed` would read as "all in use" and drop every row
+/// unchecked (a leak). So it logs an error and returns an error, deleting nothing: as any
+/// failed check, the batch counts as failed and stays claimed until its lease ends, then it
+/// is tried again (spec, "Error handling").
 pub async fn check_claimed_on(
     conn: &mut PgConnection,
     claimed: &[Claimed],
