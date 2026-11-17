@@ -15,7 +15,7 @@ use sqlx::{Postgres, Transaction};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::db::scope_to_tenant;
-use crate::error::{AppResult, DbContext};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::feed::groups::{GroupAsk, GroupRead, read_groups};
 use crate::feed::hub::{ConnectionId, Hub};
 use crate::feed::lines::{CheckLines, ConnectionLines, FailedGroup, check_lines};
@@ -82,7 +82,9 @@ pub async fn run_once(
 ) -> AppResult<CheckOutcome> {
     // Just before the snapshot is taken: a cursor's age is never counted short.
     let started = Instant::now();
-    let (mut tx, snapshot) = open_check(state.db.pool()).await?;
+    let (mut tx, snapshot) = open_check(state.db.pool())
+        .await
+        .map_err(|error| failed_check(started, error))?;
     let mut check = Check {
         state,
         snapshot: &snapshot,
@@ -99,12 +101,23 @@ pub async fn run_once(
         for (conn, folders) in &check.added {
             hub.unsubscribe(*conn, folders);
         }
-        return Err(error);
+        return Err(failed_check(started, error));
     }
     let checked = check.checked;
     let outcome = checked.apply(hub, snapshot, started);
     telemetry::record_feed_check(started.elapsed().as_secs_f64(), outcome.rows_read);
     Ok(outcome.outcome)
+}
+
+/// `error` ended the check begun at `started`: it is recorded with its duration and reason.
+fn failed_check(started: Instant, error: AppError) -> AppError {
+    let failure = if error.is_statement_timeout() {
+        telemetry::FeedCheckFailure::Timeout
+    } else {
+        telemetry::FeedCheckFailure::Error
+    };
+    telemetry::record_failed_feed_check(started.elapsed().as_secs_f64(), failure);
+    error
 }
 
 /// One check while it runs.

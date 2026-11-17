@@ -114,7 +114,13 @@ and after they settled, so the status read's own requests count in no step. The 
 - from the server, over the step and its settle wait: feed frames, checks, feed statements
   (`mindmount_feed_statements_total`) and catch-up queries (`mindmount_feed_catch_ups_total`) per
   second; rows read per check; the check time's median and p99, read from the
-  `mindmount_feed_check_seconds` buckets (linear inside a bucket); and `relist` lines.
+  `mindmount_feed_check_seconds` buckets (linear inside a bucket); and `relist` lines. The checks,
+  their rate and their times include failed checks (`outcome="failed"` in the histogram), and
+  the failed ones are printed next to the p99 by reason from `mindmount_feed_check_failures_total`,
+  for example `> 1 s (12 timed out)`. A median or p99 that falls in the histogram's top bucket
+  prints as `> 1 s` (the top bound): the buckets cannot tell how far past it the checks took, so
+  no number is made up. Runs made before failed checks were recorded show the top bound as a
+  number (`1000.00`) and no failed checks.
 
 Below the table, the spec's goal for `npm ci` and `npm install`, measured and not gated: at most 1%
 of a step's requests are repeat requests in subscribed folders (`met` or `missed`).

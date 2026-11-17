@@ -856,7 +856,10 @@ connection reads a subscribe's cursor, closes it with 1011. The closing frames g
 **Metrics** (the existing telemetry): `mindmount_feed_connections` and `mindmount_feed_folders`
 (gauges), `mindmount_feed_lines_total{kind}` (`entry`, `gone`, `relist`, `ended`; the report's
 `relist` count, decision 13), `mindmount_feed_frames_total`, `mindmount_feed_start_overs_total`,
-`mindmount_feed_check_seconds` (histogram, per check), `mindmount_feed_rows_read_total` (the
+`mindmount_feed_check_seconds` (histogram, per check, labelled `outcome`: `ok`, or `failed` for a
+check that ended in an error, so the times and the rate count every check),
+`mindmount_feed_check_failures_total{reason}` (failed checks: `timeout` when a statement ran
+past the check's statement timeout, `error` otherwise), `mindmount_feed_rows_read_total` (the
 checks' and the catch-ups' rows), `mindmount_feed_statements_total` (statements sent to
 Postgres: the checks', the catch-ups' and the feeds' opening snapshots) and
 `mindmount_feed_catch_ups_total` (catch-up reads).

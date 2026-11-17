@@ -27,6 +27,7 @@ const FEED_LINES: &str = "mindmount_feed_lines_total";
 const FEED_FRAMES: &str = "mindmount_feed_frames_total";
 const FEED_START_OVERS: &str = "mindmount_feed_start_overs_total";
 const FEED_CHECK_DURATION: &str = "mindmount_feed_check_seconds";
+const FEED_CHECK_FAILURES: &str = "mindmount_feed_check_failures_total";
 const FEED_ROWS_READ: &str = "mindmount_feed_rows_read_total";
 const FEED_STATEMENTS: &str = "mindmount_feed_statements_total";
 const FEED_CATCH_UPS: &str = "mindmount_feed_catch_ups_total";
@@ -147,8 +148,33 @@ pub fn set_feed_size(connections: usize, folders: usize) {
 /// One finished feed check: its duration and the `changes` rows it read, the catch-ups'
 /// included.
 pub fn record_feed_check(seconds: f64, rows_read: usize) {
-    metrics::histogram!(FEED_CHECK_DURATION).record(seconds);
+    metrics::histogram!(FEED_CHECK_DURATION, "outcome" => "ok").record(seconds);
     metrics::counter!(FEED_ROWS_READ).increment(rows_read as u64);
+}
+
+/// Why a feed check failed: its statement ran past the check's statement timeout, or another
+/// error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedCheckFailure {
+    Timeout,
+    Error,
+}
+
+impl FeedCheckFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One failed feed check: counted by reason, and its duration in the same histogram as the
+/// finished checks (`outcome="failed"`), so the check times and the check rate count every
+/// check. A failed check that is left out reads as fast checks and a lower rate.
+pub fn record_failed_feed_check(seconds: f64, failure: FeedCheckFailure) {
+    metrics::histogram!(FEED_CHECK_DURATION, "outcome" => "failed").record(seconds);
+    metrics::counter!(FEED_CHECK_FAILURES, "reason" => failure.label()).increment(1);
 }
 
 /// Statements the feed sent to Postgres: a check's, its catch-ups' and a feed's opening
@@ -217,4 +243,26 @@ fn otlp_tracer_provider() -> anyhow::Result<SdkTracerProvider> {
         .with_batch_exporter(exporter)
         .with_resource(Resource::builder().with_service_name(SERVICE_NAME).build())
         .build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_check_is_counted_by_reason_and_timed_with_the_finished_ones() {
+        let handle = metrics_handle();
+        record_failed_feed_check(1.2, FeedCheckFailure::Timeout);
+        record_failed_feed_check(0.01, FeedCheckFailure::Error);
+        record_feed_check(0.01, 0);
+        let text = handle.render();
+        for expected in [
+            "mindmount_feed_check_failures_total{reason=\"timeout\"} ",
+            "mindmount_feed_check_failures_total{reason=\"error\"} ",
+            "mindmount_feed_check_seconds_bucket{outcome=\"failed\",le=\"+Inf\"} ",
+            "mindmount_feed_check_seconds_bucket{outcome=\"ok\",le=\"+Inf\"} ",
+        ] {
+            assert!(text.contains(expected), "{expected} missing from:\n{text}");
+        }
+    }
 }

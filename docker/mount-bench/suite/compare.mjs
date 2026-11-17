@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { REAL_S3 } from "./steps.mjs";
-import { bytesGate, formatBytes, historyLine, largeEntries, repeatShare } from "./report.mjs";
+import { bytesGate, formatBytes, formatCheckMs, historyLine, largeEntries, repeatShare } from "./report.mjs";
 
 const USAGE_EXIT = 2;
 // The commit, the dirty flag, the start time and the real-S3 prefix differ between any two runs.
@@ -104,8 +104,9 @@ const FEED_COLUMNS = [
   ["Feed statements/s", (feed) => feed.statements_per_second, 1],
   ["Catch-ups/s", (feed) => feed.catch_ups_per_second, 1],
   ["Rows read per check", (feed) => feed.rows_read_per_check, 1],
-  ["ms per check, median", (feed) => feed.check_ms_median, 2],
-  ["ms per check, p99", (feed) => feed.check_ms_p99, 2],
+  ["ms per check, median", (feed) => formatCheckMs(feed.check_ms_median, feed.check_ms_median_above), null],
+  ["ms per check, p99", (feed) => formatCheckMs(feed.check_ms_p99, feed.check_ms_p99_above), null],
+  ["Failed checks", (feed) => (feed.failures ? (feed.failures.timeout ?? 0) + (feed.failures.error ?? 0) : null), 0],
   ["`relist` lines", (feed) => feed.lines?.relist, 0],
 ];
 
@@ -117,6 +118,7 @@ function feedCell(entry, [, read, decimals]) {
   }
   const value = read(entry.feed);
   if (value === null || value === undefined) return NO_VALUE;
+  if (decimals === null) return value;
   return decimals === 0 ? formatCount(value) : value.toFixed(decimals);
 }
 

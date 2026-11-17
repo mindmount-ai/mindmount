@@ -83,6 +83,8 @@ const FEED = {
 };
 const FEED_LINES_METRIC = "mindmount_feed_lines_total";
 const CHECK_SECONDS = "mindmount_feed_check_seconds";
+const CHECK_FAILURES_METRIC = "mindmount_feed_check_failures_total";
+const FAILURE_REASONS = ["timeout", "error"];
 const FEED_GAUGES = ["folders", "connections"];
 const LINE_KINDS = ["entry", "gone", "relist", "ended"];
 
@@ -90,7 +92,13 @@ const sampleValue = (line) => Number(line.slice(line.lastIndexOf(line.includes("
 const metricName = (line) => line.split(/[{\s]/, 1)[0];
 
 export function parseFeed(text) {
-  const feed = { checks: 0, check_seconds: 0, buckets: {}, lines: Object.fromEntries(LINE_KINDS.map((kind) => [kind, 0])) };
+  const feed = {
+    checks: 0,
+    check_seconds: 0,
+    buckets: {},
+    lines: Object.fromEntries(LINE_KINDS.map((kind) => [kind, 0])),
+    failures: Object.fromEntries(FAILURE_REASONS.map((reason) => [reason, 0])),
+  };
   for (const key of Object.keys(FEED)) feed[key] = 0;
   const byName = Object.fromEntries(Object.entries(FEED).map(([key, name]) => [name, key]));
   for (const line of text.split("\n")) {
@@ -100,6 +108,9 @@ export function parseFeed(text) {
     else if (name === FEED_LINES_METRIC) {
       const kind = /kind="([^"]*)"/.exec(line)?.[1];
       if (kind in feed.lines) feed.lines[kind] += sampleValue(line);
+    } else if (name === CHECK_FAILURES_METRIC) {
+      const reason = /reason="([^"]*)"/.exec(line)?.[1];
+      if (reason in feed.failures) feed.failures[reason] += sampleValue(line);
     } else if (name === `${CHECK_SECONDS}_count`) feed.checks += sampleValue(line);
     else if (name === `${CHECK_SECONDS}_sum`) feed.check_seconds += sampleValue(line);
     else if (name === `${CHECK_SECONDS}_bucket`) {
@@ -111,7 +122,10 @@ export function parseFeed(text) {
 }
 
 // The quantile q of the checks counted in cumulative buckets {le: count}, read linearly inside
-// its bucket (the Prometheus histogram_quantile rule); null without checks. In seconds.
+// its bucket (the Prometheus histogram_quantile rule), in seconds: { seconds, above: false }.
+// When it falls in the +Inf bucket the histogram cannot tell how far past its top finite bound
+// it is: { seconds: that bound, above: true }, never a number read as a measurement. Null
+// without checks.
 export function bucketQuantile(buckets, q) {
   const bounds = Object.entries(buckets)
     .map(([le, count]) => [le === "+Inf" ? Infinity : Number(le), count])
@@ -122,29 +136,44 @@ export function bucketQuantile(buckets, q) {
   let [lower, below] = [0, 0];
   for (const [upper, count] of bounds) {
     if (count >= rank) {
-      if (upper === Infinity) return lower;
-      return count === below ? upper : lower + ((upper - lower) * (rank - below)) / (count - below);
+      if (upper === Infinity) return { seconds: lower, above: true };
+      const seconds = count === below ? upper : lower + ((upper - lower) * (rank - below)) / (count - below);
+      return { seconds, above: false };
     }
     [lower, below] = [upper, count];
   }
-  return lower;
+  return { seconds: lower, above: true };
 }
 
 // What the feed did between two snapshots taken `seconds` apart: counts, rates per second, rows
 // read and statements per check, the check time's median and p99 (ms), and the gauges at the end.
+// The checks, their rate and their times count failed checks too (a server that records them,
+// `outcome="failed"`); `failures` counts them by reason. A median or p99 past the histogram's
+// top bound is null, with that bound in `check_ms_median_above` / `check_ms_p99_above`.
 export function diffFeed(before, after, seconds) {
   const delta = (key) => after[key] - before[key];
   const checks = delta("checks");
   const buckets = Object.fromEntries(Object.entries(after.buckets).map(([le, count]) => [le, count - (before.buckets[le] ?? 0)]));
   const perSecond = (count) => (seconds > 0 ? count / seconds : null);
   const perCheck = (count) => (checks > 0 ? count / checks : null);
-  const ms = (value) => (value === null ? null : value * 1000);
+  const quantileMs = (q) => {
+    const quantile = bucketQuantile(buckets, q);
+    if (quantile === null) return [null, null];
+    const ms = quantile.seconds * 1000;
+    return quantile.above ? [null, ms] : [ms, null];
+  };
+  const [medianMs, medianAboveMs] = quantileMs(0.5);
+  const [p99Ms, p99AboveMs] = quantileMs(0.99);
+  const failures = Object.fromEntries(FAILURE_REASONS.map((reason) => [reason, (after.failures?.[reason] ?? 0) - (before.failures?.[reason] ?? 0)]));
   return {
     window_seconds: seconds,
     checks,
     checks_per_second: perSecond(checks),
-    check_ms_median: ms(bucketQuantile(buckets, 0.5)),
-    check_ms_p99: ms(bucketQuantile(buckets, 0.99)),
+    failures,
+    check_ms_median: medianMs,
+    check_ms_median_above: medianAboveMs,
+    check_ms_p99: p99Ms,
+    check_ms_p99_above: p99AboveMs,
     rows_read: delta("rows_read"),
     rows_read_per_check: perCheck(delta("rows_read")),
     statements: delta("statements"),
