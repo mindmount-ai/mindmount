@@ -613,4 +613,30 @@ async fn file_operations_document_the_manifest_and_the_copy_headers() {
     for name in ["Manifest", "WrittenWithManifest"] {
         assert!(schemas.get(name).is_some(), "{name} is documented");
     }
+    for (method, status) in [("put", "200"), ("put", "201"), ("patch", "200")] {
+        let body = &file[method]["responses"][status]["content"]["application/json"]["schema"];
+        let shapes = one_of_refs(&document, body);
+        for name in ["EntryMeta", "WrittenWithManifest"] {
+            assert!(
+                shapes
+                    .iter()
+                    .any(|shape| shape.ends_with(&format!("/{name}"))),
+                "{method} {status} answers {name}: {shapes:?}"
+            );
+        }
+    }
+}
+
+/// The `$ref`s of the `oneOf` a schema is, following one `$ref` to a component first.
+fn one_of_refs(document: &serde_json::Value, schema: &serde_json::Value) -> Vec<String> {
+    let schema = match schema["$ref"].as_str() {
+        Some(reference) => {
+            let name = reference.trim_start_matches("#/components/schemas/");
+            &document["components"]["schemas"][name]
+        }
+        None => schema,
+    };
+    let mut refs = Vec::new();
+    collect_refs(&schema["oneOf"], &mut refs);
+    refs
 }

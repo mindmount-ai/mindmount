@@ -337,6 +337,31 @@ async fn blocked_backend(app: &TestApp, blocker: i32) -> i32 {
     .unwrap()
 }
 
+/// The source row is held `FOR SHARE`, not `FOR KEY SHARE`: a save's row lock
+/// (`FOR NO KEY UPDATE`, which an `UPDATE` takes) must wait, so `NOWAIT` refuses it.
+async fn assert_source_row_held_for_share(app: &TestApp, path: &str) {
+    const LOCK_NOT_AVAILABLE: &str = "55P03";
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM nodes WHERE tenant_id = $1 AND path = $2")
+        .bind(tenant)
+        .bind(path)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let locked = sqlx::query(
+        "SELECT 1 FROM nodes WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE NOWAIT",
+    )
+    .bind(tenant)
+    .bind(id)
+    .execute(&mut *tx)
+    .await;
+    let error = locked.expect_err("the copy holds the source row against an update");
+    let code = error.as_database_error().and_then(|db| db.code());
+    assert_eq!(code.as_deref(), Some(LOCK_NOT_AVAILABLE), "{error}");
+    tx.rollback().await.unwrap();
+}
+
 /// A copy holds its source (path lock shared, node row `FOR SHARE`) while it waits for a
 /// folder lock; a save of the source that drops every chunk waits for the copy, then queues
 /// the chunks the copy now holds, and the worker keeps them.
@@ -368,6 +393,7 @@ async fn a_copy_racing_a_save_that_drops_the_sources_chunks_keeps_them() {
         .await
         .expect("the copy reaches the folder lock");
     let copy_pid = blocked_backend(&app, holder_pid).await;
+    assert_source_row_held_for_share(&app, "/src/a.bin").await;
 
     let new: Vec<u8> = pattern(CHUNK + 1).into_iter().rev().collect();
     let saving = tokio::spawn(

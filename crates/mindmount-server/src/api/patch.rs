@@ -136,7 +136,7 @@ async fn write_delta(
     patch, path = "/v1/files/{path}",
     params(FilePath, ("if-match" = String, Header, description = "Required: the version the delta applies to"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`)"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the result must have (lowercase hex); `422 content_mismatch` otherwise"), ("content-digest" = Option<String>, Header, description = "RFC 9530 `sha-256` of the request body (the delta)"), IdempotencyHeader, ContextHeader),
     request_body(content = Vec<u8>, description = "A librsync delta against the `If-Match` version", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Written; with `?manifest`, a `WrittenWithManifest`", body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
+    responses((status = 200, description = "Written: the entry, with `?manifest` a `WrittenWithManifest`", body = crate::openapi::bodies::WrittenBody), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
     tag = "files"
 )]
 pub async fn patch_file(

@@ -97,6 +97,22 @@ pub mod error_responses {
     pub struct UnavailableNotStarted(pub ApiError);
 }
 
+/// Response bodies documented as one of several shapes, for the document only.
+pub mod bodies {
+    use mindmount_proto::types::{EntryMeta, WrittenWithManifest};
+    use utoipa::ToSchema;
+
+    /// A write's answer: its entry, or with `?manifest` its entry and the written file's
+    /// manifest.
+    #[derive(ToSchema)]
+    #[serde(untagged)]
+    #[allow(dead_code)] // describes a body in the document; never built
+    pub enum WrittenBody {
+        Entry(EntryMeta),
+        WithManifest(WrittenWithManifest),
+    }
+}
+
 /// Parameters many operations share, defined once. A handler lists them in `params(..)`
 /// next to its own tuples, e.g. `params(FilePath, ContextHeader)`.
 pub mod params {
