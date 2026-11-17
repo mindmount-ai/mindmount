@@ -328,16 +328,18 @@ reversibility.
      `cursor` message carries `age_ms`, the time from taking the snapshot to writing the
      message on the socket: each connection serializes its cursor just before it writes it,
      so the wait in its send queue, behind the check's other frames and a slow write, is part
-     of it. The mount takes the cursor's arrival when it reads the frame, and trusts until
-     arrival − `age_ms` − the longest time the message may have spent on the network +
+     of it. The mount takes as the cursor's arrival the time it read the first frame of that
+     check's burst (its `lines`, say; not after handling them), and trusts until arrival −
+     `age_ms` − the longest time the message may have spent on the network +
      `metadata_freshness` (1 s). That network time is bounded by the largest round trip of the
      connection's last 4 pings (several, so one fast ping does not shrink it), the connect
-     round trip (TCP, TLS and the upgrade) before the first pong, or how long the ping in
-     flight has been out, whichever is longest (changed during the build). Accepted residual:
-     bytes already in the kernel's send buffers behind a large frame, written before the
-     cursor and not yet read by the mount, are in neither. A failed check sends no `cursor` message at all, so every mount's trust runs out. A failure
-     inside one (tenant, Caller) group fails only that group: the check's other lines and its
-     cursor still go out (changed during the build; see "One snapshot per instance").
+     round trip (TCP, TLS and the upgrade) before the first pong, or how long the oldest
+     unanswered ping has been out, whichever is longest (changed during the build). Accepted
+     residual: bytes already in the kernel's send buffers behind a large frame, written before
+     the cursor and not yet read by the mount, are in neither. A failed check sends no
+     `cursor` message at all, so every mount's trust runs out. A failure inside one (tenant,
+     Caller) group fails only that group: the check's other lines and its cursor still go out
+     (changed during the build; see "One snapshot per instance").
 9. **JSON text frames with a `type` field** (tech lead; proxy accepted), in the style of
    Kubernetes watch events, and the same serde types the rest of the API uses. One message per
    frame.
@@ -633,8 +635,9 @@ group. The table is the code's.)
 
 - **No changes:** 4 round trips, whatever the number of tenants. The function's read is one
   index range scan of `changes_xid` per hash partition (32), each finding nothing. Measured
-  locally (server benchmark, fair runs alone): the read alone 0.87 ms, a whole check 1.46–1.48
-  ms at the median at 1, 1,000 and 10,000 tenants with a subscription (p99 1.70–1.99 ms).
+  locally (server benchmark, fair runs alone): the read alone 0.87 ms, a whole check 1.45,
+  1.43 and 1.43 ms at the median at 1, 1,000 and 10,000 tenants with a subscription (the
+  final gate run).
   Statements per second: 16 per instance.
 - **Idle tenants cost nothing.** A tenant's subscriptions only decide which returned rows are
   kept; a tenant with no change in the last 250 ms is never queried. Every instance reads
@@ -645,14 +648,14 @@ group. The table is the code's.)
   tenants. An instance with no subscription runs no check.
 - **With changes:** plus the rows read, one call for the node facts and one for every group.
   1,000 changes a second over 100 tenants is about 250 rows and 100 groups per check. Measured
-  locally: about 52 ms at the median (51.95 ms, p99 67 ms; 6 statements): the group call 43.8
-  ms, the node facts 8.2 ms, the row read 1.3 ms. The time is Postgres's, about 0.44 ms per
-  group, not round trips.
+  locally: 55.17 ms at the median in the final gate run (6 statements); an earlier run's 52 ms
+  split into the group call 43.8 ms, the node facts 8.2 ms and the row read 1.3 ms. The time
+  is Postgres's, about 0.44 ms per group, not round trips.
 - **A transaction held open** across many checks while 50 unsubscribed tenants write 250 rows
-  a check: 2.93 ms at the median (p99 7.40 ms, 4 statements). The 250 rows of other tenants
+  a check: 2.82 ms at the median in the final gate run (4 statements). The 250 rows of other tenants
   are read and dropped.
-- **Fan-out:** 1,000 real connections of one tenant, 17.4 ms at the median (max 30.3 ms) per
-  check, the cursor queued on every connection.
+- **Fan-out:** 1,000 real connections of one tenant, 18.24 ms at the median (max 42.19 ms) per
+  check in the final gate run, the cursor queued on every connection.
 - **Per tenant and Caller, not per mount.** The hub groups connections by tenant, and lines by Caller
   (principal, groups, scopes and token paths): ten mounts of one agent cost one stat.
 - **The timer** starts the next check 250 ms after the last one started, or at once when a
@@ -678,7 +681,7 @@ group. The table is the code's.)
 **Against the per-tenant loop** (one invoker's-rights PL/pgSQL function that sets each tenant
 and reads its rows, considered before the owner's scale concern). Estimates from the design, no
 changes. The build measured the single read only (the per-tenant loop was not built): the read
-alone 0.87 ms, a whole check 1.46–1.48 ms at the median whatever the tenant count:
+alone 0.87 ms, a whole check 1.43–1.45 ms at the median whatever the tenant count:
 
 | Tenants with a subscription, per instance | Per-tenant loop, local | Per-tenant loop, cloud-like | Single read (read alone), local | Single read (read alone), cloud-like |
 |---|---|---|---|---|
@@ -819,9 +822,9 @@ connection, in sequence:
 lines first), its `confirmed`, a `start_over` when it has one, then the check's `cursor`
 (`S2`). `S2` becomes the instance's last finished snapshot. A `lines` frame is serialized once
 per Caller group and list of lines, and the same bytes are queued on every connection that
-gets them; the cursor per connection when it is written, so its age includes the queue wait. A queue with no room left gets the end the task keeps a
-place for: the connection sends `going_away {slow}` and closes with 1013, and its folders
-leave the hub.
+gets them; the cursor per connection when it is written, so its age includes the queue wait.
+A queue with no room left gets the end the task keeps a place for: the connection sends
+`going_away {slow}` and closes with 1013, and its folders leave the hub.
 
 A check that fails as a whole is retried from the same `S1` and sends no `cursor`; a failure
 inside one group starts that group's connections over; repeated failures start every

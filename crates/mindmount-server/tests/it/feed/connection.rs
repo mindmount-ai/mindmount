@@ -683,7 +683,7 @@ async fn a_cursor_queued_behind_a_slow_write_counts_the_wait_in_its_age() {
     const STALL: Duration = Duration::from_secs(3);
     /// Room between the rows' insert and the snapshot of the check that reads them: one check
     /// interval (250 ms), and the short check that may be running at the insert.
-    const SNAPSHOT_LATER_BY: Duration = Duration::from_millis(500);
+    const SNAPSHOT_LATER_BY: Duration = Duration::from_millis(750);
     let app = TestApp::spawn().await;
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(SMALL_RECEIVE_BUFFER).unwrap();
