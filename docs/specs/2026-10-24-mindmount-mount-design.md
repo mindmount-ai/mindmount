@@ -196,7 +196,9 @@ removes its own folder.
   1 s, counted from when their request was sent, and longer while the change feed keeps
   their folder (see "Change feed"). Records whose request was sent more than 120 s ago (or
   the freshness window, if longer) are dropped from memory, whether used since or not; the
-  mount root's never is, nor is a record in a subscribed folder.
+  mount root's never is, nor is a record in a subscribed folder. Those are bounded by the
+  folders: at most `max_folders` (2,000) are subscribed, each until `idle_secs` (20 s) after
+  its last use; the records in one folder are not bounded.
 - **Newest answer wins.** An answer is dropped when the record already held was asked for
   later, or when this mount changed the path (a save, create, unlink or rename, or a
   rename of a folder above it) after the request was sent. Otherwise a listing generated
@@ -326,9 +328,13 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   snapshot, and every answer falls back to the 1 s rule. A connection that ends (a drain, a
   token expiry, a full queue, a lost socket) is opened again: at once after the age limit
   (`going_away {age}`), after a random 0–1 s otherwise, then with backoff from 1 s to 30 s
-  while attempts fail. A connection that sends nothing for 10 s (the cursor comes about every
-  250 ms) is taken as lost, and a frame the mount cannot send within 10 s too. The mount
-  sends its set again: folders confirmed on the old connection
+  while attempts fail. The mount pings the server every 5 s; an instance with no subscription
+  sends no cursor, and its pong keeps an idle connection alive. A connection from which
+  nothing arrives for 10 s (two missed pongs, and 40 times the 250 ms cursor interval) is
+  taken as lost, and so is one that cannot take a frame within 10 s: a cut with no close
+  ends there. A silent end does not start the backoff over: the mount waits the current
+  backoff (1 s the first time) and doubles it, up to 30 s, so a path that keeps going
+  silent is retried less and less often. The mount sends its set again: folders confirmed on the old connection
   from its last cursor, the others from their oldest trust cursor. They stay trusted through
   the old connection's last cursor until the new one confirms them. On `start_over` every
   trust cursor becomes the new cursor and every folder is subscribed again. A message the

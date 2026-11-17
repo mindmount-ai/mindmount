@@ -109,8 +109,12 @@ struct Folder {
     /// `unsubscribe`.
     sent: bool,
     /// `subscribe` messages naming it that the current connection has not answered yet. Only
-    /// the answer to the last one confirms it: an earlier answer may be about a subscription
-    /// the mount dropped and started again since, whose catch-up the server has not run.
+    /// the answer to the last one confirms it, while the folder stays subscribed. The count
+    /// goes with the folder: a folder dropped (idle or least recently used) and used again
+    /// starts at 0, so an answer to its old `subscribe` still in flight can confirm the new
+    /// one up to one check early. Keeping counts past the drop is worse: the server sends no
+    /// answer for a subscribe whose unsubscribe it handled first, and the folder would never
+    /// be confirmed again on this connection.
     unanswered: u32,
 }
 
@@ -307,7 +311,8 @@ impl FeedState {
                     .map(|refused| (&refused.path, FolderStatus::Refused)),
             );
         for (path, status) in statuses {
-            // A folder the mount dropped, or one with a later `subscribe` still unanswered.
+            // A folder the mount dropped, or one with a later `subscribe` still unanswered
+            // (see `Folder::unanswered`).
             let Some(folder) = self.folders.get_mut(path) else {
                 continue;
             };

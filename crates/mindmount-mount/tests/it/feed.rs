@@ -14,6 +14,7 @@ use mindmount_client::ClientError;
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::Ino;
 use mindmount_mount::errno::Errno;
+use mindmount_mount::feed::task::SILENCE_LIMIT;
 use mindmount_mount::feed::{FeedTask, FolderStatus, OpenFeed};
 use mindmount_mount::remote::RequestKind;
 use mindmount_proto::api::PrincipalType;
@@ -109,6 +110,7 @@ async fn a_change_from_another_client_shows_within_1s_and_clears_the_kernel_entr
     wait_confirmed(&h, "/p").await;
     tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
 
+    let before = h.counts();
     h.put("/p/f", "second").await;
     let changed = Instant::now();
     while size_of(&h, file).await != 6 {
@@ -118,6 +120,11 @@ async fn a_change_from_another_client_shows_within_1s_and_clears_the_kernel_entr
         );
         tokio::time::sleep(POLL).await;
     }
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Stat],
+        0,
+        "the line, not a stat after the 1 s rule, brought the change"
+    );
     assert!(
         h.notifier
             .invalidated_entries()
@@ -566,6 +573,73 @@ async fn a_malformed_server_message_closes_with_1002_and_reconnects() {
 }
 
 #[tokio::test]
+async fn token_expiry_full_queue_and_server_error_closes_reconnect_after_a_random_delay() {
+    /// The random delay is at most 1 s; a backoff would wait 1 s, then 2 s, 4 s, ...
+    const RANDOM_DELAY_AND_MARGIN: Duration = Duration::from_millis(1_300);
+    let unreachable = unreachable_core();
+    let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
+    let _feed = unreachable.core.start_feed_with(fake.opener());
+    let mut connection = fake.next_connection().await;
+    let mut gaps = Vec::new();
+    let codes = [
+        close_code::POLICY,
+        close_code::INTERNAL,
+        close_code::TRY_AGAIN_LATER,
+    ];
+    for code in codes.repeat(2) {
+        connection.send(fake::hello("c1"));
+        connection.close(code);
+        let answered = connection.closed_with().await;
+        assert!(answered.is_some(), "the mount answered {code}");
+        let ended = tokio::time::Instant::now();
+        connection = fake.next_connection().await;
+        gaps.push((code, connection.opened_at.duration_since(ended)));
+    }
+    assert!(
+        gaps.iter().all(|(_, gap)| *gap < RANDOM_DELAY_AND_MARGIN),
+        "{gaps:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_connection_reconnects_after_the_silence_limit() {
+    /// The first wait after a silent end: the backoff's first step.
+    const FIRST_WAIT: Duration = Duration::from_secs(1);
+    const SLACK: Duration = Duration::from_millis(500);
+    let unreachable = unreachable_core();
+    let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
+    let _feed = unreachable.core.start_feed_with(fake.opener());
+    let mut first = fake.next_connection().await;
+    first.send(fake::hello("c1"));
+    let said_hello = tokio::time::Instant::now();
+    first.go_silent();
+    let second = fake
+        .next_connection_within(Duration::from_secs(60))
+        .await
+        .expect("a silent connection is given up");
+    let gap = second.opened_at.duration_since(said_hello);
+    assert!(
+        gap >= SILENCE_LIMIT && gap <= SILENCE_LIMIT + FIRST_WAIT + SLACK,
+        "{gap:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_mount_answered_by_pongs_does_not_reconnect() {
+    let unreachable = unreachable_core();
+    let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
+    let _feed = unreachable.core.start_feed_with(fake.opener());
+    let mut first = fake.next_connection().await;
+    // No subscription, so no cursor: only the pongs to the mount's pings come back.
+    first.send(fake::hello("c1"));
+    let reconnected = fake.next_connection_within(Duration::from_secs(60)).await;
+    assert!(
+        reconnected.is_none(),
+        "a connection whose pongs arrive stays open"
+    );
+}
+
+#[tokio::test]
 async fn reconnect_resubscribes_and_loses_nothing() {
     let h = Harness::new().await;
     h.put("/p/f", "one").await;
@@ -658,7 +732,7 @@ async fn going_away_age_reconnects_at_once_and_drain_after_a_random_delay() {
         connection.close(close_code::GOING_AWAY);
         let closed = connection.closed_with().await;
         assert!(closed.is_some(), "the mount answered the close");
-        let ended = Instant::now();
+        let ended = tokio::time::Instant::now();
         connection = fake.next_connection().await;
         connection.opened_at.duration_since(ended)
     };
@@ -753,7 +827,7 @@ mod fake {
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use futures::{SinkExt, StreamExt};
     use mindmount_client::{Auth, Client};
@@ -762,6 +836,7 @@ mod fake {
     use mindmount_proto::path::FsPath;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, oneshot};
+    use tokio::time::Instant;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -835,10 +910,17 @@ mod fake {
         }
 
         pub async fn next_connection(&mut self) -> FakeConnection {
-            tokio::time::timeout(LIMIT, self.connections.recv())
+            self.next_connection_within(LIMIT)
                 .await
                 .expect("the mount connects")
-                .expect("the fake feed runs")
+        }
+
+        /// The mount's next connection, if it comes within `within`.
+        pub async fn next_connection_within(&mut self, within: Duration) -> Option<FakeConnection> {
+            tokio::time::timeout(within, self.connections.recv())
+                .await
+                .ok()
+                .map(|connection| connection.expect("the fake feed runs"))
         }
 
         /// Every later connection is dropped as it arrives.
@@ -852,6 +934,9 @@ mod fake {
         Text(String),
         Close(u16),
         Drop,
+        /// Stop reading the socket, so no ping is answered, and keep it open (a half-open
+        /// connection).
+        GoSilent,
     }
 
     pub struct FakeConnection {
@@ -876,12 +961,13 @@ mod fake {
                 let mut heartbeat = tokio::time::interval(HEARTBEAT);
                 let mut cursors = 0_u64;
                 let mut closed_sender = Some(closed_sender);
+                let mut silent = false;
                 if auto {
                     let _ = socket.send(text(&hello("c0"))).await;
                 }
                 loop {
                     tokio::select! {
-                        frame = socket.next() => match frame {
+                        frame = socket.next(), if !silent => match frame {
                             Some(Ok(Message::Text(frame))) => {
                                 let message: MountMessage =
                                     serde_json::from_str(frame.as_str()).unwrap();
@@ -917,6 +1003,7 @@ mod fake {
                                 let frame = CloseFrame { code: code.into(), reason: "".into() };
                                 let _ = socket.send(Message::Close(Some(frame))).await;
                             }
+                            Some(Out::GoSilent) => silent = true,
                             Some(Out::Drop) | None => break,
                         },
                         _ = heartbeat.tick(), if auto => {
@@ -944,6 +1031,10 @@ mod fake {
 
         pub fn close(&mut self, code: u16) {
             let _ = self.out.send(Out::Close(code));
+        }
+
+        pub fn go_silent(&mut self) {
+            let _ = self.out.send(Out::GoSilent);
         }
 
         /// The socket goes with no close frame (a lost connection).

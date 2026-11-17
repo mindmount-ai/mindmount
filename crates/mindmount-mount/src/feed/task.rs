@@ -31,11 +31,14 @@ pub const SUBSCRIBE_INTERVAL: Duration = Duration::from_millis(250);
 pub const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 /// The longest wait between two attempts.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// A connection that sends nothing (no `hello`, no cursor) for this long is taken as lost: the
-/// server sends a cursor after every check, about every 250 ms, so a silence this long means a
-/// dead socket or an instance whose checks fail, and trust lapsed long before. Sending a frame
-/// gets the same bound.
-pub const SILENCE_LIMIT: Duration = Duration::from_secs(10);
+/// The mount pings the server this often. An instance with no subscription sends no cursor, so
+/// the pong is what tells an idle mount its connection is alive.
+pub const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// A connection that sends nothing for this long (no `hello`, no cursor, no pong) is taken as
+/// lost: two pongs were missed, and it is also 40 times the server's 250 ms cursor interval, so
+/// a busy server or a slow network does not trip it. A half-open socket (a cut with no close)
+/// ends here. Sending a frame gets the same bound.
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(2 * PING_INTERVAL.as_secs());
 /// After a drain or a lost connection the mount waits a random time up to this, so the
 /// mounts of an instance that went away do not all reconnect at once (decision 10).
 pub const MAX_RECONNECT_SPREAD_MS: u64 = 1_000;
@@ -49,10 +52,15 @@ pub enum Ended {
     /// A drain, an expired token (1008), a full queue (1013), a server error (1011), a
     /// protocol error, or a connection lost without a close.
     Lost,
+    /// Nothing arrived for `SILENCE_LIMIT`: the network or the instance may still be unwell.
+    Silent,
 }
 
 /// The reconnect delays of decision 10: none after the age limit, a random 0–1 s after any
-/// other end, then exponential backoff from 1 s to 30 s while attempts fail.
+/// other end, then exponential backoff from 1 s to 30 s while attempts fail. A silent
+/// connection counts as a failed attempt: it waits the current backoff and doubles it, with no
+/// reset, so a path that keeps going silent backs off to 30 s instead of reconnecting every
+/// `SILENCE_LIMIT`.
 #[derive(Debug)]
 pub struct Reconnect {
     next_backoff: Duration,
@@ -67,13 +75,18 @@ impl Default for Reconnect {
 }
 
 impl Reconnect {
-    /// The wait before the first attempt after a connection that had received `hello` ended;
-    /// the backoff starts over.
+    /// The wait before the first attempt after a connection that had received `hello` ended.
+    /// The backoff starts over, except after a silent end, which waits the current backoff and
+    /// doubles it like a failed attempt.
     pub fn after_connection(&mut self, ended: Ended) -> Duration {
-        self.next_backoff = FIRST_BACKOFF;
         match ended {
-            Ended::AgeLimit => Duration::ZERO,
+            Ended::Silent => self.after_failure(),
+            Ended::AgeLimit => {
+                self.next_backoff = FIRST_BACKOFF;
+                Duration::ZERO
+            }
             Ended::Lost => {
+                self.next_backoff = FIRST_BACKOFF;
                 let random = Uuid::new_v4().as_u64_pair().1;
                 Duration::from_millis(random % (MAX_RECONNECT_SPREAD_MS + 1))
             }
@@ -128,6 +141,9 @@ enum Event {
     Stop,
     Message(Option<Result<ServerMessage, ClientError>>),
     Flush,
+    Ping,
+    /// The silence deadline as it stood when the wait began passed.
+    Silence,
 }
 
 /// Starts the task. It holds the core weakly: once the core is gone, the task ends.
@@ -257,22 +273,36 @@ impl Runner {
         }
         let mut going_away = None;
         let mut next_flush = tokio::time::Instant::now();
+        let mut next_ping = tokio::time::Instant::now() + PING_INTERVAL;
         loop {
+            // Every frame `next` reads, a pong included, moves this deadline.
+            let silent_at = connection.last_heard() + SILENCE_LIMIT;
             let event = tokio::select! {
                 biased;
                 _ = self.stopped.changed() => Event::Stop,
-                message = tokio::time::timeout(SILENCE_LIMIT, connection.next()) => {
-                    match message {
-                        Ok(message) => Event::Message(message),
-                        Err(_) => {
-                            tracing::debug!("the change feed went silent");
-                            Event::Message(None)
-                        }
-                    }
-                }
+                message = connection.next() => Event::Message(message),
+                () = tokio::time::sleep_until(silent_at) => Event::Silence,
+                () = tokio::time::sleep_until(next_ping) => Event::Ping,
                 () = tokio::time::sleep_until(next_flush) => Event::Flush,
             };
             match event {
+                Event::Silence => {
+                    if connection.last_heard() + SILENCE_LIMIT > tokio::time::Instant::now() {
+                        continue;
+                    }
+                    tracing::debug!("the change feed went silent");
+                    return Outcome::Ended {
+                        connected: true,
+                        ended: Ended::Silent,
+                    };
+                }
+                Event::Ping => {
+                    let pinged = tokio::time::timeout(SILENCE_LIMIT, connection.ping()).await;
+                    if !matches!(pinged, Ok(Ok(()))) {
+                        return lost(true);
+                    }
+                    next_ping = tokio::time::Instant::now() + PING_INTERVAL;
+                }
                 Event::Stop => {
                     connection.close(close_code::NORMAL).await;
                     return Outcome::Stopped;
@@ -334,10 +364,12 @@ impl Runner {
                 self.feed.state().on_start_over(cursor, now);
                 Vec::new()
             }
-            ServerMessage::Hello { .. } | ServerMessage::GoingAway { .. } => {
+            ServerMessage::Hello { .. } => {
                 tracing::debug!("the change feed sent hello again; ignored");
                 Vec::new()
             }
+            // Taken by the session loop before `apply`.
+            ServerMessage::GoingAway { .. } => Vec::new(),
         }
     }
 
@@ -462,6 +494,17 @@ mod tests {
             .collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
         reconnect.after_connection(Ended::AgeLimit);
+        assert_eq!(reconnect.after_failure(), FIRST_BACKOFF);
+    }
+
+    #[test]
+    fn a_silent_connection_keeps_backing_off() {
+        let mut reconnect = Reconnect::default();
+        let waits: Vec<u64> = (0..7)
+            .map(|_| reconnect.after_connection(Ended::Silent).as_secs())
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+        assert!(reconnect.after_connection(Ended::Lost) <= Duration::from_secs(1));
         assert_eq!(reconnect.after_failure(), FIRST_BACKOFF);
     }
 }
