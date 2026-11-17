@@ -563,13 +563,16 @@ How it behaves:
   from the mount's cache with no request, and a change made by another mount or an API
   client still shows within about 1 s: its line updates or drops what the mount holds and the
   kernel's cached name. An access change (a grant, a revoke, an anchor added or removed) ends
-  the subscriptions below it, so newly readable files show within about 1 s too. A link's
+  the subscriptions below it of each token that could read there before or after the change
+  (no other token is told), so newly readable files show within about 1 s too. A link's
   entry, and folders at or below a link, stay on the 1 s rule. Without a feed (the server
   refuses it, or the connection is lost) every answer falls back to the 1 s rule within 1 s;
   the mount reconnects (a random 0–1 s, then 1 s doubling to 30 s) and catches up. The mount
   pings the server every 5 s; a connection silent for 10 s (a cut with no close) is given up.
-  After a silent end the backoff is not reset, and after a 1011 close (the server keeps
-  failing on this token's lines) it keeps doubling too, instead of starting over. When the
+  After a silent end, a 1011 close (the server keeps failing on this token's lines) or a 1008
+  close (the token expired) the backoff keeps doubling, plus a random 0–1 s, instead of
+  starting over. A "not found" the feed keeps is cached by the kernel only while the feed's
+  trust lasts. When the
   server sends `start_over` (it lost its place, for example after repeated failed checks),
   the mount drops its trust and subscribes again after a random 0–1 s; folders are listed
   again only when used. No setting turns the feed off.

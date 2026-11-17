@@ -285,8 +285,9 @@ def status_text(mount):
     """The mount's status file, read relative to its status folder opened once beforehand.
 
     A workaround, not a promise: a path walk from the mount root blocks about 30 s while the
-    server hangs, because the root's getattr goes to the server (also on main, not yet an
-    issue). Through the handle, the walk never reaches the root."""
+    server hangs, because the root's getattr goes to the server (also on main; issue draft,
+    not opened: root getattr blocks on a hung server). Through the handle, the walk never
+    reaches the root."""
     if mount not in _status_folders:
         _status_folders[mount] = os.open(f"{mount}/.mindmount", os.O_RDONLY | os.O_DIRECTORY)
     folder = _status_folders[mount]

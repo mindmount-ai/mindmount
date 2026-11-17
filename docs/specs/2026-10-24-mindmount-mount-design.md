@@ -153,7 +153,7 @@ save-report lines.
 | Rejected names | see "Rejected names" |
 | Change feed | always on, no setting (see "Change feed"); a server that refuses feeds leaves every answer on the 1 s freshness |
 | Folders subscribed | at most the server's `max_folders` (2,000), each until 20 s (`idle_secs`) after its last use |
-| Feed reconnect | none after the connection's age limit; a random 0–1 s after a drain or a lost connection; 1 s doubling to 30 s while attempts fail; after a silent connection (10 s with nothing heard; pings every 5 s) or a 1011 close the backoff keeps doubling instead of starting over (1011 adds the random 0–1 s) |
+| Feed reconnect | none after the connection's age limit; a random 0–1 s after a drain or a lost connection; 1 s doubling to 30 s while attempts fail; after a silent connection (10 s with nothing heard, or a frame or ping not sent within 10 s; pings every 5 s), a 1011 close or a 1008 close (token expired) the backoff keeps doubling instead of starting over, plus the random 0–1 s |
 
 **The mount's own folder.** `--cache-dir` (default `/var/cache/mindmount`) is a parent
 folder that several mounts may share. Each mount creates its own `mount-<random>/`
@@ -325,18 +325,22 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   name in it has a valid record. A name a line left unknown, or a `relist`, makes the next
   `opendir` list the folder again.
 - **Losing the feed.** Nothing is cleaned up: trust ends 1 s after the last cursor's
-  snapshot, and every answer falls back to the 1 s rule. A connection that ends (a drain, a
-  token expiry, a full queue, a lost socket) is opened again: at once after the age limit
+  snapshot, and every answer falls back to the 1 s rule. A "not found" the feed keeps valid
+  goes to the kernel only for the trust it has left, so no negative entry outlives it; a
+  found entry still gets the whole `attr_ttl`, as without the feed. A connection that ends
+  (a drain, a full queue, a lost socket) is opened again: at once after the age limit
   (`going_away {age}`), after a random 0–1 s otherwise, then with backoff from 1 s to 30 s
   while attempts fail. The mount pings the server every 5 s; an instance with no subscription
   sends no cursor, and its pong keeps an idle connection alive. A connection from which
   nothing arrives for 10 s (two missed pongs, and 40 times the 250 ms cursor interval) is
-  given up, and so is one that cannot take a frame within 10 s: a cut with no close ends
-  there. A silent end does not start the backoff over: the mount waits the current
-  backoff (1 s the first time) and doubles it, up to 30 s, so a path that keeps going
-  silent is retried less and less often. A close with 1011 (the server failed to build this
-  token's lines three checks in a row) backs off the same way, plus the random 0–1 s, so a
-  token the server keeps failing on reconnects at most about every 30 s. The mount sends its set again: folders confirmed on the old connection
+  given up, and so is one that cannot take a frame or a ping within 10 s: a cut with no
+  close ends there (a socket error is a lost connection). A silent end does not start the
+  backoff over: the mount waits the current backoff (1 s the first time) plus a random
+  0–1 s, and doubles the backoff, up to 30 s, so a path that keeps going silent is retried
+  less and less often. A close with 1011 (the server failed to build this token's lines three
+  checks in a row, or could not read a subscribe's cursor) and a close with 1008 (the token
+  expired; the server then refuses it with `401` until the mount has a new one) back off the
+  same way, so such a token reconnects at most about every 30 s. The mount sends its set again: folders confirmed on the old connection
   from its last cursor, the others from their oldest trust cursor. They stay trusted through
   the old connection's last cursor until the new one confirms them. On `start_over` (the
   server lost its place: a catch-up too long, a cursor it cannot use, a failed group, a check

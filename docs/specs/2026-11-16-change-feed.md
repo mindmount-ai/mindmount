@@ -166,7 +166,11 @@ reversibility.
    and restores carry links (`store/moves.rs:34-47`). So any row about a link node (`link` and
    `unlink` rows, and any row whose node is a link, which the check reads through
    `mindmount_feed_nodes` under row-level security) ends the subscriptions at or below its path and its old path (`ended`, reason
-   `link`), whatever other rows the same change wrote (spec review). A link's own entry also
+   `link`), whatever other rows the same change wrote (spec review). The ending goes only to
+   a connection whose Caller can read the link node's carrier: the row's, its old one, or the
+   node's carrier now (changed during the build; see "Access changes end subscriptions"). A
+   link whose carrier the token cannot read cannot be followed (the route's resolver needs the
+   link's carrier readable), so it changes nothing the token sees. A link's own entry also
    depends on its target: it shows only when the caller can see the target
    (`store/stat.rs:157-178`), and a change of the target writes no row at the link's path. So
    the mount never trusts a link's entry beyond 1 s.
@@ -234,11 +238,28 @@ reversibility.
      trusting it. Carrier changes of a whole subtree are written as `acl` rows, and as
      `policy` rows when an anchor is removed (`store/acl.rs:393-402`,
      `store/anchors.rs:275-284`). So an `acl` row, or a `policy` row whose `old_acl_node_id`
-     differs from its `acl_node_id`, ends every subscription at or below that row's path, for
-     every connection of the tenant: `ended {folder, access_changed}`, one reason for a grant and a
-     revoke. The mount drops what it cached there and subscribes again at the next use. No
-     stream of `gone` lines, and no per-connection logic about whether access got better or
-     worse. An access change also changes answers above its path (spec review): the
+     differs from its `acl_node_id`, ends every subscription at or below that row's path:
+     `ended {folder, access_changed}`, one reason for a grant and a revoke. The mount drops
+     what it cached there and subscribes again at the next use. No stream of `gone` lines,
+     and no per-connection logic about whether access got better or worse.
+     **An ending goes only to a token that could see the change** (changed during the build:
+     `ended` must not tell a token about a path it cannot read, decision 6, as `GET
+     /v1/changes` shows `acl` and `policy` rows to admins only). A row's `ended`, for a link
+     or an access change, goes to a connection only when its Caller can read the row's
+     carrier, its old carrier, or the node's carrier now: it could see the affected node
+     before the change or after it; or could read one of them at the instance's last read of
+     the connection's carriers (at its subscribe, and at each read of its group). A grant
+     makes the new carrier readable, so the token it lets in gets `ended`. A revoke takes away
+     a carrier the token could read at that last read, so the token that loses access gets it
+     too, also when the ACL is edited in place and the row's carrier stays the same (see
+     "Accepted limitations" for an instance with no last read). Every other subscriber at or below the row gets
+     nothing and keeps its subscription unchanged: a node's readability depends on its
+     carrier alone, so a token that can read neither carrier sees no change below that row,
+     and its later lines are filtered by carrier as usual. Dropping its subscription silently
+     instead would leave the mount trusting a folder the server no longer matches. The check
+     decides endings after each (tenant, Caller) group's readable carriers are read, still
+     once per group per check, and a folder that ends for a connection gets no other line
+     from that check. An access change also changes answers above its path (spec review): the
      anchor's own entry (an unreadable anchor shows as an implicit folder,
      `store/stat.rs:180-191`), the write bit, and whether an implicit folder above it is
      visible (`store/listing.rs:253-275`). So the same row sends `relist` to the subscription
@@ -256,7 +277,8 @@ reversibility.
      tokens whose stat shows the folder.
    - **A subscribe never tells existence** (proxy pre-review). "Not found" and "forbidden" look
      the same to a token, so a subscribe of a folder the token cannot read is accepted like one
-     of a folder that does not exist. It gets no lines, because rows are filtered by carriers.
+     of a folder that does not exist. It gets no lines, because rows are filtered by carriers,
+     and no `ended` for a row it cannot read (see "Access changes end subscriptions").
      The only refusals are `link` (decision 4; only for a link the caller can see),
      `outside_paths` (the token's own claim) and `limit` (`max_folders`).
 7. **One reconnect path; no overlapping connections** (proxy pre-review, change 1). At the
@@ -282,9 +304,10 @@ reversibility.
      an instance killed, left the mount waiting on a socket that would never answer). The
      mount pings the server every 5 s (RFC 6455 Ping; the server answers with a Pong), and any
      frame that arrives counts as heard. After 10 s with nothing heard (two pings, and 40
-     times the 250 ms cursor interval), or a frame it cannot send within 10 s, the mount ends
-     the connection and reconnects, with the backoff of decision 10. An instance with no
-     subscription sends no cursor, so the pong is what keeps an idle connection alive.
+     times the 250 ms cursor interval), or a frame (a ping included) it cannot send within
+     10 s, the mount ends the connection and reconnects, with the backoff of decision 10. A
+     socket error is a lost connection, not a silent one. An instance with no subscription
+     sends no cursor, so the pong is what keeps an idle connection alive.
    - **A close with 1011** (changed during the build) ends a connection whose lines the
      instance failed to build three checks in a row, or one whose subscribe it could not
      answer for a database error (see "Error handling"). No `going_away` comes before it.
@@ -314,13 +337,16 @@ reversibility.
     see "One snapshot per instance"), send queue 1,000 messages per connection, line collapse
     above 100 lines for one folder in one check (the note's number). Mount reconnect: none
     after `going_away` at the age limit; a random 0–1 s after a drain or a lost connection
-    (1001 after a drain, 1008, 1013, a protocol error, a socket error), with the backoff
+    (1001 after a drain, 1013, a protocol error, a socket error), with the backoff
     starting over at 1 s; exponential backoff from 1 s to 30 s while attempts fail (a refusal
-    such as `503`, an unreachable server, or an end before `hello`). Changed during the build:
-    after a silent end (decision 7) the backoff is not reset: the mount waits the current
-    backoff and doubles it, so a path that keeps going silent is retried at most every 30 s;
-    after a 1011 close the same, plus the random 0–1 s, so a token the server keeps failing on
-    reconnects at most about every 30 s.
+    such as `503` or `401`, an unreachable server, or an end before `hello`). Changed during
+    the build: after a silent end (decision 7), a 1011 close or a 1008 close, the backoff is
+    not reset: the mount waits the current backoff plus a random 0–1 s, and doubles the
+    backoff. A path that keeps going silent, a token the server keeps failing on, or an
+    expired token is retried at most about every 30 s, and the mounts of one instance not all
+    at once. The feed route answers `401` to a token past its `exp`, even inside the 60 s
+    clock-skew leeway the other routes allow, as its connection would close with 1008 at
+    once.
 11. **Words** (initiative): change feed, folder subscription and feed cursor are added to the
     glossary with this spec. "Server instance" (or "instance") names a running server, as in the
     several-server-copies spec; the note's word for a running server means an instance.
@@ -699,8 +725,9 @@ again later) after `going_away {slow}` when the connection's send queue is full.
 error from the mount closes with 1002. 1011 (RFC 6455 internal error, added during the build)
 when a database error stops the instance answering (it cannot read a subscribe's cursor), and
 when the connection's (tenant, Caller) group failed three checks in a row; no `going_away`
-comes before it. The mount treats 1011 as a lost connection, but keeps doubling its backoff
-(decision 10).
+comes before it. The mount reconnects after 1011 or 1008 with its backoff doubling and a
+random 0–1 s (decision 10). A message over the size limit or not valid UTF-8 ends the socket
+with no close frame (see "Error handling").
 
 ### 3. The server
 
@@ -736,18 +763,22 @@ connection, in sequence:
 
 1. Open the check's read-only `REPEATABLE READ` transaction with a 1 s statement timeout;
    `S2 = pg_current_snapshot()`, once per check, shared by every tenant.
-2. Each waiting subscribe: sort its folders (see "Subscribe"), catch it up from its cursor to
-   `S1` under its tenant's row-level security, and register the folders it confirms.
+2. Each waiting subscribe: read its Caller's readable carriers through
+   `mindmount_feed_groups` (none for a Caller that bypasses the ACL; the hub keeps them as
+   what the Caller could read before later changes, and they show which links on the way it
+   can see), sort its folders (see "Subscribe"), catch it up from its cursor to `S1` under
+   its tenant's row-level security, and register the folders it confirms.
 3. One call of `mindmount_feed_rows(S1, feed.check_row_limit + 1)`. Over the limit, nothing
    else is done and every connection starts over (see "One snapshot per instance"). The rows
    come back with their tenant; rows of tenants with no subscription on this instance are
    dropped; one call of `mindmount_feed_nodes` reads the kept rows' node facts.
-4. Endings first. A row about a link node ends every subscription at or below its path and
-   its old path (`ended {link}`, decision 4). An `acl` row, or a `policy` row whose
-   `old_acl_node_id` differs from its `acl_node_id`, ends every subscription at or below its
-   path for every connection of the tenant (`ended {access_changed}`) and sends `relist` to
-   the subscriptions of its parent and of every folder above. Any other `policy` row ends
-   nothing and sends the same `relist`s (decision 6).
+4. Endings first. A row about a link node may end every subscription at or below its path
+   and its old path (`ended {link}`, decision 4). An `acl` row, or a `policy` row whose
+   `old_acl_node_id` differs from its `acl_node_id`, may end every subscription at or below
+   its path (`ended {access_changed}`) and sends `relist` to the subscriptions of its parent
+   and of every folder above. Any other `policy` row ends nothing and sends the same
+   `relist`s (decision 6). Whether an ending goes to a connection is decided in step 6, once
+   its Caller's readable carriers are known.
 5. Match each remaining row (decision 2): the row's `path` and `old_path` each go to a
    subscription of their parent folder; a path that is itself a subscribed folder gives that
    folder `relist` (decision 14). A row that can make a child appear or vanish (`create`,
@@ -756,8 +787,10 @@ connection, in sequence:
 6. One call of `mindmount_feed_groups` for every (tenant, Caller) group with matches: its
    readable carriers, read fresh in every check, and the batched stat of its paths. Filter
    by carriers and token paths (decision 6): an ancestor's child path passes only when its
-   row passes. Then build `entry` or `gone` lines from the stat for the paths that passed. A
-   `relist` goes only to a Caller whose stat shows the folder.
+   row passes. An ending passes when the Caller can read the row's carrier, its old carrier or
+   the node's carrier now; a connection that gets one is unsubscribed from that folder and
+   gets no other line for it in this check. Then build `entry` or `gone` lines from the stat
+   for the paths that passed. A `relist` goes only to a Caller whose stat shows the folder.
 7. Collapse more than 100 lines (counted after step 6, catch-up lines included) for one
    folder into `relist`. Roll the read-only transaction back.
 
@@ -874,13 +907,17 @@ waiting on the mount.
 record falls back to the 1 s rule. On reconnect the mount sends its set and its cursor; on
 `start_over` it drops all trust, subscribes again after a random 0–1 s, and lists a folder
 only when it is used. The mount pings the server every 5 s; any frame that arrives counts as
-heard, and after 10 s with nothing heard (or a frame it cannot send within 10 s) the
+heard, and after 10 s with nothing heard (or a frame or ping it cannot send within 10 s) the
 connection is given up (decision 7). The reconnect delays are decision 10's: none after
 `going_away {age}`; a random 0–1 s with the backoff starting over after a drain or a lost
-connection (1008, 1013, a protocol error, a socket error); after a silent end, the current
-backoff, doubled for next time and not reset; after 1011, the same plus the random 0–1 s; and
-after a failed attempt (`503`, unreachable, an end before `hello`), backoff from 1 s doubling
-to 30 s.
+connection (1013, a protocol error, a socket error); after a silent end, a 1011 close or a
+1008 close, the current backoff plus a random 0–1 s, the backoff doubled for next time and not
+reset; and after a failed attempt (`503`, `401`, unreachable, an end before `hello`), backoff
+from 1 s doubling to 30 s.
+
+The kernel caches a "not found" the feed keeps valid only for the trust it has left (one
+`metadata_freshness` after the last cursor's snapshot), at most `negative_ttl`: if the feed
+stops without a word, no negative entry outlives the trust (changed during the build).
 
 **No mount setting** turns the feed off. A server that refuses feeds (`feed.max_connections =
 0`) gives today's behaviour on the same code path.
@@ -946,14 +983,32 @@ here:
   merge), never one per tenant or per folder. The random 0–1 s delay spreads them. The drain test reports the time to reconnect.
 - **The kernel cache stays at 1 s** (note decision 6): after 1 s the kernel asks the mount
   (microseconds), not the server.
+- **A found entry can live about 2 s where the feed stopped**, as on main: the kernel keeps
+  an entry for a whole `attr_ttl` whatever the age of the mount's record, so a change made
+  elsewhere can take up to about 2 s to show (1 s of record, 1 s of kernel entry). A "not
+  found" is bounded by the trust left (see "Losing the feed").
+- **An ACL edited in place, read by a catch-up on an instance new to the connection**, ends
+  the subscription whatever the token can read. A revoke on an existing carrier keeps the
+  carrier, so who could read before is known only from the instance's last read of the
+  connection's carriers (at every subscribe, and at each read of its group). A resubscribe
+  after a reconnect to another instance has no earlier read there, and a token that lost
+  access must hear of it. A token that never could read the carrier then learns only that an
+  ACL at or above a folder it subscribed changed while it was away; never a name or content.
 
 ## Error handling
 
 - A failed or refused `GET /v1/feed` (`503`): the mount stays on the 1 s rule and retries with
   backoff (1 s doubling to 30 s).
 - A malformed server message: the mount closes the feed (1002), logs it, and reconnects.
-- A connection silent for 10 s (nothing heard, pings every 5 s): the mount gives it up and
-  reconnects without resetting its backoff (decisions 7 and 10).
+- A connection silent for 10 s (nothing heard, pings every 5 s), or a frame or ping that
+  cannot be sent within 10 s: the mount gives it up and reconnects after its current backoff
+  plus a random 0–1 s, without resetting the backoff (decisions 7 and 10).
+- A token past its `exp`: the feed route answers `401`; an open connection gets
+  `going_away {token}` and 1008, and the mount backs off as after a failed attempt.
+- A message from the mount the server cannot take: one it can read but that is not a feed
+  message closes with 1002. A message over the size limit, or a frame that is not valid
+  UTF-8, fails the socket itself: the connection ends with no close frame, since none can be
+  sent on a broken socket, and the mount reconnects as after a lost connection.
 - A group's reads fail inside a check: that group's connections get `start_over`; the other
   groups' lines and the cursor go out. After 3 failures of the group in a row, its connections
   close with 1011, and the mount reconnects with its backoff doubling.
@@ -1018,8 +1073,10 @@ Each test maps to a hard gate or to a decision.
   trust cursor;
   idle end and LRU drop; `start_over` (no listing by itself, a resubscribe within a second);
   a line for a path this mount changed within 120 s and holds no record of only drops; a
-  silent connection reconnects after 10 s; the reconnect delays (a 1011 close doubles the
-  backoff and does not reset it); kernel calls recorded by `RecordingNotifier`.
+  silent connection reconnects after 10 s plus its backoff; the reconnect delays (a 1011 or
+  1008 close and a silent end double the backoff, with the random 0–1 s, and do not reset it);
+  a feed-trusted absence goes to the kernel only for the trust left; kernel calls recorded by
+  `RecordingNotifier`.
 - **e2e** (`docker/mount-e2e/tests/test_two_mounts.py`): mount B changes, mount A sees within
   1 s in a polling loop, after a folder quiet for 60 s, and in a read-then-write script, with
   refused saves counted against today; drain (SIGTERM and restart of the server) and kill

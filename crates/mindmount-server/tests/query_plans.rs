@@ -1038,7 +1038,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     // not see.
     expiry_pass_uses_the_expiry_index(&seeded).await;
     // After all: it adds thousands of tenants, which change the estimates the checks above
-    // were written against (target/issue-drafts/generic-plan-tenant-skew.md).
+    // were written against (issue draft, not opened: generic-plan tenant skew).
     feed_group_reads_probe_by_key_among_many_tenants(&seeded).await;
 }
 
@@ -1764,8 +1764,8 @@ async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
 /// thousands of tenants holding many nodes each, a generic plan estimates one tenant at a
 /// few rows, and about 9 existing generic plans (the resolve, stat, the change log, links in
 /// a subtree, the batch's version records) then read all of a large tenant's nodes. That
-/// happens on main too, without the feed's indexes; see the issue draft
-/// target/issue-drafts/generic-plan-tenant-skew.md.
+/// happens on main too, without the feed's indexes (issue draft, not opened: generic-plan
+/// tenant skew).
 async fn seed_spread_tenants(app: &TestApp) -> Uuid {
     let tenant = app.tenant_id().await;
     let owner = app.owner_pool().await;
@@ -1856,8 +1856,8 @@ const SKEW_FOLDER: &str = "/skew";
 
 /// The statements of `mindmount_feed_groups` run as generic plans for every tenant. With
 /// thousands of small tenants in every partition, a generic plan estimates one tenant at a
-/// few rows, and a join by key may then read all of a large tenant's nodes (the issue draft
-/// target/issue-drafts/generic-plan-tenant-skew.md). For the large seeded tenant, the feed's
+/// few rows, and a join by key may then read all of a large tenant's nodes (issue draft, not
+/// opened: generic-plan tenant skew). For the large seeded tenant, the feed's
 /// stat (`FEED_STAT_SQL`), readable carriers and node facts must stay key lookups and range
 /// probes.
 async fn feed_group_reads_probe_by_key_among_many_tenants(seeded: &Seeded) {
