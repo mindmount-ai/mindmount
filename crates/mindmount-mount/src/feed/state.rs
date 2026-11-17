@@ -388,6 +388,9 @@ impl FeedState {
             EndReason::Link => {
                 if let Some(folder) = self.folders.get_mut(folder) {
                     folder.feed.status = FolderStatus::Refused;
+                    // An answer to a subscribe still in flight must not confirm it after the
+                    // ending (the server leaves such a folder out of `confirmed` too).
+                    folder.unanswered = 0;
                 }
             }
             EndReason::AccessChanged => {
@@ -706,5 +709,19 @@ mod tests {
         assert!(feed.subscribe_on_use(&a, t0 + ms(1_100)));
         assert_eq!(feed.take_subscribes(), vec![("c1".into(), vec![a.clone()])]);
         assert_eq!(feed.folder(&a).unwrap().trust_cursor_at, t0 + ms(200));
+    }
+
+    /// An `ended {link}` for a folder whose subscribe is unanswered: the answer, when it
+    /// comes, does not confirm it.
+    #[test]
+    fn an_answer_after_a_link_ending_does_not_confirm_the_folder() {
+        let t0 = Instant::now();
+        let mut feed = started(2_000, t0);
+        let a = path("/a");
+        feed.subscribe_on_use(&a, t0);
+        feed.take_subscribes();
+        feed.on_ended(&a, EndReason::Link);
+        feed.on_confirmed(std::slice::from_ref(&a), &[], t0 + ms(100));
+        assert_eq!(feed.folder(&a).unwrap().status, FolderStatus::Refused);
     }
 }
