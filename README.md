@@ -566,7 +566,8 @@ How it behaves:
   refuses it, or the connection is lost) every answer falls back to the 1 s rule within 1 s;
   the mount reconnects (a random 0–1 s, then 1 s doubling to 30 s) and catches up. The mount
   pings the server every 5 s; a connection silent for 10 s (a cut with no close) is taken as
-  lost. No setting turns the feed off.
+  lost, and after a silent end or a 1011 close (the server keeps failing on this token's
+  lines) the backoff keeps doubling instead of starting over. No setting turns the feed off.
 - Names and attributes are cached for 1 s (longer in a subscribed folder, see above), folder
   listings are fetched on every `opendir` (except in a subscribed folder the feed keeps up to
   date), and file content is cached on disk, validated by the file's ETag. Files

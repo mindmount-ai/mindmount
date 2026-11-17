@@ -49,9 +49,12 @@ pub enum Ended {
     /// `going_away {age}`, then close 1001: the connection reached its age limit, and the
     /// server expects the mount back at once.
     AgeLimit,
-    /// A drain, an expired token (1008), a full queue (1013), a server error (1011), a
-    /// protocol error, or a connection lost without a close.
+    /// A drain, an expired token (1008), a full queue (1013), a protocol error, or a
+    /// connection lost without a close.
     Lost,
+    /// Closed with 1011: the server could not build this token's lines, three checks in a row.
+    /// The cause is likely to last, so it backs off like a failed attempt.
+    ServerError,
     /// Nothing arrived for `SILENCE_LIMIT`: the network or the instance may still be unwell.
     Silent,
 }
@@ -60,7 +63,8 @@ pub enum Ended {
 /// other end, then exponential backoff from 1 s to 30 s while attempts fail. A silent
 /// connection counts as a failed attempt: it waits the current backoff and doubles it, with no
 /// reset, so a path that keeps going silent backs off to 30 s instead of reconnecting every
-/// `SILENCE_LIMIT`.
+/// `SILENCE_LIMIT`. A 1011 close does the same, plus the random spread: a token the server
+/// keeps failing on reconnects at most once every 30 s, and the server logs as rarely.
 #[derive(Debug)]
 pub struct Reconnect {
     next_backoff: Duration,
@@ -81,14 +85,14 @@ impl Reconnect {
     pub fn after_connection(&mut self, ended: Ended) -> Duration {
         match ended {
             Ended::Silent => self.after_failure(),
+            Ended::ServerError => self.after_failure() + spread(),
             Ended::AgeLimit => {
                 self.next_backoff = FIRST_BACKOFF;
                 Duration::ZERO
             }
             Ended::Lost => {
                 self.next_backoff = FIRST_BACKOFF;
-                let random = Uuid::new_v4().as_u64_pair().1;
-                Duration::from_millis(random % (MAX_RECONNECT_SPREAD_MS + 1))
+                spread()
             }
         }
     }
@@ -99,6 +103,12 @@ impl Reconnect {
         self.next_backoff = (wait * 2).min(MAX_BACKOFF);
         wait
     }
+}
+
+/// A random wait up to `MAX_RECONNECT_SPREAD_MS`.
+fn spread() -> Duration {
+    let random = Uuid::new_v4().as_u64_pair().1;
+    Duration::from_millis(random % (MAX_RECONNECT_SPREAD_MS + 1))
 }
 
 /// The running feed task. Dropping it stops the task without a close frame; `stop` closes the
@@ -441,6 +451,11 @@ impl Runner {
                         connected,
                         ended: Ended::AgeLimit,
                     }
+                } else if code == Some(close_code::INTERNAL) {
+                    Outcome::Ended {
+                        connected,
+                        ended: Ended::ServerError,
+                    }
                 } else {
                     lost(connected)
                 }
@@ -494,6 +509,24 @@ mod tests {
             .collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
         reconnect.after_connection(Ended::AgeLimit);
+        assert_eq!(reconnect.after_failure(), FIRST_BACKOFF);
+    }
+
+    #[test]
+    fn a_1011_close_doubles_the_backoff_and_does_not_reset_it() {
+        let mut reconnect = Reconnect::default();
+        let waits: Vec<u64> = (0..7)
+            .map(|_| reconnect.after_connection(Ended::ServerError).as_millis())
+            .map(|millis| u64::try_from(millis).unwrap())
+            .collect();
+        for (wait, backoff) in waits.iter().zip([1, 2, 4, 8, 16, 30, 30]) {
+            let least = backoff * 1_000;
+            assert!(
+                (least..=least + MAX_RECONNECT_SPREAD_MS).contains(wait),
+                "{waits:?}"
+            );
+        }
+        assert!(reconnect.after_connection(Ended::Lost) <= Duration::from_secs(1));
         assert_eq!(reconnect.after_failure(), FIRST_BACKOFF);
     }
 

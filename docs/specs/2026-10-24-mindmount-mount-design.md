@@ -334,7 +334,9 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
   taken as lost, and so is one that cannot take a frame within 10 s: a cut with no close
   ends there. A silent end does not start the backoff over: the mount waits the current
   backoff (1 s the first time) and doubles it, up to 30 s, so a path that keeps going
-  silent is retried less and less often. The mount sends its set again: folders confirmed on the old connection
+  silent is retried less and less often. A close with 1011 (the server failed to build this
+  token's lines three checks in a row) backs off the same way, plus the random 0–1 s, so a
+  token the server keeps failing on reconnects at most about every 30 s. The mount sends its set again: folders confirmed on the old connection
   from its last cursor, the others from their oldest trust cursor. They stay trusted through
   the old connection's last cursor until the new one confirms them. On `start_over` every
   trust cursor becomes the new cursor and every folder is subscribed again. A message the
