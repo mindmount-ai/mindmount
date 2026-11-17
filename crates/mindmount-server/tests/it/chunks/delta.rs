@@ -301,6 +301,26 @@ async fn a_block_copied_from_another_position_is_a_new_chunk() {
     assert_eq!(delta.base_chunks_read(), BTreeSet::from([2]));
 }
 
+/// Two copies that continue each other over block 0 are one copy of it (the delta reader
+/// joins them), so the block keeps its chunk.
+#[tokio::test]
+async fn copies_that_continue_each_other_over_a_block_keep_its_chunk() {
+    let counted = CountedApp::spawn().await;
+    let base = pattern(2 * CHUNK + 9);
+    let commands = [
+        copy(0, 100),
+        copy(100, CHUNK - 100),
+        copy(CHUNK, base.len() - CHUNK),
+        literal(b"tail"),
+    ];
+    let delta = delta_over(&counted, "/joined.bin", &base, &commands).await;
+
+    assert_eq!(delta.ids[0], delta.base_ids[0], "chunk id 0 kept");
+    assert_eq!(delta.ids[1], delta.base_ids[1]);
+    assert_eq!(delta.new_positions(), vec![2]);
+    assert_eq!(delta.base_chunks_read(), BTreeSet::from([2]));
+}
+
 /// The node row's content hash and packed block hashes.
 async fn stored_hash(app: &TestApp, path: &str) -> (ContentHash, Vec<u8>) {
     let tenant = app.tenant_id().await;

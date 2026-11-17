@@ -12,7 +12,7 @@ use futures::StreamExt;
 use mindmount_proto::content_hash::{BlockHashes, ContentHash, combine, hash_block};
 use tokio::sync::SemaphorePermit;
 
-use super::manifest::Manifest;
+use super::manifest::{CHUNK_BYTES, Manifest};
 use super::read::{MissingChunk, chunk_stream};
 use super::upload::ChunkWriter;
 use crate::app::AppState;
@@ -108,6 +108,8 @@ impl<'a> Builder<'a> {
                 BlockStep::Literal(bytes) => self.block.extend_from_slice(&bytes),
                 BlockStep::Close => {
                     let built = self.block.split().freeze();
+                    // The next block gets its whole length at once, not by doubling.
+                    self.block.reserve(usize_of(CHUNK_BYTES)?);
                     self.size += built.len() as u64;
                     self.whole(Held::Built(built)).await?;
                 }
@@ -257,5 +259,6 @@ fn base_read_error(error: BlobError) -> AppError {
 }
 
 fn usize_of(value: u64) -> AppResult<usize> {
-    usize::try_from(value).map_err(|_| AppError::internal("a block index does not fit usize"))
+    usize::try_from(value)
+        .map_err(|_| AppError::internal("a block length or index does not fit usize"))
 }
