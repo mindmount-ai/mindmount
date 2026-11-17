@@ -275,9 +275,6 @@ SERVER_STARTS_SECONDS = 60
 FEED_CONNECTS_SECONDS = 60
 # Longer than the mount's 10 s silence limit, so the cut is noticed while it lasts.
 CUT_SECONDS = 12
-# Answers stay on the 1 s rule until a subscription is confirmed; a few rounds of
-# "stat, wait past the freshness, stat" show one trusted answer.
-TRUSTED_ANSWER_SECONDS = 30
 CONTROL = "/control"
 
 
@@ -286,8 +283,10 @@ _status_folders = {}
 
 def status_text(mount):
     """The mount's status file, read relative to its status folder opened once beforehand.
-    A path from the mount root makes the kernel ask the mount for the root's attributes, which
-    waits on the server; through a cut that takes the request timeout."""
+
+    A workaround, not a promise: a path walk from the mount root blocks about 30 s while the
+    server hangs, because the root's getattr goes to the server (also on main, not yet an
+    issue). Through the handle, the walk never reaches the root."""
     if mount not in _status_folders:
         _status_folders[mount] = os.open(f"{mount}/.mindmount", os.O_RDONLY | os.O_DIRECTORY)
     folder = _status_folders[mount]
@@ -325,20 +324,12 @@ def wait_for_feed_connected(timeout=FEED_CONNECTS_SECONDS):
                 f"feed: {status_value(MOUNT_A, 'feed')}")
 
 
-def assert_feed_in_use(folder, trusted_before):
-    """Mount A's feed is connected and kept answers past the 1 s rule: without that, these
-    tests would pass on the 1 s rule alone. When the test itself made no trusted answer, a
-    file of `folder` is asked twice, more than the freshness apart."""
+def assert_feed_in_use(trusted_before, trusted_after):
+    """Mount A's feed is connected, and the measured window had answers the feed kept past
+    the 1 s rule (`trusted_after` is read right after it): without that, these tests would
+    pass on the 1 s rule alone."""
+    assert trusted_after > trusted_before, "no answer of the measured window was trusted by feed"
     wait_for_feed_connected()
-    if trusted_by_feed() > trusted_before:
-        return
-    started = time.time()
-    while time.time() - started < TRUSTED_ANSWER_SECONDS:
-        run_bounded(POLL_DEADLINE_SECONDS, ["stat", f"{MOUNT_A}{folder}/.keep"])
-        if trusted_by_feed() > trusted_before:
-            return
-        time.sleep(PAST_FRESHNESS_SECONDS)
-    pytest.fail(f"no answer trusted by feed on mount A in {TRUSTED_ANSWER_SECONDS} s")
 
 
 SAVE_SCRIPT = """
@@ -385,17 +376,21 @@ def hand_off_seconds(folder, quiet_seconds):
 def test_a_polling_loop_sees_the_other_mounts_file_within_1s(folder):
     trusted_before = trusted_by_feed()
     took = hand_off_seconds(folder, SHORT_QUIET_SECONDS)
-    print(f"\npolling loop: seen {took:.3f} s after the save")
+    trusted_after = trusted_by_feed()
+    print(f"\npolling loop: seen {took:.3f} s after the save, "
+          f"{trusted_after - trusted_before} answers trusted by feed")
     assert took <= HAND_OFF_SECONDS, took
-    assert_feed_in_use(folder, trusted_before)
+    assert_feed_in_use(trusted_before, trusted_after)
 
 
 def test_a_folder_quiet_for_60s_shows_a_change_within_1s(folder):
     trusted_before = trusted_by_feed()
     took = hand_off_seconds(folder, LONG_QUIET_SECONDS)
-    print(f"\nquiet folder: seen {took:.3f} s after the save")
+    trusted_after = trusted_by_feed()
+    print(f"\nquiet folder: seen {took:.3f} s after the save, "
+          f"{trusted_after - trusted_before} answers trusted by feed")
     assert took <= HAND_OFF_SECONDS, took
-    assert_feed_in_use(folder, trusted_before)
+    assert_feed_in_use(trusted_before, trusted_after)
 
 
 # One side of a read-then-write hand-off: wait until `f` holds the other side's turn, then
@@ -444,17 +439,19 @@ def test_a_read_then_write_script_has_no_refused_save(folder):
     b, a = side(MOUNT_B, "b", "a", 1), side(MOUNT_A, "a", "b", 0)
     b_out, b_err = stop_child(b, SCRIPT_DEADLINE_SECONDS + 10)
     a_out, a_err = stop_child(a, SCRIPT_DEADLINE_SECONDS + 10)
+    trusted_after = trusted_by_feed()
     assert (b.returncode, a.returncode) == (0, 0), (b_err, a_err)
     b_log, a_log = hand_off_log(b_out), hand_off_log(a_out)
     a_lags = [a_log["seen", i] - b_log["written", i] for i in range(1, HAND_OFF_ROUNDS + 1)]
     b_lags = [b_log["seen", i + 1] - a_log["written", i] for i in range(1, HAND_OFF_ROUNDS)]
-    print(f"\nread-then-write: max lag A {max(a_lags):.3f} s, B {max(b_lags):.3f} s")
+    print(f"\nread-then-write: max lag A {max(a_lags):.3f} s, B {max(b_lags):.3f} s, "
+          f"{trusted_after - trusted_before} answers trusted by feed")
     assert refused_saves(MOUNT_A, folder) == []
     assert refused_saves(MOUNT_B, folder) == []
     assert get(f"{folder}/f") == f"{HAND_OFF_ROUNDS} a\n".encode()
     assert max(a_lags) <= HAND_OFF_SECONDS, a_lags
     assert max(b_lags) <= HAND_OFF_SECONDS, b_lags
-    assert_feed_in_use(folder, trusted_before)
+    assert_feed_in_use(trusted_before, trusted_after)
 
 
 def server_control(action):
@@ -566,7 +563,9 @@ def run_counter(folder, disrupt):
             if child.poll() is None:
                 child.kill()
                 child.wait()
-    return analyse_counter(read_log(logs["write"]), read_log(logs["read"]))
+    report = analyse_counter(read_log(logs["write"]), read_log(logs["read"]))
+    report["trusted_by_feed"] = trusted_by_feed()
+    return report
 
 
 def restart_server(signal_action):
@@ -581,6 +580,8 @@ def restart_server(signal_action):
     return times
 
 
+# The drain window is measured on the 1 s rule (the feed is down while the server drains), so a
+# lag near 1.1 s there is machine load, not a feed bug.
 def test_a_drained_server_loses_no_change(folder):
     wait_for_feed_connected()
     trusted_before = trusted_by_feed()
@@ -588,7 +589,7 @@ def test_a_drained_server_loses_no_change(folder):
     report = run_counter(folder, lambda: times.update(restart_server("sigterm")))
     print(f"\ndrain: {times} {report}")
     assert times["stop"] == "ok exit=0", "a drained server exits cleanly"
-    assert_feed_in_use(folder, trusted_before)
+    assert_feed_in_use(trusted_before, report["trusted_by_feed"])
 
 
 def test_a_killed_server_loses_no_change(folder):
@@ -598,7 +599,7 @@ def test_a_killed_server_loses_no_change(folder):
     report = run_counter(folder, lambda: times.update(restart_server("sigkill")))
     print(f"\nkill: {times} {report}")
     assert times["stop"] == "ok exit=137", "SIGKILL ends the server at once"
-    assert_feed_in_use(folder, trusted_before)
+    assert_feed_in_use(trusted_before, report["trusted_by_feed"])
 
 
 CUT_TOXICS = [{"name": f"cut-{stream}", "type": "timeout", "stream": stream,
@@ -638,4 +639,4 @@ def test_a_cut_connection_loses_no_change(folder):
     print(f"\ncut: {times} {report}")
     assert times["feed_at_cut_end"] != "connected", \
         f"the feed still shows connected after a {CUT_SECONDS} s cut: {times['feed_lines_at_cut_end']}"
-    assert_feed_in_use(folder, trusted_before)
+    assert_feed_in_use(trusted_before, report["trusted_by_feed"])

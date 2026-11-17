@@ -7,6 +7,8 @@
 # MINDMOUNT_E2E_BINARIES=<folder> puts the Linux `mindmount` and `mindmount-server` binaries in
 # that folder (built for the Docker host's CPU) in the images instead of compiling them; CI
 # passes its check job's.
+# During pytest a control loop on the host stops and starts the server for the change feed
+# tests; it shares MINDMOUNT_E2E_CONTROL_DIR (a temp folder this script makes) with the runner.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 export MINDMOUNT_SHARE_DIR="${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}"
@@ -81,6 +83,12 @@ control_loop() {
   local request name action result
   while true; do
     for request in "$MINDMOUNT_E2E_CONTROL_DIR"/*.request; do
+      # A symlink could point the read anywhere on the host: never followed.
+      if [ -L "$request" ]; then
+        echo "control: ignored a symlink request"
+        rm -f "$request"
+        continue
+      fi
       [ -f "$request" ] || continue
       name="$(basename "$request" .request)"
       action="$(head -c 16 "$request")"
@@ -110,7 +118,7 @@ echo "== pytest"
 control_loop &
 control_pid=$!
 runner pytest -q -p no:cacheprovider /tests "$@"
-kill "$control_pid"
+kill "$control_pid" 2>/dev/null || fail "the control loop died during the tests"
 wait "$control_pid" 2>/dev/null || true
 control_pid=""
 

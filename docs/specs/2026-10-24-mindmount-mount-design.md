@@ -1077,6 +1077,10 @@ database, never on a developer's machine.
    - Two mounts: changes visible within 1 s with no torn reads; a lost save returns
      `ESTALE` and is logged; a remote save between two chunk reads of a large file
      returns `ESTALE` rather than mixed bytes.
+   - Change feed across two mounts: a polling loop, a folder quiet for 60 s and a
+     read-then-write script each see the other mount's change within 1 s (no refused save);
+     a drained server, a killed server and a connection cut with no close lose no change,
+     and no answer lags the other mount's latest save by more than 1.1 s.
    - Failures through toxiproxy: latency, server stopped, server hung, Ctrl-C on a hung
      read (ends at its timeout); recovery without remount.
    - Sidecar layout: shared named volume to an unprivileged workload running as a
