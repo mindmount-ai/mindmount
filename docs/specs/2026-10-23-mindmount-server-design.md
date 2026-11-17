@@ -1097,13 +1097,13 @@ it subscribed, so it can answer from its cache past 1 s.
   commands (register, subscribe, unsubscribe, drop, start over) through an inbox drained in
   order at the start of each check, and it sends each connection its frames through that
   connection's bounded queue (1,000 messages). A check runs in one read-only `REPEATABLE READ`
-  transaction with a 1 s statement timeout: it takes the snapshot `S2`, catches up the waiting
+  transaction with a 1 s statement timeout: it takes the check's snapshot, catches up the waiting
   subscribes from their cursors (once per `subscribe` message, at most 10,000 rows read of the
   tenant, else `start_over`), reads every tenant's new rows through `mindmount_feed_rows`
   (at most `feed.check_row_limit` + 1), drops the rows of tenants it does not serve, reads the
   rest's node facts, matches rows to subscriptions, then reads every group's carriers and stat
   in one call of `mindmount_feed_groups` and builds the lines. It queues each connection's
-  `lines`, `confirmed`, any `start_over`, then the `cursor` (`S2`), which becomes the
+  `lines`, `confirmed`, any `start_over`, then the `cursor` (the check's snapshot), which becomes the
   instance's last finished snapshot. A `lines` frame is serialized once per caller and list
   of lines, the `cursor` frame once per check. `hello` takes its cursor from a cell that holds
   that snapshot, without the hub; an instance with none takes `pg_current_snapshot()`.

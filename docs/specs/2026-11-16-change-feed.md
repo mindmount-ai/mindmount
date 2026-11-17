@@ -323,7 +323,7 @@ reversibility.
     reconnects at most about every 30 s.
 11. **Words** (initiative): change feed, folder subscription and feed cursor are added to the
     glossary with this spec. "Server instance" (or "instance") names a running server, as in the
-    several-server-copies spec; the note's "pod" means the same.
+    several-server-copies spec; the note's word for a running server means an instance.
 12. **`start_over` and `hello` carry a fresh cursor** (proxy pre-review; spec review). Each
     holds the instance's last finished snapshot; when it has none (the check task runs only
     while some connection has a subscription, and the instance forgets its snapshot when the
@@ -612,7 +612,7 @@ group. The table is the code's.)
   are read and dropped.
 - **Fan-out:** 1,000 real connections of one tenant, 17.4 ms at the median (max 30.3 ms) per
   check, the cursor queued on every connection.
-- **Per tenant, not per mount.** The hub groups connections by tenant, and lines by Caller
+- **Per tenant and Caller, not per mount.** The hub groups connections by tenant, and lines by Caller
   (principal, groups, scopes and token paths): ten mounts of one agent cost one stat.
 - **The timer** starts the next check 250 ms after the last one started, or at once when a
   check took longer; checks never overlap. `age_ms` (decision 8) carries any delay to the
@@ -639,7 +639,7 @@ and reads its rows, considered before the owner's scale concern). Estimates from
 changes. The build measured the single read only (the per-tenant loop was not built): the read
 alone 0.87 ms, a whole check 1.46–1.48 ms at the median whatever the tenant count:
 
-| Tenants with a subscription, per instance | Per-tenant loop, local | Per-tenant loop, cloud-like | Single read, local | Single read, cloud-like |
+| Tenants with a subscription, per instance | Per-tenant loop, local | Per-tenant loop, cloud-like | Single read (read alone), local | Single read (read alone), cloud-like |
 |---|---|---|---|---|
 | 100 | about 5 ms | about 8 ms | under 1 ms | about 3 ms |
 | 1,000 | about 50 ms | about 53 ms | under 1 ms | about 3 ms |
@@ -941,8 +941,9 @@ here:
 - **A slow reconnect** (over 1 s) puts the mount's answers on the 1 s rule until the catch-up
   arrives: a few extra `stat`s, no stale answers (decision 7).
 - **A burst of reconnects** when an instance with many mounts goes away: each mount sends one
-  subscribe with up to 2,000 folders, and each tenant on the new instance gets one catch-up
-  query. The random 0–1 s delay spreads them. The drain test reports the time to reconnect.
+  subscribe with up to 2,000 folders, and each reconnecting mount's subscribe gets one
+  catch-up read on the new instance (subscribes of one connection with the same cursor
+  merge), never one per tenant or per folder. The random 0–1 s delay spreads them. The drain test reports the time to reconnect.
 - **The kernel cache stays at 1 s** (note decision 6): after 1 s the kernel asks the mount
   (microseconds), not the server.
 
