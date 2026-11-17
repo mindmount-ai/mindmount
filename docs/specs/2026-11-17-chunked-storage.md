@@ -31,8 +31,11 @@ reported, not a goal.
     nothing with no tenant set; its plan test shows the GIN index in use. (The note's wording is
     "never reports another tenant's chunk". The function cannot know whose an id is without
     reading other tenants' rows, so an id of tenant B passed with tenant A set is answered from
-    A's rows: "unused". Its S3 key is built under A's prefix, so nothing of B's can be deleted.
-    This reading of the gate is listed for the owner.)
+    A's rows: "unused". That is the only answer that leaks nothing: answering "in use" would
+    need B's rows, the cross-tenant existence check the gate forbids. Its S3 key is built under
+    A's prefix, so nothing of B's can be deleted, and ids reach the worker only from A's own
+    rows, so it takes a bug to happen at all. This reading of the gate is listed for the
+    owner.)
   - `copy_file_range`: `cp` of a 1 GiB file in the mount writes no chunk and reads back
     identical; other ranges are copied by the kernel through read and write, and never turn
     copies off.
@@ -41,7 +44,10 @@ reported, not a goal.
   rewrite with one line changed in place; the insert near the top reported only. The 256
   random writes are expected to miss: 256 distinct 4 KiB writes touch about 162 of the 256
   blocks (256 × (1 − (255/256)^256)), so the save reads and writes about 650 MiB of chunks,
-  close to today's 629 MiB uploaded; the number is reported against that expectation. New
+  close to today's 629 MiB uploaded; the number is reported against that expectation and
+  #58's 13.8 s. The miss comes from decision 1's fixed 4 MiB unit, whatever the code does: the
+  only levers are smaller chunks (which reopens decision 1 and the content hash) or accepting
+  it. New
   scenarios: a second mount re-reads the 1 GiB file after a small commit and downloads only the
   changed 1 MiB ranges it reads; `cp` of a 1 GiB file under 1 s. A miss ships with its numbers
   and an issue.
@@ -254,8 +260,8 @@ between:
   Any new manifest query follows the same guard: a probe by `(tenant_id, id)` or
   `(tenant_id, change_id)`, checked in `query_plans` on the skewed seed.
 - **The history gauge.** `HISTORY_SIZE_SQL` (`expiry.rs:61-64`) sums `size_bytes` per version:
-  with shared chunks that is the logical size, not storage. It stays, documented as logical
-  bytes. `bytes_queued` (expiry and purge, `versions.rs:570`) goes: what a release frees is
+  with shared chunks that is the logical size, not storage. It stays, labelled "logical bytes"
+  wherever it is shown. `bytes_queued` (expiry and purge, `versions.rs:570`) goes: what a release frees is
   known only when the worker deletes. The check command and the benchmark's Postgres and S3
   sizes report physical storage.
 - **Wording.** 0010 is not edited (an applied migration on #60's branch). 0011's header says
