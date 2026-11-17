@@ -686,7 +686,6 @@ pub enum Target<'a> {
     Hidden,
 }
 
-/// Carriers the caller may read, for `acl_node_id = ANY(..)` filters.
 /// The carriers the principal (`$2`) and its groups (`$3`) may read in the tenant (`$1`).
 pub fn readable_carriers_sql() -> String {
     format!(
@@ -695,6 +694,7 @@ pub fn readable_carriers_sql() -> String {
     )
 }
 
+/// Carriers the caller may read, for `acl_node_id = ANY(..)` filters.
 pub async fn readable_carrier_ids(
     conn: &mut PgConnection,
     tenant: TenantId,

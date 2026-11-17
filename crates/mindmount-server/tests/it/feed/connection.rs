@@ -185,6 +185,15 @@ impl FeedClient {
     }
 }
 
+impl FeedClient {
+    /// Whether no message arrives within `quiet`.
+    async fn silent_for(&mut self, quiet: Duration) -> bool {
+        tokio::time::timeout(quiet, self.socket.next())
+            .await
+            .is_err()
+    }
+}
+
 pub(crate) fn is_cursor(message: &ServerMessage) -> bool {
     matches!(message, ServerMessage::Cursor { .. })
 }
@@ -622,9 +631,12 @@ async fn a_malformed_mount_message_closes_with_1002() {
 /// The instance's check fails while its database role may not read: only this instance's
 /// role loses `mindmount_app` for a while, so no other test's check is touched. A failed check
 /// sends no cursor; after `FAILED_CHECKS_BEFORE_RESTART` failures in a row every connection
-/// starts over from a fresh snapshot, and subscribes again from it.
+/// starts over from a fresh snapshot, once: while the failures go on, the resubscribe fails
+/// too and gets nothing more. Once the checks succeed, the cursors come again.
 #[tokio::test]
-async fn a_failed_check_sends_no_cursor_and_repeated_failures_start_over() {
+async fn a_failed_check_sends_no_cursor_and_repeated_failures_start_over_once() {
+    /// Six check intervals: a restart at every further failure would show in this time.
+    const STILL_FAILING: Duration = Duration::from_millis(1_500);
     let (database_url, _) = common::counting_role().await;
     let role = reqwest::Url::parse(&database_url)
         .unwrap()
@@ -651,9 +663,13 @@ async fn a_failed_check_sends_no_cursor_and_repeated_failures_start_over() {
         unreachable!()
     };
     assert!(seen.iter().all(is_cursor), "{seen:?}");
+    feed.subscribe(&["/p"], &fresh).await;
+    assert!(
+        feed.silent_for(STILL_FAILING).await,
+        "one start_over per streak of failures, and no cursor while they last"
+    );
     owner(format!("GRANT mindmount_app TO {role}")).await;
 
-    feed.subscribe(&["/p"], &fresh).await;
     feed.until(is_confirmed).await;
     assert!(
         is_cursor(&feed.message().await),

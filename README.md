@@ -481,7 +481,9 @@ compresses full-page images in the write-ahead log.
 
 ## Performance
 
-`cargo test --release -p mindmount-server --test bench -- --ignored --nocapture` seeds one
+`cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1`
+(one benchmark at a time, so none times the other's load; add `feed_check_cost` for the change
+feed's check-cost gates alone) seeds one
 tenant with 110,000 files (22,000 folders) and 20 neighbour tenants in the same partition,
 then times requests over loopback HTTP. The targets are steady-state: before sampling, the
 benchmark opens every pooled database connection and sends each kind of request across all
@@ -939,7 +941,7 @@ estimate from those numbers, not a profile.) Going faster needs the kernel side:
 
 ```bash
 cargo test                                                     # needs Docker (testcontainers)
-cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # benchmark
+cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1   # benchmark
 ```
 
 Without `--release` the benchmark measures a debug server, which is slower and misses the

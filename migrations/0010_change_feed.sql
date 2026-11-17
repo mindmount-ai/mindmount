@@ -23,7 +23,8 @@ CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);
 -- or was in progress then (PgQ's read). So the function reads the new range, and, only when
 -- transactions were in progress at `since`, one lookup per such transaction; each probes
 -- `changes_xid` in every partition. A row that is not committed yet is not visible to the
--- caller's snapshot, so a later call reads it, once. Each statement reads at most `max_rows`:
+-- caller's snapshot, so a later call reads it, once. Each statement reads at most `max_rows`
+-- (STRICT: a NULL limit reads nothing, never everything):
 -- the check asks one row more than its limit, so it knows when it is over (and starts every
 -- connection over) without reading a backlog whole.
 --
@@ -48,7 +49,7 @@ CREATE INDEX changes_tenant_xid ON changes (tenant_id, xid);
 CREATE FUNCTION mindmount_feed_rows(since pg_snapshot, max_rows bigint)
 RETURNS TABLE (tenant_id uuid, op text, path text, old_path text, node_id uuid,
                acl_node_id uuid, old_acl_node_id uuid)
-LANGUAGE plpgsql STABLE SECURITY DEFINER
+LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 SET max_parallel_workers_per_gather = 0
 SET plan_cache_mode = force_generic_plan
@@ -79,10 +80,12 @@ GRANT EXECUTE ON FUNCTION mindmount_feed_rows(pg_snapshot, bigint) TO mindmount_
 -- answers nothing (a deleted node has no carrier and is no link; an `unlink` row is known by
 -- its op). Invoker's rights: for each tenant it sets the tenant transaction-locally and reads
 -- `nodes` under row-level security, then puts back the tenant setting it found. Each tenant is
--- one JSON document (`feed::rows::node_facts`).
+-- one JSON document (`feed::rows::with_node_facts`). Its `search_path` is fixed, `pg_temp` last,
+-- so the statement's unqualified names are always the app's tables.
 CREATE FUNCTION mindmount_feed_nodes(tenants text[])
 RETURNS TABLE (grp integer, id uuid, acl_node_id uuid, is_link boolean)
 LANGUAGE plpgsql
+SET search_path = public, pg_catalog, pg_temp
 SET max_parallel_workers_per_gather = 0
 SET plan_cache_mode = force_generic_plan
 SET jit = off
@@ -120,7 +123,8 @@ GRANT EXECUTE ON FUNCTION mindmount_feed_nodes(text[]) TO mindmount_app;
 -- past row-level security. It puts back the tenant setting it found, and the check's
 -- transaction always ends with a rollback.
 --
--- Each group is one JSON document (`feed::groups::GroupAsk`). A group whose statements fail
+-- Its `search_path` is fixed, `pg_temp` last, so the statements' unqualified names are always
+-- the app's tables. Each group is one JSON document (`feed::groups::GroupAsk`). A group whose statements fail
 -- (a value Postgres cannot take, a lock timeout) answers one `failed` row with the error's
 -- SQLSTATE, inside its own block, and the other groups are read as usual.
 --
@@ -142,6 +146,7 @@ RETURNS TABLE (grp integer, part text, carriers uuid[], failure text,
                history_until timestamptz, can_read boolean, can_write boolean,
                readable_below boolean[])
 LANGUAGE plpgsql
+SET search_path = public, pg_catalog, pg_temp
 SET max_parallel_workers_per_gather = 0
 SET plan_cache_mode = force_generic_plan
 SET jit = off

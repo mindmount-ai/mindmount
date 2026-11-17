@@ -38,9 +38,9 @@ pub const SEND_QUEUE_MESSAGES: usize = 1_000;
 pub const GROUP_FAILURES_BEFORE_CLOSE: u32 = 3;
 
 /// After this many failed checks in a row the instance takes a fresh snapshot and every
-/// connection starts over. One failure is retried from the same snapshot, which loses nothing;
-/// but a check that keeps failing (a backlog past the statement timeout) would retry with more
-/// rows each time and never send a cursor again.
+/// connection starts over, once per streak of failures. One failure is retried from the same
+/// snapshot, which loses nothing; but a check that keeps failing (a backlog past the statement
+/// timeout) would retry with more rows each time and never send a cursor again.
 pub const FAILED_CHECKS_BEFORE_RESTART: u32 = 2;
 
 /// What a feed connection asks of the check task. Commands are applied in order at the start
@@ -49,7 +49,7 @@ pub const FAILED_CHECKS_BEFORE_RESTART: u32 = 2;
 pub enum Command {
     /// A new connection, before its first subscribe. `queue` comes from [`queue`], and it is
     /// the queue's only sender: the connection keeps no clone. The queue keeps its last place
-    /// for `Outbound::Slow`, which only the check task may take; and the connection learns that
+    /// for the end the task decides (`Outbound::Slow` or `Outbound::Failed`); and the connection learns that
     /// the task dropped it when this sender is gone. What the connection sends itself
     /// (`hello`, `going_away`, a close) it writes to the socket directly; everything after
     /// `hello` that the task decides comes through the queue, in order.
@@ -91,10 +91,11 @@ pub enum Outbound {
     Failed,
 }
 
-/// A connection's queue. It holds one item more than `SEND_QUEUE_MESSAGES`, the room for
-/// `Outbound::Slow` when the messages fill it. The sender goes to the check task in
-/// `Command::Register` and is never cloned: another sender could take the place kept for
-/// `Slow`, and would keep the queue open after the task dropped the connection.
+/// A connection's queue. It holds one item more than `SEND_QUEUE_MESSAGES`, the room for the
+/// end the task decides (`Outbound::Slow` when the messages fill it, `Outbound::Failed`), so an
+/// end always fits. The sender goes to the check task in `Command::Register` and is never
+/// cloned: another sender could take the place kept for the end, and would keep the queue open
+/// after the task dropped the connection.
 pub fn queue() -> (mpsc::Sender<Outbound>, mpsc::Receiver<Outbound>) {
     mpsc::channel(SEND_QUEUE_MESSAGES + 1)
 }
@@ -400,6 +401,7 @@ impl CheckTask {
         let pending = self.pending.clone();
         match run_once(state, &mut self.hub, &since, pending).await {
             Ok(outcome) if outcome.over_limit => {
+                self.failed_checks = 0;
                 tracing::warn!(
                     limit = state.config.feed.check_row_limit,
                     "the feed check is over its row limit; every connection starts over"
@@ -416,9 +418,12 @@ impl CheckTask {
                 self.record_size();
             }
             Err(error) => {
-                self.failed_checks += 1;
-                if self.failed_checks < FAILED_CHECKS_BEFORE_RESTART {
-                    tracing::warn!(error = %error.report(), "the feed check failed; the next one retries from the same snapshot");
+                self.failed_checks = self.failed_checks.saturating_add(1);
+                // Once per streak of failures: restarting at every further failure would start
+                // every connection over each time its resubscribe failed, a storm that feeds
+                // the failure. The streak ends with a successful check.
+                if self.failed_checks != FAILED_CHECKS_BEFORE_RESTART {
+                    tracing::warn!(error = %error.report(), failed_checks = self.failed_checks, "the feed check failed; the next one retries from the same snapshot");
                     return;
                 }
                 tracing::warn!(error = %error.report(), "the feed check failed again; every connection starts over");
@@ -442,7 +447,6 @@ impl CheckTask {
                 }
             },
         };
-        self.failed_checks = 0;
         self.pending.clear();
         self.snapshot.send_replace(Some(fresh));
         let conns: Vec<ConnectionId> = self.queues.keys().copied().collect();
@@ -477,7 +481,7 @@ impl CheckTask {
             self.group_failures.remove(&key);
             for conn in self.hub.connections_of(group.tenant, &group.caller) {
                 if let Some(queue) = self.queues.get(&conn) {
-                    let _ = queue.try_send(Outbound::Failed);
+                    end(queue, Outbound::Failed);
                 }
                 self.drop_connection(conn);
             }
@@ -566,17 +570,23 @@ enum Pushed {
 }
 
 fn push(queue: &mpsc::Sender<Outbound>, frame: Utf8Bytes) -> Pushed {
-    // The last place is kept for `Slow`.
+    // The last place is kept for an end.
     if queue.capacity() <= 1 {
-        let _ = queue.try_send(Outbound::Slow);
+        end(queue, Outbound::Slow);
         return Pushed::Dropped;
     }
     match queue.try_send(Outbound::Frame(frame)) {
         Ok(()) => Pushed::Sent,
         Err(TrySendError::Full(_)) => {
-            let _ = queue.try_send(Outbound::Slow);
+            end(queue, Outbound::Slow);
             Pushed::Dropped
         }
         Err(TrySendError::Closed(_)) => Pushed::Dropped,
     }
+}
+
+/// Queues the end of a connection in the place `push` keeps free: a frame never takes the
+/// last place, so the end fits unless the connection was ended already or is gone.
+fn end(queue: &mpsc::Sender<Outbound>, how: Outbound) {
+    let _ = queue.try_send(how);
 }

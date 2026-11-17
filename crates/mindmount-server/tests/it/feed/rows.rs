@@ -256,18 +256,25 @@ async fn feed_rows_isolation() {
         config.contains(&"search_path=pg_catalog, pg_temp".to_owned()),
         "{config:?}"
     );
-    // The node facts are read with the caller's rights, under row-level security.
-    let (public, definer): (bool, bool) = sqlx::query_as(
-        "SELECT has_function_privilege('public', f.oid, 'EXECUTE'), f.prosecdef
-         FROM pg_proc f WHERE f.oid = 'mindmount_feed_nodes(text[])'::regprocedure",
-    )
-    .fetch_one(owner)
-    .await
-    .unwrap();
-    assert!(
-        !public && !definer,
-        "mindmount_feed_nodes is the caller's, not PUBLIC's"
-    );
+    // The node facts and the groups' reads run with the caller's rights, under row-level
+    // security, and PUBLIC cannot run them.
+    for function in [
+        "mindmount_feed_nodes(text[])",
+        "mindmount_feed_groups(text[])",
+    ] {
+        let (public, definer): (bool, bool) = sqlx::query_as(
+            "SELECT has_function_privilege('public', f.oid, 'EXECUTE'), f.prosecdef
+             FROM pg_proc f WHERE f.oid = $1::regprocedure",
+        )
+        .bind(function)
+        .fetch_one(owner)
+        .await
+        .unwrap();
+        assert!(
+            !public && !definer,
+            "{function} is the caller's, not PUBLIC's"
+        );
+    }
 
     let pool = a.state.db.pool();
     assert_eq!(

@@ -80,6 +80,18 @@ impl End {
     }
 }
 
+/// The end the check task queued before it let go of a connection whose write is blocked:
+/// `Failed` (1011) when it is there, `Slow` (1013) otherwise. The connection ends either way,
+/// so the frames read past here are dropped.
+fn closed_queue_end(queue: &mut mpsc::Receiver<Outbound>) -> End {
+    while let Ok(item) = queue.try_recv() {
+        if item == Outbound::Failed {
+            return End::Failed;
+        }
+    }
+    End::GoingAway(GoingAwayReason::Slow)
+}
+
 /// Serves one feed websocket until it ends.
 pub async fn serve(state: AppState, socket: WebSocket, accepted: Accepted) {
     let conn = state.feed.connection_id();
@@ -169,7 +181,7 @@ impl Connection {
             let handled = match event {
                 Event::End(end) => Err(end),
                 Event::Queued(Some(Outbound::Frame(bytes))) => {
-                    self.write_watched(bytes, &queue, &draining).await
+                    self.write_watched(bytes, &mut queue, &draining).await
                 }
                 Event::Queued(Some(Outbound::Slow)) => Err(End::GoingAway(GoingAwayReason::Slow)),
                 Event::Queued(Some(Outbound::Failed)) => Err(End::Failed),
@@ -218,7 +230,7 @@ impl Connection {
     async fn write_watched(
         &mut self,
         bytes: Utf8Bytes,
-        queue: &mpsc::Receiver<Outbound>,
+        queue: &mut mpsc::Receiver<Outbound>,
         draining: &CancellationToken,
     ) -> Result<(), End> {
         let look_again = self.state.config.feed.check_interval;
@@ -239,7 +251,7 @@ impl Connection {
                 () = draining.cancelled() => return Err(End::GoingAway(GoingAwayReason::Drain)),
                 () = tokio::time::sleep(look_again) => {
                     if queue.is_closed() {
-                        return Err(End::GoingAway(GoingAwayReason::Slow));
+                        return Err(closed_queue_end(queue));
                     }
                 }
             }

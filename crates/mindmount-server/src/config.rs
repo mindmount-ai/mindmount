@@ -27,6 +27,9 @@ pub enum ConfigError {
     ZeroFeedCheckInterval,
     #[error("feed.connection_age_min_secs must not exceed feed.connection_age_max_secs")]
     FeedConnectionAgeRange,
+    /// A zero limit would start every feed over at every check with a row.
+    #[error("feed.check_row_limit must be at least 1")]
+    ZeroFeedCheckRowLimit,
     /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
     /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
     /// and every `PUT` body read into memory.
@@ -778,6 +781,9 @@ impl FeedConfig {
         if self.connection_age_min > self.connection_age_max {
             return Err(ConfigError::FeedConnectionAgeRange);
         }
+        if self.check_row_limit == 0 {
+            return Err(ConfigError::ZeroFeedCheckRowLimit);
+        }
         Ok(())
     }
 }
@@ -1252,9 +1258,10 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_feed_interval_or_an_inverted_age_range_is_rejected() {
+    fn a_zero_feed_interval_or_row_limit_or_an_inverted_age_range_is_rejected() {
         for (key, value, expected) in [
             ("CHECK_INTERVAL_MS", "0", "feed.check_interval_ms"),
+            ("CHECK_ROW_LIMIT", "0", "feed.check_row_limit"),
             (
                 "CONNECTION_AGE_MIN_SECS",
                 "901",
