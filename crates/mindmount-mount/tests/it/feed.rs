@@ -573,7 +573,7 @@ async fn a_malformed_server_message_closes_with_1002_and_reconnects() {
 }
 
 #[tokio::test]
-async fn token_expiry_full_queue_and_server_error_closes_reconnect_after_a_random_delay() {
+async fn token_expiry_and_full_queue_closes_reconnect_after_a_random_delay() {
     /// The random delay is at most 1 s; a backoff would wait 1 s, then 2 s, 4 s, ...
     const RANDOM_DELAY_AND_MARGIN: Duration = Duration::from_millis(1_300);
     let unreachable = unreachable_core();
@@ -581,11 +581,7 @@ async fn token_expiry_full_queue_and_server_error_closes_reconnect_after_a_rando
     let _feed = unreachable.core.start_feed_with(fake.opener());
     let mut connection = fake.next_connection().await;
     let mut gaps = Vec::new();
-    let codes = [
-        close_code::POLICY,
-        close_code::INTERNAL,
-        close_code::TRY_AGAIN_LATER,
-    ];
+    let codes = [close_code::POLICY, close_code::TRY_AGAIN_LATER];
     for code in codes.repeat(2) {
         connection.send(fake::hello("c1"));
         connection.close(code);
@@ -598,6 +594,37 @@ async fn token_expiry_full_queue_and_server_error_closes_reconnect_after_a_rando
     assert!(
         gaps.iter().all(|(_, gap)| *gap < RANDOM_DELAY_AND_MARGIN),
         "{gaps:?}"
+    );
+}
+
+/// A 1011 close (the server failed this token's lines three checks in a row) backs off: it
+/// waits the current backoff, 1 s the first time, plus the random 0–1 s, and the next 1011
+/// waits longer, with no reset in between.
+#[tokio::test(start_paused = true)]
+async fn a_server_error_close_backs_off() {
+    let unreachable = unreachable_core();
+    let mut fake = fake::FakeFeed::start(fake::Script::Manual).await;
+    let _feed = unreachable.core.start_feed_with(fake.opener());
+    let mut connection = fake.next_connection().await;
+    let mut gaps = Vec::new();
+    for _ in 0..2 {
+        connection.send(fake::hello("c1"));
+        connection.close(close_code::INTERNAL);
+        assert!(
+            connection.closed_with().await.is_some(),
+            "the mount answered 1011"
+        );
+        let ended = tokio::time::Instant::now();
+        connection = fake
+            .next_connection_within(Duration::from_secs(60))
+            .await
+            .expect("the mount reconnects");
+        gaps.push(connection.opened_at.duration_since(ended));
+    }
+    let secs = |gap: &Duration| gap.as_secs_f64();
+    assert!(
+        (1.0..=2.0).contains(&secs(&gaps[0])) && (2.0..=3.0).contains(&secs(&gaps[1])),
+        "1 s then 2 s, each plus up to 1 s: {gaps:?}"
     );
 }
 
@@ -715,9 +742,10 @@ async fn requested_folders_resubscribe_from_their_own_trust_cursor() {
     );
 }
 
-/// `start_over` drops the mount's trust but sends no listing by itself: answers fall back to
-/// the 1 s rule, the folders are subscribed again after a random 0–1 s, and a folder is listed
-/// only when it is used.
+/// `start_over` drops the mount's trust but sends no listing by itself: no List request until a
+/// use, then one, and the folders are subscribed again within 1.3 s. It does not show that the
+/// resubscribe waits a random 0–1 s first (an immediate one would pass too); the reconnect
+/// tests cover that spread.
 #[tokio::test]
 async fn start_over_lists_nothing_by_itself_and_resubscribes_within_a_second() {
     /// The random delay is at most 1 s.
