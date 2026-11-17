@@ -1,6 +1,7 @@
 //! The change feed websocket (`GET /v1/feed`). One `FeedConnection` is one socket: the server's
 //! `hello` is its first message, and the caller decides what to do after a close or a refusal.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,12 +32,17 @@ pub struct FeedConnection {
     ended: bool,
     /// When `next` last read a frame of any kind, a pong included.
     last_heard: tokio::time::Instant,
-    /// When `next` read the frame of the last message it returned.
-    message_read_at: tokio::time::Instant,
+    /// The arrival `message_arrived_at` gives the last message `next` returned.
+    message_arrived_at: tokio::time::Instant,
+    /// When `next` read the first message since the last `cursor` it returned; `None` until a
+    /// message after that cursor is read.
+    burst_started_at: Option<tokio::time::Instant>,
     /// From sending the upgrade request (TCP, TLS and the upgrade itself) to its answer.
     connect_round_trip: Duration,
-    /// The payload of the last ping sent, and when it was sent: its pong ends a round trip.
-    ping_in_flight: Option<(u64, tokio::time::Instant)>,
+    /// The pings not yet answered, oldest first, by number and send time. A pong answers its
+    /// ping and every older one: a peer may answer only the last of several pings (RFC 6455).
+    /// At most one per ping interval for the connection's life.
+    unanswered_pings: VecDeque<(u64, tokio::time::Instant)>,
     /// Numbers each ping, so a pong is matched to the ping it answers.
     pings_sent: u64,
     /// Round trips of pings whose pong `next` read since `take_ping_round_trips`.
@@ -75,9 +81,10 @@ impl Client {
                 socket,
                 ended: false,
                 last_heard: tokio::time::Instant::now(),
-                message_read_at: tokio::time::Instant::now(),
+                message_arrived_at: tokio::time::Instant::now(),
+                burst_started_at: None,
                 connect_round_trip: started.elapsed(),
-                ping_in_flight: None,
+                unanswered_pings: VecDeque::new(),
                 pings_sent: 0,
                 ping_round_trips: Vec::new(),
             }),
@@ -119,12 +126,12 @@ impl FeedConnection {
     }
 
     /// Sends a websocket ping; the server's pong is read by `next`, which does not return it
-    /// but refreshes `last_heard` and records the round trip (`take_ping_round_trips`). A
-    /// ping sent before the last one was answered replaces it: a late pong is not matched.
+    /// but refreshes `last_heard` and records the round trip (`take_ping_round_trips`).
     pub async fn ping(&mut self) -> Result<()> {
         self.pings_sent += 1;
         let number = self.pings_sent;
-        self.ping_in_flight = Some((number, tokio::time::Instant::now()));
+        self.unanswered_pings
+            .push_back((number, tokio::time::Instant::now()));
         self.socket
             .send(Message::Ping(number.to_be_bytes().to_vec().into()))
             .await
@@ -137,16 +144,22 @@ impl FeedConnection {
         self.connect_round_trip
     }
 
-    /// When the last ping not yet answered was sent: a round trip at least this long is
-    /// under way. `None` when every ping sent was answered (or replaced by a later one that was).
+    /// When the oldest ping not yet answered was sent: a round trip at least this long is
+    /// under way, however many pings went out since. `None` when every ping was answered.
     pub fn ping_in_flight_since(&self) -> Option<std::time::Instant> {
-        self.ping_in_flight.map(|(_, sent_at)| sent_at.into_std())
+        self.unanswered_pings
+            .front()
+            .map(|(_, sent_at)| sent_at.into_std())
     }
 
-    /// When `next` read the frame of the last message it returned: the message's arrival, before
-    /// any time the caller spent on earlier messages.
-    pub fn message_read_at(&self) -> std::time::Instant {
-        self.message_read_at.into_std()
+    /// The arrival of the last message `next` returned, at the earliest it can be told: when
+    /// `next` read the first message since the previous `cursor` (or `hello`). The caller reads the next
+    /// message only after handling the one before (a `lines` frame's kernel calls, say), so a
+    /// cursor queued behind a large frame may sit read-ready long before it is read. A burst
+    /// of one check (its lines, `confirmed`, `start_over`, cursor) thus counts from its first
+    /// frame; an earlier arrival only makes trust shorter.
+    pub fn message_arrived_at(&self) -> std::time::Instant {
+        self.message_arrived_at.into_std()
     }
 
     /// The round trips, from sending a ping to reading its pong, of the pongs `next` read
@@ -155,14 +168,28 @@ impl FeedConnection {
         std::mem::take(&mut self.ping_round_trips)
     }
 
-    /// A pong arrived: the round trip of the ping it answers, if that is the last one sent.
+    /// A pong arrived: the round trip of the ping it answers; that ping and every older one
+    /// are answered. A pong that matches no ping waiting changes nothing.
     fn pong(&mut self, payload: &[u8]) {
-        let Some((number, sent_at)) = self.ping_in_flight else {
+        let Some(answered) = self
+            .unanswered_pings
+            .iter()
+            .position(|(number, _)| payload == number.to_be_bytes())
+        else {
             return;
         };
-        if payload == number.to_be_bytes() {
-            self.ping_in_flight = None;
-            self.ping_round_trips.push(sent_at.elapsed());
+        let (_, sent_at) = self.unanswered_pings[answered];
+        self.unanswered_pings.drain(..=answered);
+        self.ping_round_trips.push(sent_at.elapsed());
+    }
+
+    /// A message was read just now (`last_heard`): it arrived when its burst started. A cursor
+    /// ends its check's burst; `hello`, sent alone at the connection's start, ends its own.
+    fn arrived(&mut self, ends_burst: bool) {
+        let started = *self.burst_started_at.get_or_insert(self.last_heard);
+        self.message_arrived_at = started;
+        if ends_burst {
+            self.burst_started_at = None;
         }
     }
 
@@ -196,10 +223,14 @@ impl FeedConnection {
             self.last_heard = tokio::time::Instant::now();
             match frame {
                 Message::Text(text) => {
-                    self.message_read_at = self.last_heard;
-                    return Some(
-                        serde_json::from_str(text.as_str()).map_err(decode_error::<ServerMessage>),
+                    let message =
+                        serde_json::from_str(text.as_str()).map_err(decode_error::<ServerMessage>);
+                    let ends_burst = matches!(
+                        message,
+                        Ok(ServerMessage::Cursor { .. } | ServerMessage::Hello { .. })
                     );
+                    self.arrived(ends_burst);
+                    return Some(message);
                 }
                 Message::Close(frame) => {
                     self.ended = true;

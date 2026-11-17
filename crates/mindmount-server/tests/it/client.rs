@@ -1712,6 +1712,74 @@ async fn the_feed_measures_the_connect_and_ping_round_trips() {
     );
 }
 
+/// A message's arrival is when its check's first frame was read: a cursor read 2 s after the
+/// `lines` frame before it (the mount was busy with the lines) arrived when the lines did. A
+/// cursor ends the check's burst; the next frame starts another.
+#[tokio::test]
+async fn a_cursor_arrives_when_its_checks_first_frame_was_read() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const BUSY: Duration = Duration::from_secs(2);
+    let lines = r#"{"type":"lines","lines":[]}"#;
+    let cursor = r#"{"type":"cursor","cursor":"c","age_ms":0}"#;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for text in [lines, cursor, lines, cursor] {
+            socket.send(Message::text(text)).await.unwrap();
+        }
+        // Kept open until the client is done.
+        tokio::time::sleep(BUSY * 3).await;
+    });
+    let fs = Client::new(format!("http://{addr}"), Auth::open("t")).unwrap();
+    let mut feed = fs.open_feed().await.unwrap();
+
+    feed.next().await.unwrap().unwrap();
+    let first_burst = feed.message_arrived_at();
+    tokio::time::sleep(BUSY).await;
+    let read = feed.next().await.unwrap().unwrap();
+    assert!(matches!(read, ServerMessage::Cursor { .. }), "{read:?}");
+    assert_eq!(feed.message_arrived_at(), first_burst);
+
+    feed.next().await.unwrap().unwrap();
+    let second_burst = feed.message_arrived_at();
+    assert!(
+        second_burst >= first_burst + BUSY,
+        "a new burst after the cursor"
+    );
+    feed.next().await.unwrap().unwrap();
+    assert_eq!(feed.message_arrived_at(), second_burst);
+}
+
+/// Pings the server never answers: the round trip under way counts from the oldest of them,
+/// so a later ping does not make a slow network look fast.
+#[tokio::test]
+async fn an_unanswered_ping_counts_from_the_oldest() {
+    const BETWEEN: Duration = Duration::from_millis(100);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Never reads, so no pong is sent.
+        let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let fs = Client::new(format!("http://{addr}"), Auth::open("t")).unwrap();
+    let mut feed = fs.open_feed().await.unwrap();
+    assert_eq!(feed.ping_in_flight_since(), None);
+
+    let before_first = std::time::Instant::now();
+    feed.ping().await.unwrap();
+    tokio::time::sleep(BETWEEN).await;
+    let before_second = std::time::Instant::now();
+    feed.ping().await.unwrap();
+    let since = feed.ping_in_flight_since().expect("a ping is unanswered");
+    assert!(since >= before_first && since < before_second, "{since:?}");
+}
+
 /// A server that says hello, then closes with 1013 and a frame that is not a message.
 #[tokio::test]
 async fn a_close_frame_ends_the_feed_with_its_code_and_a_bad_frame_is_an_error() {

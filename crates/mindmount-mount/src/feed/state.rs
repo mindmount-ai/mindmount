@@ -82,8 +82,8 @@ pub struct ConnectionFeed {
     pub connect_round_trip: Duration,
     /// The round trips of the last `ROUND_TRIPS_KEPT` pings, oldest first.
     pub ping_round_trips: VecDeque<Duration>,
-    /// When the ping not yet answered was sent, if one is: its round trip is at least as long
-    /// as it has been out, a slow network's included (pings go every 5 s).
+    /// When the oldest ping not yet answered was sent, if one is: its round trip is at least as
+    /// long as it has been out, one longer than the 5 s between pings included.
     pub ping_in_flight_since: Option<Instant>,
 }
 
@@ -99,9 +99,9 @@ impl ConnectionFeed {
         }
     }
 
-    /// An upper bound, at `at`, on a message's one-way transit: the largest of the last pings'
-    /// round trips (the connect's round trip before the first pong), or how long the ping in
-    /// flight has been out, if that is longer.
+    /// An upper bound, at `at`, on the time a message spent on the network: the largest of the
+    /// last pings' round trips (the connect's round trip before the first pong), or how long
+    /// the oldest unanswered ping has been out, if that is longer.
     pub fn max_network_delay(&self, at: Instant) -> Duration {
         let measured = self
             .ping_round_trips
@@ -339,17 +339,33 @@ impl FeedState {
         self.hold(cursor, now);
     }
 
-    /// A `cursor` message arrived at `now` (when the connection read its frame); the server took
-    /// its snapshot `age` before it wrote it. The snapshot time also subtracts an upper bound on
-    /// the message's time on the network (`ConnectionFeed::max_network_delay`), so a slow network
-    /// never stretches trust past `metadata_freshness` after the real snapshot.
+    /// A `cursor` message read at `now`, its check's first frame being read at the same time.
     pub fn on_cursor(&mut self, cursor: String, age: Duration, now: Instant) {
+        self.on_cursor_read(cursor, age, now, now);
+    }
+
+    /// A `cursor` message that arrived at `arrived_at` (when the connection read its check's
+    /// first frame, `FeedConnection::message_arrived_at`) and was read at `read_at`; the server
+    /// took its snapshot `age` before it wrote it. The snapshot time counts from the arrival,
+    /// not from after this mount handled the frames before it, and also subtracts an upper
+    /// bound on the message's time on the network (`ConnectionFeed::max_network_delay`), so
+    /// neither stretches trust past `metadata_freshness` after the real snapshot. The cursor is
+    /// held as received at `read_at`: a request sent after then read a state no older than its
+    /// snapshot.
+    pub fn on_cursor_read(
+        &mut self,
+        cursor: String,
+        age: Duration,
+        arrived_at: Instant,
+        read_at: Instant,
+    ) {
         if let Some(current) = &mut self.current {
             current.last_cursor = Some(cursor.clone());
+            let before_arrival = age + current.max_network_delay(arrived_at);
             // No instant that far back: no trust rather than trust counted from a later time.
-            current.last_snapshot_at = now.checked_sub(age + current.max_network_delay(now));
+            current.last_snapshot_at = arrived_at.checked_sub(before_arrival);
         }
-        self.hold(cursor, now);
+        self.hold(cursor, read_at);
     }
 
     /// The current connection opened after a connect round trip of `round_trip`.

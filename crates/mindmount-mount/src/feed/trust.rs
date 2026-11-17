@@ -265,6 +265,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_counts_from_its_checks_first_frame_not_from_its_read() {
+        let t0 = Instant::now();
+        let mut feed = confirmed(t0);
+        // Its check's lines were read at t0 + 3 s; the mount read the cursor 2 s later.
+        let lines_read = t0 + ms(3_000);
+        feed.on_cursor_read(
+            "late".into(),
+            Duration::ZERO,
+            lines_read,
+            lines_read + ms(2_000),
+        );
+        assert!(valid(&answer(t0), &feed, lines_read + ms(999)));
+        assert!(!valid(&answer(t0), &feed, lines_read + ms(2_000)));
+    }
+
+    #[test]
     fn before_the_first_pong_the_connect_round_trip_bounds_the_network_time() {
         let t0 = Instant::now();
         let arrival = t0 + ms(2_000);

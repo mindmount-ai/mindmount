@@ -348,7 +348,7 @@ impl Runner {
                 Event::Message(Some(Ok(message))) => {
                     // A pong read before this message bounds its time on the network (`on_cursor`).
                     self.note_round_trips(&mut connection);
-                    let arrived_at = connection.message_read_at();
+                    let arrived_at = connection.message_arrived_at();
                     if let ServerMessage::GoingAway { reason } = message {
                         going_away = Some(reason);
                         continue;
@@ -384,7 +384,8 @@ impl Runner {
         state.on_ping_in_flight(connection.ping_in_flight_since());
     }
 
-    /// Applies one message whose frame was read at `arrived_at`; returns the kernel calls its
+    /// Applies one message that arrived at `arrived_at` (`FeedConnection::message_arrived_at`:
+    /// when its check's first frame was read); returns the kernel calls its
     /// lines need, made with no lock held.
     fn apply(
         &self,
@@ -408,8 +409,11 @@ impl Runner {
             }
             ServerMessage::Cursor { cursor, age_ms } => {
                 let age = Duration::from_millis(age_ms.into());
-                // Counted from the frame's arrival, not from after the messages before it.
-                self.feed.state().on_cursor(cursor, age, arrived_at);
+                // Counted from when its check's first frame was read, not from after this mount
+                // handled the frames before it.
+                self.feed
+                    .state()
+                    .on_cursor_read(cursor, age, arrived_at, now);
                 Vec::new()
             }
             ServerMessage::StartOver { cursor } => {
