@@ -20,8 +20,9 @@ use crate::telemetry;
 
 /// The savepoint a check opens right after its statement timeout, before its snapshot's first
 /// read. A statement that fails aborts only what came after it: rolling back to it keeps the
-/// transaction and its snapshot, so the check can read again on the same snapshot
-/// (`feed::groups::read_groups`). It costs no round trip: it goes with the opening.
+/// transaction and its snapshot (the repeatable-read snapshot belongs to the transaction, not
+/// the savepoint, so a rollback to it keeps the same snapshot), and the check can read again
+/// on it (`feed::groups::read_groups`). It costs no round trip: it goes with the opening.
 pub const CHECK_SAVEPOINT: &str = "feed_check";
 
 /// SQLSTATE class 22, data exception: Postgres's `pg_snapshot` input refused the text.

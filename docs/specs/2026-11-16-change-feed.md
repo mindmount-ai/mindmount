@@ -557,12 +557,19 @@ whole check on any error, for any tenant):
   a cancelled statement inside the call, so one tenant's slow group would fail the check for
   every tenant on the instance) is contained too (changed during the build). The check opens
   a savepoint with its snapshot, in the same round trip; after such a failure it rolls back to
-  it (same snapshot) and reads each group again in its own call. Only the groups that fail
+  it and reads each group again in its own call. The repeatable-read snapshot belongs to the
+  transaction, not the savepoint, so a rollback to it keeps the same snapshot. Only the groups that fail
   again fail, as above; the others get their lines and the cursor goes out. A normal check
   pays nothing. With one group there is nothing to read again: it fails. When more than 3
-  groups fail again (the database is slow for everyone, not one tenant) or the retry passes
-  3 s (about three statement timeouts), the check fails as a whole, as below.
-  `mindmount_feed_group_failures_total{reason}` counts the groups that failed.
+  groups fail again (the database is slow for everyone, not one tenant), or once the retry
+  has run 3 s (it stops starting new calls then; about three statement timeouts at the 1 s
+  default of `feed.check_statement_timeout_ms`), the check fails as a whole, as below. A call
+  already started runs on, so the worst case is the first timeout, 3 s, and one more
+  statement timeout. `mindmount_feed_group_failures_total{reason}` counts the groups that
+  failed. A tenant that stays slow still costs every tenant a slow check (the batch's
+  timeout plus its retry, about 2 s at the default) on each of up to 3 checks before its
+  group's connections close with 1011, and again after each reconnect's subscribe; meanwhile
+  the mounts fall back to the 1 s rule. That is safe, and it is the price of containment.
 - **Errors outside the groups** (opening the check, the row read, the node facts, the
   check's statement timeout there, `feed.check_statement_timeout_ms`, 1 s) fail the whole
   check: no `cursor` is sent, every mount's
@@ -1068,8 +1075,8 @@ here:
 - A group's reads fail inside a check: that group's connections get `start_over`; the other
   groups' lines and the cursor go out. After 3 failures of the group in a row, its connections
   close with 1011, and the mount reconnects with its backoff doubling.
-- A check fails as a whole (opening it, the row read, the node facts, the 1 s statement
-  timeout): retried from the same snapshot in the next check; every mount's trust lapses
+- A check fails as a whole (opening it, the row read, the node facts, the statement timeout
+  outside the group call, or the group call's retry past its bounds): retried from the same snapshot in the next check; every mount's trust lapses
   after 1 s without a cursor. After 2 failed checks in a row, or a row read over
   `feed.check_row_limit`, the instance takes a fresh snapshot and every connection gets
   `start_over`, once per streak of failures.

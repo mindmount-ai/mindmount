@@ -130,8 +130,11 @@ pub enum GroupRead {
 /// after repeated failures, as before the retry. Each of them may have spent the whole
 /// statement timeout.
 const MAX_GROUPS_FAILED_IN_RETRY: usize = 3;
-/// The retry stops past this, and the check fails as a whole: a check that takes longer than
-/// a few statement timeouts delays every tenant's lines more than a start-over would.
+/// The retry stops starting new calls after this, and the check fails as a whole: a check
+/// that takes longer delays every tenant's lines more than a start-over would. A call already
+/// started runs on, so the worst case is the first timeout, this, and one more statement
+/// timeout (`feed.check_statement_timeout_ms`): about 5 s at the 1 s default, where this is
+/// about three statement timeouts.
 const RETRY_TIME_LIMIT: Duration = Duration::from_secs(3);
 
 /// The reads of every group in `asks`, in order, in one statement on `conn` (the check's
@@ -142,8 +145,9 @@ const RETRY_TIME_LIMIT: Duration = Duration::from_secs(3);
 /// So the call is rolled back to the check's savepoint (`rows::CHECK_SAVEPOINT`; same
 /// snapshot), and each group is read again in its own call: only the groups that fail again
 /// fail, and the others get their lines. A normal check pays nothing for this. With one group
-/// there is nothing to retry: it failed. Past `MAX_GROUPS_FAILED_IN_RETRY` failures or
-/// `RETRY_TIME_LIMIT`, the first error fails the check, as without the retry.
+/// there is nothing to retry: it failed. Past `MAX_GROUPS_FAILED_IN_RETRY` failures, or once
+/// `RETRY_TIME_LIMIT` passed (no new call starts then), the first error fails the check, as
+/// without the retry.
 pub async fn read_groups(
     conn: &mut PgConnection,
     asks: &[GroupAsk<'_>],
@@ -184,7 +188,7 @@ async fn call(conn: &mut PgConnection, documents: &[String]) -> Result<Vec<PgRow
 }
 
 /// After the batched call failed with `error`: each group in its own call, on the check's
-/// snapshot.
+/// snapshot, starting no new call after `RETRY_TIME_LIMIT`.
 async fn retry_each(
     conn: &mut PgConnection,
     asks: &[GroupAsk<'_>],
