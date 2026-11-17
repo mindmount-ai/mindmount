@@ -76,6 +76,9 @@ pub enum RefuseReason {
     Link,
     OutsidePaths,
     Limit,
+    /// The token's stat does not show the folder: it does not exist, or the token cannot
+    /// read it. One answer for both, so a refusal never tells which.
+    NotVisible,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

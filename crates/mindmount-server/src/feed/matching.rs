@@ -22,10 +22,9 @@ pub struct Matched {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TenantMatches {
-    /// Subscriptions a row may end, in row order: once per (connection, folder, reason,
-    /// carriers). Each goes only to a token that passes `Ending::row`'s carriers; the
-    /// consumer keeps the first that passes per (connection, folder).
-    pub endings: Vec<Ending>,
+    /// Subscriptions that end, each once, in row order: those whose caller's view of the
+    /// folder came through the carrier the row changes (`ends_view`).
+    pub endings: Vec<(ConnectionId, FsPath, EndReason)>,
     /// Subscribed folders to list again, each once: after an access row or any `policy` row
     /// (its parent and every subscribed folder above), or after a row at the folder's own
     /// path.
@@ -35,16 +34,6 @@ pub struct TenantMatches {
     /// whether a token may see it. The consumer dedupes by (folder, path) after the carrier
     /// and token-path filter, before the stat and before counting the 100 lines of a folder.
     pub candidates: Vec<Candidate>,
-}
-
-/// A subscription a row may end (decision 4 for links, "Access changes end subscriptions"
-/// for access rows), if the token passes the row's carriers.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Ending {
-    pub conn: ConnectionId,
-    pub folder: FsPath,
-    pub reason: EndReason,
-    pub row: RowCarriers,
 }
 
 /// A path a subscribed folder may get a line about, if the token passes the row's carriers.
@@ -105,16 +94,15 @@ pub fn match_rows(hub: &Hub, rows: &[FeedRow]) -> Matched {
     Matched { per_tenant }
 }
 
-/// Endings first (check task step 3), then candidates and relists (step 4). An ending
-/// folder still gets its candidates and relists here: whether it ends depends on the token's
-/// carriers, known only after the group reads (`feed::lines`), which drops the other lines of
-/// a folder that ends for a connection.
+/// Endings first (check task step 3), then candidates and relists (step 4). An ending is one
+/// connection's: the folder keeps its candidates and relists for other connections, and
+/// `feed::lines` gives the ended connection nothing else on that folder from this check.
 fn match_tenant(hub: &Hub, tenant: TenantId, rows: &[&FeedRow]) -> TenantMatches {
     let mut matcher = TenantMatcher {
         hub,
         tenant,
         matches: TenantMatches::default(),
-        endings: HashSet::new(),
+        ended: HashSet::new(),
         relisted: HashSet::new(),
         candidates: HashSet::new(),
     };
@@ -131,7 +119,7 @@ struct TenantMatcher<'a> {
     hub: &'a Hub,
     tenant: TenantId,
     matches: TenantMatches,
-    endings: HashSet<Ending>,
+    ended: HashSet<(ConnectionId, FsPath)>,
     relisted: HashSet<FsPath>,
     candidates: HashSet<Candidate>,
 }
@@ -167,14 +155,9 @@ impl TenantMatcher<'_> {
     fn end_at_or_below(&mut self, row: &FeedRow, path: &FsPath, reason: EndReason) {
         for (folder, conns) in self.hub.folders_at_or_below(self.tenant, path) {
             for &conn in conns {
-                let ending = Ending {
-                    conn,
-                    folder: folder.clone(),
-                    reason,
-                    row: RowCarriers::of(row),
-                };
-                if self.endings.insert(ending.clone()) {
-                    self.matches.endings.push(ending);
+                let seen = self.hub.seen_carrier(conn, folder);
+                if ends_view(row, seen) && self.ended.insert((conn, folder.clone())) {
+                    self.matches.endings.push((conn, folder.clone(), reason));
                 }
             }
         }
@@ -234,8 +217,27 @@ impl TenantMatcher<'_> {
 
     /// Subscribed in this tenant.
     fn is_open(&self, folder: &FsPath) -> bool {
-        !self.hub.subscribers(self.tenant, folder).is_empty()
+        self.hub.is_subscribed(self.tenant, folder)
     }
+}
+
+/// Whether a row at or above a subscribed folder ends it for a connection: the folder's
+/// carrier when the subscribe confirmed it (`seen`) is the row's carrier (an ACL edited in
+/// place, a link where the folder's view came from) or its old carrier (the carrier the row
+/// moved away from).
+///
+/// The rule is complete without reading the caller's carriers. A subscribe confirms only a
+/// folder the caller's stat shows, so the caller saw the folder through `seen`. Its view of
+/// the folder changes only when that carrier's entries change (a row naming it as carrier,
+/// in place) or the folder stops inheriting it (a row naming it as old carrier); either row
+/// is at or above the folder. And while the folder is held `seen` stays its carrier: any
+/// change of it is such a row, which ends the subscription. A row about another carrier (a
+/// deeper anchor governs the folder, or the row changed an unrelated carrier above) changes
+/// nothing the caller sees in the folder, so telling it would only leak that the row exists.
+/// "The caller can read the old carrier" adds nothing: if the folder's view came through the
+/// old carrier, `seen` is it; if not, the change did not touch the folder's view.
+fn ends_view(row: &FeedRow, seen: Option<CarrierId>) -> bool {
+    seen.is_some_and(|seen| seen == row.carrier || Some(seen) == row.old_carrier)
 }
 
 /// A row that changes which carriers govern a subtree: a grant or revoke, or an anchor
@@ -360,7 +362,7 @@ mod tests {
         matches
             .endings
             .iter()
-            .map(|ending| (ending.conn, ending.folder.as_str(), ending.reason))
+            .map(|(conn, folder, reason)| (*conn, folder.as_str(), *reason))
             .collect()
     }
 
@@ -540,8 +542,7 @@ mod tests {
                 (B, "/p/a/b", EndReason::AccessChanged),
             ]
         );
-        // `/p/a` too, its own path: the lines drop it for a connection whose `/p/a` ends.
-        assert_eq!(relisted(matches), ["/", "/p", "/p/a"]);
+        assert_eq!(relisted(matches), ["/", "/p"]);
         assert!(matches.candidates.is_empty());
     }
 
@@ -668,40 +669,19 @@ mod tests {
         assert!(matched.per_tenant.is_empty(), "{matched:?}");
     }
 
-    /// Whether a folder ends depends on each token's carriers, known only after the group
-    /// reads: matching keeps its candidates and relists, and the lines drop them for a
-    /// connection whose folder ends.
     #[test]
-    fn an_ending_folder_keeps_its_candidates_and_relists_and_each_ending_its_carriers() {
+    fn an_ended_folder_gets_no_candidates_or_relists_in_the_same_check() {
         let tenant = TenantId::new_v4();
         let hub = hub_with(tenant, &["/p", "/p/a", "/p/a/b"]);
-        let anchor = NodeId::new_v4().as_carrier();
-        let inherited = NodeId::new_v4().as_carrier();
         let rows = [
             row(tenant, ChangeOp::Write, "/p/a/f").done(),
             row(tenant, ChangeOp::Create, "/p/a/b").done(),
-            row(tenant, ChangeOp::Acl, "/p/a")
-                .carrier(anchor)
-                .old_carrier(inherited)
-                .done(),
+            row(tenant, ChangeOp::Acl, "/p/a").done(),
         ];
 
         let matched = match_rows(&hub, &rows);
         let matches = only(&matched, tenant);
-        assert_eq!(relisted(matches), ["/p", "/p/a/b", "/p/a"]);
-        assert_eq!(
-            candidate_paths(matches),
-            [
-                ("/p/a", "/p/a/f", Side::New),
-                ("/p", "/p/a", Side::New),
-                ("/p/a", "/p/a/b", Side::New),
-            ]
-        );
-        assert!(matches.endings.iter().all(|ending| ending.row
-            == RowCarriers {
-                carrier: anchor,
-                old_carrier: Some(inherited),
-                current_carrier: Some(anchor),
-            }));
+        assert_eq!(relisted(matches), ["/p"]);
+        assert_eq!(candidate_paths(matches), [("/p", "/p/a", Side::New)]);
     }
 }

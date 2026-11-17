@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mindmount_proto::feed::{EndReason, Line};
+use mindmount_proto::feed::Line;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use sqlx::PgConnection;
@@ -16,7 +16,7 @@ use crate::db::scope_to_tenant;
 use crate::error::AppResult;
 use crate::feed::groups::{GroupAsk, GroupRead, read_groups};
 use crate::feed::hub::{ConnectionId, Hub};
-use crate::feed::matching::{Candidate, Ending, Side, TenantMatches};
+use crate::feed::matching::{Candidate, Side, TenantMatches};
 use crate::store::access::{Readable, paths_allow};
 use crate::store::ids::TenantId;
 use crate::store::stat::{StatRows, answer_loaded};
@@ -45,10 +45,6 @@ pub struct FailedGroup {
 #[derive(Debug, Default)]
 pub struct CheckLines {
     pub lines: ConnectionLines,
-    /// The subscriptions that end: each got its `ended` line.
-    pub endings: Vec<(ConnectionId, FsPath)>,
-    /// What each read group's connections may read now, for the hub to remember.
-    pub readable: Vec<(ConnectionId, Readable)>,
     pub failed: Vec<FailedGroup>,
     /// The groups whose reads succeeded.
     pub read: Vec<(TenantId, Caller)>,
@@ -60,13 +56,6 @@ pub struct CheckLines {
 /// reaches another token of the same principal. Every group's reads go to the database in
 /// one call (`feed::groups`); a group whose reads fail is reported in `failed` and gets no
 /// lines, and the others get theirs.
-///
-/// An ending goes to a connection only when its caller could see the affected node before
-/// the change or after it (`ending_passes`). `ended` must not tell a token about a path it
-/// cannot read (decision 6). A connection that gets no ending keeps its subscription: a
-/// node's readability depends on its carrier alone, so nothing it can see changed below the
-/// row. A folder that ends for a connection gets nothing else from this check on it: the
-/// mount drops what it held there.
 pub async fn check_lines(
     state: &AppState,
     conn: &mut PgConnection,
@@ -75,10 +64,20 @@ pub async fn check_lines(
 ) -> AppResult<CheckLines> {
     let mut out = CheckLines::default();
     let mut works: Vec<GroupWork<'_, '_>> = Vec::new();
+    // A folder that ends for a connection gets nothing else on it from this check: the
+    // mount drops what it held there.
+    let mut ended: HashSet<(ConnectionId, &FsPath)> = HashSet::new();
     for (tenant, matches) in matched {
+        for (connection, folder, reason) in &matches.endings {
+            ended.insert((*connection, folder));
+            out.lines.entry(*connection).or_default().push(Line::Ended {
+                folder: folder.clone(),
+                reason: *reason,
+            });
+        }
         for group in caller_groups(hub, *tenant, matches) {
             let work = GroupWork::new(hub, *tenant, group, matches);
-            if !work.asked.is_empty() || !work.endings.is_empty() {
+            if !work.asked.is_empty() {
                 works.push(work);
             }
         }
@@ -105,36 +104,17 @@ pub async fn check_lines(
                 });
             }
             GroupRead::Read { readable, loaded } => {
-                let ended = work.endings_seen_by(hub, &readable);
-                for (connection, folder, reason) in &ended {
-                    out.lines.entry(*connection).or_default().push(Line::Ended {
-                        folder: (*folder).clone(),
-                        reason: *reason,
-                    });
-                }
                 let built = work.lines(state, conn, &readable, &loaded).await?;
                 for line in built {
                     let folder = line_folder(&line);
                     for connection in hub.subscribers(work.tenant, &folder) {
-                        let ends_here = ended
-                            .iter()
-                            .any(|(ending, at, _)| ending == connection && **at == folder);
-                        if work.group.conns.contains(connection) && !ends_here {
+                        if work.group.conns.contains(connection)
+                            && !ended.contains(&(*connection, &folder))
+                        {
                             out.lines.entry(*connection).or_default().push(line.clone());
                         }
                     }
                 }
-                out.endings.extend(
-                    ended
-                        .into_iter()
-                        .map(|(connection, folder, _)| (connection, folder.clone())),
-                );
-                out.readable.extend(
-                    work.group
-                        .conns
-                        .iter()
-                        .map(|connection| (*connection, readable.clone())),
-                );
                 out.read.push((work.tenant, work.group.caller.clone()));
             }
         }
@@ -142,8 +122,7 @@ pub async fn check_lines(
     Ok(out)
 }
 
-/// The connections of one caller that subscribe a folder `matches` names, or that a row may
-/// end.
+/// The connections of one caller that subscribe a folder `matches` names.
 struct CallerGroup<'h> {
     caller: &'h Caller,
     conns: HashSet<ConnectionId>,
@@ -160,16 +139,13 @@ fn caller_groups<'h>(
         .chain(matches.candidates.iter().map(|candidate| &candidate.folder))
         .collect();
     let mut groups: HashMap<&Caller, HashSet<ConnectionId>> = HashMap::new();
-    let ending = matches.endings.iter().map(|ending| &ending.conn);
-    for connection in folders
-        .into_iter()
-        .flat_map(|folder| hub.subscribers(tenant, folder))
-        .chain(ending)
-    {
-        groups
-            .entry(hub.caller(*connection))
-            .or_default()
-            .insert(*connection);
+    for folder in folders {
+        for connection in hub.subscribers(tenant, folder) {
+            groups
+                .entry(hub.caller(*connection))
+                .or_default()
+                .insert(*connection);
+        }
     }
     groups
         .into_iter()
@@ -185,8 +161,6 @@ struct GroupWork<'h, 'm> {
     /// Candidates in the group's folders that the token's paths allow; the carrier filter
     /// comes after the read.
     candidates: Vec<&'m Candidate>,
-    /// The endings of the group's connections; the carrier filter comes after the read.
-    endings: Vec<&'m Ending>,
     /// The relist folders, then the candidates' paths, each once.
     asked: Vec<FsPath>,
 }
@@ -210,11 +184,6 @@ impl<'h, 'm> GroupWork<'h, 'm> {
             .filter(|candidate| in_group(&candidate.folder))
             .filter(|candidate| paths_allow(group.caller, &[&candidate.path]))
             .collect();
-        let endings: Vec<&Ending> = matches
-            .endings
-            .iter()
-            .filter(|ending| group.conns.contains(&ending.conn))
-            .collect();
         let mut asked: Vec<FsPath> = Vec::new();
         let mut seen: HashSet<&FsPath> = HashSet::new();
         for path in relists
@@ -231,26 +200,8 @@ impl<'h, 'm> GroupWork<'h, 'm> {
             group,
             relists,
             candidates,
-            endings,
             asked,
         }
-    }
-
-    /// The endings the caller may be told, the first per (connection, folder) in row order.
-    /// `now` is what the caller may read now; what it could read before this check's changes
-    /// is what the hub remembers of each connection.
-    fn endings_seen_by(
-        &self,
-        hub: &Hub,
-        now: &Readable,
-    ) -> Vec<(ConnectionId, &'m FsPath, EndReason)> {
-        let mut seen: HashSet<(ConnectionId, &FsPath)> = HashSet::new();
-        self.endings
-            .iter()
-            .filter(|ending| ending_passes(ending, now, hub.remembered_readable(ending.conn)))
-            .filter(|ending| seen.insert((ending.conn, &ending.folder)))
-            .map(|ending| (ending.conn, &ending.folder, ending.reason))
-            .collect()
     }
 
     /// Relists of the folders the caller's stat shows, then an `entry` or `gone` for each
@@ -334,30 +285,6 @@ fn carriers_pass(readable: &Readable, candidate: &Candidate) -> bool {
     }
 }
 
-/// Whether a token may be told that a row ends its subscription: it could see the affected
-/// node before the change or after it. That is, its caller can read the row's carrier, its
-/// old carrier or the node's carrier now (`now`), or could read one of them at the last read
-/// of its carriers on this instance (`before`).
-///
-/// The last read matters for an ACL edited in place: a revoke on an existing carrier keeps
-/// the carrier, so the token that lost access reads none of the row's carriers now, yet must
-/// hear of it. When the instance has no earlier read of the token's carriers (a test that
-/// fills the hub by hand; every subscribe reads them), an in-place access change is told, so
-/// a token that may have lost access is never left trusting what it held.
-fn ending_passes(ending: &Ending, now: &Readable, before: Option<&Readable>) -> bool {
-    let row = &ending.row;
-    let can_read = |readable: &Readable| {
-        readable.allows(row.carrier)
-            || row.old_carrier.is_some_and(|old| readable.allows(old))
-            || row
-                .current_carrier
-                .is_some_and(|current| readable.allows(current))
-    };
-    let edited_in_place =
-        ending.reason == EndReason::AccessChanged && row.old_carrier == Some(row.carrier);
-    can_read(now) || before.map_or(edited_in_place, can_read)
-}
-
 /// The subscribed folder a line is for: an entry's or gone's parent, a relist's or an
 /// ending's own folder.
 fn line_folder(line: &Line) -> FsPath {
@@ -414,6 +341,8 @@ pub fn collapse(lines: Vec<Line>, limit: usize) -> Vec<Line> {
 
 #[cfg(test)]
 mod tests {
+    use mindmount_proto::feed::EndReason;
+
     use super::*;
 
     fn p(raw: &str) -> FsPath {
@@ -501,53 +430,5 @@ mod tests {
             &Readable::All,
             &candidate(Side::Old, closed, Some(closed), None)
         ));
-    }
-    #[test]
-    fn an_ending_needs_one_of_the_rows_carriers_readable_now_or_at_the_last_read() {
-        use crate::feed::hub::ConnectionId;
-        use crate::feed::matching::RowCarriers;
-        use crate::store::access::CarrierIds;
-        use mindmount_proto::ids::NodeId;
-
-        let [open, closed] = [NodeId::new_v4().as_carrier(), NodeId::new_v4().as_carrier()];
-        let readable = Readable::Only(CarrierIds::from(vec![open]));
-        let nothing = Readable::Only(CarrierIds::from(Vec::new()));
-        let ending = |reason, carrier, old_carrier, current_carrier| Ending {
-            conn: ConnectionId(1),
-            folder: p("/p"),
-            reason,
-            row: RowCarriers {
-                carrier,
-                old_carrier,
-                current_carrier,
-            },
-        };
-        let access =
-            |carrier, old, current| ending(EndReason::AccessChanged, carrier, old, current);
-        let passes = |ending: &Ending, before| ending_passes(ending, &readable, before);
-        assert!(passes(&access(open, None, None), None), "after");
-        assert!(passes(&access(closed, Some(open), None), None), "before");
-        assert!(passes(&access(closed, None, Some(open)), None), "now");
-        assert!(!passes(
-            &access(closed, Some(closed), Some(closed)),
-            Some(&nothing)
-        ));
-        assert!(!passes(&access(closed, None, None), None));
-        assert!(ending_passes(
-            &access(closed, None, None),
-            &Readable::All,
-            Some(&nothing)
-        ));
-
-        let edited_in_place = access(closed, Some(closed), Some(closed));
-        let could_read = Readable::Only(CarrierIds::from(vec![closed]));
-        assert!(passes(&edited_in_place, Some(&could_read)), "a revoke");
-        assert!(!passes(&edited_in_place, Some(&nothing)), "never could");
-        assert!(passes(&edited_in_place, None), "not known: told");
-        let link_in_place = ending(EndReason::Link, closed, Some(closed), Some(closed));
-        assert!(
-            !passes(&link_in_place, None),
-            "only access changes fall back"
-        );
     }
 }

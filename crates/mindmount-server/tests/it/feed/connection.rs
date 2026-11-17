@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
+use mindmount_proto::api::{AclEntry, PrincipalType, SetAclRequest};
 use mindmount_proto::error::{ApiError, ErrorCode};
 use mindmount_proto::feed::{
     GoingAwayReason, Line, MountMessage, RefuseReason, Refused, ServerMessage, close_code,
@@ -285,6 +286,7 @@ async fn wait_for_or_not(limit: Duration, mut ready: impl FnMut() -> bool) {
 #[tokio::test]
 async fn hello_then_subscribe_then_confirmed_then_cursors() {
     let app = TestApp::spawn().await;
+    app.root().seed_text("/p/seed.md", "x").await;
     let mut feed = FeedClient::open(&app, Who::Root).await;
     let ServerMessage::Hello {
         cursor,
@@ -331,6 +333,7 @@ async fn a_change_between_the_cursor_and_confirmed_arrives_before_confirmed() {
 #[tokio::test]
 async fn resume_on_the_other_instance_from_the_cursor_loses_nothing() {
     let first = TestApp::spawn().await;
+    first.root().seed_text("/p/seed.md", "x").await;
     let second = first.spawn_instance().await;
     let tenant = first.tenant_id().await;
     let mut feed = FeedClient::open(&first, Who::Root).await;
@@ -363,9 +366,93 @@ async fn resume_on_the_other_instance_from_the_cursor_loses_nothing() {
     );
 }
 
+/// Sets the ACL at `path` to read access for `readers` (an ACL edited in place when `path`
+/// is a carrier already).
+async fn set_readers(app: &TestApp, path: &str, readers: &[&str]) {
+    let entries = readers
+        .iter()
+        .map(|reader| AclEntry {
+            principal_type: PrincipalType::User,
+            principal_id: (*reader).to_owned(),
+            can_read: true,
+            can_write: false,
+        })
+        .collect();
+    let response = app
+        .root()
+        .request(reqwest::Method::PUT, "/v1/acl")
+        .json(&SetAclRequest {
+            path: p(path),
+            entries,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+}
+
+/// The last cursor `feed` sent before it is closed.
+async fn last_cursor(feed: &mut FeedClient) -> String {
+    let ServerMessage::Cursor { cursor, .. } = feed.until(is_cursor).await.pop().unwrap() else {
+        unreachable!()
+    };
+    cursor
+}
+
+/// A token revoked by an ACL edited in place while its connection was down reconnects to an
+/// instance that never served it: that instance cannot know what the token could read
+/// before, but it confirms only folders the token can see now. The revoked token's folder is
+/// refused `not_visible`, with no line about it. A token still allowed gets `ended
+/// {access_changed}` from its catch-up, which holds the ACL row it missed, and is not
+/// confirmed on that subscribe: its mount drops what it held there and subscribes again at
+/// the next use, as after any access change.
+#[tokio::test]
+async fn a_token_revoked_while_away_is_refused_not_visible_on_a_fresh_instance() {
+    let first = TestApp::spawn().await;
+    first.root().seed_text("/team/doc.md", "x").await;
+    set_readers(&first, "/team", &["alice", "bob"]).await;
+    let mut cursors = Vec::new();
+    for who in ["alice", "bob"] {
+        let mut feed = FeedClient::open(&first, Who::User(who)).await;
+        let cursor = feed.hello().await;
+        feed.subscribe(&["/team"], &cursor).await;
+        let got = feed.until(is_confirmed).await;
+        assert_eq!(confirmed(got.last().unwrap()).0, ["/team"], "{who}");
+        cursors.push(last_cursor(&mut feed).await);
+        feed.socket.close(None).await.unwrap();
+    }
+
+    set_readers(&first, "/team", &["bob"]).await;
+    let fresh = first.spawn_instance().await;
+    let mut alice = FeedClient::open(&fresh, Who::User("alice")).await;
+    alice.hello().await;
+    alice.subscribe(&["/team"], &cursors[0]).await;
+    let got = alice.until(is_confirmed).await;
+    assert_eq!(described(&got), Vec::<String>::new(), "no line about /team");
+    assert_eq!(
+        confirmed(got.last().unwrap()),
+        (
+            Vec::new(),
+            vec![Refused {
+                path: p("/team"),
+                reason: RefuseReason::NotVisible,
+            }]
+        )
+    );
+
+    let mut bob = FeedClient::open(&fresh, Who::User("bob")).await;
+    bob.hello().await;
+    bob.subscribe(&["/team"], &cursors[1]).await;
+    let got = bob.until(is_confirmed).await;
+    assert_eq!(described(&got), ["ended /team"]);
+    assert_eq!(confirmed(got.last().unwrap()), (Vec::new(), Vec::new()));
+}
+
 #[tokio::test]
 async fn start_over_carries_a_fresh_cursor_above_the_rows_read_limit() {
     let app = TestApp::spawn().await;
+    app.root().seed_text("/p/seed.md", "x").await;
+    app.root().seed_text("/q/seed.md", "x").await;
     // Another feed keeps the instance checking, so its snapshot moves past the rows below
     // and the subscribe must catch up across all of them.
     let mut other = FeedClient::open(&app, Who::Root).await;
@@ -405,6 +492,7 @@ async fn start_over_carries_a_fresh_cursor_above_the_rows_read_limit() {
 #[tokio::test]
 async fn an_unparsable_cursor_is_start_over() {
     let app = TestApp::spawn().await;
+    app.root().seed_text("/p/seed.md", "x").await;
     let mut feed = FeedClient::open(&app, Who::Root).await;
     feed.hello().await;
 
@@ -422,6 +510,8 @@ async fn an_unparsable_cursor_is_start_over() {
 #[tokio::test]
 async fn an_unparsable_cursor_drops_the_folders_held_before() {
     let app = TestApp::spawn_with(|config| config.feed.max_folders = 1).await;
+    app.root().seed_text("/a/seed.md", "x").await;
+    app.root().seed_text("/b/seed.md", "x").await;
     let mut feed = FeedClient::open(&app, Who::Root).await;
     let cursor = feed.hello().await;
     feed.subscribe(&["/a"], &cursor).await;
@@ -463,8 +553,14 @@ async fn refusals_never_tell_existence() {
     assert_eq!(
         confirmed(&got[0]),
         (
-            vec!["/secret/dir".to_owned(), "/missing/dir".to_owned()],
-            vec![]
+            Vec::new(),
+            ["/secret/dir", "/missing/dir"]
+                .into_iter()
+                .map(|path| Refused {
+                    path: p(path),
+                    reason: RefuseReason::NotVisible,
+                })
+                .collect()
         ),
         "an unreadable folder and a missing one get the same answer"
     );
@@ -499,6 +595,9 @@ async fn limits_max_folders_and_max_connections_503() {
         config.feed.max_connections = 1;
     })
     .await;
+    app.root().seed_text("/a/seed.md", "x").await;
+    app.root().seed_text("/b/seed.md", "x").await;
+    app.root().seed_text("/c/seed.md", "x").await;
     let mut feed = FeedClient::open(&app, Who::Root).await;
     let cursor = feed.hello().await;
     feed.subscribe(&["/a", "/b", "/c"], &cursor).await;
@@ -543,6 +642,11 @@ async fn a_full_send_queue_closes_with_1013() {
     let deep = long_segment.repeat(LONG_PATH_SEGMENTS);
     let folders: Vec<String> = (0..BIG_FOLDERS).map(|k| format!("{deep}/f{k}")).collect();
     let folder_refs: Vec<&str> = folders.iter().map(String::as_str).collect();
+    for folder in &folders {
+        app.root()
+            .seed_text(&format!("{folder}/seed.md"), "x")
+            .await;
+    }
     feed.subscribe(&folder_refs, &cursor).await;
     feed.until(is_confirmed).await;
 
@@ -695,6 +799,7 @@ async fn a_failed_check_sends_no_cursor_and_repeated_failures_start_over_once() 
         .username()
         .to_owned();
     let app = TestApp::spawn_with(|config| config.database_url = database_url).await;
+    app.root().seed_text("/p/seed.md", "x").await;
     let mut feed = FeedClient::open(&app, Who::Root).await;
     let cursor = feed.hello().await;
     feed.subscribe(&["/p"], &cursor).await;

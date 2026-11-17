@@ -4,5 +4,6 @@
 
 pub(crate) mod connection;
 mod delivery;
+mod endings;
 mod lines;
 mod rows;

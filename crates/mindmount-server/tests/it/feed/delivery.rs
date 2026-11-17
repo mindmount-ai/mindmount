@@ -240,6 +240,7 @@ async fn a_full_queue_gets_slow_and_the_connection_is_dropped() {
 #[tokio::test]
 async fn a_failed_check_keeps_the_pending_subscribes() {
     let app = TestApp::spawn().await;
+    app.root().seed_text("/p/seed.md", "x").await;
     let mut driven = Driven::new();
     let mut alice = driven.register(&app, ALICE).await;
     driven.subscribe(&app, ALICE, &["/p"]).await;
@@ -337,19 +338,21 @@ fn failing_caller() -> Caller {
 
 /// A group whose reads fail gets `start_over` twice, then its connection is closed with 1011
 /// at the third failure in a row, while another caller's connection gets its lines and every
-/// cursor.
+/// cursor. The failing caller's reads fail at its subscribe already (its folders' stat), so
+/// each resubscribe is one failed check of its group.
 #[tokio::test]
 async fn a_group_that_fails_three_checks_in_a_row_is_closed_with_1011() {
     const MALLORY: ConnectionId = ConnectionId(3);
     let app = TestApp::spawn().await;
+    app.root().seed_text("/p/seed.md", "x").await;
     let mut driven = Driven::new();
     let mut alice = driven.register(&app, ALICE).await;
     let mut mallory = driven.register_as(&app, MALLORY, failing_caller()).await;
     driven.subscribe(&app, ALICE, &["/p"]).await;
-    driven.subscribe(&app, MALLORY, &["/p"]).await;
     driven.task.check(&app.state).await;
     assert_eq!(kinds(&queued(&mut alice)), ["confirmed", "cursor"]);
-    assert_eq!(kinds(&queued(&mut mallory)), ["confirmed", "cursor"]);
+    queued(&mut mallory);
+    driven.subscribe(&app, MALLORY, &["/p"]).await;
 
     for round in 1..=GROUP_FAILURES_BEFORE_CLOSE {
         app.root().seed_text(&format!("/p/f{round}.md"), "x").await;
@@ -361,12 +364,7 @@ async fn a_group_that_fails_three_checks_in_a_row_is_closed_with_1011() {
         );
         let got = queued(&mut mallory);
         if round < GROUP_FAILURES_BEFORE_CLOSE {
-            let expected: &[&str] = if round == 1 {
-                &["start_over", "cursor"]
-            } else {
-                &["confirmed", "start_over", "cursor"]
-            };
-            assert_eq!(kinds(&got), expected, "round {round}");
+            assert_eq!(kinds(&got), ["start_over", "cursor"], "round {round}");
             assert!(driven.task.hub().folders_of(MALLORY).is_empty());
             driven.resubscribe(&app, MALLORY, &got, "/p").await;
         } else {
@@ -390,6 +388,8 @@ async fn a_read_over_the_row_limit_starts_every_connection_over_from_a_fresh_sna
     /// Rows past the limit: other tests' rows come in too, so only the floor is known.
     const OVER: usize = 3;
     let app = TestApp::spawn_with(|config| config.feed.check_row_limit = OVER).await;
+    app.root().seed_text("/p/seed.md", "x").await;
+    app.root().seed_text("/q/seed.md", "x").await;
     let mut driven = Driven::new();
     let mut alice = driven.register(&app, ALICE).await;
     let mut again = driven.register(&app, ALICE_AGAIN).await;
@@ -429,6 +429,7 @@ async fn a_read_over_the_row_limit_starts_every_connection_over_from_a_fresh_sna
 #[tokio::test]
 async fn a_subscribe_with_no_folders_left_runs_no_catch_up() {
     let (app, role) = spawn_counting().await;
+    app.root().seed_text("/held/seed.md", "x").await;
     let mut driven = Driven::new();
     let mut alice = driven.register(&app, ALICE).await;
     driven.subscribe(&app, ALICE, &["/held"]).await;
@@ -447,43 +448,41 @@ async fn a_subscribe_with_no_folders_left_runs_no_catch_up() {
     assert_eq!(kinds(&queued(&mut alice)), ["cursor"]);
 }
 
-/// A group's catch-up and the check's read can both fail in one check: that is one failed
-/// check of the group, not two, so a close with 1011 still takes three checks in a row.
+/// A group can fail more than once in one check (here two subscribes of one connection,
+/// from two cursors, each fail their reads): that is one failed check of the group, not two,
+/// so a close with 1011 still takes three checks in a row.
 #[tokio::test]
-async fn a_group_failing_its_catch_up_and_its_read_in_one_check_counts_one_failure() {
+async fn a_group_failing_twice_in_one_check_counts_one_failure() {
     const MALLORY: ConnectionId = ConnectionId(3);
     let app = TestApp::spawn().await;
+    app.root().seed_text("/p/seed.md", "x").await;
     let mut driven = Driven::new();
+    let mut alice = driven.register(&app, ALICE).await;
+    driven.subscribe(&app, ALICE, &["/p"]).await;
+    driven.task.check(&app.state).await;
+    queued(&mut alice);
     let mut mallory = driven.register_as(&app, MALLORY, failing_caller()).await;
-    driven.subscribe(&app, MALLORY, &["/r"]).await;
-    driven.task.check(&app.state).await;
-    assert_eq!(kinds(&queued(&mut mallory)), ["confirmed", "cursor"]);
-    let behind = driven.feed.hello_cursor(app.state.db.pool()).await.unwrap();
-    app.root().seed_text("/p/a.md", "x").await;
-    driven.task.check(&app.state).await;
-    queued(&mut mallory);
-
-    // The catch-up of /p reads /p/a.md, the check's read /r/b.md: both fail.
-    app.root().seed_text("/r/b.md", "x").await;
-    driven.feed.send(Command::Subscribe {
-        conn: MALLORY,
-        folders: vec![p("/p")],
-        cursor: behind,
-    });
+    let older = driven.feed.hello_cursor(app.state.db.pool()).await.unwrap();
+    app.root().seed_text("/q/seed.md", "x").await;
+    let newer = FeedSnapshot::current(app.state.db.pool()).await.unwrap();
+    for (folder, cursor) in [("/p", older), ("/q", newer)] {
+        driven.feed.send(Command::Subscribe {
+            conn: MALLORY,
+            folders: vec![p(folder)],
+            cursor,
+        });
+    }
     driven.task.check(&app.state).await;
     let got = queued(&mut mallory);
     assert_eq!(kinds(&got), ["start_over", "cursor"]);
 
-    driven.resubscribe(&app, MALLORY, &got, "/r").await;
-    app.root().seed_text("/r/c.md", "x").await;
+    driven.resubscribe(&app, MALLORY, &got, "/p").await;
     driven.task.check(&app.state).await;
     let got = queued(&mut mallory);
     assert!(
         !got.contains(&Outbound::Failed),
         "the second failed check is not the third failure: {got:?}"
     );
-    // The hub emptied at the start-over, so the instance took a fresh snapshot: the
-    // resubscribe's catch-up reads /r/c.md, and fails.
     assert_eq!(kinds(&got), ["start_over", "cursor"]);
 }
 
@@ -497,6 +496,7 @@ async fn a_restart_that_could_not_take_a_snapshot_is_tried_again_at_the_next_fai
         .username()
         .to_owned();
     let app = TestApp::spawn_with(|config| config.database_url = database_url).await;
+    app.root().seed_text("/p/seed.md", "x").await;
     let mut driven = Driven::new();
     let mut alice = driven.register(&app, ALICE).await;
     driven.subscribe(&app, ALICE, &["/p"]).await;
@@ -529,6 +529,7 @@ async fn a_restart_that_could_not_take_a_snapshot_is_tried_again_at_the_next_fai
 async fn a_full_queue_at_a_groups_third_failure_still_closes_with_1011() {
     const MALLORY: ConnectionId = ConnectionId(3);
     let app = TestApp::spawn().await;
+    app.root().seed_text("/p/seed.md", "x").await;
     let mut driven = Driven::new();
     let (sender, mut mallory) = queue();
     let filler = sender.clone();
@@ -539,8 +540,6 @@ async fn a_full_queue_at_a_groups_third_failure_still_closes_with_1011() {
         queue: sender,
     });
     driven.subscribe(&app, MALLORY, &["/p"]).await;
-    driven.task.check(&app.state).await;
-    queued(&mut mallory);
 
     for round in 1..=GROUP_FAILURES_BEFORE_CLOSE {
         app.root().seed_text(&format!("/p/f{round}.md"), "x").await;

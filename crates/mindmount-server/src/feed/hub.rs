@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use mindmount_proto::ids::CarrierId;
 use mindmount_proto::path::FsPath;
 
 use crate::auth::Caller;
-use crate::store::access::Readable;
 use crate::store::ids::TenantId;
 
 /// One feed websocket on this instance.
@@ -21,9 +21,9 @@ struct Connection {
     /// admin token's answer never reaches a non-admin token of the same principal.
     caller: Caller,
     folders: HashSet<FsPath>,
-    /// The carriers its caller could read at the last read of them: at a subscribe, or when
-    /// its group's lines were built. `None` before the first.
-    readable: Option<Readable>,
+    /// Each confirmed folder's carrier when the subscribe confirmed it: the carrier the
+    /// caller's view of the folder came through (`Hub::seen_carrier`).
+    seen: HashMap<FsPath, CarrierId>,
 }
 
 #[derive(Debug, Default)]
@@ -46,7 +46,7 @@ impl Hub {
             tenant,
             caller,
             folders: HashSet::new(),
-            readable: None,
+            seen: HashMap::new(),
         };
         self.connections.insert(conn, connection);
     }
@@ -75,10 +75,28 @@ impl Hub {
             return;
         };
         for folder in folders {
+            connection.seen.remove(folder);
             if connection.folders.remove(folder) {
                 remove_subscriber(&mut self.folders, connection.tenant, folder, conn);
             }
         }
+    }
+
+    /// Records that a subscribe confirmed `folder`, held by the connection, when its carrier
+    /// was `carrier`. Taken again at every confirmation.
+    pub fn record_seen(&mut self, conn: ConnectionId, folder: &FsPath, carrier: CarrierId) {
+        if let Some(connection) = self.connections.get_mut(&conn)
+            && connection.folders.contains(folder)
+        {
+            connection.seen.insert(folder.clone(), carrier);
+        }
+    }
+
+    /// The carrier `folder` had when a subscribe of the connection last confirmed it. While
+    /// the connection holds the folder this stays its carrier: a change of it writes a row at
+    /// or above the folder naming it, which ends the subscription.
+    pub fn seen_carrier(&self, conn: ConnectionId, folder: &FsPath) -> Option<CarrierId> {
+        self.connections.get(&conn)?.seen.get(folder).copied()
     }
 
     /// Removes every subscription of the connection; it stays registered.
@@ -183,19 +201,6 @@ impl Hub {
             .values()
             .map(|connection| connection.folders.len())
             .sum()
-    }
-
-    /// Keeps `readable`, read for the connection's caller at the end of a check, as what it
-    /// could read before the next check's changes.
-    pub fn remember_readable(&mut self, conn: ConnectionId, readable: Readable) {
-        if let Some(connection) = self.connections.get_mut(&conn) {
-            connection.readable = Some(readable);
-        }
-    }
-
-    /// The carriers the connection's caller could read at their last read on this instance.
-    pub fn remembered_readable(&self, conn: ConnectionId) -> Option<&Readable> {
-        self.connections.get(&conn)?.readable.as_ref()
     }
 
     /// The caller a registered connection authenticated as.
