@@ -11,6 +11,8 @@
 //! row-level security. It puts back the tenant setting it found when it ends, and the check's
 //! transaction always ends with a rollback, so no tenant setting reaches the pooled connection.
 
+use std::time::{Duration, Instant};
+
 use mindmount_proto::ids::CarrierId;
 use mindmount_proto::path::FsPath;
 use sqlx::PgConnection;
@@ -19,6 +21,7 @@ use sqlx::postgres::PgRow;
 
 use crate::auth::Caller;
 use crate::error::{AppResult, DbContext};
+use crate::feed::rows::CHECK_SAVEPOINT;
 use crate::store::access::{CarrierIds, Readable, readable_carriers_sql};
 use crate::store::ids::TenantId;
 use crate::store::stat::{FEED_STAT_SQL, StatInputs, StatRows};
@@ -122,9 +125,25 @@ pub enum GroupRead {
     Failed { sqlstate: String },
 }
 
+/// More groups than this failing on their own in the retry means the database is slow for
+/// everyone, not one tenant: the check fails as a whole, and every connection starts over
+/// after repeated failures, as before the retry. Each of them may have spent the whole
+/// statement timeout.
+const MAX_GROUPS_FAILED_IN_RETRY: usize = 3;
+/// The retry stops past this, and the check fails as a whole: a check that takes longer than
+/// a few statement timeouts delays every tenant's lines more than a start-over would.
+const RETRY_TIME_LIMIT: Duration = Duration::from_secs(3);
+
 /// The reads of every group in `asks`, in order, in one statement on `conn` (the check's
-/// transaction). An error of the call itself fails the check; an error in one group fails
-/// that group only.
+/// transaction). An error in one group's statements fails that group only, inside the call.
+///
+/// A statement timeout (or another error that aborts the whole call: Postgres cannot catch a
+/// cancelled statement inside the call) would fail the check for every tenant on the instance.
+/// So the call is rolled back to the check's savepoint (`rows::CHECK_SAVEPOINT`; same
+/// snapshot), and each group is read again in its own call: only the groups that fail again
+/// fail, and the others get their lines. A normal check pays nothing for this. With one group
+/// there is nothing to retry: it failed. Past `MAX_GROUPS_FAILED_IN_RETRY` failures or
+/// `RETRY_TIME_LIMIT`, the first error fails the check, as without the retry.
 pub async fn read_groups(
     conn: &mut PgConnection,
     asks: &[GroupAsk<'_>],
@@ -133,12 +152,94 @@ pub async fn read_groups(
         return Ok(Vec::new());
     }
     let documents: Vec<String> = asks.iter().map(GroupAsk::document).collect();
+    let reads = match call(conn, &documents).await {
+        Ok(rows) => split(asks, rows)?,
+        Err(error) if error.as_database_error().is_some() => {
+            retry_each(conn, asks, &documents, error).await?
+        }
+        Err(error) => return Err(error).db("read feed groups"),
+    };
+    for read in &reads {
+        if let GroupRead::Failed { sqlstate } = read {
+            let failure = if sqlstate == STATEMENT_TIMEOUT_SQLSTATE {
+                telemetry::FeedCheckFailure::Timeout
+            } else {
+                telemetry::FeedCheckFailure::Error
+            };
+            telemetry::count_feed_group_failure(failure);
+        }
+    }
+    Ok(reads)
+}
+
+/// SQLSTATE `query_canceled`: the statement ran past `statement_timeout`.
+const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
+
+async fn call(conn: &mut PgConnection, documents: &[String]) -> Result<Vec<PgRow>, sqlx::Error> {
     telemetry::count_feed_statements(1);
-    let rows = sqlx::query("SELECT * FROM mindmount_feed_groups($1)")
-        .bind(&documents)
+    sqlx::query("SELECT * FROM mindmount_feed_groups($1)")
+        .bind(documents)
         .fetch_all(&mut *conn)
         .await
-        .db("read feed groups")?;
+}
+
+/// After the batched call failed with `error`: each group in its own call, on the check's
+/// snapshot.
+async fn retry_each(
+    conn: &mut PgConnection,
+    asks: &[GroupAsk<'_>],
+    documents: &[String],
+    error: sqlx::Error,
+) -> AppResult<Vec<GroupRead>> {
+    let started = Instant::now();
+    roll_back_to_check_savepoint(conn).await?;
+    if let [_] = asks {
+        return Ok(vec![failed_read(&error)]);
+    }
+    let mut reads = Vec::with_capacity(asks.len());
+    let mut failed = 0;
+    for (ask, document) in asks.iter().zip(documents) {
+        if started.elapsed() > RETRY_TIME_LIMIT {
+            return Err(error).db("read feed groups");
+        }
+        match call(conn, std::slice::from_ref(document)).await {
+            Ok(rows) => reads.push(group_read(ask, rows)?),
+            Err(group_error) if group_error.as_database_error().is_some() => {
+                failed += 1;
+                if failed > MAX_GROUPS_FAILED_IN_RETRY {
+                    return Err(error).db("read feed groups");
+                }
+                roll_back_to_check_savepoint(conn).await?;
+                reads.push(failed_read(&group_error));
+            }
+            Err(group_error) => return Err(group_error).db("read feed groups"),
+        }
+    }
+    Ok(reads)
+}
+
+fn failed_read(error: &sqlx::Error) -> GroupRead {
+    let sqlstate = error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .map(|code| code.into_owned())
+        .unwrap_or_default();
+    GroupRead::Failed { sqlstate }
+}
+
+async fn roll_back_to_check_savepoint(conn: &mut PgConnection) -> AppResult<()> {
+    telemetry::count_feed_statements(1);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ROLLBACK TO SAVEPOINT {CHECK_SAVEPOINT}"
+    )))
+    .execute(&mut *conn)
+    .await
+    .db("read feed groups")?;
+    Ok(())
+}
+
+/// The call's rows, by group, as each group's read.
+fn split(asks: &[GroupAsk<'_>], rows: Vec<PgRow>) -> AppResult<Vec<GroupRead>> {
     let mut by_group: Vec<Vec<PgRow>> = asks.iter().map(|_| Vec::new()).collect();
     for row in rows {
         let group: i32 = row.try_get("grp").db("read feed groups")?;
@@ -213,6 +314,15 @@ mod tests {
         assert!(
             MIGRATION.contains(&node_facts),
             "the migration's node facts statement must be NODE_FACTS_SQL:\n{node_facts}"
+        );
+        // A large group's statements run with custom plans, as dynamic SQL of the same texts.
+        assert!(
+            MIGRATION.contains(FEED_STAT_SQL.as_str()),
+            "the migration's custom-plan stat statement must be FEED_STAT_SQL"
+        );
+        assert!(
+            MIGRATION.contains(crate::feed::rows::NODE_FACTS_SQL),
+            "the migration's custom-plan node facts statement must be NODE_FACTS_SQL"
         );
         assert!(
             MIGRATION.contains(&group_carriers_sql()),

@@ -611,9 +611,12 @@ async fn metric_total(name: &str) -> f64 {
 
 /// A check's snapshot, taken as the check takes it.
 async fn check_snapshot(app: &TestApp) -> mindmount_server::feed::rows::FeedSnapshot {
-    let (tx, snapshot) = mindmount_server::feed::rows::open_check(app.state.db.pool())
-        .await
-        .unwrap();
+    let (tx, snapshot) = mindmount_server::feed::rows::open_check(
+        app.state.db.pool(),
+        app.state.config.feed.check_statement_timeout,
+    )
+    .await
+    .unwrap();
     tx.rollback().await.unwrap();
     snapshot
 }
@@ -939,7 +942,18 @@ async fn warm_group_reads(app: &TestApp, tenant: uuid::Uuid, paths: &[FsPath]) {
 
 /// A burst of new files in one tenant, every check: `BURST_MEASURED_CHECKS` checks after
 /// `BURST_WARM_UP_CHECKS` untimed ones. A failed check (the statement timeout) fails the gate.
-async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
+/// The statistics a burst gate runs with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BurstStatistics {
+    /// Taken after the tenant's project was written, every pooled connection's plans made
+    /// again for them, and warm-up checks before measuring.
+    Fresh,
+    /// As production meets a burst: the tenant grew since the last `ANALYZE`, among
+    /// thousands of tiny tenants, and the first checks are measured too.
+    Stale,
+}
+
+async fn burst_gate(app: &TestApp, tenant: uuid::Uuid, statistics: BurstStatistics) -> FeedGate {
     use mindmount_server::feed::hub::{ConnectionId, Hub};
     let owner = app.owner_pool().await;
     let folders: Vec<FsPath> = (1..=BURST_PACKAGES)
@@ -953,25 +967,30 @@ async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
         feed_reader(tenant),
     );
     hub.subscribe(conn, &folders);
-    // The tenant's project as it was before the burst, the statistics as autovacuum takes
-    // them, and every pooled connection's plans made again for them. A tenant with a few rows
-    // among thousands of tiny ones gets generic plans that read all of its rows for one path:
-    // the known generic-plan tenant skew, not this gate's subject.
+    // The tenant's project as it was before the burst. With stale statistics it looks like
+    // the tiny tenants of its partition, and a generic plan reads all of its rows for one
+    // path: a large group's statements run with custom plans for that (migration 0010).
     sqlx::query(SEED_PROJECT_SQL)
         .bind(tenant)
         .bind(BURST_PROJECT_FILES)
         .execute(owner)
         .await
         .unwrap();
-    app.owner_raw("ANALYZE nodes;").await;
-    warm_group_reads(app, tenant, &folders).await;
+    let warm_up = match statistics {
+        BurstStatistics::Fresh => {
+            app.owner_raw("ANALYZE nodes;").await;
+            warm_group_reads(app, tenant, &folders).await;
+            BURST_WARM_UP_CHECKS
+        }
+        BurstStatistics::Stale => 0,
+    };
     let mut since = check_snapshot(app).await;
     let mut samples = Vec::with_capacity(BURST_MEASURED_CHECKS);
     let mut failures = 0;
     let mut rows_before = 0.0;
     let mut statements_before = 0.0;
-    for round in 1..=BURST_WARM_UP_CHECKS + BURST_MEASURED_CHECKS {
-        if round == BURST_WARM_UP_CHECKS + 1 {
+    for round in 1..=warm_up + BURST_MEASURED_CHECKS {
+        if round == warm_up + 1 {
             rows_before = metric_total(ROWS_READ_METRIC).await;
             statements_before = metric_total(STATEMENTS_METRIC).await;
         }
@@ -981,7 +1000,13 @@ async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
             mindmount_server::feed::check::run_once(&app.state, &mut hub, &since, Vec::new()).await;
         let took = started.elapsed();
         match outcome {
-            Ok(outcome) => since = outcome.snapshot,
+            // A group whose read failed alone (the statement timeout) fails the gate too.
+            Ok(outcome) if outcome.failed_groups.is_empty() => since = outcome.snapshot,
+            Ok(outcome) => {
+                println!("  burst check {round}: its group failed after {took:.2?}");
+                since = outcome.snapshot;
+                failures += 1;
+            }
             Err(error) => {
                 if failures == 0 {
                     println!("  burst check {round} failed after {took:.2?}: {error:?}");
@@ -989,7 +1014,7 @@ async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
                 failures += 1;
             }
         }
-        if round > BURST_WARM_UP_CHECKS {
+        if round > warm_up {
             samples.push(took);
         }
     }
@@ -1000,8 +1025,12 @@ async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
     let mut gate = feed_gate(
         format!(
             "a burst of {files} new files in {BURST_PACKAGES} packages of one tenant a check, \
-             {} folders held",
-            folders.len()
+             {} folders held, {} statistics",
+            folders.len(),
+            match statistics {
+                BurstStatistics::Fresh => "fresh",
+                BurstStatistics::Stale => "stale",
+            }
         ),
         samples,
         BURST_BUDGET,
@@ -1011,7 +1040,7 @@ async fn burst_gate(app: &TestApp, tenant: uuid::Uuid) -> FeedGate {
     gate.also = Some((
         format!(
             "no check failed ({failures} of {} failed)",
-            BURST_WARM_UP_CHECKS + BURST_MEASURED_CHECKS
+            warm_up + BURST_MEASURED_CHECKS
         ),
         failures == 0,
     ));
@@ -1112,7 +1141,12 @@ async fn large_tenant_catch_up(app: &TestApp, tenant: uuid::Uuid) -> Vec<String>
         let mut samples = Vec::with_capacity(CATCH_UP_CALLS);
         let mut answer = String::new();
         for _ in 0..CATCH_UP_CALLS {
-            let (mut tx, _) = open_check(app.state.db.pool()).await.unwrap();
+            let (mut tx, _) = open_check(
+                app.state.db.pool(),
+                app.state.config.feed.check_statement_timeout,
+            )
+            .await
+            .unwrap();
             let started = Instant::now();
             let read = tenant_rows_between(
                 &mut tx,
@@ -1131,7 +1165,12 @@ async fn large_tenant_catch_up(app: &TestApp, tenant: uuid::Uuid) -> Vec<String>
             };
         }
 
-        let (mut tx, _) = open_check(app.state.db.pool()).await.unwrap();
+        let (mut tx, _) = open_check(
+            app.state.db.pool(),
+            app.state.config.feed.check_statement_timeout,
+        )
+        .await
+        .unwrap();
         sqlx::query("SELECT set_config('mindmount.tenant', $1, true)")
             .bind(tenant.to_string())
             .execute(&mut *tx)
@@ -1410,8 +1449,10 @@ async fn feed_check_cost() {
     // Each part prints as soon as it is measured, so a later failure keeps the earlier numbers.
     println!("{}", feed_read_floor(&app).await);
     let mut gates = check_cost_gates(&app, &tenants, &writer_files).await;
-    // A writer tenant: it has a reader grant, and no hub of the other gates is running.
-    gates.push(burst_gate(&app, tenants[0]).await);
+    // Writer tenants: they have a reader grant, and no hub of the other gates is running.
+    // Stale first: the fresh case's `ANALYZE` would take the other tenant's statistics too.
+    gates.push(burst_gate(&app, tenants[1], BurstStatistics::Stale).await);
+    gates.push(burst_gate(&app, tenants[0], BurstStatistics::Fresh).await);
     println!(
         "{:<104} {:>9} {:>9} {:>7} {:>10} {:>11}  gate",
         "feed check", "median", "p99", "budget", "rows/check", "stmts/check"

@@ -28,6 +28,7 @@ const FEED_FRAMES: &str = "mindmount_feed_frames_total";
 const FEED_START_OVERS: &str = "mindmount_feed_start_overs_total";
 const FEED_CHECK_DURATION: &str = "mindmount_feed_check_seconds";
 const FEED_CHECK_FAILURES: &str = "mindmount_feed_check_failures_total";
+const FEED_GROUP_FAILURES: &str = "mindmount_feed_group_failures_total";
 const FEED_ROWS_READ: &str = "mindmount_feed_rows_read_total";
 const FEED_STATEMENTS: &str = "mindmount_feed_statements_total";
 const FEED_CATCH_UPS: &str = "mindmount_feed_catch_ups_total";
@@ -167,6 +168,12 @@ impl FeedCheckFailure {
             Self::Error => "error",
         }
     }
+}
+
+/// One (tenant, Caller) group whose reads failed in a check that went on: its connections
+/// start over, the other groups get their lines.
+pub fn count_feed_group_failure(failure: FeedCheckFailure) {
+    metrics::counter!(FEED_GROUP_FAILURES, "reason" => failure.label()).increment(1);
 }
 
 /// One failed feed check: counted by reason, and its duration in the same histogram as the

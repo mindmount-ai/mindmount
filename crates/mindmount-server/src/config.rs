@@ -30,6 +30,9 @@ pub enum ConfigError {
     /// A zero limit would start every feed over at every check with a row.
     #[error("feed.check_row_limit must be at least 1")]
     ZeroFeedCheckRowLimit,
+    /// A zero timeout would turn the timeout off: Postgres reads 0 as "no limit".
+    #[error("feed.check_statement_timeout_ms must be at least 1")]
+    ZeroFeedCheckStatementTimeout,
     /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
     /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
     /// and every `PUT` body read into memory.
@@ -751,6 +754,13 @@ pub struct FeedConfig {
     /// The most rows one check reads (`DEFAULT_CHECK_ROW_LIMIT`). A check that would read more
     /// takes a fresh snapshot and every connection starts over instead.
     pub check_row_limit: usize,
+    /// How long one statement of a check may run. A check stuck on a lock fails, sends no
+    /// cursor, and the next one retries from the same snapshot.
+    #[serde(
+        rename = "check_statement_timeout_ms",
+        deserialize_with = "duration_from_millis"
+    )]
+    pub check_statement_timeout: Duration,
 }
 
 /// A check this far behind (about 50 s of 1,000 changes a second) would read its backlog in one
@@ -769,6 +779,7 @@ impl Default for FeedConfig {
             connection_age_min: Duration::from_secs(600),
             connection_age_max: Duration::from_secs(900),
             check_row_limit: DEFAULT_CHECK_ROW_LIMIT,
+            check_statement_timeout: Duration::from_secs(1),
         }
     }
 }
@@ -783,6 +794,9 @@ impl FeedConfig {
         }
         if self.check_row_limit == 0 {
             return Err(ConfigError::ZeroFeedCheckRowLimit);
+        }
+        if self.check_statement_timeout.is_zero() {
+            return Err(ConfigError::ZeroFeedCheckStatementTimeout);
         }
         Ok(())
     }
@@ -1233,6 +1247,7 @@ mod tests {
             assert_eq!(feed.connection_age_min, Duration::from_secs(600));
             assert_eq!(feed.connection_age_max, Duration::from_secs(900));
             assert_eq!(feed.check_row_limit, 50_000);
+            assert_eq!(feed.check_statement_timeout, Duration::from_secs(1));
 
             for (key, value) in [
                 ("MAX_CONNECTIONS", "0"),
@@ -1242,6 +1257,7 @@ mod tests {
                 ("CONNECTION_AGE_MIN_SECS", "1"),
                 ("CONNECTION_AGE_MAX_SECS", "2"),
                 ("CHECK_ROW_LIMIT", "9"),
+                ("CHECK_STATEMENT_TIMEOUT_MS", "100"),
             ] {
                 jail.set_env(format!("MINDMOUNT_FEED__{key}"), value);
             }
@@ -1253,6 +1269,7 @@ mod tests {
             assert_eq!(feed.connection_age_min, Duration::from_secs(1));
             assert_eq!(feed.connection_age_max, Duration::from_secs(2));
             assert_eq!(feed.check_row_limit, 9);
+            assert_eq!(feed.check_statement_timeout, Duration::from_millis(100));
             Ok(())
         });
     }
@@ -1262,6 +1279,11 @@ mod tests {
         for (key, value, expected) in [
             ("CHECK_INTERVAL_MS", "0", "feed.check_interval_ms"),
             ("CHECK_ROW_LIMIT", "0", "feed.check_row_limit"),
+            (
+                "CHECK_STATEMENT_TIMEOUT_MS",
+                "0",
+                "feed.check_statement_timeout_ms",
+            ),
             (
                 "CONNECTION_AGE_MIN_SECS",
                 "901",

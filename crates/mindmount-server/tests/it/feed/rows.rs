@@ -23,7 +23,12 @@ const WRITERS: u32 = 2;
 
 /// A check's snapshot, taken and let go.
 async fn snapshot(app: &TestApp) -> FeedSnapshot {
-    let (tx, snapshot) = open_check(app.state.db.pool()).await.unwrap();
+    let (tx, snapshot) = open_check(
+        app.state.db.pool(),
+        app.state.config.feed.check_statement_timeout,
+    )
+    .await
+    .unwrap();
     tx.rollback().await.unwrap();
     snapshot
 }
@@ -31,7 +36,12 @@ async fn snapshot(app: &TestApp) -> FeedSnapshot {
 /// One check from `since`: the rows it reads, every tenant's with its nodes' facts, and its
 /// snapshot, the next check's `since`.
 async fn check(app: &TestApp, since: &FeedSnapshot) -> (Vec<FeedRow>, FeedSnapshot) {
-    let (mut tx, snapshot) = open_check(app.state.db.pool()).await.unwrap();
+    let (mut tx, snapshot) = open_check(
+        app.state.db.pool(),
+        app.state.config.feed.check_statement_timeout,
+    )
+    .await
+    .unwrap();
     let read = new_rows(&mut tx, since, READ_LIMIT).await.unwrap();
     let rows = with_node_facts(&mut tx, read, |_| true).await.unwrap();
     tx.rollback().await.unwrap();
@@ -106,7 +116,12 @@ async fn catch_up(
     until: &FeedSnapshot,
     limit: usize,
 ) -> CatchUp {
-    let (mut tx, _) = open_check(app.state.db.pool()).await.unwrap();
+    let (mut tx, _) = open_check(
+        app.state.db.pool(),
+        app.state.config.feed.check_statement_timeout,
+    )
+    .await
+    .unwrap();
     let answer = tenant_rows_between(&mut tx, tenant, from, until, limit)
         .await
         .unwrap();

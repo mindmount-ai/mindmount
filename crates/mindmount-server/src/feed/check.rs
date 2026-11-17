@@ -82,7 +82,7 @@ pub async fn run_once(
 ) -> AppResult<CheckOutcome> {
     // Just before the snapshot is taken: a cursor's age is never counted short.
     let started = Instant::now();
-    let (mut tx, snapshot) = open_check(state.db.pool())
+    let (mut tx, snapshot) = open_check(state.db.pool(), state.config.feed.check_statement_timeout)
         .await
         .map_err(|error| failed_check(started, error))?;
     let mut check = Check {

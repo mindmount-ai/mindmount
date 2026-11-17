@@ -103,8 +103,14 @@ BEGIN
         g_tenant := (g ->> 'tenant')::uuid;
         g_nodes := ARRAY(SELECT pg_catalog.jsonb_array_elements_text(g -> 'nodes'))::uuid[];
         PERFORM pg_catalog.set_config('mindmount.tenant', g_tenant::text, true);
-        RETURN QUERY SELECT i, f.* FROM (
+        IF coalesce(pg_catalog.array_length(g_nodes, 1), 0) > 100 THEN
+            RETURN QUERY EXECUTE $custom$SELECT $3, f.* FROM (
+SELECT n.id, n.acl_node_id, n.kind = 'link' FROM nodes n WHERE n.tenant_id = $1 AND n.id = ANY($2)) f$custom$
+                USING g_tenant, g_nodes, i;
+        ELSE
+            RETURN QUERY SELECT i, f.* FROM (
 SELECT n.id, n.acl_node_id, n.kind = 'link' FROM nodes n WHERE n.tenant_id = g_tenant AND n.id = ANY(g_nodes)) f;
+        END IF;
     END LOOP;
     PERFORM pg_catalog.set_config('mindmount.tenant', coalesce(tenant_before, ''), true);
 END
@@ -130,6 +136,12 @@ GRANT EXECUTE ON FUNCTION mindmount_feed_nodes(text[]) TO mindmount_app;
 --
 -- The statements run as generic plans (`plan_cache_mode`): one plan per connection for every
 -- tenant, where custom planning cost more than the reads (about 1.7 ms against 0.4 ms a group).
+-- A group of more than 100 chain paths (a burst of new entries) runs the same stat text as
+-- dynamic SQL instead, which Postgres plans for its values: a generic plan estimates a tenant
+-- at its partition's rows per tenant, and for a tenant that grew since the last ANALYZE among
+-- thousands of tiny ones it read all of the tenant's rows and compared each with every path
+-- (about 1 s for 2,700 paths, past the statement timeout). Planning costs about 10 ms there,
+-- small against such a read. `mindmount_feed_nodes` does the same above 100 nodes.
 -- No JIT: the generic stat plan's estimates pass `jit_above_cost`, and compiling it cost about
 -- 60 ms a group.
 -- No sequential scans: a generic plan estimates one tenant at a few rows of a partition, and
@@ -186,6 +198,41 @@ BEGIN
 SELECT DISTINCT acl_node_id FROM acl_entries WHERE tenant_id = g_tenant AND can_read AND ((principal_type = 'user' AND principal_id = g_principal) OR (principal_type = 'group' AND principal_id = ANY(g_groups)) OR (principal_type = 'tenant' AND principal_id = '*')));
             END IF;
             RETURN NEXT;
+            IF coalesce(pg_catalog.array_length(g_chain, 1), 0) > 100 THEN
+                RETURN QUERY EXECUTE $custom$SELECT $9, 'stat'::text, NULL::uuid[], NULL::text, s.* FROM (
+WITH chain AS (SELECT n.id, n.path, n.kind, n.target_id, t.path AS target_path, t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.object_key, n.content_hash, n.size_bytes, n.media_type, n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, n.history, n.history_window_days, n.history_since, n.history_until FROM nodes n LEFT JOIN LATERAL (
+         SELECT t.path, t.acl_node_id, t.kind FROM nodes t
+         WHERE t.tenant_id = $1 AND t.id = n.target_id OFFSET 0) t ON true WHERE n.tenant_id = $1 AND n.path = ANY($2))
+         SELECT chain.*,
+                coalesce(perm.can_read, false) AS can_read,
+                coalesce(perm.can_write, false) AS can_write,
+                CASE WHEN row_number() OVER () = 1 THEN below.readable_below END
+                    AS readable_below
+         FROM chain
+         LEFT JOIN LATERAL (
+             SELECT bool_or(a.can_read) AS can_read, bool_or(a.can_write) AS can_write
+             FROM acl_entries a
+             WHERE a.tenant_id = $1 AND a.acl_node_id = chain.acl_node_id AND ((principal_type = 'user' AND principal_id = $3) OR (principal_type = 'group' AND principal_id = ANY($4)) OR (principal_type = 'tenant' AND principal_id = '*'))
+         ) perm ON true
+         CROSS JOIN (
+             SELECT ARRAY(
+                 SELECT CASE WHEN NOT coalesce((
+                            SELECT jsonb_object_agg(c.path, true) FROM chain c
+                            WHERE c.kind <> 'dir') ? t.target, false)
+                        THEN EXISTS (
+                            SELECT 1 FROM nodes d
+                            WHERE d.tenant_id = $1 AND d.path > t.lo AND d.path < t.hi
+                              AND ($8 OR d.acl_node_id IN (
+                                  SELECT r.acl_node_id FROM acl_entries r
+                                  WHERE r.tenant_id = $1 AND r.can_read AND ((principal_type = 'user' AND principal_id = $3) OR (principal_type = 'group' AND principal_id = ANY($4)) OR (principal_type = 'tenant' AND principal_id = '*')))))
+                        END
+                 FROM unnest($5::text[], $6::text[], $7::text[]) WITH ORDINALITY
+                      AS t(target, lo, hi, at)
+                 ORDER BY t.at
+             ) AS readable_below
+         ) below) s$custom$
+                    USING g_tenant, g_chain, g_principal, g_groups, g_targets, g_lo, g_hi, g_bypass, i;
+            ELSE
             RETURN QUERY SELECT i, 'stat'::text, NULL::uuid[], NULL::text, s.* FROM (
 WITH chain AS (SELECT n.id, n.path, n.kind, n.target_id, t.path AS target_path, t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.object_key, n.content_hash, n.size_bytes, n.media_type, n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, n.history, n.history_window_days, n.history_since, n.history_until FROM nodes n LEFT JOIN LATERAL (
          SELECT t.path, t.acl_node_id, t.kind FROM nodes t
@@ -218,6 +265,7 @@ WITH chain AS (SELECT n.id, n.path, n.kind, n.target_id, t.path AS target_path, 
                  ORDER BY t.at
              ) AS readable_below
          ) below) s;
+            END IF;
         EXCEPTION WHEN OTHERS THEN
             grp := i;
             part := 'failed';

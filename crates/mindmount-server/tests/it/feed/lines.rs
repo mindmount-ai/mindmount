@@ -915,7 +915,8 @@ const SEED_BURST_SQL: &str = "
     SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's' FROM files";
 
 /// The stat of a check is linear in its paths: a burst of thousands of new entries in one
-/// tenant is read in one check, well inside the check's statement timeout. Comparing every
+/// tenant is read in one check, inside the check's statement timeout (the guard: the
+/// group's read fails past it). Comparing every
 /// path with every row of its chain made the group call quadratic, and a burst of a few
 /// thousand entries passed the timeout and failed every check that retried it.
 #[tokio::test]
@@ -941,13 +942,115 @@ async fn a_burst_of_thousands_of_new_entries_in_one_tenant_is_read_in_one_check(
 
     let outcome = outcome
         .unwrap_or_else(|error| panic!("the burst's check failed after {took:?}: {error:?}"));
+    assert!(
+        outcome.failed_groups.is_empty(),
+        "the burst's group failed after {took:?}: {:?}",
+        outcome.failed_groups
+    );
     let entries = lines_of(&outcome, alice)
         .iter()
         .filter(|line| matches!(line, Line::Entry { .. }))
         .count();
     assert_eq!(entries, BURST_FOLDERS * FILES_PER_BURST_FOLDER);
+}
+
+/// A statement timeout short enough that the slow tenant's group passes it (its check took
+/// about 1 s with a long timeout), and long enough for the check's other statements (the
+/// first check, planning them all, took about 130 ms).
+const CONTAINED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// The slow tenant's connection subscribes this many nested folders under an anchor its
+/// caller cannot read, above `SEALED_FILES` files it cannot read either: the stat looks below
+/// each folder for something readable and reads every file each time, past
+/// `CONTAINED_TIMEOUT`, for a handful of paths and no row.
+const SEALED_DEPTH: usize = 100;
+const SEALED_FILES: i64 = 50_000;
+/// `$2` files under `$3`, carried by the anchor `/sealed`.
+const SEED_SEALED_SQL: &str = "
+    INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash,
+                       size_bytes, created_by, modified_by)
+    SELECT $1, $3 || '/f' || i, 'file',
+           (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/sealed'),
+           'x', sha256('x'::bytea), 1, 's', 's'
+    FROM generate_series(1, $2) i";
+
+fn group_timeouts() -> f64 {
+    mindmount_server::telemetry::metrics_handle()
+        .render()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("mindmount_feed_group_failures_total{reason=\"timeout\"} ")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0.0)
+}
+
+/// One tenant whose group's read passes the statement timeout fails alone. The call reads
+/// every subscribing group at once; after the timeout it is read again group by group on the
+/// same snapshot: the slow group fails (its connection starts over), and the other tenant's
+/// subscribe is confirmed, its held folder gets its lines, and the check ends with a cursor.
+#[tokio::test]
+async fn a_slow_tenant_fails_only_its_own_group_and_the_others_get_their_lines() {
+    // One pooled connection, warmed by a first check: planning the check's statements on a
+    // fresh connection alone could pass `CONTAINED_TIMEOUT`.
+    let app = TestApp::spawn_with(|config| {
+        config.feed.check_statement_timeout = CONTAINED_TIMEOUT;
+        config.limits.database.db_max_connections = 1;
+    })
+    .await;
+    let neighbour = TestApp::spawn().await;
+    neighbour.root().seed_text("/q/x.md", "x").await;
+    let mut feed = Feed::new(&app).await;
+    let slow = feed.register(reader("alice"));
+    let quick = ConnectionId(feed.next_conn);
+    feed.next_conn += 1;
+    feed.hub
+        .register(quick, neighbour.tenant_id().await, reader("bob"));
+    feed.hub.subscribe(quick, &paths(&["/p"]));
+    neighbour.root().seed_text("/p/warm.md", "x").await;
+    feed.check().await;
+    neighbour.root().seed_text("/p/f.md", "x").await;
+    let cursor = feed.since.clone();
+    app.db_make_carrier("/sealed", &[]).await;
+    let slow_folders: Vec<FsPath> = (1..=SEALED_DEPTH)
+        .map(|depth| p(&format!("/sealed{}", "/d".repeat(depth))))
+        .collect();
+    sqlx::query(SEED_SEALED_SQL)
+        .bind(feed.tenant)
+        .bind(SEALED_FILES)
+        .bind(slow_folders.last().unwrap().as_str())
+        .execute(app.owner_pool().await)
+        .await
+        .unwrap();
+    let timeouts_before = group_timeouts();
+
+    let outcome = feed
+        .check_with(vec![
+            PendingSubscribe {
+                conn: slow,
+                folders: slow_folders,
+                cursor: cursor.clone(),
+            },
+            PendingSubscribe {
+                conn: quick,
+                folders: paths(&["/q"]),
+                cursor,
+            },
+        ])
+        .await;
+
+    assert_eq!(summary(&outcome, quick), ["entry /p/f.md"]);
     assert!(
-        took < mindmount_server::feed::rows::CHECK_STATEMENT_TIMEOUT,
-        "the burst's check took {took:?}"
+        outcome
+            .confirmed
+            .contains(&(quick, paths(&["/q"]), Vec::new())),
+        "{:?}",
+        outcome.confirmed
     );
+    let [failed] = &outcome.failed_groups[..] else {
+        panic!("one failed group: {:?}", outcome.failed_groups)
+    };
+    assert_eq!(failed.conns, [slow]);
+    assert_eq!(failed.sqlstate, "57014", "the statement timeout");
+    assert!(group_timeouts() > timeouts_before);
 }

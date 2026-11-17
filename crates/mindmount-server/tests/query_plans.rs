@@ -1812,7 +1812,12 @@ async fn seed_spread_tenants(app: &TestApp) -> Uuid {
 
 /// A check's snapshot, taken as the check takes it.
 async fn check_snapshot(app: &TestApp) -> FeedSnapshot {
-    let (tx, snapshot) = open_check(app.state.db.pool()).await.unwrap();
+    let (tx, snapshot) = open_check(
+        app.state.db.pool(),
+        app.state.config.feed.check_statement_timeout,
+    )
+    .await
+    .unwrap();
     tx.rollback().await.unwrap();
     snapshot
 }
@@ -1964,6 +1969,12 @@ async fn feed_group_reads_probe_by_key_among_many_tenants(seeded: &Seeded) {
 
 /// Whether a subplan of `plan` (run once per outer row) scans a CTE: a scan of a whole
 /// statement's rows for each path, which a burst of thousands of paths makes quadratic.
+///
+/// It does not catch a nested loop join over a CTE (the scan is then an inner side, not a
+/// subplan), a per-row scan of a table or an index (the other guards look for those), or work
+/// that grows with the paths outside the plan (an array copied into every row, the Rust side).
+/// It reads the generic plan, so the `query_plans` estimates decide what it sees: the server
+/// benchmark's burst gate measures the time.
 fn scans_a_cte_per_row(plan: &Value) -> bool {
     plan_nodes(plan).into_iter().any(|node| {
         node.get("Parent Relationship").and_then(Value::as_str) == Some("SubPlan")

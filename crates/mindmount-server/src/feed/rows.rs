@@ -18,9 +18,11 @@ use crate::error::{AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::telemetry;
 
-/// How long one statement of a check may run. A check stuck on a lock fails, sends no cursor,
-/// and the next one retries from the same snapshot.
-pub const CHECK_STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
+/// The savepoint a check opens right after its statement timeout, before its snapshot's first
+/// read. A statement that fails aborts only what came after it: rolling back to it keeps the
+/// transaction and its snapshot, so the check can read again on the same snapshot
+/// (`feed::groups::read_groups`). It costs no round trip: it goes with the opening.
+pub const CHECK_SAVEPOINT: &str = "feed_check";
 
 /// SQLSTATE class 22, data exception: Postgres's `pg_snapshot` input refused the text.
 const DATA_EXCEPTION_CLASS: &str = "22";
@@ -113,13 +115,14 @@ impl FeedRow {
     }
 }
 
-/// The opening statement of a check: one snapshot for every statement, read-only, and the
-/// statement timeout, in one round trip.
-fn open_check_sql() -> AssertSqlSafe<String> {
+/// The opening statement of a check: one snapshot for every statement, read-only, the
+/// statement timeout (`feed.check_statement_timeout_ms`) and `CHECK_SAVEPOINT`, in one round
+/// trip.
+fn open_check_sql(statement_timeout: Duration) -> AssertSqlSafe<String> {
     AssertSqlSafe(format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; \
-         SET LOCAL statement_timeout = '{}ms'",
-        CHECK_STATEMENT_TIMEOUT.as_millis()
+         SET LOCAL statement_timeout = '{}ms'; SAVEPOINT {CHECK_SAVEPOINT}",
+        statement_timeout.as_millis()
     ))
 }
 
@@ -128,10 +131,11 @@ fn open_check_sql() -> AssertSqlSafe<String> {
 /// returns a connection to the pool inside the check's snapshot or with a tenant set.
 pub async fn open_check(
     pool: &PgPool,
+    statement_timeout: Duration,
 ) -> AppResult<(Transaction<'static, Postgres>, FeedSnapshot)> {
     telemetry::count_feed_statements(1);
     let mut tx = pool
-        .begin_with(open_check_sql())
+        .begin_with(open_check_sql(statement_timeout))
         .await
         .db("open feed check")?;
     let snapshot = FeedSnapshot::current(&mut *tx).await?;
@@ -381,10 +385,11 @@ mod tests {
     }
 
     #[test]
-    fn a_check_opens_read_only_on_one_snapshot_with_the_statement_timeout() {
+    fn a_check_opens_read_only_on_one_snapshot_with_the_statement_timeout_and_a_savepoint() {
         assert_eq!(
-            open_check_sql().0,
-            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL statement_timeout = '1000ms'"
+            open_check_sql(Duration::from_millis(1_000)).0,
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; \
+             SET LOCAL statement_timeout = '1000ms'; SAVEPOINT feed_check"
         );
     }
 }

@@ -1097,7 +1097,7 @@ it subscribed, so it can answer from its cache past 1 s.
   commands (register, subscribe, unsubscribe, drop, start over) through an inbox drained in
   order at the start of each check, and it sends each connection its frames through that
   connection's bounded queue (1,000 messages). A check runs in one read-only `REPEATABLE READ`
-  transaction with a 1 s statement timeout: it takes the check's snapshot, catches up the waiting
+  transaction with a statement timeout (`feed.check_statement_timeout_ms`, 1 s) and a savepoint: it takes the check's snapshot, catches up the waiting
   subscribes from their cursors (once per `subscribe` message, at most 10,000 rows read of the
   tenant, else `start_over`), reads every tenant's new rows through `mindmount_feed_rows`
   (at most `feed.check_row_limit` + 1), drops the rows of tenants it does not serve, reads the
@@ -1110,7 +1110,10 @@ it subscribed, so it can answer from its cache past 1 s.
   that snapshot, without the hub; an instance with none takes `pg_current_snapshot()`.
 - **Failures.** A group whose reads fail gets no lines and its connections `start_over`; the
   other groups' lines and the cursor go out. After 3 failures of a group in a row its
-  connections close with 1011. Any other error fails the whole check: no cursor, and the next
+  connections close with 1011. A failure that aborts the whole group call (a statement
+  timeout) rolls back to the savepoint (same snapshot) and reads each group again in its own
+  call, so only the groups that fail again fail; more than 3 such groups, or more than 3 s,
+  and the whole check fails. Any other error fails the whole check: no cursor, and the next
   check retries from the same snapshot. After 2 failed checks in a row, or a read over
   `feed.check_row_limit`, the instance takes a fresh snapshot and sends every connection
   `start_over`, once per streak of failures.
@@ -1120,11 +1123,15 @@ it subscribed, so it can answer from its cache past 1 s.
 - **Settings** (`[feed]`, env `MINDMOUNT_FEED__<KEY>`): `max_connections` (10,000 per instance;
   0 refuses every feed), `max_folders` (2,000 per feed), `check_interval_ms` (250, at least 1),
   `idle_secs` (20, sent in `hello`), `connection_age_min_secs` (600) and
-  `connection_age_max_secs` (900; min at most max), `check_row_limit` (50,000, at least 1).
+  `connection_age_max_secs` (900; min at most max), `check_row_limit` (50,000, at least 1),
+  `check_statement_timeout_ms` (1,000, at least 1: how long one statement of a check may run).
 - **Metrics** (`/metrics`): `mindmount_feed_connections` and `mindmount_feed_folders`
   (gauges), `mindmount_feed_lines_total{kind}` (`entry`, `gone`, `relist`, `ended`),
   `mindmount_feed_frames_total`, `mindmount_feed_start_overs_total`,
-  `mindmount_feed_check_seconds` (histogram, per check), `mindmount_feed_rows_read_total`,
+  `mindmount_feed_check_seconds` (histogram, per check, labelled `outcome`: `ok` or `failed`),
+  `mindmount_feed_check_failures_total{reason}` (failed checks: `timeout` or `error`),
+  `mindmount_feed_group_failures_total{reason}` (groups whose reads failed in a check that
+  went on), `mindmount_feed_rows_read_total`,
   `mindmount_feed_statements_total` (statements sent to Postgres: the checks', the catch-ups'
   and the feeds' opening snapshots) and `mindmount_feed_catch_ups_total`.
 

@@ -553,8 +553,19 @@ whole check on any error, for any tenant):
   connections are closed with 1011 instead (the mount backs off, decision 10), so a cause that
   lasts does not repeat start-over, subscribe, catch-up and failure every 250 ms. A group read
   successfully starts its count over.
+- **A failure that aborts the whole group call** (the statement timeout: Postgres cannot catch
+  a cancelled statement inside the call, so one tenant's slow group would fail the check for
+  every tenant on the instance) is contained too (changed during the build). The check opens
+  a savepoint with its snapshot, in the same round trip; after such a failure it rolls back to
+  it (same snapshot) and reads each group again in its own call. Only the groups that fail
+  again fail, as above; the others get their lines and the cursor goes out. A normal check
+  pays nothing. With one group there is nothing to read again: it fails. When more than 3
+  groups fail again (the database is slow for everyone, not one tenant) or the retry passes
+  3 s (about three statement timeouts), the check fails as a whole, as below.
+  `mindmount_feed_group_failures_total{reason}` counts the groups that failed.
 - **Errors outside the groups** (opening the check, the row read, the node facts, the
-  check's 1 s statement timeout) fail the whole check: no `cursor` is sent, every mount's
+  check's statement timeout there, `feed.check_statement_timeout_ms`, 1 s) fail the whole
+  check: no `cursor` is sent, every mount's
   trust lapses to the 1 s rule within 1 s, and the next check retries from the same `S1`.
   Nothing is stale or skipped.
 - **After 2 failed checks in a row**, or a row read over `feed.check_row_limit` (50,000 rows,
@@ -657,7 +668,13 @@ group. The table is the code's.)
 - **A burst in one tenant** (`npm ci` extracting packages): 2,100 new files in 300 packages, 600
   folders held, about 2,700 paths in one group's stat. The stat is linear in its paths: the
   chain's files are gathered once and each path is a lookup, and the readable-below array is
-  carried by one row. Measured locally: 79.84 ms at the median, gated at 100 ms. Before, each
+  carried by one row. A group of more than 100 chain paths, and a tenant's node facts above 100
+  nodes, run with custom plans (dynamic SQL of the same texts, planned for the values): with
+  statistics taken before the tenant grew, among thousands of tiny tenants, the generic plans
+  read all of the tenant's rows and compared each with every path, and every check timed out
+  (the chain read about 960 ms, the node facts about 710 ms). Gated twice: with fresh statistics, and
+  with stale ones and no warm-up, as production meets a burst. Measured locally: 76.40 ms
+  (fresh) and 77.12 ms (stale) at the median, each gated at 100 ms. Before, each
   path was compared with every chain row and the array was copied into every row: 789 ms at the
   median, and about 1 s for the group call, past the 1 s statement timeout on a loaded box.
 - **Fan-out:** 1,000 real connections of one tenant, 18.24 ms at the median (max 42.19 ms) per
@@ -858,6 +875,7 @@ connection reads a subscribe's cursor, closes it with 1011. The closing frames g
 | `feed.idle_secs` | 20 | Sent in `hello`: how long the mount keeps an unused folder subscribed. |
 | `feed.connection_age_min_secs`, `feed.connection_age_max_secs` | 600, 900 | Each feed lives a random time between the two (min at most max). |
 | `feed.check_row_limit` | 50,000 | The most rows one check reads; more starts every feed over from a fresh snapshot (at least 1). Added during the build. |
+| `feed.check_statement_timeout_ms` | 1,000 | How long one statement of a check may run (at least 1). Added during the build. |
 
 **Metrics** (the existing telemetry): `mindmount_feed_connections` and `mindmount_feed_folders`
 (gauges), `mindmount_feed_lines_total{kind}` (`entry`, `gone`, `relist`, `ended`; the report's
@@ -865,7 +883,8 @@ connection reads a subscribe's cursor, closes it with 1011. The closing frames g
 `mindmount_feed_check_seconds` (histogram, per check, labelled `outcome`: `ok`, or `failed` for a
 check that ended in an error, so the times and the rate count every check),
 `mindmount_feed_check_failures_total{reason}` (failed checks: `timeout` when a statement ran
-past the check's statement timeout, `error` otherwise), `mindmount_feed_rows_read_total` (the
+past the check's statement timeout, `error` otherwise), `mindmount_feed_group_failures_total{reason}`
+(groups whose reads failed in a check that went on, by the same reasons), `mindmount_feed_rows_read_total` (the
 checks' and the catch-ups' rows), `mindmount_feed_statements_total` (statements sent to
 Postgres: the checks', the catch-ups' and the feeds' opening snapshots) and
 `mindmount_feed_catch_ups_total` (catch-up reads).
