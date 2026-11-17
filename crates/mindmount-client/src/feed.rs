@@ -31,6 +31,14 @@ pub struct FeedConnection {
     ended: bool,
     /// When `next` last read a frame of any kind, a pong included.
     last_heard: tokio::time::Instant,
+    /// From sending the upgrade request (TCP, TLS and the upgrade itself) to its answer.
+    connect_round_trip: Duration,
+    /// The payload of the last ping sent, and when it was sent: its pong ends a round trip.
+    ping_in_flight: Option<(u64, tokio::time::Instant)>,
+    /// Numbers each ping, so a pong is matched to the ping it answers.
+    pings_sent: u64,
+    /// Round trips of pings whose pong `next` read since `take_ping_round_trips`.
+    ping_round_trips: Vec<Duration>,
 }
 
 impl Client {
@@ -56,6 +64,7 @@ impl Client {
         let connecting =
             tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector));
         let timeout = self.config.connect_timeout + self.config.request_timeout;
+        let started = tokio::time::Instant::now();
         let connected = tokio::time::timeout(timeout, connecting)
             .await
             .map_err(|_| ClientError::Timeout)?;
@@ -64,6 +73,10 @@ impl Client {
                 socket,
                 ended: false,
                 last_heard: tokio::time::Instant::now(),
+                connect_round_trip: started.elapsed(),
+                ping_in_flight: None,
+                pings_sent: 0,
+                ping_round_trips: Vec::new(),
             }),
             Err(tungstenite::Error::Http(response)) => {
                 let body = response.body().as_deref().unwrap_or_default();
@@ -103,12 +116,39 @@ impl FeedConnection {
     }
 
     /// Sends a websocket ping; the server's pong is read by `next`, which does not return it
-    /// but refreshes `last_heard`.
+    /// but refreshes `last_heard` and records the round trip (`take_ping_round_trips`). A
+    /// ping sent before the last one was answered replaces it: a late pong is not matched.
     pub async fn ping(&mut self) -> Result<()> {
+        self.pings_sent += 1;
+        let number = self.pings_sent;
+        self.ping_in_flight = Some((number, tokio::time::Instant::now()));
         self.socket
-            .send(Message::Ping(Default::default()))
+            .send(Message::Ping(number.to_be_bytes().to_vec().into()))
             .await
             .map_err(feed_error)
+    }
+
+    /// The time from sending the upgrade request to its answer: TCP, TLS and the upgrade.
+    /// Before any pong, the only measure of the network's round trip.
+    pub fn connect_round_trip(&self) -> Duration {
+        self.connect_round_trip
+    }
+
+    /// The round trips, from sending a ping to reading its pong, of the pongs `next` read
+    /// since the last call, oldest first.
+    pub fn take_ping_round_trips(&mut self) -> Vec<Duration> {
+        std::mem::take(&mut self.ping_round_trips)
+    }
+
+    /// A pong arrived: the round trip of the ping it answers, if that is the last one sent.
+    fn pong(&mut self, payload: &[u8]) {
+        let Some((number, sent_at)) = self.ping_in_flight else {
+            return;
+        };
+        if payload == number.to_be_bytes() {
+            self.ping_in_flight = None;
+            self.ping_round_trips.push(sent_at.elapsed());
+        }
     }
 
     /// When `next` last read a frame from the server, of any kind (pongs included): a caller
@@ -150,7 +190,8 @@ impl FeedConnection {
                     let code = frame.map(|frame| u16::from(frame.code));
                     return Some(Err(ClientError::FeedClosed { code }));
                 }
-                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Pong(payload) => self.pong(&payload),
+                Message::Ping(_) => {}
                 Message::Binary(_) | Message::Frame(_) => {
                     return Some(Err(ClientError::FeedProtocol));
                 }

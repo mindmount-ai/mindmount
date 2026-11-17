@@ -1669,6 +1669,49 @@ async fn a_ping_is_answered_and_the_pong_refreshes_last_heard() {
     assert!(feed.last_heard() > after_hello, "the pong was heard");
 }
 
+/// The feed exposes the network's round trip: the connect's (TCP and the upgrade) and each
+/// ping's, from the ping sent to its pong read. A server that answers the upgrade and the ping
+/// late shows both delays.
+#[tokio::test]
+async fn the_feed_measures_the_connect_and_ping_round_trips() {
+    use futures::StreamExt;
+
+    const UPGRADE_DELAY: Duration = Duration::from_millis(150);
+    const PONG_DELAY: Duration = Duration::from_millis(200);
+    const QUIET: Duration = Duration::from_millis(600);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(UPGRADE_DELAY).await;
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // The ping waits unread; reading it sends tungstenite's pong with its payload.
+        tokio::time::sleep(PONG_DELAY).await;
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    let fs = Client::new(format!("http://{addr}"), Auth::open("t")).unwrap();
+    let mut feed = fs.open_feed().await.unwrap();
+    assert!(
+        feed.connect_round_trip() >= UPGRADE_DELAY,
+        "{:?}",
+        feed.connect_round_trip()
+    );
+    assert!(feed.take_ping_round_trips().is_empty(), "no ping yet");
+
+    feed.ping().await.unwrap();
+    assert!(
+        tokio::time::timeout(QUIET, feed.next()).await.is_err(),
+        "a pong is not a message"
+    );
+    let round_trips = feed.take_ping_round_trips();
+    assert_eq!(round_trips.len(), 1, "{round_trips:?}");
+    assert!(round_trips[0] >= PONG_DELAY, "{round_trips:?}");
+    assert!(
+        feed.take_ping_round_trips().is_empty(),
+        "each is taken once"
+    );
+}
+
 /// A server that says hello, then closes with 1013 and a frame that is not a message.
 #[tokio::test]
 async fn a_close_frame_ends_the_feed_with_its_code_and_a_bad_frame_is_an_error() {
