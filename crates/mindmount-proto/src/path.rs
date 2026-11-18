@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_SEGMENT_BYTES: usize = 255;
+/// Deepest path, in segments. The byte limit alone allows ~2000 one-letter segments, and
+/// `ancestors` builds a string per level, so a hostile path would cost quadratic memory.
+pub const MAX_PATH_DEPTH: usize = 64;
 
 /// Characters escaped inside one URL path segment.
 const SEGMENT_ESCAPES: &AsciiSet = &CONTROLS
@@ -38,6 +41,8 @@ pub enum PathError {
     NotAbsolute,
     #[error("path is longer than {MAX_PATH_BYTES} bytes")]
     TooLong,
+    #[error("path is deeper than {MAX_PATH_DEPTH} segments")]
+    TooDeep,
     #[error("a path segment is longer than {MAX_SEGMENT_BYTES} bytes")]
     SegmentTooLong,
     #[error("path contains an empty segment")]
@@ -82,8 +87,13 @@ impl FsPath {
         if raw.ends_with('/') {
             return Err(PathError::TrailingSlash);
         }
+        let mut depth = 0;
         for segment in raw[1..].split('/') {
             validate_segment(segment)?;
+            depth += 1;
+        }
+        if depth > MAX_PATH_DEPTH {
+            return Err(PathError::TooDeep);
         }
         Ok(())
     }
@@ -353,6 +363,15 @@ mod tests {
         );
         let long = format!("/{}", vec!["y".repeat(200); 25].join("/"));
         assert_eq!(FsPath::parse(&long), Err(PathError::TooLong));
+    }
+
+    #[test]
+    fn depth_limit_is_inclusive() {
+        let at_limit = format!("/{}", vec!["a"; MAX_PATH_DEPTH].join("/"));
+        let over = format!("/{}", vec!["a"; MAX_PATH_DEPTH + 1].join("/"));
+        assert!(FsPath::parse(&at_limit).is_ok());
+        assert_eq!(FsPath::parse(&over), Err(PathError::TooDeep));
+        assert_eq!(FsPath::try_from(over), Err(PathError::TooDeep));
     }
 
     #[test]
