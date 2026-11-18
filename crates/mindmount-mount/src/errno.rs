@@ -183,7 +183,9 @@ pub fn is_no_answer(error: &ClientError) -> bool {
 impl From<PathError> for Errno {
     fn from(error: PathError) -> Self {
         match error {
-            PathError::TooLong | PathError::TooDeep | PathError::SegmentTooLong => Errno::ENAMETOOLONG,
+            PathError::TooLong | PathError::TooDeep | PathError::SegmentTooLong => {
+                Errno::ENAMETOOLONG
+            }
             PathError::NotAbsolute
             | PathError::EmptySegment
             | PathError::DotSegment
