@@ -39,9 +39,8 @@ whole team of agents one place for those files, with the controls a company need
 ## Highlights
 
 <table>
-  <tr><td><b>🐧 A folder for every agent</b></td><td>Mount the files as an ordinary folder on Linux, so agents use <code>ls</code>, <code>cat</code>, <code>grep</code> and editors as usual.</td></tr>
+  <tr><td><b>🐧 Linux mount</b></td><td>Mount the files as an ordinary folder on Linux, so agents use <code>ls</code>, <code>cat</code>, <code>grep</code> and editors as usual.</td></tr>
   <tr><td><b>🔐 Folder permissions</b></td><td>Read or read-write access per folder or file, for users, groups or the whole team. A folder you cannot read, with nothing readable inside, is left out of listings.</td></tr>
-  <tr><td><b>📜 Audit log</b></td><td>Every change is recorded with who made it, when, and on which path.</td></tr>
   <tr><td><b>⏪ File history</b></td><td>Keep every version in the folders you choose. Read, compare or restore a file or a whole folder as it was at any moment in its time window.</td></tr>
   <tr><td><b>📡 Change feed</b></td><td>A mount hears about changes in the folders it uses, so it answers from its cache and still shows other agents' changes within about a second.</td></tr>
   <tr><td><b>🧩 Large files</b></td><td>Big files are stored in pieces. A save sends and stores only the parts that changed, and <code>cp</code> copies a file without moving its bytes.</td></tr>
@@ -50,7 +49,7 @@ whole team of agents one place for those files, with the controls a company need
 
 ## Feature & Status
 
-✅ Available, 🧪 Preview, 🗓️ Planned
+✅ Available · 🧪 Preview · 🗓️ Planned
 
 | Feature | Status | Feature | Status |
 |---|---|---|---|
@@ -64,8 +63,9 @@ whole team of agents one place for those files, with the controls a company need
 | Safe retries (idempotency keys) | ✅ Available | Several servers behind a load balancer | ✅ Available |
 | Postgres and S3-compatible storage | ✅ Available | Mount as a sidecar, Kubernetes layout | ✅ Available |
 | Who did what (acting agent in the log) | 🗓️ Planned | Source sync (Notion, Google Drive, …) | 🗓️ Planned |
-| Helm chart and safe deploys | 🗓️ Planned | Release binaries and images | 🗓️ Planned |
+| Helm chart and safe deploys | 🗓️ Planned | Release packages (binaries, images) | 🗓️ Planned |
 
+- A folder you cannot read, with nothing readable inside, is left out of listings.
 - File history is off until an admin turns it on for a folder, with a time window of 1 to 365 days.
 - S3-compatible storage is tested with RustFS.
 - The Kubernetes layout is an example pod spec in [the docs](docs/deploy/kubernetes.md), not a chart.
@@ -150,19 +150,17 @@ flowchart LR
 
 ## How it compares
 
-|  | mindmount | Local disk | S3 bucket | [AgentFS](https://github.com/tursodatabase/agentfs) (Turso) |
-|---|---|---|---|---|
-| Built for | A team of agents sharing files | One machine | Objects for any app | One agent's state |
-| Where data lives | Postgres and an S3-compatible store | The machine's disk | The bucket | One SQLite database file |
-| Used as a folder | Linux mount | Yes | Through third-party tools | Mount on Linux and macOS |
-| Other access | HTTP API, CLI | Local programs | S3 API | SDKs (TypeScript, Python, Rust), CLI |
-| Permissions | Per folder or file, per user, group or tenant | Unix users and modes | Bucket and IAM policies | Each agent works in its own database file |
-| Record of changes | Audit log of every change | None | Access logs, depending on the provider | Tool calls and file operations, queried with SQL |
-| History | Versions per folder, folder views and restores at any moment in a window | None | Versions per object | Snapshots by copying the database file |
+|  | mindmount | Local disk | S3 bucket | git | [AgentFS](https://github.com/tursodatabase/agentfs) (Turso) |
+|---|---|---|---|---|---|
+| Built for | A team of agents sharing files | One machine | Objects for any app | Code that people review and merge | One agent's state |
+| Where data lives | Postgres and an S3-compatible store | The machine's disk | The bucket | A repository in every clone | One SQLite database file |
+| Used as a folder | Linux mount | Yes | Through third-party tools | A checkout | Mount on Linux and macOS |
+| Other access | HTTP API, CLI | Local programs | S3 API | git commands | SDKs (TypeScript, Python, Rust), CLI |
+| Permissions | Per folder or file, per user, group or tenant | Unix users and modes | Bucket and IAM policies | Per repository, set by the hosting service | Each agent works in its own database file |
+| Record of changes | Audit log of every change | None | Access logs, depending on the provider | Commits, with their author | Tool calls and file operations, queried with SQL |
+| History | Versions per folder, folder views and restores at any moment in a window | None | Versions per object | Every commit | Snapshots by copying the database file |
 
-**Why not git?** Git suits code that people review and merge. mindmount suits shared files that
-agents read and write all day: saves land as they happen, with no commits or merges, and
-permissions work per folder.
+Unlike git, a save in mindmount lands as it happens, with no commit or merge step.
 
 **Does it run on macOS?** The server and the CLI do. The mount is Linux only for now; on a Mac,
 mount inside a Linux container, as the playground does.
