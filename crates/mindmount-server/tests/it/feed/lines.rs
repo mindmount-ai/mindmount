@@ -914,6 +914,11 @@ const SEED_BURST_SQL: &str = "
     INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
     SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's' FROM files";
 
+/// The two tests below time a check against the database's statement timeout, and the test
+/// binary shares one Postgres: the slow tenant's 50,000-file seed made the burst's check pass
+/// its 1 s timeout on a CI runner. They take this lock so they never overlap.
+static TIMING_SENSITIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The stat of a check is linear in its paths: a burst of thousands of new entries in one
 /// tenant is read in one check, inside the check's statement timeout (the guard: the
 /// group's read fails past it). Comparing every
@@ -921,6 +926,7 @@ const SEED_BURST_SQL: &str = "
 /// thousand entries passed the timeout and failed every check that retried it.
 #[tokio::test]
 async fn a_burst_of_thousands_of_new_entries_in_one_tenant_is_read_in_one_check() {
+    let _alone = TIMING_SENSITIVE.lock().await;
     let app = TestApp::spawn().await;
     let mut feed = Feed::new(&app).await;
     let folders: Vec<String> = (1..=BURST_FOLDERS)
@@ -991,9 +997,9 @@ fn group_timeouts() -> f64 {
 /// every subscribing group at once; after the timeout it is read again group by group on the
 /// same snapshot: the slow group fails (its connection starts over), and the other tenant's
 /// subscribe is confirmed, its held folder gets its lines, and the check ends with a cursor.
-#[ignore = "CI experiment"]
 #[tokio::test]
 async fn a_slow_tenant_fails_only_its_own_group_and_the_others_get_their_lines() {
+    let _alone = TIMING_SENSITIVE.lock().await;
     // One pooled connection, warmed by a first check: planning the check's statements on a
     // fresh connection alone could pass `CONTAINED_TIMEOUT`.
     let app = TestApp::spawn_with(|config| {
