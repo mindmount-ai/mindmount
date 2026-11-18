@@ -752,8 +752,10 @@ every folder, with history on or off.
   `mindmount_object_delete_failures_total`. A check that fails, or that runs with no tenant set
   (an error that is logged, with nothing deleted), counts its batch as failed and leaves its
   rows claimed until the lease ends, then they are tried again.
-- **Grace.** A queued chunk id's first `next_attempt_at` is `now()` plus a fixed 1 hour, so a
-  read that started before the drop works until it ends (a download slower than that can fail
+- **Grace.** A queued chunk id's first `next_attempt_at` is `clock_timestamp()` (not the
+  transaction's `now()`, so a long remover transaction still moves a row the worker claimed
+  past its claimed time) plus a fixed 1 hour, so a read that started before the drop works
+  until it ends (a download slower than that can fail
   if its version is dropped meanwhile). Nothing but a read can name a chunk, since there is no
   presigned URL. An upload that never committed waits one hour too.
 - **Accounting.** `mindmount_object_bytes_written_total{how="uploaded"}` counts chunk bytes
@@ -812,6 +814,10 @@ queue against the listed ids. It makes two reports, as JuiceFS splits `gc` and `
   object is in a manifest, a pending upload or the queue, or already deleted. One short
   exception: a pending upload the worker found stale and deleted, whose slow `PUT` lands
   afterwards, is an orphan until its request queues it again; a second run no longer reports it.
+  A `PUT` that lands more than about 1 h 15 min late (the 15-minute stale limit plus the grace),
+  re-queued by its upload guard between the worker's delete and its settle, can stay an orphan:
+  the settle removes the row of a deleted id. `chunks check` reports it, and `--queue-orphans`
+  queues it.
 - **Missing:** manifest ids with no listed object, confirmed again with a fresh read and a
   `HEAD`. This report never changes anything.
 

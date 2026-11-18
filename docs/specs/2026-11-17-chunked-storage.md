@@ -318,7 +318,7 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
 
   ```sql
   INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
-  SELECT $1, d.id, now() + make_interval(secs => $3)
+  SELECT $1, d.id, clock_timestamp() + make_interval(secs => $3)
   FROM (SELECT DISTINCT u.id FROM unnest($2::uuid[]) AS u(id)) d
   ORDER BY d.id
   ON CONFLICT (tenant_id, chunk_id) DO UPDATE
@@ -328,7 +328,8 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   The input is `ORDER BY d.id`, so every remover and the worker lock `object_deletes` rows in
   one order and cannot deadlock on them (`DO UPDATE` locks the existing row, where today's
   `DO NOTHING` did not). `DISTINCT`, because `ON CONFLICT DO UPDATE` cannot touch one row twice
-  in a statement. A
+  in a statement. `clock_timestamp()`, not `now()`: a remover whose transaction started before
+  the worker's claim still moves a claimed row past its claimed time. A
   save queues only `old − new` (as sets). An id still held by another row is queued anyway;
   the worker drops it. The last drop of an id always gets the full grace (`greatest`).
   Expiry and purge keep their 1,000-version batches; their release is one statement, with no
@@ -534,7 +535,9 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   one transaction. An orphan of any age is a leak, with one short exception: a pending upload
   the worker found stale and deleted, whose slow `PUT` lands afterwards, is an orphan until its
   upload guard queues it again (`object_queue.rs:194-197`); a second run no longer reports
-  it.
+  it. A `PUT` that lands more than about 1 h 15 min late (the 15-minute stale limit plus the
+  grace), re-queued by its upload guard between the worker's delete and its settle, can stay an
+  orphan, since the settle removes the row of a deleted id: `chunks check` reports it.
 - **Missing:** manifest ids with no listed object, re-checked once with a fresh manifest read
   and a `HEAD` before they are reported. This report never changes anything.
 - `--queue-orphans` inserts the orphans into `object_deletes`, due after the usual grace; the
