@@ -151,9 +151,12 @@ fn api_errno(status: u16, error: Option<&ApiError>, op: Op) -> Errno {
         Some(ErrorCode::TooLarge) => Errno::EFBIG,
         Some(ErrorCode::InvalidPath | ErrorCode::InvalidRequest) => Errno::EINVAL,
         Some(ErrorCode::VersionConflict) => conflict(),
-        Some(ErrorCode::ContentMismatch | ErrorCode::Unavailable | ErrorCode::Internal) => {
-            Errno::EIO
-        }
+        Some(
+            ErrorCode::ContentMismatch
+            | ErrorCode::DeltaTooComplex
+            | ErrorCode::Unavailable
+            | ErrorCode::Internal,
+        ) => Errno::EIO,
         None => match status {
             404 => Errno::ENOENT,
             401 | 403 => Errno::EACCES,

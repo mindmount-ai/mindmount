@@ -105,9 +105,18 @@ fn split_manifest(
 
 /// The server refused the content: it does not have the expected content hash.
 fn is_content_mismatch(result: &Result<Fresh<EntryMeta>, ClientError>) -> bool {
+    is_refused_with(result, ErrorCode::ContentMismatch)
+}
+
+/// The server refused a delta for holding more COPY commands than it accepts.
+fn is_delta_too_complex(result: &Result<Fresh<EntryMeta>, ClientError>) -> bool {
+    is_refused_with(result, ErrorCode::DeltaTooComplex)
+}
+
+fn is_refused_with(result: &Result<Fresh<EntryMeta>, ClientError>, code: ErrorCode) -> bool {
     matches!(
         result,
-        Err(ClientError::Api { error: Some(error), .. }) if error.code == ErrorCode::ContentMismatch
+        Err(ClientError::Api { error: Some(error), .. }) if error.code == code
     )
 }
 
@@ -287,7 +296,8 @@ impl MountCore {
         })
     }
 
-    /// A rewrite delta refused with `422 content_mismatch` built other bytes than the buffer:
+    /// A rewrite delta refused with `422 delta_too_complex` (too many COPY commands) is sent
+    /// as one full upload. One refused with `422 content_mismatch` built other bytes than the buffer:
     /// a bug in the mount's diff, logged with the base and the expected hash. Nothing was
     /// stored, so the file is saved by one full upload on the same base, under a new key, and
     /// the signature is dropped. Any other answer is returned as it is.
@@ -298,6 +308,14 @@ impl MountCore {
         key: Uuid,
         attempt: Attempt,
     ) -> Result<Attempt, Errno> {
+        if is_delta_too_complex(&attempt.result) {
+            // Nothing was stored: the same content goes as one full upload, under a new key.
+            state.upload_not_applied();
+            *state.signature_slot() = SignatureSlot::None;
+            return self
+                .send_full(state, path, Uuid::new_v4(), attempt.sent_hash)
+                .await;
+        }
         if !is_content_mismatch(&attempt.result) {
             return Ok(attempt);
         }

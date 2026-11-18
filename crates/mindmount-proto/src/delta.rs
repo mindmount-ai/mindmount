@@ -10,6 +10,15 @@ pub const DELTA_MAGIC: [u8; 4] = [0x72, 0x73, 0x02, 0x36];
 /// The command that ends a delta.
 pub const END: u8 = 0;
 
+/// Most COPY commands one delta may hold; every COPY counts, adjacent ones that join
+/// included. It is a first, flat bound on the work one delta can ask for, not a limit on the
+/// reads of a chunked base (those are one per COPY that does not continue the one before,
+/// and each of 65,536 is still a ranged read). Without it a ~12 MB delta of 3-byte COPYs
+/// forces millions. A legitimate edit gives about two COPYs per changed region, so this
+/// allows tens of thousands of regions. A sender whose delta would hold more sends the whole
+/// file instead.
+pub const MAX_DELTA_COPIES: u64 = 65_536;
+
 const LITERAL_SHORT_MAX: u64 = 64;
 const LITERAL_LONG_BASE: u8 = 0x40;
 const COPY_BASE: u8 = 0x45;

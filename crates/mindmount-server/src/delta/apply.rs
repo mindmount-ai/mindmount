@@ -10,7 +10,7 @@ use std::ops::Range;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
-use mindmount_proto::delta::{DeltaDecoder, DeltaError, DeltaEvent};
+use mindmount_proto::delta::{DeltaDecoder, DeltaError, DeltaEvent, MAX_DELTA_COPIES};
 use sha2::Digest;
 
 use crate::app::AppState;
@@ -20,12 +20,6 @@ use crate::error::{AppError, AppResult};
 use crate::ingest::{ExpectedContent, IngestLimits, Ingested, file_too_large, ingest};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::node::NodeRow;
-
-/// Most COPY commands one delta may hold. Each COPY that does not continue the one before
-/// costs the server one ranged read of a chunked base, so an unbounded count lets a ~12 MB
-/// delta of 3-byte COPYs force millions of S3 reads. A legitimate edit gives about two COPYs
-/// per changed region, so this allows tens of thousands of regions.
-const MAX_DELTA_COPIES: u64 = 65_536;
 
 /// The version a delta applies to: the file's row as it was read, and its content.
 #[derive(Debug, Clone)]
@@ -136,6 +130,7 @@ pub struct DeltaReader {
     /// A copy not given out yet, which the next copy may extend.
     joined: Option<Range<u64>>,
     base_size: u64,
+    /// Every COPY command read so far, joined ones included.
     copies: u64,
 }
 
@@ -188,7 +183,7 @@ impl DeltaReader {
     fn copy(&mut self, offset: u64, len: u64) -> AppResult<Option<Range<u64>>> {
         self.copies += 1;
         if self.copies > MAX_DELTA_COPIES {
-            return Err(AppError::invalid_request(format!(
+            return Err(AppError::delta_too_complex(format!(
                 "a delta may hold at most {MAX_DELTA_COPIES} COPY commands"
             )));
         }
@@ -313,6 +308,9 @@ mod tests {
     #[tokio::test]
     async fn a_delta_over_the_copy_limit_is_refused() {
         let error = read_all(MAX_DELTA_COPIES + 1).await.unwrap_err();
-        assert!(error.to_string().contains("COPY commands"), "{error}");
+        assert_eq!(
+            error.code,
+            mindmount_proto::error::ErrorCode::DeltaTooComplex
+        );
     }
 }

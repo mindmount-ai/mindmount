@@ -181,6 +181,10 @@ impl AppError {
             "the content does not have the expected content hash",
         )
     }
+    /// A delta holds more COPY commands than the server allows.
+    pub fn delta_too_complex(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::DeltaTooComplex, message)
+    }
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self {
             retry_after_secs: Some(UNAVAILABLE_RETRY_AFTER_SECS),
@@ -261,7 +265,9 @@ impl AppError {
             | ErrorCode::ExternalKeyConflict => StatusCode::CONFLICT,
             ErrorCode::VersionConflict => StatusCode::PRECONDITION_FAILED,
             ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            ErrorCode::ContentMismatch => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::ContentMismatch | ErrorCode::DeltaTooComplex => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }

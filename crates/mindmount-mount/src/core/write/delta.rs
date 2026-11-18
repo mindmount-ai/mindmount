@@ -7,7 +7,9 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use mindmount_client::reqwest;
-use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_header};
+use mindmount_proto::delta::{
+    DELTA_MAGIC, END, MAX_DELTA_COPIES, put_copy_command, put_literal_header,
+};
 
 use crate::buffer::{SaveBase, SaveKind, WriteBuffer, WriteState, off_runtime};
 
@@ -22,6 +24,8 @@ pub(super) struct RangeDelta {
     pub encoded_len: u64,
     /// The length of the file it builds.
     pub result_len: u64,
+    /// Its COPY commands; the server refuses a delta of more than `MAX_DELTA_COPIES`.
+    pub copies: u64,
 }
 
 /// How a save is sent.
@@ -76,16 +80,19 @@ fn put_header(out: &mut Vec<u8>, command: &Command) {
 pub(super) fn range_delta(state: &WriteState) -> RangeDelta {
     let mut headers = Vec::new();
     let mut literal_bytes = 0;
+    let mut copies = 0;
     for command in commands(state) {
         put_header(&mut headers, &command);
-        if let Command::Literal(range) = command {
-            literal_bytes += range.end - range.start;
+        match command {
+            Command::Literal(range) => literal_bytes += range.end - range.start,
+            Command::Copy(_) => copies += 1,
         }
     }
     let framing = DELTA_MAGIC.len() + headers.len() + 1;
     RangeDelta {
         encoded_len: framing as u64 + literal_bytes,
         result_len: state.size(),
+        copies,
     }
 }
 
@@ -183,7 +190,8 @@ impl DeltaPieces {
 /// 2. A full upload for a new file, a base not known, a base or result within the inline
 ///    limit (`inline_max`; none known: no such rule).
 /// 3. A rewrite delta when the state has a signature of its base.
-/// 4. A full upload for a range delta of at least half the file, else that range delta.
+/// 4. A full upload for a range delta of at least half the file or with more COPY commands
+///    than the server accepts (`MAX_DELTA_COPIES`), else that range delta.
 pub(super) fn choose_save(state: &WriteState, inline_max: Option<u64>) -> SaveChoice {
     if let Some(pending) = state.pending() {
         return match pending.kind {
@@ -207,7 +215,7 @@ pub(super) fn choose_save(state: &WriteState, inline_max: Option<u64>) -> SaveCh
         return SaveChoice::Rewrite;
     }
     let delta = range_delta(state);
-    if delta.encoded_len.saturating_mul(2) >= delta.result_len {
+    if delta.encoded_len.saturating_mul(2) >= delta.result_len || delta.copies > MAX_DELTA_COPIES {
         return SaveChoice::Full;
     }
     SaveChoice::RangeDelta(delta)
@@ -478,7 +486,8 @@ mod tests {
             range_delta(&state),
             RangeDelta {
                 encoded_len: one_copy.len() as u64,
-                result_len: LARGE / 2
+                result_len: LARGE / 2,
+                copies: 1,
             }
         );
     }
@@ -509,7 +518,8 @@ mod tests {
             range_delta(&state),
             RangeDelta {
                 encoded_len: delta.len() as u64,
-                result_len: expected.len() as u64
+                result_len: expected.len() as u64,
+                copies: 1,
             }
         );
     }
