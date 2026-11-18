@@ -136,6 +136,11 @@ impl FsPath {
         self.0.rsplit('/').next().unwrap_or("")
     }
 
+    /// The number of segments; the root has none.
+    pub fn depth(&self) -> usize {
+        self.segments().count()
+    }
+
     pub fn segments(&self) -> impl Iterator<Item = &str> {
         self.0.split('/').filter(|segment| !segment.is_empty())
     }
@@ -215,12 +220,16 @@ impl FsPath {
         FsPath(format!("{base}{rest}"))
     }
 
-    /// `rebase`, refused when the result would exceed `MAX_PATH_BYTES`. A short path reached
-    /// through a link to a deep folder can rebase past the limit.
+    /// `rebase`, refused when the result would exceed `MAX_PATH_BYTES` or `MAX_PATH_DEPTH`. A
+    /// short path reached through a link to a deep folder can rebase past either limit, and a
+    /// path over them could not be read back from the database (`parse` refuses it).
     pub fn try_rebase(&self, from: &FsPath, to: &FsPath) -> Result<FsPath, PathError> {
         let rebased = self.rebase(from, to);
         if rebased.0.len() > MAX_PATH_BYTES {
             return Err(PathError::TooLong);
+        }
+        if rebased.depth() > MAX_PATH_DEPTH {
+            return Err(PathError::TooDeep);
         }
         Ok(rebased)
     }
@@ -339,6 +348,23 @@ mod tests {
         assert_eq!(
             p(&format!("/l/{}", "n".repeat(100))).try_rebase(&p("/l"), &deep),
             Err(PathError::TooLong)
+        );
+    }
+
+    #[test]
+    fn try_rebase_refuses_a_result_deeper_than_the_limit() {
+        let deep = |depth: usize| p(&format!("/{}", vec!["d"; depth].join("/")));
+        // "/l/x" has one segment below the link; the target has `MAX_PATH_DEPTH - 1` or more.
+        let linked = p("/l/x");
+        assert_eq!(
+            linked
+                .try_rebase(&p("/l"), &deep(MAX_PATH_DEPTH - 1))
+                .map(|path| path.depth()),
+            Ok(MAX_PATH_DEPTH)
+        );
+        assert_eq!(
+            linked.try_rebase(&p("/l"), &deep(MAX_PATH_DEPTH)),
+            Err(PathError::TooDeep)
         );
     }
 
