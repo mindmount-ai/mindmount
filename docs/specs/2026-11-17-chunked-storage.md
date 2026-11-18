@@ -447,9 +447,11 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
   exclusive, in the usual lock order, and holds the source node `FOR SHARE`. An inline source
   copies its bytes (and searchable text); a large source's `chunk_ids` and `content_blocks` are
   copied as they are, with no S3 call. History, the change row (`create` for a new file,
-  `write` otherwise), idempotency and the response are the write path's; the idempotency
-  request hash includes the copy headers, since the body is empty. Copies across tenants
-  cannot happen (paths are per tenant).
+  `write` otherwise) and the response are the write path's. No request hash exists: an
+  idempotency key is recorded with the copy's source, destination and source tag (the body is
+  empty), so it matches only a retry with the same source, destination and source tag, and a
+  reused key with another source answers `412`. Copies across tenants cannot happen (paths are
+  per tenant).
 
 ### 6. The mount
 
@@ -476,7 +478,10 @@ dedup by hash would add ids by hash, not from a held row: it must bring its own 
 - **Own saves keep the cache warm.** A save of a large file sends `?manifest`. Off the reply
   path, the mount caches every 1 MiB range of the new version that it fully holds: written
   bytes, plus base bytes it holds in the cache for the holes. A range it does not hold is not
-  cached. The new manifest replaces the old one in the map.
+  cached, and neither is a range already cached (a chunk the save did not change). A save warms
+  at most a quarter of the cache's capacity (256 MiB at the 1 GiB default), in file order, then
+  stops: a file up to that size stays fully warm, and one save cannot flush the rest of the
+  cache (team lead's decision). The new manifest replaces the old one in the map.
 - **`copy_file_range`** (FUSE, kernel 4.20+, `fuser` 0.18). A call is a **whole-file copy**
   when `off_in = off_out = 0`, the destination has size 0 and no unsaved bytes, `len` covers the
   whole file (at least the source's size), and the size fits `u32` (fuser 0.18's
@@ -594,6 +599,8 @@ command and the tests. Two reports from one listing, as JuiceFS splits `gc` (may
   unaffected: it retries one range on the new version.
 - **A copy by reference covers whole files only**, through `cp` and the tools listed in
   section 6; other tools write the copy.
+- **A copy whose answer is lost fails with `EIO` although it may have landed**, after the
+  client's retries. The destination's record is dropped, so the next `stat` shows what landed.
 
 ## Error handling
 

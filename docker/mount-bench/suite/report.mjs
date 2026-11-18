@@ -347,7 +347,7 @@ function bytesTable(entries) {
   lines.push(
     "",
     "Object requests are the server's requests to object storage over the step (`mindmount_object_requests_total`), per save. " +
-      "The manifest is the saved version's, as `GET ?manifest` answers it after the step: the manifest a save's answer carries (`-`: the file has none, under the inline limit).",
+      "The manifest is the saved version's, as `GET ?manifest` answers it after the step: the manifest a save's answer carries (`-`: the file was missing, a 404, or the step has no manifest value; an inline file answers 200 with an empty manifest, so its byte size shows).",
   );
   return lines;
 }

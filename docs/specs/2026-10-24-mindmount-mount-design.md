@@ -429,8 +429,8 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
     read-only handle opened before the write state existed keeps reading ranges pinned to its
     own version (see "Known limitations").
 - Content in Postgres (≤ 256 KB by default, text or binary) is always under the
-  threshold, so it is fetched whole in one request. Blob-stored files serve ranges
-  straight from S3.
+  threshold, so it is fetched whole in one request. A file over the threshold is a
+  manifest of chunks on the server, which serves each range from the chunks it covers.
 
 ### Recursive reads
 
@@ -1063,8 +1063,11 @@ has no fixed capacity, and tools that check free space before writing then go ah
   its ranges was evicted before the `O_TRUNC`, or when it is rewritten in place without a
   truncation (every byte written counts as changed). A second rewrite right after the first
   can diff: the first save warmed the cache with every range it held.
-- **A database-like file writes a full new object per save** on the server (copied inside
-  object storage, so it costs no network from the mount); chunked storage would fix it.
+- **A save of a database-like file writes only the 4 MiB chunks it touches**: a delta keeps the
+  chunk ids of the blocks it leaves in place, so an append or a commit to one place costs about
+  one chunk. Scattered writes still rewrite every block they touch (256 random 4 KiB writes
+  into 1 GiB touch about 162 of its 256 blocks, about 650 MiB of object storage, none of it
+  sent by the mount), and an insert near the top of a file rewrites every later block.
 - **A file over about 4 GiB is not copied by reference**: one `copy_file_range` reply cannot
   carry its size, so the kernel copies it through read and write, a full upload. Only a call
   that covers the whole file is a copy by reference; other tools write the copy.
@@ -1083,8 +1086,9 @@ has no fixed capacity, and tools that check free space before writing then go ah
    `target_if_match` without `overwrite: true` is `400`: it would never be checked.
 3. **Delta write.** `PATCH /v1/files/{*path}` with `If-Match` (required) and a librsync
    delta against that version as the body; the server builds the new content from the old
-   object and the delta (S3 part copies for a base of 16 MiB or more) and stores it exactly
-   as a `PUT` of the full content would be. An optional `x-mindmount-content-hash` (also on
+   content and the delta, block by block (a block the delta leaves in place keeps its chunk;
+   every other block is a new chunk), and stores it exactly as a `PUT` of the full content
+   would be. An optional `x-mindmount-content-hash` (also on
    `PUT`) is checked against the result: `422 content_mismatch` stores nothing. It replaced
    an earlier append route. Design: `docs/specs/2026-11-15-large-file-writes.md`.
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after
