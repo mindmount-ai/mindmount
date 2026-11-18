@@ -44,6 +44,7 @@ use mindmount_server::store::batch::{
     BATCH_PREFETCH_SQL, DELETE_NODES_SQL, KEY_HOLDERS_SQL, insert_files_returning_sql,
     update_files_returning_sql,
 };
+use mindmount_server::store::copy::{LOCK_SOURCE_FOR_SHARE_SQL, LOCK_SOURCE_FOR_UPDATE_SQL};
 use mindmount_server::store::files::{READ_BASE_SQL, READ_CONTENT_SQL};
 use mindmount_server::store::folder_versions::{REMOVE_EXPIRED_FOLDERS_SQL, UPDATE_FOLDERS_SQL};
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
@@ -59,8 +60,8 @@ use mindmount_server::store::listing::{
 use mindmount_server::store::moves::LINKS_IN_SUBTREE_SQL;
 use mindmount_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
 use mindmount_server::store::object_queue::{
-    CLAIM_DUE_DELETES_SQL, DELETE_BATCH, LOCK_CLAIMED_SQL, QUEUE_DROPPED_SQL, SETTLE_SQL,
-    TAKE_STALE_UPLOADS_SQL,
+    BACK_OFF_SQL, CLAIM_DUE_DELETES_SQL, DELETE_BATCH, LOCK_CLAIMED_SQL, QUEUE_DROPPED_SQL,
+    SETTLE_SQL, TAKE_STALE_UPLOADS_SQL,
 };
 use mindmount_server::store::purge::{
     LOCK_NODES_SQL as PURGE_LOCK_NODES_SQL, LOCK_VERSIONS_SQL as PURGE_LOCK_VERSIONS_SQL,
@@ -1071,7 +1072,54 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     feed_group_reads_probe_by_key_among_many_tenants(&seeded).await;
     // Last of all: it gives the seeded files more chunk ids, after the statistics were taken.
     unused_chunks_probe_the_gin_index_among_many_tenants(&seeded).await;
-    chunks_check_reads_only_the_tenants_rows(&seeded).await;
+    let minority = chunks_check_reads_only_the_tenants_rows(&seeded).await;
+    // After every seeding: the statistics are as skewed as they get here.
+    copy_locks_probe_the_source_by_key(&seeded, minority).await;
+}
+
+/// A copy locks its source row (`FOR SHARE`, or `FOR UPDATE` onto itself) by its primary
+/// key: for the large tenant, a small one that grew past its statistics, and a small one
+/// among many in its partition. Planned with its values, as a generic plan, and as a generic
+/// plan runs it (a connection's prepared statement settles on one after a few copies).
+async fn copy_locks_probe_the_source_by_key(seeded: &Seeded, minority: TenantId) {
+    let owner = seeded.app.owner_pool().await;
+    for planned in [seeded.tenant, TenantId::new(seeded.spread_tenant), minority] {
+        let file: Uuid = sqlx::query_scalar(
+            "SELECT id FROM nodes WHERE tenant_id = $1 AND kind = 'file' LIMIT 1",
+        )
+        .bind(planned)
+        .fetch_one(owner)
+        .await
+        .unwrap();
+        let mut planner = Planner::open_for(&seeded.app, planned).await;
+        let statements = [
+            ("copy: lock the source", LOCK_SOURCE_FOR_SHARE_SQL),
+            (
+                "copy: lock a source copied onto",
+                LOCK_SOURCE_FOR_UPDATE_SQL,
+            ),
+        ];
+        for (label, sql) in statements {
+            let label = format!("{label} (tenant {planned})");
+            let [custom, generic] = planner
+                .check(&label, sql, |q| q.bind(planned).bind(file))
+                .await;
+            let executed = planner
+                .plan_generic_executed(&label, sql, |q| q.bind(planned).bind(file))
+                .await;
+            for plan in [&custom, &generic, &executed] {
+                assert!(
+                    uses_primary_key(plan, "nodes"),
+                    "{label} is not a primary-key probe:\n{plan:#}"
+                );
+            }
+            assert!(
+                !seq_scans(&executed, "nodes"),
+                "{label}, as a generic plan runs it, reads a partition:\n{executed:#}"
+            );
+        }
+        planner.assert_indexed();
+    }
 }
 
 /// Queued deletes and pending uploads per tenant: one in a hundred due or stale.
@@ -1198,10 +1246,21 @@ async fn queue_statements_probe_by_key(planner: &mut Planner, tenant: TenantId, 
             })
             .await,
     );
+    settled.extend(
+        planner
+            .check("back off failed deletes", BACK_OFF_SQL, |q| {
+                q.bind(tenant)
+                    .bind(ids.clone())
+                    .bind(60.0_f64)
+                    .bind(3_600.0_f64)
+                    .bind(6_i32)
+            })
+            .await,
+    );
     for plan in &settled {
         assert!(
             uses_primary_key(plan, "object_deletes"),
-            "the settle does not find the claimed rows by key:\n{plan:#}"
+            "a settle or back-off does not find the claimed rows by key:\n{plan:#}"
         );
     }
     plans.extend(settled);
@@ -2397,7 +2456,7 @@ const MINORITY_QUEUE_ROWS: i64 = 3;
 /// common case, that scan is an index scan narrowed by `tenant_id`, never the partition read
 /// whole. The large tenant and the spread tenant that grew to 4,000 rows dominate their
 /// partitions, so reading the partition whole is a fair choice for them: they may.
-async fn chunks_check_reads_only_the_tenants_rows(seeded: &Seeded) {
+async fn chunks_check_reads_only_the_tenants_rows(seeded: &Seeded) -> TenantId {
     let minority = seed_crowded_partition(seeded).await;
     let statements = [
         ("check: node manifests", NODE_MANIFESTS_SQL),
@@ -2462,6 +2521,7 @@ async fn chunks_check_reads_only_the_tenants_rows(seeded: &Seeded) {
         }
         tx.rollback().await.unwrap();
     }
+    minority
 }
 
 /// A spread tenant other than the planned one, with a chunked file, a version and a few

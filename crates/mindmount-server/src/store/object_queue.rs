@@ -129,8 +129,8 @@ pub const SETTLE_SQL: &str = "DELETE FROM object_deletes d
             OR d.next_attempt_at = ($3::timestamptz[])[array_position($2::uuid[], d.chunk_id)])";
 
 /// Counts a failed attempt and moves the next one by the backoff: `$3` seconds doubled per
-/// earlier attempt, at most `$4` seconds.
-const BACK_OFF_SQL: &str = "UPDATE object_deletes
+/// earlier attempt, at most `$4` seconds. Each row is found by key (`chunk_id = ANY`).
+pub const BACK_OFF_SQL: &str = "UPDATE object_deletes
      SET attempts = attempts + 1,
          next_attempt_at = now() + make_interval(secs => least($4,
              $3 * power(2.0::float8, least(attempts, $5)::float8)))
