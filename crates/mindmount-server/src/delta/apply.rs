@@ -21,6 +21,12 @@ use crate::ingest::{ExpectedContent, IngestLimits, Ingested, file_too_large, ing
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::node::NodeRow;
 
+/// Most COPY commands one delta may hold. Each COPY that does not continue the one before
+/// costs the server one ranged read of a chunked base, so an unbounded count lets a ~12 MB
+/// delta of 3-byte COPYs force millions of S3 reads. A legitimate edit gives about two COPYs
+/// per changed region, so this allows tens of thousands of regions.
+const MAX_DELTA_COPIES: u64 = 65_536;
+
 /// The version a delta applies to: the file's row as it was read, and its content.
 #[derive(Debug, Clone)]
 pub struct BaseContent {
@@ -130,6 +136,7 @@ pub struct DeltaReader {
     /// A copy not given out yet, which the next copy may extend.
     joined: Option<Range<u64>>,
     base_size: u64,
+    copies: u64,
 }
 
 impl DeltaReader {
@@ -148,6 +155,7 @@ impl DeltaReader {
             events: VecDeque::new(),
             joined: None,
             base_size,
+            copies: 0,
         }
     }
 
@@ -178,6 +186,12 @@ impl DeltaReader {
     /// Joins the copy to the one before when it continues it; otherwise keeps this one and
     /// gives out the one before.
     fn copy(&mut self, offset: u64, len: u64) -> AppResult<Option<Range<u64>>> {
+        self.copies += 1;
+        if self.copies > MAX_DELTA_COPIES {
+            return Err(AppError::invalid_request(format!(
+                "a delta may hold at most {MAX_DELTA_COPIES} COPY commands"
+            )));
+        }
         let end = offset
             .checked_add(len)
             .filter(|end| *end <= self.base_size)
@@ -263,4 +277,42 @@ fn slice(base: &Bytes, range: Range<u64>) -> AppResult<Bytes> {
         .and_then(|start| Ok(start..usize::try_from(range.end)?))
         .map(|range| base.slice(range))
         .map_err(|_| AppError::internal("an inline base range does not fit usize"))
+}
+
+#[cfg(test)]
+mod tests {
+    use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command};
+
+    use super::*;
+
+    /// A delta of `copies` one-byte COPYs, each leaving a gap so none joins the one before.
+    fn delta_of_copies(copies: u64) -> Bytes {
+        let mut delta = DELTA_MAGIC.to_vec();
+        for index in 0..copies {
+            put_copy_command(&mut delta, index * 2, 1);
+        }
+        delta.push(END);
+        Bytes::from(delta)
+    }
+
+    async fn read_all(copies: u64) -> AppResult<u64> {
+        let body = stream::once(async move { Ok(delta_of_copies(copies)) }).boxed();
+        let mut reader = DeltaReader::new(body, None, u64::MAX, copies * 2);
+        let mut spans = 0;
+        while reader.next_span().await?.is_some() {
+            spans += 1;
+        }
+        Ok(spans)
+    }
+
+    #[tokio::test]
+    async fn a_delta_at_the_copy_limit_is_read() {
+        assert_eq!(read_all(MAX_DELTA_COPIES).await.unwrap(), MAX_DELTA_COPIES);
+    }
+
+    #[tokio::test]
+    async fn a_delta_over_the_copy_limit_is_refused() {
+        let error = read_all(MAX_DELTA_COPIES + 1).await.unwrap_err();
+        assert!(error.to_string().contains("COPY commands"), "{error}");
+    }
 }
