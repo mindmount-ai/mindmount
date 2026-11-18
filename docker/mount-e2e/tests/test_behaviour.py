@@ -73,15 +73,15 @@ def test_echo_over_an_existing_file_records_one_change(folder):
     assert operations == ["write", "create"]
 
 
-def test_cat_into_a_new_file_costs_one_upload(folder):
+def test_cat_into_a_new_file_is_one_copy_request(folder):
     put(f"{folder}/src", "content")
     before = requests_of(MOUNT_A)
     sh(f"cat {MOUNT_A}{folder}/src > {MOUNT_A}{folder}/dst")
     sync_mount(MOUNT_A)
-    # The one save is an item of one `batch` request, not a `put`.
+    # cat copies a whole file with copy_file_range, which the mount sends as one copy by reference.
     used = delta(before, requests_of(MOUNT_A))
-    assert used["batch"] == 1 and used["put"] == 0, used
-    assert get(f"{folder}/dst") == b"content"
+    assert used["copy"] == 1 and used["batch"] == 0 and used["put"] == 0, used
+    assert get(f"{folder}/dst") == get(f"{folder}/src") == b"content"
 
 
 def test_mkstemp_fchmod_replace(folder):

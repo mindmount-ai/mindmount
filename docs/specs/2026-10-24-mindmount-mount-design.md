@@ -573,8 +573,8 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     `If-Match`, new key), so the save itself succeeds.
   - A file dirty only from an open with `O_TRUNC`, a plain create or a `truncate` is
     saved at its last `release`, because the shell's `>` closes a duplicate descriptor
-    before the command writes. So `echo two > f` and `cat a > b` record one change on
-    the server, not two.
+    before the command writes. So `echo two > f` records one change on the
+    server, not two. (`cat a > b` of a file on the mount is one copy request, see "Request counts".)
   - **Group commit.** A save at `flush` or `release` does not send at once. A file within the
     known inline limit (the tenant's, learned from each batch answer,
     starting at 256 KiB) with no upload of unknown outcome pending joins a **queue**, and
@@ -693,8 +693,9 @@ Request counts:
 
 | Operation | Write requests |
 |---|---|
-| `cat a > b` (b exists) | one save in a batch (`If-Match`; the truncation and the content are one change) |
-| `cat a > new` | one save in a batch (`If-None-Match: *`) |
+| `cat a > b` (a is a file on the mount, b exists and is truncated) | one `copy` request (`If-Match` on b), no bytes uploaded: cat copies a whole file with `copy_file_range`, and a destination of size 0 with no unsaved bytes takes it by reference |
+| `cat a > new` (a is a file on the mount) | one `copy` request (`If-None-Match: *`), no bytes uploaded |
+| `cat` from a pipe or a non-file into `b` or `new` | one save in a batch (`If-Match` for an existing `b`, `If-None-Match: *` for a new file; the truncation and the content are one change) |
 | `python: open(p, "w").write(s)` | one save in a batch |
 | `printf 'row\n' >> f`, `f` over the inline limit | 1 `PATCH` carrying about the new bytes; nothing downloaded |
 | `printf 'row\n' >> f`, `f` within the inline limit | one save in a batch (the file read from the cache or in one ranged read, saved whole) |

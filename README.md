@@ -706,7 +706,7 @@ How it behaves:
   `mkdir` or `rmdir` in it (or of its own `mkdir`) when that is later than the server's; the
   server gives a folder that exists only through its files no time. A queued save landing
   does not change it.
-- `cat a > b` and `echo two > f` save once. A file changed only by `O_TRUNC`, a plain
+- `echo two > f` saves once, and `cat a > b` of a file on the mount is one copy request with no bytes uploaded. A file changed only by `O_TRUNC`, a plain
   create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
   released, just after `close()` returns. Other mounts and API clients do not see the file
   until its batch is answered (not while another descriptor keeps it open). `>>` onto a file
