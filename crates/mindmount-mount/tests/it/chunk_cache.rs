@@ -219,7 +219,10 @@ async fn the_first_read_fetches_the_manifest_once() {
         .expect("a manifest request");
     tokio::time::sleep(Duration::from_millis(100)).await;
     hold.release();
-    while let Some(joined) = reads.join_next().await {
+    while let Some(joined) = tokio::time::timeout(ARRIVAL_LIMIT, reads.join_next())
+        .await
+        .expect("every read ends once the manifest is answered")
+    {
         let (at, read) = joined.unwrap();
         assert_eq!(&read.unwrap()[..], &data[at..at + 4096]);
     }
