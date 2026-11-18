@@ -839,6 +839,24 @@ async fn a_malformed_mount_message_closes_with_1002() {
     }
 }
 
+/// A message naming more than twice `max_folders` folders ends the connection (1002) before
+/// any folder is looked at, for a subscribe and an unsubscribe alike.
+#[tokio::test]
+async fn a_message_naming_too_many_folders_closes_with_1002() {
+    let app = TestApp::spawn_with(|config| config.feed.max_folders = 1).await;
+    for kind in ["subscribe", "unsubscribe"] {
+        let mut feed = FeedClient::open(&app, Who::Root).await;
+        let cursor = feed.hello().await;
+        feed.send_text(&format!(
+            r#"{{"type":"{kind}","folders":["/a","/b","/c"],"cursor":"{cursor}"}}"#
+        ))
+        .await;
+        let (got, code) = feed.closed().await;
+        assert_eq!(code, close_code::PROTOCOL, "{kind}");
+        assert_eq!(got, [], "{kind}");
+    }
+}
+
 /// The instance's check fails while its database role may not read: only this instance's
 /// role loses `mindmount_app` for a while, so no other test's check is touched. A failed check
 /// sends no cursor; after `FAILED_CHECKS_BEFORE_RESTART` failures in a row every connection

@@ -290,6 +290,9 @@ impl Connection {
         let Ok(message) = serde_json::from_str::<MountMessage>(text.as_str()) else {
             return Err(End::Protocol);
         };
+        if folders_of(&message) > max_folders_per_message(&self.state.config.feed) {
+            return Err(End::Protocol);
+        }
         match message {
             MountMessage::Subscribe { folders, cursor } => {
                 self.budget.spend(folders.len());
@@ -348,6 +351,27 @@ impl Connection {
     }
 }
 
+/// A message may name this many times `max_folders`. A subscribe past `max_folders` is
+/// answered folder by folder with `limit`, so a mount that is slightly over still gets its
+/// refusals; the factor only ends a message made to cost work.
+const MESSAGE_FOLDERS_FACTOR: usize = 2;
+
+/// The most folders one mount message may name before the connection ends with a protocol
+/// error.
+fn max_folders_per_message(config: &FeedConfig) -> usize {
+    config.max_folders.saturating_mul(MESSAGE_FOLDERS_FACTOR)
+}
+
+/// How many folders a mount message names. The budget and the check task would otherwise
+/// work on every one before any limit applies.
+fn folders_of(message: &MountMessage) -> usize {
+    match message {
+        MountMessage::Subscribe { folders, .. } | MountMessage::Unsubscribe { folders } => {
+            folders.len()
+        }
+    }
+}
+
 fn failed(error: crate::error::AppError) -> End {
     tracing::warn!(error = %error.report(), "a feed connection could not answer its mount");
     End::Failed
@@ -394,5 +418,33 @@ impl Budget {
     /// A message counts as one folder at least.
     fn spend(&mut self, folders: usize) {
         self.left = self.left.saturating_sub(folders.max(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folders(count: usize) -> Vec<FsPath> {
+        vec![FsPath::root(); count]
+    }
+
+    #[test]
+    fn a_message_is_counted_by_its_folders_and_limited_to_twice_max_folders() {
+        let config = FeedConfig {
+            max_folders: 3,
+            ..FeedConfig::default()
+        };
+        let limit = max_folders_per_message(&config);
+        assert_eq!(limit, 6);
+        let at = MountMessage::Unsubscribe {
+            folders: folders(limit),
+        };
+        let over = MountMessage::Subscribe {
+            folders: folders(limit + 1),
+            cursor: String::new(),
+        };
+        assert!(folders_of(&at) <= limit);
+        assert!(folders_of(&over) > limit);
     }
 }
