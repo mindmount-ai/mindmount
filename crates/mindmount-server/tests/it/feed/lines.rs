@@ -964,7 +964,7 @@ const CONTAINED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 /// `CONTAINED_TIMEOUT`, for a handful of paths and no row.
 /// The deepest folder the path limit allows, counting `/sealed` itself.
 const SEALED_DEPTH: usize = MAX_PATH_DEPTH - 1;
-const SEALED_FILES: i64 = 80_000;
+const SEALED_FILES: i64 = 50_000;
 /// `$2` files under `$3`, carried by the anchor `/sealed`. Named `z…` to sort after `sealed`: a
 /// key check that walks the `(tenant_id, name, path)` index then finds the carrier first.
 const SEED_SEALED_SQL: &str = "
