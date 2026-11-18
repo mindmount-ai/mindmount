@@ -813,7 +813,8 @@ retries include reading the response body: a connection cut after the headers is
 retried the same way.
 
 **Keys and lost answers in the queue.** Each queued item carries a key, kept with its entry.
-After a lost answer (timeout, dropped connection, `5xx` after the client's retries) every item
+After a lost answer (timeout, dropped connection, `5xx` after the client's retries, or a `2xx`
+whose body cannot be read, which proves the batch landed) every item
 keeps its key and stays queued, and waiters get the error (`EIO` or `ETIMEDOUT`): a batch that
 fails as a whole fails every `fsync` waiting on it, including that of a file still queued behind
 it. The sender
