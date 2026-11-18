@@ -48,11 +48,12 @@ impl Model {
 
 /// Every rule of the content invariant:
 /// - every version still in its window, except a delete version, has its own content;
-/// - every node and version that names one key holds the same block hashes and content hash
-///   for it: a key is never copied without its blocks;
-/// - each object under the tenant prefix is referenced by a node or a version, or is exactly
-///   one pending upload or one queued delete, never two of those; every key a node or a
-///   version references is in the bucket, and neither pending nor queued;
+/// - every node and version that names one chunk id holds the same block hash for it: a
+///   chunk is never copied without its block's hash;
+/// - each object under the tenant prefix is held by a node or a version, pending, or queued
+///   for delete; every chunk id a node or a version holds is in the bucket and not pending,
+///   and may also be queued (by design: the delete worker checks a queued id against its
+///   holders before it deletes);
 /// - every live file whose folder is versioned now has a pointer naming its one version that
 ///   has not ended, and every version that has not ended is named by its live file's pointer
 ///   (a delete or a later change always ends it);
