@@ -243,12 +243,12 @@ impl Harness {
         self.core.request_counts()
     }
 
-    /// Waits until at least `ranges` ranged GETs were sent since `before` and no chunk fetch
+    /// Waits until at least `ranges` ranged GETs were sent since `before` and no range fetch
     /// is in flight: the read-ahead those reads started has finished.
     pub async fn wait_for_read_ahead(&self, before: &RequestCounts, ranges: u64) {
         wait_until("the read-ahead", || {
             self.counts().since(before)[RequestKind::Range] >= ranges
-                && self.core.chunk_fetches_in_flight() == 0
+                && self.core.range_fetches_in_flight() == 0
         })
         .await;
     }

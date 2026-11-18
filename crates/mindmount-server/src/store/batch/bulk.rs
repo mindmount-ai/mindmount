@@ -17,7 +17,6 @@ use uuid::Uuid;
 use super::prefetch::{LinkToFile, PrefetchInput, prefetch_rows};
 use super::run::{ItemDone, WriteMode, if_match_precondition, put_precondition, run_one_by_one};
 use crate::app::AppState;
-use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Stored, content_hash_of};
 use crate::store::access::{Access, Need, Readable, check_requested_path};
@@ -33,7 +32,7 @@ use crate::store::idempotency::{
 use crate::store::ids::TenantId;
 use crate::store::media::guess_media_type;
 use crate::store::node::{FILE_RETURNING, LockedFile, NodeRow};
-use crate::store::object_queue::release_keys;
+use crate::store::object_queue::queue_dropped;
 use crate::store::operation::Operation;
 use crate::store::resolver::Resolved;
 use crate::store::versions::{HistoryWrites, MergeItem, NewVersion, try_merge_many};
@@ -74,7 +73,7 @@ pub fn update_files_returning_sql() -> String {
 pub fn insert_files_returning_sql() -> String {
     format!(
         "INSERT INTO nodes AS n ({NEW_FILE_COLUMNS})
-         SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::text, NULL::bytea,
+         SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::uuid[], NULL::bytea,
                 u.hash, u.size, u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bytea[],
                      $7::bigint[], $8::text[], $9::jsonb[], $10::text[])
@@ -229,8 +228,8 @@ struct CheckedPut<'a> {
     size: i64,
     /// The file it replaces; `None` for a new file.
     existing: Option<NodeId>,
-    /// The S3 object of the content it replaces, read under the row lock.
-    replaced_key: Option<BlobKey>,
+    /// The chunk ids of the content it replaces, read under the row lock.
+    replaced_ids: Option<Vec<Uuid>>,
     /// The replaced file's newest version, read under the row lock.
     newest: Option<ChangeId>,
 }
@@ -260,14 +259,14 @@ impl CheckedPut<'_> {
     fn text(&self) -> Option<&str> {
         match &self.stored {
             Stored::Text(text) => Some(text),
-            Stored::Bytes(_) | Stored::Blob(_) => None,
+            Stored::Bytes(_) | Stored::Chunks(_) => None,
         }
     }
 
     fn bytes(&self) -> Option<&[u8]> {
         match &self.stored {
             Stored::Bytes(bytes) => Some(bytes),
-            Stored::Text(_) | Stored::Blob(_) => None,
+            Stored::Text(_) | Stored::Chunks(_) => None,
         }
     }
 }
@@ -279,8 +278,8 @@ struct CheckedDelete<'a> {
     node: &'a NodeRow,
     /// The links to the file, which the foreign-key cascade removes with it.
     links: Vec<LinkToFile>,
-    /// The S3 object of its content, read under the row lock.
-    object_key: Option<BlobKey>,
+    /// The chunk ids of its content, read under the row lock.
+    chunk_ids: Option<Vec<Uuid>>,
     /// Its newest version, read under the row lock.
     newest: Option<ChangeId>,
 }
@@ -555,7 +554,7 @@ impl ItemCheck<'_, '_, '_> {
             hash: content_hash_of(body),
             size,
             existing: existing.map(|(id, _)| id),
-            replaced_key: existing.and_then(|(_, locked)| locked.object_key.clone()),
+            replaced_ids: existing.and_then(|(_, locked)| locked.chunk_ids.clone()),
             newest: existing.and_then(|(_, locked)| locked.history_change_id),
         })))
     }
@@ -606,7 +605,7 @@ impl ItemCheck<'_, '_, '_> {
             resolved,
             node,
             links: self.prefetched.links_to(node.id),
-            object_key: locked.object_key.clone(),
+            chunk_ids: locked.chunk_ids.clone(),
             newest: locked.history_change_id,
         })))
     }
@@ -785,7 +784,7 @@ async fn write_checked(
         links: &links,
         changes: &changes,
     };
-    record_batch_history(conn, op, settings.delete_grace, &history).await?;
+    record_batch_history(conn, op, &history).await?;
     Ok(done)
 }
 
@@ -805,13 +804,12 @@ struct BatchHistory<'b, 'a> {
 /// the saves that may merge, one insert for the new versions (creates, saves that did not
 /// merge, delete versions), one statement to end the newest version of the items not
 /// versioned now, one for the folders a create or a delete starts or ends, and last one
-/// release of the keys that lost a reference. A batch's content is inline, so it adds no key
-/// reference and takes no key lock up front: the release locks its own keys. A batch outside
-/// every versioned folder, whose files hold no S3 object and no version, runs none of them.
+/// queueing of the chunk ids its rows dropped. A batch's content is inline, so it adds no
+/// chunk id. A batch outside every versioned folder, whose files hold no chunks and no
+/// version, runs none of them.
 async fn record_batch_history(
     conn: &mut PgConnection,
     op: &Operation,
-    delete_grace: Duration,
     history: &BatchHistory<'_, '_>,
 ) -> AppResult<()> {
     let tenant = op.tenant;
@@ -893,19 +891,16 @@ async fn record_batch_history(
         update_folders(conn, tenant, last, &folders, FolderEnds::NONE_REMOVED).await?;
     }
 
-    let mut released: Vec<&BlobKey> = deletes
+    // A batch's content is inline, so every id its rows held is dropped.
+    let dropped: Vec<Uuid> = deletes
         .iter()
-        .filter_map(|delete| delete.object_key.as_ref())
-        .chain(puts.iter().filter_map(|put| put.replaced_key.as_ref()))
+        .filter_map(|delete| delete.chunk_ids.as_deref())
+        .chain(puts.iter().filter_map(|put| put.replaced_ids.as_deref()))
+        .flatten()
+        .copied()
+        .chain(merged.values().flatten().copied())
         .collect();
-    let mut seen: HashSet<&BlobKey> = released.iter().copied().collect();
-    for key in merged.values().flatten() {
-        if seen.insert(key) {
-            released.push(key);
-        }
-    }
-    release_keys(conn, tenant, &released, delete_grace).await?;
-    Ok(())
+    queue_dropped(conn, tenant, &dropped).await
 }
 
 fn written_node<'w>(

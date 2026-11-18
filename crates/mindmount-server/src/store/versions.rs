@@ -1,9 +1,9 @@
 //! Versions on the write path (spec 5). A version holds its own content: a copy of the inline
-//! bytes, or the same S3 key as the live file had (never an S3 copy). Every new version
-//! becomes the file's newest (`nodes.history_change_id`) and ends the one before it.
+//! bytes, or a copy of the live file's manifest (its chunks are shared, never copied in S3).
+//! Every new version becomes the file's newest (`nodes.history_change_id`) and ends the one
+//! before it.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ChangeId, NodeId};
@@ -13,11 +13,11 @@ use sqlx::PgConnection;
 
 use super::history_policy::{HistoryPolicy, parent_path};
 use super::node::LockedFile;
-use super::object_queue::release_keys;
-use crate::blobs::BlobKey;
+use super::object_queue::queue_dropped;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use mindmount_proto::content_hash::ContentHash;
+use uuid::Uuid;
 
 /// A version a change makes, as `record_versions` writes it.
 #[derive(Debug, Clone)]
@@ -41,10 +41,8 @@ pub struct NewVersion<'a> {
 
 /// Records `new` in one statement: ends the previous newest version if it is still current,
 /// inserts the version with a copy of the node's content from its row (none for a delete),
-/// and points the node at it (not for a delete: the row is gone). Run after the node write.
-/// When the node's content is in S3, the caller holds the key's lock (`lock_keys`), and the
-/// statement copies the key only if it is not queued; otherwise nothing is written and the
-/// change fails with `unavailable`.
+/// and points the node at it (not for a delete: the row is gone). Run after the node write,
+/// under the node row lock the write holds: the chunk ids are copied from a held row.
 pub async fn record_version(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -72,18 +70,18 @@ pub async fn record_version(
         .await
         .db("record_version")?;
     if inserted == 0 {
-        return Err(content_released());
+        return Err(no_version_written());
     }
     Ok(())
 }
 
-fn content_released() -> AppError {
-    AppError::unavailable("the file's content was released while its version was written; retry")
+fn no_version_written() -> AppError {
+    AppError::internal("a version's file row was not found where its write left it")
 }
 
 /// One statement: `previous` ends the version the node pointed at (`$12`) as of this change
 /// if it is still current; `inserted` copies the node's content from its row (inline bytes,
-/// or the key if it is not queued); `pointer` points the node at the new version. A version
+/// or its manifest); `pointer` points the node at the new version. A version
 /// that ends at its start (`$11`) is superseded by its own change.
 const RECORD_VERSION_SQL: &str = "WITH previous AS (
          UPDATE versions SET superseded_by = $2,
@@ -91,19 +89,16 @@ const RECORD_VERSION_SQL: &str = "WITH previous AS (
          WHERE tenant_id = $1 AND change_id = $12 AND superseded_by IS NULL
      ), inserted AS (
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_blocks, content_hash, size_bytes,
+                               chunk_ids, content_blocks, content_hash, size_bytes,
                                window_days, policy_node_id, updated_at, superseded_by, expires_at)
          SELECT $1, $2, $3, $4, $5, $6,
-                CASE WHEN n.object_key IS NULL
+                CASE WHEN n.chunk_ids IS NULL
                      THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-                n.object_key, n.content_blocks, $7, $8, $9, $10, now(),
+                n.chunk_ids, n.content_blocks, $7, $8, $9, $10, now(),
                 CASE WHEN $11 THEN $2::bigint END,
                 CASE WHEN $11 THEN now() + make_interval(days => $9) END
          FROM nodes n
          WHERE n.tenant_id = $1 AND n.id = $3
-           AND (n.object_key IS NULL OR NOT EXISTS (
-               SELECT 1 FROM object_deletes d
-               WHERE d.tenant_id = $1 AND d.object_key = n.object_key))
          RETURNING change_id
      ), pointer AS (
          UPDATE nodes SET history_change_id = i.change_id
@@ -118,7 +113,7 @@ const RECORD_DELETE_VERSION_SQL: &str = "WITH previous AS (
          WHERE tenant_id = $1 AND change_id = $12 AND superseded_by IS NULL
      ), inserted AS (
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_blocks, content_hash, size_bytes,
+                               chunk_ids, content_blocks, content_hash, size_bytes,
                                window_days, policy_node_id, updated_at, superseded_by, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, NULL, $7, $8, $9, $10, now(),
                  CASE WHEN $11 THEN $2::bigint END,
@@ -138,10 +133,9 @@ pub(crate) fn source_gone(subject: &str) -> AppError {
 
 /// Records every version of `rows` in one statement, after their node writes: each ends the
 /// version its file pointed at if still current, copies its node's content from its row
-/// (inline bytes, or the S3 key; none for a delete), and becomes the file's newest (not a
-/// delete: the row is gone). The caller holds the locks of every key a row copies (`lock_keys`)
-/// and the statement copies a key only if it is not queued; if one was queued meanwhile,
-/// nothing is written and the change fails with `unavailable`. No statement for no row.
+/// (inline bytes, or its manifest; none for a delete), and becomes the file's newest (not a
+/// delete: the row is gone). The caller holds every node row a version copies from. No
+/// statement for no row.
 pub async fn record_versions(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -181,14 +175,14 @@ pub async fn record_versions(
         .await
         .db("record_versions")?;
     if usize::try_from(inserted).ok() != Some(rows.len()) {
-        return Err(content_released());
+        return Err(no_version_written());
     }
     Ok(())
 }
 
 /// One statement: `previous` ends the version each file pointed at (`previous`) as of its
 /// change if it is still current; `inserted` copies each node's content from its row (inline
-/// bytes, or the key if it is not queued; nothing for a delete); `pointer` points each node
+/// bytes, or its manifest; nothing for a delete); `pointer` points each node
 /// but a deleted one at its new version. A version that ends at its start (`ends`) is
 /// superseded by its own change.
 pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
@@ -204,21 +198,18 @@ pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
          WHERE v.tenant_id = $1 AND v.change_id = r.previous AND v.superseded_by IS NULL
      ), inserted AS (
          INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
-                               object_key, content_blocks, content_hash, size_bytes,
+                               chunk_ids, content_blocks, content_hash, size_bytes,
                                window_days, policy_node_id, updated_at, superseded_by, expires_at)
          SELECT $1, r.change_id, r.node_id, r.path, r.parent_path, r.kind,
-                CASE WHEN n.object_key IS NULL
+                CASE WHEN n.chunk_ids IS NULL
                      THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-                n.object_key, n.content_blocks, r.hash, r.size, r.window_days,
+                n.chunk_ids, n.content_blocks, r.hash, r.size, r.window_days,
                 r.policy_node_id, now(),
                 CASE WHEN r.ends THEN r.change_id END,
                 CASE WHEN r.ends THEN now() + make_interval(days => r.window_days) END
          FROM r
          LEFT JOIN nodes n ON n.tenant_id = $1 AND n.id = r.node_id AND r.kind <> 'delete'
-         WHERE r.kind = 'delete'
-            OR (n.id IS NOT NULL AND (n.object_key IS NULL OR NOT EXISTS (
-                SELECT 1 FROM object_deletes d
-                WHERE d.tenant_id = $1 AND d.object_key = n.object_key)))
+         WHERE r.kind = 'delete' OR n.id IS NOT NULL
          RETURNING change_id, node_id, kind
      ), pointer AS (
          UPDATE nodes SET history_change_id = i.change_id
@@ -231,19 +222,18 @@ pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeOutcome {
     NotMerged,
-    /// The save replaced the newest version's content; the key that version held before, if
-    /// any, lost a reference.
+    /// The save replaced the newest version's content; the chunk ids that version held
+    /// before (none for inline content) left it.
     Merged {
-        replaced_key: Option<BlobKey>,
+        replaced_ids: Vec<Uuid>,
     },
 }
 
 /// Merges a save into the file's newest version when the merge rule holds (spec 5): the
 /// version is current, a save started it, by `actor`, in the same clock minute (database
-/// clock, transaction start). The version's content copy, key, hash, size and `updated_at`
-/// are replaced from the node row; run after the node write, for a save of a file whose
-/// folder is versioned now (never a restore). When the node's new content is in S3, the
-/// caller holds its key lock.
+/// clock, transaction start). The version's content copy, manifest, hash, size and
+/// `updated_at` are replaced from the node row, which the save holds; run after the node
+/// write, for a save of a file whose folder is versioned now (never a restore).
 pub async fn try_merge(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -254,7 +244,7 @@ pub async fn try_merge(
     let Some(newest) = locked.history_change_id else {
         return Ok(MergeOutcome::NotMerged);
     };
-    let merged: Option<Option<BlobKey>> = sqlx::query_scalar(MERGE_SQL)
+    let merged: Option<Option<Vec<Uuid>>> = sqlx::query_scalar(MERGE_SQL)
         .bind(tenant)
         .bind(newest)
         .bind(actor)
@@ -263,15 +253,17 @@ pub async fn try_merge(
         .await
         .db("try_merge")?;
     Ok(match merged {
-        Some(replaced_key) => MergeOutcome::Merged { replaced_key },
+        Some(replaced) => MergeOutcome::Merged {
+            replaced_ids: replaced.unwrap_or_default(),
+        },
         None => MergeOutcome::NotMerged,
     })
 }
 
-/// The merge rule is the `target` condition; the old key is read there, in the statement
-/// that replaces it. A key that was queued meanwhile is never copied: no merge then.
+/// The merge rule is the `target` condition; the old chunk ids are read there, in the
+/// statement that replaces them, under the version's row lock.
 pub const MERGE_SQL: &str = "WITH target AS (
-         SELECT v.change_id, v.object_key AS old_key FROM versions v
+         SELECT v.change_id, v.chunk_ids AS old_ids FROM versions v
          JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
          WHERE v.tenant_id = $1 AND v.change_id = $2 AND v.node_id = $4
            AND v.superseded_by IS NULL AND v.kind = 'save' AND c.actor = $3
@@ -279,16 +271,14 @@ pub const MERGE_SQL: &str = "WITH target AS (
          FOR UPDATE OF v
      )
      UPDATE versions v
-     SET content = CASE WHEN n.object_key IS NULL
+     SET content = CASE WHEN n.chunk_ids IS NULL
                         THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-         object_key = n.object_key, content_blocks = n.content_blocks,
+         chunk_ids = n.chunk_ids, content_blocks = n.content_blocks,
          content_hash = n.content_hash,
          size_bytes = n.size_bytes, updated_at = now()
      FROM target t, nodes n
      WHERE v.tenant_id = $1 AND v.change_id = t.change_id AND n.tenant_id = $1 AND n.id = $4
-       AND (n.object_key IS NULL OR NOT EXISTS (
-           SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = n.object_key))
-     RETURNING t.old_key";
+     RETURNING t.old_ids";
 
 /// A save that may merge into its file's newest version, for `try_merge_many`.
 #[derive(Debug, Clone, Copy)]
@@ -301,23 +291,23 @@ pub struct MergeItem<'a> {
 
 /// Merges each save into its file's newest version when the merge rule holds (spec 5), in one
 /// statement: the version is current, a save started it, by the item's actor, in the same
-/// clock minute (database clock, transaction start). The version's content copy, key, hash,
-/// size and `updated_at` are replaced from the node row; run after the node writes, for saves
-/// of files whose folder is versioned now (never a restore). When a node's new content is in
-/// S3, the caller holds its key lock. Returns the merged files, each with the key its version
-/// held before (which lost a reference). No statement for no item.
+/// clock minute (database clock, transaction start). The version's content copy, manifest,
+/// hash, size and `updated_at` are replaced from the node row, which the caller holds; run
+/// after the node writes, for saves of files whose folder is versioned now (never a restore).
+/// Returns the merged files, each with the chunk ids its version held before (which left
+/// it). No statement for no item.
 pub async fn try_merge_many(
     conn: &mut PgConnection,
     tenant: TenantId,
     items: &[MergeItem<'_>],
-) -> AppResult<HashMap<NodeId, Option<BlobKey>>> {
+) -> AppResult<HashMap<NodeId, Vec<Uuid>>> {
     if items.is_empty() {
         return Ok(HashMap::new());
     }
     let newest: Vec<ChangeId> = items.iter().map(|item| item.newest).collect();
     let nodes: Vec<NodeId> = items.iter().map(|item| item.node).collect();
     let actors: Vec<&str> = items.iter().map(|item| item.actor).collect();
-    let merged: Vec<(NodeId, Option<BlobKey>)> = sqlx::query_as(MERGE_MANY_SQL)
+    let merged: Vec<(NodeId, Option<Vec<Uuid>>)> = sqlx::query_as(MERGE_MANY_SQL)
         .bind(tenant)
         .bind(&newest)
         .bind(&nodes)
@@ -325,15 +315,18 @@ pub async fn try_merge_many(
         .fetch_all(&mut *conn)
         .await
         .db("try_merge_many")?;
-    Ok(merged.into_iter().collect())
+    Ok(merged
+        .into_iter()
+        .map(|(node, ids)| (node, ids.unwrap_or_default()))
+        .collect())
 }
 
-/// The merge rule is the `target` condition, per item; the old key is read there, in the
-/// statement that replaces it. A key that was queued meanwhile is never copied: no merge then.
+/// The merge rule is the `target` condition, per item; the old chunk ids are read there, in
+/// the statement that replaces them, under the version's row lock.
 pub const MERGE_MANY_SQL: &str = "WITH m AS (
          SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[]) AS m(newest, node_id, actor)
      ), target AS (
-         SELECT v.change_id, v.node_id, v.object_key AS old_key FROM m
+         SELECT v.change_id, v.node_id, v.chunk_ids AS old_ids FROM m
          JOIN versions v ON v.tenant_id = $1 AND v.change_id = m.newest AND v.node_id = m.node_id
          JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
          WHERE v.superseded_by IS NULL AND v.kind = 'save' AND c.actor = m.actor
@@ -341,17 +334,15 @@ pub const MERGE_MANY_SQL: &str = "WITH m AS (
          FOR UPDATE OF v
      )
      UPDATE versions v
-     SET content = CASE WHEN n.object_key IS NULL
+     SET content = CASE WHEN n.chunk_ids IS NULL
                         THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
-         object_key = n.object_key, content_blocks = n.content_blocks,
+         chunk_ids = n.chunk_ids, content_blocks = n.content_blocks,
          content_hash = n.content_hash,
          size_bytes = n.size_bytes, updated_at = now()
      FROM target t, nodes n
      WHERE v.tenant_id = $1 AND v.change_id = t.change_id AND n.tenant_id = $1
        AND n.id = t.node_id
-       AND (n.object_key IS NULL OR NOT EXISTS (
-           SELECT 1 FROM object_deletes d WHERE d.tenant_id = $1 AND d.object_key = n.object_key))
-     RETURNING t.node_id, t.old_key";
+     RETURNING t.node_id, t.old_ids";
 
 /// A file whose newest version a change ends, for `end_newest_many`.
 #[derive(Debug, Clone, Copy)]
@@ -486,63 +477,40 @@ pub async fn end_newest(
     Ok(())
 }
 
-/// The key the version `change_id` holds, read ahead of the key locks of a write that adds
-/// a reference, so a merge's replaced key is locked with the rest.
-pub async fn version_key(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    change_id: ChangeId,
-) -> AppResult<Option<BlobKey>> {
-    let key: Option<Option<BlobKey>> = sqlx::query_scalar(
-        "SELECT object_key FROM versions WHERE tenant_id = $1 AND change_id = $2",
-    )
-    .bind(tenant)
-    .bind(change_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .db("version_key")?;
-    Ok(key.flatten())
-}
-
 /// What `release` removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Released {
     /// Versions removed.
     pub count: u64,
-    /// The content they held: inline bytes, plus the size of each S3 key (a key that several
-    /// versions share counts once per version).
+    /// The logical bytes they held: inline bytes, plus each chunked version's size (chunks
+    /// that several versions share count once per version). What a release frees in object
+    /// storage is known only when the delete worker deletes.
     pub bytes: u64,
-    /// The size of the objects queued for deletion: the keys no node and no version
-    /// references any more.
-    pub bytes_queued: u64,
 }
 
 impl Released {
     pub fn add(&mut self, other: Self) {
         self.count += other.count;
         self.bytes += other.bytes;
-        self.bytes_queued += other.bytes_queued;
     }
 }
 
 /// A removed version, as `RELEASE_VERSIONS_SQL` returns it.
 #[derive(sqlx::FromRow)]
 struct RemovedVersion {
-    object_key: Option<BlobKey>,
+    chunk_ids: Option<Vec<Uuid>>,
     bytes: i64,
 }
 
 /// Removes `versions` for expiry and purge (spec 6): their rows (inline bytes go with them),
 /// the pointer of a live file that names one (a moved-out file whose window passed), then
-/// `release_keys` for their keys, which queues only a key that no node and no other version
-/// references. Every version holds its own content, so removing any of them never touches
-/// another's. The caller holds the rows: the node rows, then the version rows; the key locks
-/// come last, inside `release_keys`.
+/// queues every chunk id they held (`queue_dropped`: one statement, no cap and no lock),
+/// whether or not another row still holds it, since the delete worker checks. The caller
+/// holds the rows: the node rows, then the version rows; the queue rows come last.
 pub async fn release(
     conn: &mut PgConnection,
     tenant: TenantId,
     versions: &[ChangeId],
-    grace: Duration,
 ) -> AppResult<Released> {
     if versions.is_empty() {
         return Ok(Released::default());
@@ -553,45 +521,43 @@ pub async fn release(
         .fetch_all(&mut *conn)
         .await
         .db("release_versions")?;
-    let mut key_sizes: HashMap<&BlobKey, u64> = HashMap::new();
-    let mut bytes = 0;
-    for version in &removed {
-        let size = u64::try_from(version.bytes).unwrap_or_default();
-        bytes += size;
-        if let Some(key) = &version.object_key {
-            key_sizes.insert(key, size);
-        }
-    }
-    let keys: Vec<&BlobKey> = key_sizes.keys().copied().collect();
-    let queued = release_keys(conn, tenant, &keys, grace).await?;
-    Ok(Released {
+    let released = Released {
         count: removed.len() as u64,
-        bytes,
-        bytes_queued: queued.iter().filter_map(|key| key_sizes.get(key)).sum(),
-    })
+        bytes: removed
+            .iter()
+            .map(|version| u64::try_from(version.bytes).unwrap_or_default())
+            .sum(),
+    };
+    let dropped: Vec<Uuid> = removed
+        .into_iter()
+        .filter_map(|version| version.chunk_ids)
+        .flatten()
+        .collect();
+    queue_dropped(conn, tenant, &dropped).await?;
+    Ok(released)
 }
 
 /// Deletes the versions `$2` and clears each live file's pointer that names one of them
 /// (found by the version's node, under the node row lock the caller holds). Returns each
-/// removed version's key and its content size: the inline bytes, or the object's size.
+/// removed version's chunk ids and its logical size: the inline bytes, or the file's size.
 pub const RELEASE_VERSIONS_SQL: &str = "WITH removed AS (
          DELETE FROM versions
          WHERE tenant_id = $1 AND change_id = ANY($2::bigint[])
-         RETURNING change_id, node_id, object_key,
-                   CASE WHEN object_key IS NULL THEN coalesce(octet_length(content), 0)::bigint
+         RETURNING change_id, node_id, chunk_ids,
+                   CASE WHEN chunk_ids IS NULL THEN coalesce(octet_length(content), 0)::bigint
                         ELSE coalesce(size_bytes, 0) END AS bytes
      ), cleared AS (
          UPDATE nodes n SET history_change_id = NULL
          FROM removed r
          WHERE n.tenant_id = $1 AND n.id = r.node_id AND n.history_change_id = r.change_id
      )
-     SELECT object_key, bytes FROM removed";
+     SELECT chunk_ids, bytes FROM removed";
 
-/// The content a restore writes back: a version's key with its block hashes, or its own
-/// inline bytes.
+/// The content a restore writes back: a version's manifest (its chunk ids and block hashes),
+/// or its own inline bytes.
 #[derive(Debug, sqlx::FromRow)]
 pub struct SourceVersion {
-    pub object_key: Option<BlobKey>,
+    pub chunk_ids: Option<Vec<Uuid>>,
     pub content_blocks: Option<Vec<u8>>,
     pub content: Option<Vec<u8>>,
     pub content_hash: Option<ContentHash>,
@@ -600,9 +566,8 @@ pub struct SourceVersion {
 
 /// Locks a restore's source version `FOR SHARE` and reads its content. Held to the end of
 /// the write, so expiry (`SKIP LOCKED`) skips the row and purge waits for it while the
-/// restore adds its reference to the key.
-pub const LOCK_SOURCE_VERSION_SQL: &str =
-    "SELECT object_key, content_blocks, content, content_hash,
+/// restore copies its chunk ids: the invariant's held row.
+pub const LOCK_SOURCE_VERSION_SQL: &str = "SELECT chunk_ids, content_blocks, content, content_hash,
             size_bytes
      FROM versions WHERE tenant_id = $1 AND change_id = $2 AND kind <> 'delete'
      FOR SHARE";
@@ -629,7 +594,7 @@ pub const READ_VERSION_CONTENT_SQL: &str =
     "SELECT content FROM versions WHERE tenant_id = $1 AND change_id = $2";
 
 /// The inline bytes a version holds, for a read at a moment. A version whose content is in S3
-/// is read through its key instead.
+/// is read through its manifest instead.
 pub async fn read_inline_content(
     conn: &mut PgConnection,
     tenant: TenantId,

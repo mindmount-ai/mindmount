@@ -159,6 +159,36 @@ async fn a_retried_put_replays_the_first_result_and_writes_once() {
     );
 }
 
+/// A replay returns the first answer as it was given: a retry that adds `?manifest` gets no
+/// manifest, which is why a retry under one key must send the same flags.
+#[tokio::test]
+async fn a_retry_that_adds_manifest_replays_the_first_answer_without_one() {
+    let app = TestApp::spawn().await;
+    let base = etag_of(&app.root().put_text("/k.md", "v1").await);
+    let key = Uuid::new_v4();
+
+    let first = put_if_match(&app.root(), "/k.md", &base, "v2", key).await;
+    assert_eq!(first.status(), 200);
+    let first_etag = etag_of(&first);
+
+    let retry = keyed(
+        app.root()
+            .request(Method::PUT, &Actor::file_url("/k.md"))
+            .query(&[("manifest", "")])
+            .header("if-match", base.as_str())
+            .body("v2"),
+        key,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(retry.status(), 200);
+    assert_eq!(etag_of(&retry), first_etag);
+    let body: serde_json::Value = retry.json().await.unwrap();
+    assert!(body.get("manifest").is_none(), "{body}");
+    assert_eq!(body["version"], 2, "{body}");
+}
+
 #[tokio::test]
 async fn a_retried_exclusive_create_replays_201() {
     let app = TestApp::spawn().await;

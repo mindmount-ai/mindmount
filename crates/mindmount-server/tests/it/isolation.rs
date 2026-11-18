@@ -233,15 +233,6 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         )
         .await;
     }
-    let presigned = b.request(
-        Method::GET,
-        "/v1/files/{*path}",
-        &format!("{}?redirect=presigned", Actor::file_url(BLOB_PATH)),
-    );
-    let presigned = presigned.send().await.unwrap();
-    assert!(presigned.headers().get("location").is_none());
-    // no presigned URL for A's blob
-    common::assert_refused(presigned, 404, ErrorCode::NotFound).await;
     common::assert_refused(
         sent(b.file(Method::DELETE, SECRET_PATH)).await,
         404,
@@ -663,8 +654,8 @@ async fn assert_tenant_a_intact(a: &Probe<'_>, before: &TenantAState) {
     );
 }
 
-/// The object key of a file whose content is `fill` repeated, in `tenant`.
-async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
+/// The chunk ids of a file whose content is `fill` repeated, in `tenant`.
+async fn chunk_ids(app: &TestApp, tenant: &str, fill: u8) -> Vec<uuid::Uuid> {
     let tenant = app
         .state
         .tenants
@@ -672,46 +663,29 @@ async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
         .await
         .unwrap();
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let key = sqlx::query_scalar(
-        "SELECT object_key FROM nodes WHERE content_hash = $1 AND object_key IS NOT NULL",
+    let ids = sqlx::query_scalar(
+        "SELECT chunk_ids FROM nodes WHERE content_hash = $1 AND chunk_ids IS NOT NULL",
     )
     .bind(content_hash_of(&vec![fill; BLOB_SIZE]))
     .fetch_one(&mut *tx)
     .await
     .unwrap();
     tx.rollback().await.unwrap();
-    key
+    ids
 }
 
-/// Follows `?redirect=presigned` by hand: the redirect must name `expected_key`, and the
-/// presigned URL must serve `fill` bytes.
-async fn assert_presigned_serves(probe: &Probe<'_>, expected_key: &str, fill: u8) {
-    let no_redirect = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let url = probe.app.url(&format!(
-        "{}?redirect=presigned",
-        Actor::file_url(BLOB_PATH)
-    ));
-    let response = no_redirect
-        .get(url)
+/// A read of the blob path as `probe` serves `fill` bytes, from its own tenant's chunks.
+async fn assert_read_serves(probe: &Probe<'_>, fill: u8) {
+    let response = probe
+        .app
+        .client
+        .get(probe.app.url(&Actor::file_url(BLOB_PATH)))
         .bearer_auth(&probe.token)
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 302);
-    let location = response.headers()["location"].to_str().unwrap().to_owned();
-    assert!(
-        location.contains(expected_key),
-        "{location} does not name {expected_key}"
-    );
-    let body = reqwest::get(&location)
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.bytes().await.unwrap();
     assert!(body.len() == BLOB_SIZE && body.iter().all(|byte| *byte == fill));
 }
 
@@ -722,11 +696,11 @@ async fn probe_names_b_now_owns(a: &Probe<'_>, b: &Probe<'_>, b_tenant: &str) {
         .file(Method::PUT, BLOB_PATH)
         .body(vec![B_BLOB_FILL; BLOB_SIZE]);
     assert_eq!(status_of(put).await, 201);
-    let a_key = object_key(a.app, &a.app.tenant, A_BLOB_FILL).await;
-    let b_key = object_key(b.app, b_tenant, B_BLOB_FILL).await;
-    assert_ne!(a_key, b_key);
-    assert_presigned_serves(b, &b_key, B_BLOB_FILL).await;
-    assert_presigned_serves(a, &a_key, A_BLOB_FILL).await;
+    let a_ids = chunk_ids(a.app, &a.app.tenant, A_BLOB_FILL).await;
+    let b_ids = chunk_ids(b.app, b_tenant, B_BLOB_FILL).await;
+    assert_ne!(a_ids, b_ids);
+    assert_read_serves(b, B_BLOB_FILL).await;
+    assert_read_serves(a, A_BLOB_FILL).await;
 }
 
 /// B's feed, subscribed to the names A writes in, gets no line when A writes there: the

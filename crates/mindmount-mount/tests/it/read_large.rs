@@ -5,12 +5,14 @@ use std::time::Duration;
 use common::{Harness, PAST_FRESHNESS, short_freshness};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
-use mindmount_mount::{MountConfig, OpenMode};
+use mindmount_mount::{MountConfig, OpenMode, RANGE_BYTES};
 
 const MIB: usize = 1024 * 1024;
-const CHUNK_U32: u32 = 256 * 1024;
-const CHUNK: u64 = CHUNK_U32 as u64;
-/// The two chunks a sequential test reads, then the default read-ahead window of four.
+const RANGE_U32: u32 = 1024 * 1024;
+const RANGE: u64 = RANGE_BYTES;
+/// Three chunks of four ranges: room for a read-ahead window past two ranges read.
+const FILE_LEN: usize = 12 * MIB;
+/// The two ranges a sequential test reads, then the default read-ahead window of four.
 const READ_AND_WINDOW: u64 = 2 + 4;
 
 pub(crate) fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -21,7 +23,6 @@ pub(crate) fn pattern(len: usize, seed: u8) -> Vec<u8> {
 
 fn large_config(c: &mut MountConfig) {
     c.whole_file_max_bytes = MIB as u64;
-    c.range_chunk_bytes = CHUNK;
 }
 
 async fn large_harness() -> Harness {
@@ -33,9 +34,9 @@ fn index(offset: u64) -> usize {
 }
 
 #[tokio::test]
-async fn opening_a_large_file_fetches_nothing_and_head_reads_one_chunk() {
+async fn opening_a_large_file_fetches_nothing_and_head_reads_one_range() {
     let h = large_harness().await;
-    let data = pattern(4 * MIB, 0);
+    let data = pattern(FILE_LEN, 0);
     h.put("/big.bin", data.clone()).await;
     let ino = h.ino("/big.bin").await;
     let before = h.counts();
@@ -48,9 +49,9 @@ async fn opening_a_large_file_fetches_nothing_and_head_reads_one_chunk() {
 }
 
 #[tokio::test]
-async fn tail_reads_only_the_last_chunk() {
+async fn tail_reads_only_the_last_range() {
     let h = large_harness().await;
-    let data = pattern(4 * MIB, 1);
+    let data = pattern(FILE_LEN, 1);
     h.put("/big.bin", data.clone()).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
@@ -63,19 +64,19 @@ async fn tail_reads_only_the_last_chunk() {
 }
 
 #[tokio::test]
-async fn sequential_reads_fetch_the_next_chunk_ahead() {
+async fn sequential_reads_fetch_the_next_range_ahead() {
     let h = large_harness().await;
-    let data = pattern(4 * MIB, 2);
+    let data = pattern(FILE_LEN, 2);
     h.put("/big.bin", data.clone()).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let opened_at = h.counts();
-    h.core.read(opened.fh, 0, CHUNK_U32).await.unwrap();
-    h.core.read(opened.fh, CHUNK, CHUNK_U32).await.unwrap();
+    h.core.read(opened.fh, 0, RANGE_U32).await.unwrap();
+    h.core.read(opened.fh, RANGE, RANGE_U32).await.unwrap();
     h.wait_for_read_ahead(&opened_at, READ_AND_WINDOW).await;
     let before = h.counts();
-    let third = h.core.read(opened.fh, 2 * CHUNK, CHUNK_U32).await.unwrap();
-    assert_eq!(&third[..], &data[index(2 * CHUNK)..index(3 * CHUNK)]);
+    let third = h.core.read(opened.fh, 2 * RANGE, RANGE_U32).await.unwrap();
+    assert_eq!(&third[..], &data[index(2 * RANGE)..index(3 * RANGE)]);
     assert_eq!(
         h.counts().since(&before)[RequestKind::Range],
         0,
@@ -85,41 +86,41 @@ async fn sequential_reads_fetch_the_next_chunk_ahead() {
 }
 
 #[tokio::test]
-async fn sequential_reads_keep_a_window_of_chunks_ahead() {
+async fn sequential_reads_keep_a_window_of_ranges_ahead() {
     let h = large_harness().await;
-    let data = pattern(4 * MIB, 8);
+    let data = pattern(FILE_LEN, 8);
     h.put("/big.bin", data.clone()).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let before = h.counts();
-    h.core.read(opened.fh, 0, CHUNK_U32).await.unwrap();
-    h.core.read(opened.fh, CHUNK, CHUNK_U32).await.unwrap();
+    h.core.read(opened.fh, 0, RANGE_U32).await.unwrap();
+    h.core.read(opened.fh, RANGE, RANGE_U32).await.unwrap();
     h.wait_for_read_ahead(&before, READ_AND_WINDOW).await;
     assert_eq!(
         h.counts().since(&before)[RequestKind::Range],
         READ_AND_WINDOW,
-        "the two chunks read, then the default window of four ahead"
+        "the two ranges read, then the default window of four ahead"
     );
-    let mut offset = 2 * CHUNK;
+    let mut offset = 2 * RANGE;
     while offset < data.len() as u64 {
-        let piece = h.core.read(opened.fh, offset, CHUNK_U32).await.unwrap();
-        assert_eq!(&piece[..], &data[index(offset)..index(offset + CHUNK)]);
-        offset += CHUNK;
+        let piece = h.core.read(opened.fh, offset, RANGE_U32).await.unwrap();
+        assert_eq!(&piece[..], &data[index(offset)..index(offset + RANGE)]);
+        offset += RANGE;
     }
-    h.wait_for_read_ahead(&before, data.len() as u64 / CHUNK)
+    h.wait_for_read_ahead(&before, data.len() as u64 / RANGE)
         .await;
     assert_eq!(
         h.counts().since(&before)[RequestKind::Range],
-        data.len() as u64 / CHUNK,
-        "each chunk once, nothing past the end"
+        data.len() as u64 / RANGE,
+        "each range once, nothing past the end"
     );
     h.core.release(opened.fh).await;
 }
 
 #[tokio::test]
-async fn a_chunk_fetch_whose_readers_all_gave_up_is_forgotten() {
+async fn a_range_fetch_whose_readers_all_gave_up_is_forgotten() {
     let h = large_harness().await;
-    h.put("/big.bin", pattern(4 * MIB, 9)).await;
+    h.put("/big.bin", pattern(FILE_LEN, 9)).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let hold = h.core.hold_requests(RequestKind::Range);
@@ -128,7 +129,7 @@ async fn a_chunk_fetch_whose_readers_all_gave_up_is_forgotten() {
     hold.entered().await;
     read.abort();
     let _ = read.await;
-    assert_eq!(h.core.chunk_fetches_in_flight(), 0);
+    assert_eq!(h.core.range_fetches_in_flight(), 0);
     hold.release();
     h.core.release(opened.fh).await;
 }
@@ -136,16 +137,16 @@ async fn a_chunk_fetch_whose_readers_all_gave_up_is_forgotten() {
 #[tokio::test]
 async fn a_failed_read_ahead_nobody_reads_is_not_an_error() {
     let h = large_harness().await;
-    h.put("/big.bin", pattern(4 * MIB, 10)).await;
+    h.put("/big.bin", pattern(FILE_LEN, 10)).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let before = h.counts();
-    h.core.read(opened.fh, 0, CHUNK_U32).await.unwrap();
-    h.core.read(opened.fh, CHUNK, CHUNK_U32).await.unwrap();
-    h.wait_for_read_ahead(&before, READ_AND_WINDOW).await; // chunks 2..=5 are read ahead
-    h.put("/big.bin", pattern(4 * MIB, 11)).await;
-    // Served from the read-ahead; its own read-ahead (chunk 6) now fails with a 412.
-    h.core.read(opened.fh, 2 * CHUNK, CHUNK_U32).await.unwrap();
+    h.core.read(opened.fh, 0, RANGE_U32).await.unwrap();
+    h.core.read(opened.fh, RANGE, RANGE_U32).await.unwrap();
+    h.wait_for_read_ahead(&before, READ_AND_WINDOW).await; // ranges 2..=5 are read ahead
+    h.put("/big.bin", pattern(FILE_LEN, 11)).await;
+    // Served from the read-ahead; its own read-ahead (range 6) now fails with a 412.
+    h.core.read(opened.fh, 2 * RANGE, RANGE_U32).await.unwrap();
     // On this current-thread runtime the read-ahead task runs to its end in the poll that
     // settles its fetch, so anything it would log is logged by the time the wait returns.
     h.wait_for_read_ahead(&before, READ_AND_WINDOW + 1).await;
@@ -155,36 +156,36 @@ async fn a_failed_read_ahead_nobody_reads_is_not_an_error() {
 }
 
 #[tokio::test]
-async fn a_remote_save_between_chunks_fails_the_read_instead_of_mixing_versions() {
+async fn a_remote_save_between_ranges_fails_the_read_instead_of_mixing_versions() {
     let h = Harness::with_config(|c| {
         large_config(c);
         short_freshness(c);
     })
     .await;
-    h.put("/big.bin", pattern(4 * MIB, 3)).await;
+    h.put("/big.bin", pattern(FILE_LEN, 3)).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     h.core.read(opened.fh, 0, 4096).await.unwrap();
-    h.put("/big.bin", pattern(4 * MIB, 4)).await;
+    h.put("/big.bin", pattern(FILE_LEN, 4)).await;
     assert_eq!(
-        h.core.read(opened.fh, 3 * CHUNK, 4096).await,
+        h.core.read(opened.fh, 3 * RANGE, 4096).await,
         Err(Errno::ESTALE)
     );
     assert!(h.core.error_log_text().contains("ESTALE"));
     h.core.release(opened.fh).await;
     tokio::time::sleep(PAST_FRESHNESS).await;
-    assert_eq!(h.read_file("/big.bin").await.unwrap(), pattern(4 * MIB, 4));
+    assert_eq!(h.read_file("/big.bin").await.unwrap(), pattern(FILE_LEN, 4));
 }
 
 #[tokio::test]
-async fn a_read_spanning_chunks_and_past_eof_is_clamped() {
+async fn a_read_spanning_ranges_and_past_eof_is_clamped() {
     let h = large_harness().await;
-    let data = pattern(MIB + 1000, 5);
+    let data = pattern(3 * MIB + 1000, 5); // the tail is a range of its own
     h.put("/big.bin", data.clone()).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
-    let span = h.core.read(opened.fh, CHUNK - 10, 20).await.unwrap();
-    assert_eq!(&span[..], &data[index(CHUNK) - 10..index(CHUNK) + 10]);
+    let span = h.core.read(opened.fh, RANGE - 10, 20).await.unwrap();
+    assert_eq!(&span[..], &data[index(RANGE) - 10..index(RANGE) + 10]);
     let before = h.counts();
     let end = h
         .core
@@ -207,9 +208,9 @@ async fn a_read_spanning_chunks_and_past_eof_is_clamped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_reads_of_one_chunk_send_one_request() {
+async fn concurrent_reads_of_one_range_send_one_request() {
     let h = large_harness().await;
-    let data = pattern(4 * MIB, 6);
+    let data = pattern(FILE_LEN, 6);
     h.put("/big.bin", data.clone()).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
@@ -234,11 +235,11 @@ async fn concurrent_reads_of_one_chunk_send_one_request() {
     h.core.release(opened.fh).await;
 }
 
-/// The kernel reads in pieces smaller than a chunk, several in flight at once.
+/// The kernel reads in pieces smaller than a range, several in flight at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sequential_read_with_reads_in_flight_fetches_each_chunk_once() {
+async fn a_sequential_read_with_reads_in_flight_fetches_each_range_once() {
     let h = large_harness().await;
-    let data = pattern(4 * MIB, 7);
+    let data = pattern(FILE_LEN, 7);
     h.put("/big.bin", data.clone()).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
@@ -260,13 +261,13 @@ async fn a_sequential_read_with_reads_in_flight_fetches_each_chunk_once() {
         }
         offset += in_flight * piece;
     }
-    let chunks = data.len() as u64 / CHUNK;
-    h.wait_for_read_ahead(&before, chunks).await;
+    let ranges = data.len() as u64 / RANGE;
+    h.wait_for_read_ahead(&before, ranges).await;
     assert_eq!(out, data);
     assert_eq!(
         h.counts().since(&before)[RequestKind::Range],
-        chunks,
-        "one request per chunk"
+        ranges,
+        "one request per range"
     );
     h.core.release(opened.fh).await;
 }

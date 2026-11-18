@@ -6,6 +6,7 @@ pub mod at;
 pub mod audit;
 pub mod batch;
 pub mod budget;
+pub mod copy;
 pub mod edit;
 pub mod external_key;
 pub mod files;

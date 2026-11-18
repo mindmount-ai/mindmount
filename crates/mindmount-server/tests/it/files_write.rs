@@ -610,16 +610,16 @@ async fn a_replayed_large_put_queues_its_own_upload() {
         "the replay names the first attempt's version"
     );
 
-    let committed = crate::blobs::object_key(&app, "/x.bin").await;
+    let committed = crate::blobs::chunk_ids(&app, "/x.bin").await;
     let retry = common::wait_until("the retry's upload is queued", async || {
         let queued = crate::blobs::queued(&app).await;
         (queued.len() == 1).then_some(queued)
     })
     .await;
-    assert!(!retry.contains(&committed), "{retry:?}");
+    assert!(retry.is_disjoint(&committed), "{retry:?}");
     let read = app.root().get_file("/x.bin").await;
     assert_eq!(read.bytes().await.unwrap().as_ref(), BLOB_BODY);
-    common::bucket::assert_every_object_has_one_owner(&app).await;
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }
 
 /// A `PUT` whose body arrives as a stream, so it carries no `Content-Length`.

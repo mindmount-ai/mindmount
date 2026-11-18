@@ -1,5 +1,5 @@
 //! Versions on single-file writes (spec 5): content per version, the merge, ending the newest
-//! version, delete versions, and the shared-key rules.
+//! version, delete versions, and how shared chunks are released.
 //!
 //! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
@@ -8,15 +8,16 @@ use std::time::Duration;
 
 use mindmount_proto::api::{MoveRequest, SetMetadataRequest};
 use mindmount_proto::wire::routes::{ANCHORS, METADATA};
-use mindmount_server::blobs::BlobKey;
-use mindmount_server::store::object_queue::{self, OBJECT_DELETE_GRACE};
+use mindmount_server::store::object_queue::queue_dropped;
 use reqwest::Method;
 use serde_json::json;
+use uuid::Uuid;
 
 use super::invariant;
 use super::policy::{history_off, history_on};
-use crate::blobs::{object_key, put_large, queued};
+use crate::blobs::{chunk_ids, put_large, queued};
 use crate::common::{self, TestApp, p};
+use crate::object_queue::{PAST_THE_GRACE_MINUTES, delete_pass};
 
 /// A versions row as the tests read it, as the table owner.
 #[derive(Debug, sqlx::FromRow)]
@@ -24,7 +25,7 @@ pub(crate) struct VersionRow {
     pub change_id: i64,
     pub kind: String,
     pub content: Option<Vec<u8>>,
-    pub object_key: Option<String>,
+    pub chunk_ids: Option<Vec<Uuid>>,
     pub window_days: i32,
     pub superseded_by: Option<i64>,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -34,7 +35,7 @@ pub(crate) struct VersionRow {
 pub(crate) async fn versions_at(app: &TestApp, path: &str) -> Vec<VersionRow> {
     let tenant = app.tenant_id().await;
     sqlx::query_as(
-        "SELECT change_id, kind, content, object_key, window_days, superseded_by,
+        "SELECT change_id, kind, content, chunk_ids, window_days, superseded_by,
                 expires_at
          FROM versions WHERE tenant_id = $1 AND path = $2 ORDER BY change_id",
     )
@@ -77,6 +78,15 @@ pub(crate) fn contents(versions: &[VersionRow]) -> Vec<Option<&[u8]>> {
         .iter()
         .map(|version| version.content.as_deref())
         .collect()
+}
+
+impl VersionRow {
+    /// Its chunk ids as a set; `None` for inline content or a delete.
+    pub(crate) fn chunk_set(&self) -> Option<BTreeSet<Uuid>> {
+        self.chunk_ids
+            .as_ref()
+            .map(|ids| ids.iter().copied().collect())
+    }
 }
 
 pub(crate) fn kinds(versions: &[VersionRow]) -> Vec<&str> {
@@ -129,21 +139,31 @@ async fn a_save_keeps_the_old_content_in_the_previous_version() {
     assert_eq!(pointer(&app, "/docs/a.md").await, Some(inline[1].change_id));
 
     large(&app, "/docs/big.bin", 1).await;
-    let old = object_key(&app, "/docs/big.bin").await;
+    let old = chunk_ids(&app, "/docs/big.bin").await;
     large(&app, "/docs/big.bin", 2).await;
-    let new = object_key(&app, "/docs/big.bin").await;
-    assert_ne!(old, new, "the live file has a new key");
+    let new = chunk_ids(&app, "/docs/big.bin").await;
+    assert!(old.is_disjoint(&new), "the live file has new chunks");
     let large_versions = versions_at(&app, "/docs/big.bin").await;
-    let keys: Vec<Option<&str>> = large_versions
-        .iter()
-        .map(|v| v.object_key.as_deref())
-        .collect();
-    assert_eq!(keys, [Some(old.as_str()), Some(new.as_str())]);
+    let held: Vec<Option<BTreeSet<Uuid>>> =
+        large_versions.iter().map(VersionRow::chunk_set).collect();
+    assert_eq!(held, [Some(old.clone()), Some(new)]);
     assert_eq!(
         queued(&app).await,
-        BTreeSet::new(),
-        "the old key stays with its version"
+        old,
+        "the file dropped them, though its version holds them"
     );
+    assert_worker_keeps(&app, &old).await;
+}
+
+/// After the grace, the delete worker drops the queue rows of `ids` and keeps their objects:
+/// a row still holds each of them.
+async fn assert_worker_keeps(app: &TestApp, ids: &BTreeSet<Uuid>) {
+    common::clock::age(app, PAST_THE_GRACE_MINUTES).await;
+    let pass = delete_pass(app).await;
+    assert_eq!((pass.deleted, pass.held), (0, ids.len()), "{pass:?}");
+    assert!(queued(app).await.is_disjoint(ids));
+    assert!(common::bucket::object_ids(app).await.is_superset(ids));
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }
 
 #[tokio::test]
@@ -208,18 +228,20 @@ async fn a_merged_large_save_queues_the_replaced_object() {
     large(&app, "/docs/big.bin", 1).await;
     same_minute(&app).await;
     // The pair must share a minute: the invariant is checked after it, not between.
+    let created = chunk_ids(&app, "/docs/big.bin").await;
     put_large(&app, "/docs/big.bin", 2).await;
-    let merged_away = object_key(&app, "/docs/big.bin").await;
+    let merged_away = chunk_ids(&app, "/docs/big.bin").await;
     put_large(&app, "/docs/big.bin", 3).await;
     invariant::check(&app, None).await;
     let versions = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&versions), ["create", "save"]);
     assert_eq!(
-        versions[1].object_key,
-        Some(object_key(&app, "/docs/big.bin").await),
-        "the merge takes the node's new key"
+        versions[1].chunk_set(),
+        Some(chunk_ids(&app, "/docs/big.bin").await),
+        "the merge takes the node's new chunks"
     );
-    assert_eq!(queued(&app).await, BTreeSet::from([merged_away]));
+    let dropped: BTreeSet<Uuid> = created.union(&merged_away).copied().collect();
+    assert_eq!(queued(&app).await, dropped, "every chunk the file dropped");
 }
 
 #[tokio::test]
@@ -315,26 +337,27 @@ async fn a_save_after_history_is_turned_off_ends_the_newest_version() {
 }
 
 #[tokio::test]
-async fn same_hash_save_keeps_the_old_key_for_the_version_and_queues_nothing() {
+async fn same_hash_save_keeps_the_old_chunks_for_the_version() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/docs/big.bin", 1).await;
-    let old = object_key(&app, "/docs/big.bin").await;
+    let old = chunk_ids(&app, "/docs/big.bin").await;
     large(&app, "/docs/big.bin", 1).await;
-    let new = object_key(&app, "/docs/big.bin").await;
-    assert_ne!(old, new, "an upload is a new key");
+    let new = chunk_ids(&app, "/docs/big.bin").await;
+    assert!(old.is_disjoint(&new), "an upload is new chunks");
     let versions = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&versions), ["create"], "no version, no merge");
-    assert_eq!(versions[0].object_key.as_deref(), Some(old.as_str()));
-    assert_eq!(queued(&app).await, BTreeSet::new());
+    assert_eq!(versions[0].chunk_set(), Some(old.clone()));
+    assert_eq!(queued(&app).await, old, "the file dropped them");
+    assert_worker_keeps(&app, &old).await;
 }
 
 #[tokio::test]
-async fn a_delete_writes_a_delete_version_and_the_key_stays_with_the_previous_version() {
+async fn a_delete_writes_a_delete_version_and_the_chunks_stay_with_the_previous_version() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/docs/big.bin", 1).await;
-    let key = object_key(&app, "/docs/big.bin").await;
+    let ids = chunk_ids(&app, "/docs/big.bin").await;
     delete(&app, "/docs/big.bin").await;
     let versions = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&versions), ["create", "delete"]);
@@ -345,26 +368,29 @@ async fn a_delete_writes_a_delete_version_and_the_key_stays_with_the_previous_ve
         "ended by its own change"
     );
     assert_eq!(
-        (delete.content.as_ref(), delete.object_key.as_ref()),
+        (delete.content.as_ref(), delete.chunk_ids.as_ref()),
         (None, None)
     );
     assert_eq!(versions[0].superseded_by, Some(delete.change_id));
-    assert_eq!(versions[0].object_key.as_deref(), Some(key.as_str()));
-    assert_eq!(queued(&app).await, BTreeSet::new());
+    assert_eq!(versions[0].chunk_set(), Some(ids.clone()));
+    assert_eq!(queued(&app).await, ids, "the file dropped them");
+    assert_worker_keeps(&app, &ids).await;
 }
 
-/// Removes the version `change_id` as the table owner and releases its key, as expiry will.
-async fn remove_version(app: &TestApp, change_id: i64, key: &str) {
+/// Removes the version `change_id` as the table owner and queues its chunk ids, as expiry
+/// does.
+async fn remove_version(app: &TestApp, change_id: i64) {
     let tenant = app.tenant_id().await;
     let mut owner = app.owner_pool().await.begin().await.unwrap();
-    sqlx::query("DELETE FROM versions WHERE tenant_id = $1 AND change_id = $2")
-        .bind(tenant)
-        .bind(change_id)
-        .execute(&mut *owner)
-        .await
-        .unwrap();
-    let key = BlobKey::from_stored(key.to_owned());
-    object_queue::release_keys(&mut owner, tenant, &[&key], OBJECT_DELETE_GRACE)
+    let ids: Option<Vec<Uuid>> = sqlx::query_scalar(
+        "DELETE FROM versions WHERE tenant_id = $1 AND change_id = $2 RETURNING chunk_ids",
+    )
+    .bind(tenant)
+    .bind(change_id)
+    .fetch_one(&mut *owner)
+    .await
+    .unwrap();
+    queue_dropped(&mut owner, tenant, &ids.unwrap_or_default())
         .await
         .unwrap();
     owner.commit().await.unwrap();
@@ -389,53 +415,58 @@ pub(crate) async fn touch_metadata(app: &TestApp, path: &str) {
     invariant::check(app, None).await;
 }
 
-/// A large file whose key the file and two versions share: created under history, then a
+/// A large file whose chunks the file and two versions share: created under history, then a
 /// metadata change while history was off, so turning it on again makes a baseline of the
-/// same content (the same key).
-async fn key_shared_by_two_versions(app: &TestApp, path: &str) -> (String, Vec<VersionRow>) {
+/// same content (the same chunks).
+async fn chunks_shared_by_two_versions(
+    app: &TestApp,
+    path: &str,
+) -> (BTreeSet<Uuid>, Vec<VersionRow>) {
     history_on(app, "/docs", 30).await;
     large(app, path, 1).await;
     history_off(app, "/docs").await;
     touch_metadata(app, path).await;
     history_on(app, "/docs", 30).await;
-    let key = object_key(app, path).await;
+    let ids = chunk_ids(app, path).await;
     let versions = versions_at(app, path).await;
     assert_eq!(kinds(&versions), ["create", "baseline"]);
     assert!(
         versions
             .iter()
-            .all(|version| version.object_key.as_deref() == Some(key.as_str()))
+            .all(|version| version.chunk_set().as_ref() == Some(&ids))
     );
-    (key, versions)
+    (ids, versions)
 }
 
+/// Every holder that goes queues the shared chunks; the delete worker keeps their objects
+/// while any row holds them and deletes them once the last holder is gone.
 #[tokio::test]
-async fn a_key_is_queued_only_when_its_last_reference_goes() {
+async fn shared_chunks_are_deleted_only_once_their_last_holder_goes() {
     let app = TestApp::spawn().await;
-    let (key, versions) = key_shared_by_two_versions(&app, "/docs/big.bin").await;
+    let (ids, versions) = chunks_shared_by_two_versions(&app, "/docs/big.bin").await;
 
-    remove_version(&app, versions[0].change_id, &key).await;
-    assert_eq!(
-        queued(&app).await,
-        BTreeSet::new(),
-        "the file and a version still use it"
-    );
+    remove_version(&app, versions[0].change_id).await;
+    assert_eq!(queued(&app).await, ids, "queued, though two rows hold them");
+    assert_worker_keeps(&app, &ids).await;
+
     delete(&app, "/docs/big.bin").await;
     assert_eq!(
         queued(&app).await,
-        BTreeSet::new(),
-        "a version still uses it"
+        ids,
+        "queued, though a version holds them"
     );
+    assert_worker_keeps(&app, &ids).await;
 
-    remove_version(&app, versions[1].change_id, &key).await;
-    assert_eq!(
-        queued(&app).await,
-        BTreeSet::from([key]),
-        "the last reference went"
-    );
+    remove_version(&app, versions[1].change_id).await;
+    assert_eq!(queued(&app).await, ids, "the last holder went");
+    common::clock::age(&app, PAST_THE_GRACE_MINUTES).await;
+    let pass = delete_pass(&app).await;
+    assert_eq!((pass.deleted, pass.held), (ids.len(), 0), "{pass:?}");
+    assert!(common::bucket::object_ids(&app).await.is_disjoint(&ids));
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }
 
-/// The key lock or the node row the owner session holds; the adder waits for it.
+/// The node row the owner session holds; the adder waits for it.
 async fn owner_session(app: &TestApp) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
     let mut owner = app.owner_pool().await.begin().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -463,22 +494,18 @@ async fn finished(task: tokio::task::JoinHandle<reqwest::Response>) -> reqwest::
         .unwrap()
 }
 
-/// An adder (a turn-on baseline) runs while another session removes what it believes is the
-/// last reference of the key the adder copies. Whichever way it goes, no content is lost:
-/// the add commits and the key stays referenced and not queued, or the add answers
-/// `unavailable` and nothing references the queued key.
+/// An adder (a turn-on baseline) copies from the file's row, which a remover holds while it
+/// moves the file's content inline and queues its chunks: the baseline waits for the row and
+/// copies the inline content, so no row names the queued chunks.
 #[tokio::test]
-async fn a_new_reference_racing_the_last_removal_of_its_key_never_loses_content() {
+async fn a_baseline_racing_the_removal_of_its_chunks_copies_what_the_row_holds() {
     let app = TestApp::spawn().await;
     let tenant = app.tenant_id().await;
-
-    // The remover holds the node row: it moves the file's content inline and releases the
-    // key; the baseline waits for the row and then copies the inline content.
     large(&app, "/docs/a.bin", 1).await;
-    let released = object_key(&app, "/docs/a.bin").await;
+    let released = chunk_ids(&app, "/docs/a.bin").await;
     let (mut owner, pid) = owner_session(&app).await;
     sqlx::query(
-        "UPDATE nodes SET object_key = NULL, content_blocks = NULL, content_bytes = '\\x01',
+        "UPDATE nodes SET chunk_ids = NULL, content_blocks = NULL, content_bytes = '\\x01',
                 content_hash = sha256('\\x01'), size_bytes = 1
          WHERE tenant_id = $1 AND path = '/docs/a.bin'",
     )
@@ -486,50 +513,21 @@ async fn a_new_reference_racing_the_last_removal_of_its_key_never_loses_content(
     .execute(&mut *owner)
     .await
     .unwrap();
-    let key = BlobKey::from_stored(released.clone());
-    object_queue::release_keys(&mut owner, tenant, &[&key], OBJECT_DELETE_GRACE)
-        .await
-        .unwrap();
+    let dropped: Vec<Uuid> = released.iter().copied().collect();
+    queue_dropped(&mut owner, tenant, &dropped).await.unwrap();
     let turn_on = spawn_history_on(&app, "/docs");
     common::wait_until_blocked_by(&app, pid).await;
     owner.commit().await.unwrap();
     assert!(finished(turn_on).await.status().is_success());
     invariant::check(&app, None).await;
-    assert!(queued(&app).await.contains(&released));
+    assert!(queued(&app).await.is_superset(&released));
     let baseline = versions_at(&app, "/docs/a.bin").await;
     assert_eq!(baseline[0].content.as_deref(), Some(&b"\x01"[..]));
-
-    // The remover holds the key lock while it drops a version that shares the key; the
-    // baseline waits for the key lock, then sees the file still holds the key and adds it.
-    let (key, versions) = key_shared_by_two_versions(&app, "/docs/b.bin").await;
-    history_off(&app, "/docs").await;
-    touch_metadata(&app, "/docs/b.bin").await;
-    let (mut owner, pid) = owner_session(&app).await;
-    let blob_key = BlobKey::from_stored(key.clone());
-    object_queue::lock_keys(&mut owner, tenant, &[&blob_key])
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM versions WHERE tenant_id = $1 AND change_id = $2")
-        .bind(tenant)
-        .bind(versions[0].change_id)
-        .execute(&mut *owner)
-        .await
-        .unwrap();
-    object_queue::release_keys_locked(&mut owner, tenant, &[&blob_key], OBJECT_DELETE_GRACE)
-        .await
-        .unwrap();
-    let turn_on = spawn_history_on(&app, "/docs");
-    common::wait_until_blocked_by(&app, pid).await;
-    owner.commit().await.unwrap();
-    let response = finished(turn_on).await;
-    assert!(response.status().is_success(), "{}", response.status());
-    invariant::check(&app, None).await;
     assert!(
-        !queued(&app).await.contains(&key),
-        "the file and the new baseline use it"
+        common::bucket::manifest_ids(&app)
+            .await
+            .is_disjoint(&released)
     );
-    let kept = versions_at(&app, "/docs/b.bin").await;
-    assert_eq!(kinds(&kept), ["baseline", "baseline"]);
 }
 
 #[tokio::test]
@@ -547,18 +545,18 @@ async fn an_unversioned_folder_never_gets_versions() {
     assert_eq!(super::policy::version_count(&app).await, 0);
 }
 
-/// The file at `path` and the version its pointer names hold the same key and the same block
-/// hashes: the step that made the version copied the blocks with the key.
+/// The file at `path` and the version its pointer names hold the same chunk ids and the same
+/// block hashes: the step that made the version copied the blocks with the ids.
 async fn assert_newest_version_has_the_nodes_blocks(app: &TestApp, path: &str, step: &str) {
     let tenant = app.tenant_id().await;
     type Copied = (
-        Option<String>,
-        Option<String>,
+        Option<Vec<Uuid>>,
+        Option<Vec<Uuid>>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
     );
-    let (node_key, version_key, node_blocks, version_blocks): Copied = sqlx::query_as(
-        "SELECT n.object_key, v.object_key, n.content_blocks, v.content_blocks
+    let (node_ids, version_ids, node_blocks, version_blocks): Copied = sqlx::query_as(
+        "SELECT n.chunk_ids, v.chunk_ids, n.content_blocks, v.content_blocks
          FROM nodes n JOIN versions v ON v.tenant_id = n.tenant_id
                                      AND v.change_id = n.history_change_id
          WHERE n.tenant_id = $1 AND n.path = $2",
@@ -568,8 +566,8 @@ async fn assert_newest_version_has_the_nodes_blocks(app: &TestApp, path: &str, s
     .fetch_one(app.owner_pool().await)
     .await
     .unwrap_or_else(|error| panic!("{step}: {error}"));
-    assert!(node_key.is_some(), "{step}: the file is in object storage");
-    assert_eq!(version_key, node_key, "{step}: the key");
+    assert!(node_ids.is_some(), "{step}: the file is in object storage");
+    assert_eq!(version_ids, node_ids, "{step}: the chunk ids");
     assert!(node_blocks.is_some(), "{step}: the file has block hashes");
     assert_eq!(version_blocks, node_blocks, "{step}: the block hashes");
 }
@@ -590,11 +588,11 @@ async fn change_and_node_hashes(app: &TestApp, path: &str) -> (Vec<u8>, Vec<u8>)
     .unwrap()
 }
 
-/// Every step that copies an object key into a version or back into a file copies its block
-/// hashes with it (large-file writes spec, decision 11): a baseline, a create, a save, a
+/// Every step that copies chunk ids into a version or back into a file copies their block
+/// hashes with them (large-file writes spec, decision 11): a baseline, a create, a save, a
 /// merge, a file restore, a folder restore and a move.
 #[tokio::test]
-async fn versions_copy_blocks_with_the_key() {
+async fn versions_copy_blocks_with_the_chunk_ids() {
     use super::restore::{latest, next_minute, request, restore};
     let app = TestApp::spawn().await;
     large(&app, "/docs/base.bin", 1).await;

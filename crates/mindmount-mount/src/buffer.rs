@@ -330,6 +330,9 @@ pub struct PendingUpload {
     /// result).
     pub sent_len: u64,
     pub kind: SaveKind,
+    /// The request asked for the written version's manifest (`?manifest`): a retry under the
+    /// key sends the same flag, since a replay answers as the first request was answered.
+    pub with_manifest: bool,
 }
 
 /// The request a save is sent with.
@@ -758,6 +761,26 @@ impl WriteState {
         self.changed.clear();
         self.signature = SignatureSlot::None;
         self.resend_delta = false;
+    }
+
+    /// A copy by reference made the server's version `etag`, `size` long, this file's
+    /// content: the buffer, empty before, becomes that version, every byte a hole of it, and
+    /// nothing is left to save (a pending truncate or create is dropped).
+    pub fn replace_with_copy(&mut self, etag: ETag, size: u64) -> io::Result<()> {
+        debug_assert!(self.buffer.is_empty());
+        self.facts.note_content_change();
+        self.buffer.set_len(size)?;
+        self.kept_base_len = size;
+        self.present = RangeSet::default();
+        self.changed = RangeSet::default();
+        self.base = SaveBase::OnServer { etag: Some(etag) };
+        self.base_size = Some(size);
+        self.signature = SignatureSlot::None;
+        self.resend_delta = false;
+        self.refused_at = None;
+        self.mark_saved();
+        self.publish_size();
+        Ok(())
     }
 
     /// A retried key was answered with a version, `size` long, that may be an earlier
@@ -1265,6 +1288,7 @@ mod tests {
             key: Uuid::new_v4(),
             sent_len: 0,
             kind: SaveKind::Put,
+            with_manifest: false,
         }
     }
 
@@ -1447,6 +1471,30 @@ mod tests {
         assert_eq!(
             SaveBase::OnServer { etag: None }.condition(),
             WriteCondition::None
+        );
+    }
+
+    /// `cp` to a new path: the plain create's pending save is dropped, so its last release
+    /// uploads nothing over the copy, and every byte is a hole of the copied version.
+    #[test]
+    fn a_copy_replaces_a_pending_create_with_the_copied_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = WriteState::plain_create(Ino(16), WriteBuffer::new(dir.path()).unwrap());
+        let changes = state.facts().changes();
+        state.replace_with_copy("\"n:1\"".into(), 10).unwrap();
+        assert_eq!(state.status(), SaveStatus::Clean);
+        assert!(!state.saves_at_release());
+        assert_eq!(state.size(), 10);
+        assert_eq!(state.facts().size(), 10);
+        assert_eq!(state.holes_in(0..10), vec![0..10]);
+        assert_eq!(
+            state.base().condition(),
+            WriteCondition::IfMatch("\"n:1\"".into())
+        );
+        assert_eq!(state.base_size(), Some(10));
+        assert!(
+            state.facts().changes() > changes,
+            "a change for copies taken meanwhile"
         );
     }
 

@@ -60,8 +60,8 @@ pub struct AnchorsResponse {
 }
 
 /// An anchor with its history policy and the size of the history it made: the versions whose
-/// policy is this anchor's, and their content bytes in Postgres and in S3 (a key that several
-/// versions share counts once per version).
+/// policy is this anchor's, and their content bytes in Postgres and in S3 (logical bytes: a
+/// chunk that several versions share counts once per version).
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnchorEntry {

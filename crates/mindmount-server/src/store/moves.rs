@@ -19,14 +19,13 @@ use super::history_policy::{HistoryPolicy, subtree_anchors};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::node::{LockedFile, NodeRow, locked_file};
-use super::object_queue::{lock_keys, release_keys, release_keys_locked};
+use super::object_queue::queue_dropped;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, WrittenRow, in_subtree, subtree};
 use super::versions::{HistoryWrites, NewVersion};
 use super::write::WriteSettings;
 use crate::app::AppState;
-use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
@@ -251,7 +250,7 @@ async fn apply_rebase(
                           modified_by = $6, modified_at = now()
              WHERE tenant_id = $1 AND ",
         in_subtree!("path"),
-        " RETURNING id, object_key, history_change_id"
+        " RETURNING id, history_change_id"
     ))
     .bind(tenant)
     .bind(rebase.source.as_str())
@@ -442,7 +441,7 @@ async fn move_locked(
         changes: &changes,
         replaced: replaced.as_ref(),
     };
-    record_move_history(conn, op.tenant, &history, settings.delete_grace).await?;
+    record_move_history(conn, op.tenant, &history).await?;
     let response = MoveResponse {
         from: source.requested.clone(),
         to: to.clone(),
@@ -472,7 +471,7 @@ struct MoveHistory<'a> {
     destination: &'a Resolved,
     rows: &'a [SubtreeRow],
     rebase: &'a Rebase<'a>,
-    /// Each moved row's key and newest version, read under its row lock.
+    /// Each moved row's newest version, read under its row lock.
     written: &'a HashMap<NodeId, WrittenRow>,
     /// Each moved node's `move` change.
     changes: &'a HashMap<NodeId, ChangeId>,
@@ -488,18 +487,16 @@ struct PlannedMove {
 }
 
 /// The history statements of a move (spec 5), after its node writes and change rows, in the
-/// lock order: the folder locks, then, when a move version copies a key, one lock of every
-/// key the move adds or releases. Then one statement for the versions (a move version per
-/// moved file whose source or destination is versioned now, with a copy of its content, and
-/// a replaced file's delete version), one for the end of the newest version of each moved
-/// file versioned on neither side and of a replaced file's outside history, one for the folders on
-/// both sides, and last the release of the replaced file's key. Each path's policy is
-/// evaluated with the anchors the move takes along.
+/// lock order: the folder locks, then one statement for the versions (a move version per
+/// moved file whose source or destination is versioned now, with a copy of its content from
+/// its row, which the move holds, and a replaced file's delete version), one for the end of
+/// the newest version of each moved file versioned on neither side and of a replaced file's
+/// outside history, one for the folders on both sides, and last the queueing of the replaced
+/// file's chunk ids. Each path's policy is evaluated with the anchors the move takes along.
 async fn record_move_history(
     conn: &mut PgConnection,
     tenant: TenantId,
     history: &MoveHistory<'_>,
-    delete_grace: Duration,
 ) -> AppResult<()> {
     let MoveHistory {
         source,
@@ -558,7 +555,6 @@ async fn record_move_history(
         history.end(row.id, newest, ending);
     }
     history.versions.reserve(planned.len() + 1);
-    let mut added: Vec<&BlobKey> = Vec::new();
     for plan in &planned {
         let row = &rows[plan.row];
         let moved = written
@@ -567,7 +563,6 @@ async fn record_move_history(
         let change_id = *changes
             .get(&row.id)
             .ok_or_else(|| AppError::internal("a moved file has no change"))?;
-        added.extend(moved.object_key.as_ref());
         history.versions.push(NewVersion {
             change_id,
             node_id: row.id,
@@ -605,17 +600,8 @@ async fn record_move_history(
             .await?;
     }
     let folders = folders.into_vec();
-    let released: Vec<&BlobKey> = replaced
-        .and_then(|replaced| replaced.locked.object_key.as_ref())
-        .into_iter()
-        .collect();
 
     lock_folders(conn, tenant, &folders).await?;
-    let adds_key = !added.is_empty();
-    if adds_key {
-        let touched: Vec<&BlobKey> = added.iter().chain(&released).copied().collect();
-        lock_keys(conn, tenant, &touched).await?;
-    }
     history.record(conn, tenant).await?;
     let removed = removed_anchors(rows);
     if let Some(last) = changes
@@ -626,12 +612,10 @@ async fn record_move_history(
     {
         update_folders(conn, tenant, last, &folders, FolderEnds::Chain(&removed)).await?;
     }
-    if adds_key {
-        release_keys_locked(conn, tenant, &released, delete_grace).await?;
-    } else {
-        release_keys(conn, tenant, &released, delete_grace).await?;
-    }
-    Ok(())
+    let dropped = replaced
+        .and_then(|replaced| replaced.locked.chunk_ids.as_deref())
+        .unwrap_or_default();
+    queue_dropped(conn, tenant, dropped).await
 }
 
 /// The file the move replaces, row-locked: only a visible file, under `overwrite`, when the

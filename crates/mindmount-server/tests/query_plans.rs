@@ -16,6 +16,13 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
 use mindmount_proto::path::FsPath;
+use mindmount_server::chunks::check::{
+    NODE_MANIFESTS_SQL, PENDING_UPLOADS_SQL, QUEUED_DELETES_SQL, VERSION_MANIFESTS_SQL,
+};
+use mindmount_server::chunks::manifest::{LOAD_NODE_MANIFEST_SQL, LOAD_VERSION_MANIFEST_SQL};
+use mindmount_server::chunks::release::CHECK_CLAIMED_SQL;
+use mindmount_server::chunks::release::UNUSED_CHUNKS_QUERY;
+use mindmount_server::chunks::upload::{TAKE_UPLOADS_SQL, UPLOAD_HEARTBEAT_SQL};
 use mindmount_server::expiry::{
     EXPIRED_VERSIONS_SQL, EXPIRY_BATCH, LOCK_NODES_SQL,
     LOCK_VERSIONS_SQL as EXPIRY_LOCK_VERSIONS_SQL,
@@ -37,6 +44,7 @@ use mindmount_server::store::batch::{
     BATCH_PREFETCH_SQL, DELETE_NODES_SQL, KEY_HOLDERS_SQL, insert_files_returning_sql,
     update_files_returning_sql,
 };
+use mindmount_server::store::copy::{LOCK_SOURCE_FOR_SHARE_SQL, LOCK_SOURCE_FOR_UPDATE_SQL};
 use mindmount_server::store::files::{READ_BASE_SQL, READ_CONTENT_SQL};
 use mindmount_server::store::folder_versions::{REMOVE_EXPIRED_FOLDERS_SQL, UPDATE_FOLDERS_SQL};
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
@@ -52,7 +60,8 @@ use mindmount_server::store::listing::{
 use mindmount_server::store::moves::LINKS_IN_SUBTREE_SQL;
 use mindmount_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
 use mindmount_server::store::object_queue::{
-    CLAIM_DUE_DELETES_SQL, DELETE_BATCH, RELEASE_KEYS_SQL, TAKE_STALE_UPLOADS_SQL,
+    BACK_OFF_SQL, CLAIM_DUE_DELETES_SQL, DELETE_BATCH, LOCK_CLAIMED_SQL, QUEUE_DROPPED_SQL,
+    SETTLE_SQL, TAKE_STALE_UPLOADS_SQL,
 };
 use mindmount_server::store::purge::{
     LOCK_NODES_SQL as PURGE_LOCK_NODES_SQL, LOCK_VERSIONS_SQL as PURGE_LOCK_VERSIONS_SQL,
@@ -91,8 +100,6 @@ const GUARDED_TABLES: [&str; 5] = [
 const PAGE: i64 = 101;
 /// Partition indexes are named after their columns: `changes_pN_tenant_id_old_path_id_idx`.
 const OLD_PATH_INDEX_COLUMN: &str = "old_path";
-/// The key index on a partition is named after its columns: `versions_p2_tenant_id_object_key_idx`.
-const OBJECT_KEY_INDEX: &str = "tenant_id_object_key_idx";
 /// The carrier index on a partition is named after its columns: `nodes_p2_acl_node_id_tenant_id_idx`.
 const CARRIER_INDEX: &str = "acl_node_id_tenant_id_idx";
 /// What the foreign key on `(tenant_id, acl_node_id)` runs when a node is deleted.
@@ -121,7 +128,8 @@ const NEIGHBOUR_TENANTS: &str =
 /// For each tenant in `tenants` (a subquery with column `t`): folders `/kb` and
 /// `/kb/f0`..`/kb/f99` (anchors) holding `files` files (every tenth one in S3), a
 /// `traverse` link in each folder to the next one, a `create` change per node, a `move`
-/// change per tenth file, and a version per fourth file `create`.
+/// change per tenth file, and a version per fourth file `create`. A file in S3 holds one
+/// chunk id.
 fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
     let root = "(SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/')";
     let in_set = format!("IN (SELECT t FROM {tenants} st)");
@@ -135,11 +143,11 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         ),
         format!(
             "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text,
-                                object_key, content_blocks, content_hash, size_bytes,
+                                chunk_ids, content_blocks, content_hash, size_bytes,
                                 created_by, modified_by)
              SELECT st.t, '/kb/f' || (i % {FOLDERS}) || '/doc' || i || '.md', 'file', {root},
                     CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN NULL ELSE 'x' END,
-                    CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN 'k' || i END,
+                    CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN ARRAY[gen_random_uuid()] END,
                     CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN sha256('x'::bytea) END,
                     sha256('x'::bytea), 1, 's', 's'
              FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
@@ -168,11 +176,11 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         ),
         format!(
             "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind,
-                                   content, object_key, content_blocks, content_hash,
+                                   content, chunk_ids, content_blocks, content_hash,
                                    size_bytes, window_days, policy_node_id, updated_at)
              SELECT c.tenant_id, c.id, c.node_id, n.path,
                     regexp_replace(n.path, '/[^/]*$', ''), 'create',
-                    CASE WHEN n.object_key IS NULL THEN 'x'::bytea END, n.object_key,
+                    CASE WHEN n.chunk_ids IS NULL THEN 'x'::bytea END, n.chunk_ids,
                     n.content_blocks, sha256('x'::bytea), 1, 30, n.acl_node_id, now() - interval '30 days'
              FROM changes c JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
              WHERE c.tenant_id {in_set} AND c.op = 'create' AND n.kind = 'file'
@@ -462,10 +470,8 @@ impl Planner {
         [custom, generic, executed]
     }
 
-    /// Plans `sql` as a batch's transaction runs it (`Opening::GenericPlans`): a prepared
-    /// statement under `plan_cache_mode = force_generic_plan`, executed with `bind`'s values.
-    /// Unlike `EXPLAIN (GENERIC_PLAN)`, which skips the pruning at executor start since
-    /// Postgres 16 and lists every partition, the plan shows the partitions it left out.
+    /// Plans `sql` as a batch's transaction runs it (`Opening::GenericPlans`), under row-level
+    /// security (`plan_generic_executed`).
     async fn plan_generic_executed(
         &mut self,
         label: &str,
@@ -473,51 +479,7 @@ impl Planner {
         bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>,
     ) -> Value {
         let label = format!("{label} (generic plan, executed)");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "SET LOCAL plan_cache_mode = force_generic_plan;
-             PREPARE {BATCH_STATEMENT} AS {sql}"
-        )))
-        .execute(&mut *self.tx)
-        .await
-        .unwrap_or_else(|error| panic!("{label}: {error}"));
-        let types: Vec<String> = sqlx::query_scalar(
-            "SELECT parameter_types::text[] FROM pg_prepared_statements WHERE name = $1",
-        )
-        .bind(BATCH_STATEMENT)
-        .fetch_one(&mut *self.tx)
-        .await
-        .unwrap();
-        // `EXECUTE` takes no bound values: Postgres renders `bind`'s values as literals of
-        // the prepared statement's parameter types first.
-        let literals = types
-            .iter()
-            .enumerate()
-            .map(|(index, kind)| {
-                let n = index + 1;
-                format!("quote_nullable(${n}::{kind}) || '::{kind}'")
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let literals: Value = bind(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT to_jsonb(ARRAY[{literals}])"
-        ))))
-        .fetch_one(&mut *self.tx)
-        .await
-        .unwrap_or_else(|error| panic!("{label}: {error}"));
-        let literals: Vec<String> = serde_json::from_value(literals).unwrap();
-        let explain = format!(
-            "EXPLAIN (FORMAT JSON) EXECUTE {BATCH_STATEMENT}({})",
-            literals.join(", ")
-        );
-        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
-            .fetch_one(&mut *self.tx)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
-        let plan: Value = row.try_get(0).unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DEALLOCATE {BATCH_STATEMENT}")))
-            .execute(&mut *self.tx)
-            .await
-            .unwrap();
+        let plan = plan_generic_executed(&mut self.tx, &label, sql, bind).await;
         self.record(&label, &plan);
         plan
     }
@@ -539,6 +501,64 @@ impl Planner {
             self.failures.join("\n\n")
         );
     }
+}
+
+/// Plans `sql` in `tx` as a prepared statement under `plan_cache_mode =
+/// force_generic_plan`, executed with `bind`'s values. Unlike `EXPLAIN (GENERIC_PLAN)`, which
+/// skips the pruning at executor start since Postgres 16 and lists every partition, the plan
+/// shows the partitions it left out.
+async fn plan_generic_executed(
+    tx: &mut Transaction<'static, Postgres>,
+    label: &str,
+    sql: &str,
+    bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>,
+) -> Value {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL plan_cache_mode = force_generic_plan;
+         PREPARE {BATCH_STATEMENT} AS {sql}"
+    )))
+    .execute(&mut **tx)
+    .await
+    .unwrap_or_else(|error| panic!("{label}: {error}"));
+    let types: Vec<String> = sqlx::query_scalar(
+        "SELECT parameter_types::text[] FROM pg_prepared_statements WHERE name = $1",
+    )
+    .bind(BATCH_STATEMENT)
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap();
+    // `EXECUTE` takes no bound values: Postgres renders `bind`'s values as literals of the
+    // prepared statement's parameter types first.
+    let literals = types
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let n = index + 1;
+            format!("quote_nullable(${n}::{kind}) || '::{kind}'")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let literals: Value = bind(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT to_jsonb(ARRAY[{literals}])"
+    ))))
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap_or_else(|error| panic!("{label}: {error}"));
+    let literals: Vec<String> = serde_json::from_value(literals).unwrap();
+    let explain = format!(
+        "EXPLAIN (FORMAT JSON) EXECUTE {BATCH_STATEMENT}({})",
+        literals.join(", ")
+    );
+    let row = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+    let plan: Value = row.try_get(0).unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DEALLOCATE {BATCH_STATEMENT}")))
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+    plan
 }
 
 /// Both tests seed every tenant but their own as a neighbour (`NEIGHBOUR_TENANTS`); run side
@@ -780,27 +800,33 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
 
-    // Whether a node or a version still references a key: through the key indexes, not by
-    // reading every file or version of the tenant.
-    let plans = planner
-        .check("release object keys", RELEASE_KEYS_SQL, |q| {
-            q.bind(tenant)
-                .bind(vec!["k10".to_owned(), "k20".to_owned()])
-                .bind(3_600.0_f64)
-        })
-        .await;
-    let key_indexes: Vec<String> = planner
-        .guard
-        .partitions
-        .iter()
-        .filter(|partition| partition.starts_with("nodes") || partition.starts_with("versions"))
-        .map(|partition| format!("{partition}_{OBJECT_KEY_INDEX}"))
-        .collect();
-    for plan in &plans {
-        for index in &key_indexes {
+    // A manifest is loaded by its row's primary key, never with the node, stat or listing
+    // columns.
+    let manifest_loads = [
+        ("load a file's manifest", LOAD_NODE_MANIFEST_SQL, "nodes"),
+        (
+            "load a version's manifest",
+            LOAD_VERSION_MANIFEST_SQL,
+            "versions",
+        ),
+    ];
+    for (label, sql, table) in manifest_loads {
+        let plans = match table {
+            "nodes" => {
+                planner
+                    .check(label, sql, |q| q.bind(tenant).bind(doc))
+                    .await
+            }
+            _ => {
+                planner
+                    .check(label, sql, |q| q.bind(tenant).bind(4_i64))
+                    .await
+            }
+        };
+        for plan in &plans {
             assert!(
-                uses_index(plan, index),
-                "release does not use {index}:\n{plan:#}"
+                uses_primary_key(plan, table),
+                "{label} is not a primary-key probe:\n{plan:#}"
             );
         }
     }
@@ -1008,13 +1034,17 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             "the batch's version ends do not reach versions and nodes by primary key:\n{plan:#}"
         );
     }
-    planner
-        .plan_generic_executed("batch: release object keys", RELEASE_KEYS_SQL, |q| {
+    let queued = planner
+        .plan_generic_executed("batch: queue dropped chunks", QUEUE_DROPPED_SQL, |q| {
             q.bind(tenant)
-                .bind(vec!["k10".to_owned(), "k20".to_owned()])
+                .bind(vec![Uuid::new_v4(), Uuid::new_v4()])
                 .bind(3_600.0_f64)
         })
         .await;
+    assert!(
+        !seq_scans(&queued, "object_deletes"),
+        "the batch's queueing reads the queue:\n{queued:#}"
+    );
 
     // The foreign-key check a node delete makes: no node may name the deleted one as its
     // carrier. It must go through the carrier index, not read the tenant's partition. The
@@ -1040,6 +1070,56 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     // After all: it adds thousands of tenants, which change the estimates the checks above
     // were written against (issue draft, not opened: generic-plan tenant skew).
     feed_group_reads_probe_by_key_among_many_tenants(&seeded).await;
+    // Last of all: it gives the seeded files more chunk ids, after the statistics were taken.
+    unused_chunks_probe_the_gin_index_among_many_tenants(&seeded).await;
+    let minority = chunks_check_reads_only_the_tenants_rows(&seeded).await;
+    // After every seeding: the statistics are as skewed as they get here.
+    copy_locks_probe_the_source_by_key(&seeded, minority).await;
+}
+
+/// A copy locks its source row (`FOR SHARE`, or `FOR UPDATE` onto itself) by its primary
+/// key: for the large tenant, a small one that grew past its statistics, and a small one
+/// among many in its partition. Planned with its values, as a generic plan, and as a generic
+/// plan runs it (a connection's prepared statement settles on one after a few copies).
+async fn copy_locks_probe_the_source_by_key(seeded: &Seeded, minority: TenantId) {
+    let owner = seeded.app.owner_pool().await;
+    for planned in [seeded.tenant, TenantId::new(seeded.spread_tenant), minority] {
+        let file: Uuid = sqlx::query_scalar(
+            "SELECT id FROM nodes WHERE tenant_id = $1 AND kind = 'file' LIMIT 1",
+        )
+        .bind(planned)
+        .fetch_one(owner)
+        .await
+        .unwrap();
+        let mut planner = Planner::open_for(&seeded.app, planned).await;
+        let statements = [
+            ("copy: lock the source", LOCK_SOURCE_FOR_SHARE_SQL),
+            (
+                "copy: lock a source copied onto",
+                LOCK_SOURCE_FOR_UPDATE_SQL,
+            ),
+        ];
+        for (label, sql) in statements {
+            let label = format!("{label} (tenant {planned})");
+            let [custom, generic] = planner
+                .check(&label, sql, |q| q.bind(planned).bind(file))
+                .await;
+            let executed = planner
+                .plan_generic_executed(&label, sql, |q| q.bind(planned).bind(file))
+                .await;
+            for plan in [&custom, &generic, &executed] {
+                assert!(
+                    uses_primary_key(plan, "nodes"),
+                    "{label} is not a primary-key probe:\n{plan:#}"
+                );
+            }
+            assert!(
+                !seq_scans(&executed, "nodes"),
+                "{label}, as a generic plan runs it, reads a partition:\n{executed:#}"
+            );
+        }
+        planner.assert_indexed();
+    }
 }
 
 /// Queued deletes and pending uploads per tenant: one in a hundred due or stale.
@@ -1058,15 +1138,15 @@ async fn delete_worker_claim_uses_the_due_index() {
     app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
     let tenants = format!("(SELECT $1::uuid AS t UNION ALL SELECT t FROM {NEIGHBOUR_TENANTS} n)");
     app.owner_sql(&format!(
-        "INSERT INTO object_deletes (tenant_id, object_key, next_attempt_at)
-         SELECT st.t, 'k' || i,
+        "INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
+         SELECT st.t, gen_random_uuid(),
                 now() + CASE WHEN i % {DUE_EVERY} = 0 THEN -interval '1 hour' ELSE interval '1 hour' END
          FROM {tenants} st CROSS JOIN generate_series(1, {QUEUE_ROWS}) i"
     ))
     .await;
     app.owner_sql(&format!(
-        "INSERT INTO object_uploads (tenant_id, object_key, heartbeat_at)
-         SELECT st.t, 'k' || i,
+        "INSERT INTO object_uploads (tenant_id, chunk_id, heartbeat_at)
+         SELECT st.t, gen_random_uuid(),
                 now() - CASE WHEN i % {DUE_EVERY} = 0 THEN interval '1 hour' ELSE interval '0' END
          FROM {tenants} st CROSS JOIN generate_series(1, {QUEUE_ROWS}) i"
     ))
@@ -1105,7 +1185,147 @@ async fn delete_worker_claim_uses_the_due_index() {
             );
         }
     }
+    queue_statements_probe_by_key(&mut planner, tenant, &seeded.app).await;
     planner.assert_indexed();
+}
+
+/// Ids per queue statement planned: a full claim, as the delete worker and an expiry batch
+/// pass them.
+const QUEUED_IDS: usize = 1_000;
+
+/// A remover's queueing, the worker's check and its settle reach each queue row of the batch
+/// by its key (`object_deletes_pN_pkey`): never by reading the tenant's queue, which holds
+/// many rows still in their grace. The ids are real rows of the tenant's queue.
+async fn queue_statements_probe_by_key(planner: &mut Planner, tenant: TenantId, app: &TestApp) {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT chunk_id FROM object_deletes WHERE tenant_id = $1 ORDER BY chunk_id LIMIT $2",
+    )
+    .bind(tenant)
+    .bind(i64::try_from(QUEUED_IDS).unwrap())
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), QUEUED_IDS);
+    let claimed_at: Vec<DateTime<Utc>> = ids.iter().map(|_| Utc::now()).collect();
+    let deleted: Vec<bool> = ids.iter().map(|id| id.as_bytes()[0] % 2 == 0).collect();
+    let mut plans = Vec::new();
+    plans.extend(
+        planner
+            .check("queue dropped chunks", QUEUE_DROPPED_SQL, |q| {
+                q.bind(tenant).bind(ids.clone()).bind(3_600.0_f64)
+            })
+            .await,
+    );
+    let checked = planner
+        .check("check claimed chunks", CHECK_CLAIMED_SQL, |q| {
+            q.bind(ids.clone()).bind(claimed_at.clone()).bind(tenant)
+        })
+        .await;
+    for plan in &checked {
+        assert!(
+            uses_primary_key(plan, "object_deletes"),
+            "the check does not probe the queue by key:\n{plan:#}"
+        );
+    }
+    plans.extend(checked);
+    let mut settled = Vec::new();
+    settled.extend(
+        planner
+            .check("lock claimed rows", LOCK_CLAIMED_SQL, |q| {
+                q.bind(tenant).bind(ids.clone())
+            })
+            .await,
+    );
+    settled.extend(
+        planner
+            .check("settle claimed rows", SETTLE_SQL, |q| {
+                q.bind(tenant)
+                    .bind(ids.clone())
+                    .bind(claimed_at.clone())
+                    .bind(deleted.clone())
+            })
+            .await,
+    );
+    settled.extend(
+        planner
+            .check("back off failed deletes", BACK_OFF_SQL, |q| {
+                q.bind(tenant)
+                    .bind(ids.clone())
+                    .bind(60.0_f64)
+                    .bind(3_600.0_f64)
+                    .bind(6_i32)
+            })
+            .await,
+    );
+    for plan in &settled {
+        assert!(
+            uses_primary_key(plan, "object_deletes"),
+            "a settle or back-off does not find the claimed rows by key:\n{plan:#}"
+        );
+    }
+    plans.extend(settled);
+    pending_uploads_probe_by_key(planner, tenant, app).await;
+    let partition: String = sqlx::query_scalar(
+        "SELECT tableoid::regclass::text FROM object_deletes WHERE tenant_id = $1 LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+    for plan in &plans {
+        assert!(
+            !seq_scans_relation(plan, &partition),
+            "a queue statement reads the tenant's queue ({partition}):\n{plan:#}"
+        );
+    }
+}
+
+/// A request's heartbeat and adopt (or drop) reach each of its pending uploads by key
+/// (`object_uploads_pN_pkey`), never through the stale index or by reading the tenant's
+/// pending uploads. The ids are real rows of the tenant's pending uploads.
+async fn pending_uploads_probe_by_key(planner: &mut Planner, tenant: TenantId, app: &TestApp) {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT chunk_id FROM object_uploads WHERE tenant_id = $1 ORDER BY chunk_id LIMIT $2",
+    )
+    .bind(tenant)
+    .bind(i64::try_from(QUEUED_IDS).unwrap())
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), QUEUED_IDS);
+    let partition: String = sqlx::query_scalar(
+        "SELECT tableoid::regclass::text FROM object_uploads WHERE tenant_id = $1 LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+    let statements = [
+        ("refresh pending uploads", UPLOAD_HEARTBEAT_SQL),
+        ("take pending uploads", TAKE_UPLOADS_SQL),
+    ];
+    for (label, sql) in statements {
+        let plans = planner
+            .check(label, sql, |q| q.bind(tenant).bind(ids.clone()))
+            .await;
+        for plan in &plans {
+            assert!(
+                uses_primary_key(plan, "object_uploads")
+                    && !uses_index(plan, STALE_INDEX)
+                    && !seq_scans_relation(plan, &partition),
+                "{label} does not probe the pending uploads by key ({partition}):\n{plan:#}"
+            );
+        }
+    }
+}
+
+/// Whether some node of `plan` reads exactly `relation` without an index. A generic plan
+/// lists every partition and prunes the others at executor start, so only the tenant's
+/// partition counts.
+fn seq_scans_relation(plan: &Value, relation: &str) -> bool {
+    plan_nodes(plan).into_iter().any(|node| {
+        text_field(node, "Node Type") == "Seq Scan" && text_field(node, "Relation Name") == relation
+    })
 }
 
 /// Whether some node of `plan` scans an index whose name contains `index` with a condition
@@ -2002,4 +2222,365 @@ async fn apply_function_settings(tx: &mut Transaction<'static, Postgres>, functi
             .await
             .unwrap();
     }
+}
+
+/// The partition indexes of `nodes_chunk_ids` and `versions_chunk_ids`: `nodes_p7_chunk_ids_idx`
+/// on `nodes_p7`.
+const CHUNK_IDS_INDEX: &str = "_chunk_ids_idx";
+/// The ids one release check asks about: a delete worker's claim.
+const RELEASE_CHECK_IDS: i64 = 1_000;
+/// Chunked files of the spread tenant whose release check is planned.
+const PLANNED_TENANT_CHUNKED_FILES: i64 = 2_000;
+/// Chunks of each of the seeded tenants' object files.
+const CHUNKS_PER_OBJECT_FILE: i64 = 8;
+/// A chunk's size, so a file's chunks pass the block-count check.
+const CHUNK_BYTES: i64 = 4 * 1024 * 1024;
+const MIGRATION_0011: &str = include_str!("../../../migrations/0011_chunked_storage.sql");
+
+/// The delete worker's check (spec `docs/specs/2026-11-17-chunked-storage.md`, Design §1).
+/// `mindmount_unused_chunks` runs `UNUSED_CHUNKS_QUERY` as dynamic SQL on the tenant's
+/// partitions, as the table owner (under row-level security `@>` is never an index condition),
+/// so it is planned that way: as the owner, under the function's settings, for its values
+/// (`EXECUTE` plans each run). For the large tenant and for a small one among thousands, which
+/// grew after the statistics were taken, every scan of `nodes` and `versions` must be a probe
+/// of the tenant's partition's GIN index on `chunk_ids`, never a tenant btree (which reads all
+/// of the tenant's rows once per id). Run after every other guard, whose plans more seeded
+/// rows change.
+async fn unused_chunks_probe_the_gin_index_among_many_tenants(seeded: &Seeded) {
+    assert!(
+        MIGRATION_0011.contains(UNUSED_CHUNKS_QUERY),
+        "mindmount_unused_chunks must run this text:\n{UNUSED_CHUNKS_QUERY}"
+    );
+    let app = &seeded.app;
+    let owner = app.owner_pool().await;
+    seed_chunk_ids(owner, seeded.tenant, seeded.spread_tenant).await;
+
+    for (label, planned) in [
+        ("release check: the large tenant", seeded.tenant),
+        (
+            "release check: a small tenant",
+            TenantId::new(seeded.spread_tenant),
+        ),
+    ] {
+        let ids = release_check_ids(owner, planned).await;
+        let partitions = tenant_partitions(owner, planned).await;
+        let sql = UNUSED_CHUNKS_QUERY
+            .replace("%1$s", &partitions[0])
+            .replace("%2$s", &partitions[1]);
+        let mut tx = owner.begin().await.unwrap();
+        apply_function_settings(&mut tx, "mindmount_unused_chunks(uuid[])").await;
+        // `EXECUTE` plans its statement once, for its values, whatever `plan_cache_mode` says.
+        sqlx::raw_sql("SET LOCAL plan_cache_mode = force_custom_plan")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan: Value =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}")))
+                .bind(ids)
+                .bind(planned)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        tx.rollback().await.unwrap();
+
+        assert!(!seq_scans(&plan, ""), "{label} scans a table:\n{plan:#}");
+        let scans = index_names(&plan);
+        let probes: Vec<String> = partitions
+            .iter()
+            .map(|partition| {
+                let name = partition.strip_prefix("public.").unwrap_or(partition);
+                format!("{name}{CHUNK_IDS_INDEX}")
+            })
+            .collect();
+        for probe in &probes {
+            assert!(
+                scans.contains(probe),
+                "{label} does not probe {probe}:\n{plan:#}"
+            );
+        }
+        assert!(
+            scans.iter().all(|index| probes.contains(index)),
+            "{label} reads another index than its partitions' chunk ids ({scans:?}):\n{plan:#}"
+        );
+    }
+}
+
+/// The tenant's partitions of `nodes` and `versions` as the function names them: found from
+/// one of its rows, under the function's `search_path`, so schema-qualified.
+async fn tenant_partitions(owner: &sqlx::PgPool, tenant: TenantId) -> [String; 2] {
+    let mut tx = owner.begin().await.unwrap();
+    apply_function_settings(&mut tx, "mindmount_unused_chunks(uuid[])").await;
+    let mut partitions = [String::new(), String::new()];
+    for (partition, table) in partitions.iter_mut().zip(["nodes", "versions"]) {
+        *partition = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT tableoid::regclass::text FROM public.{table} WHERE tenant_id = $1 LIMIT 1"
+        )))
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.rollback().await.unwrap();
+    partitions
+}
+
+/// `RELEASE_CHECK_IDS` ids for `tenant`'s check, as a delete worker's claim has them: a
+/// quarter each held by its nodes only, by its versions only, by both, and the rest by none.
+async fn release_check_ids(owner: &sqlx::PgPool, tenant: TenantId) -> Vec<Uuid> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "WITH node_ids AS (SELECT DISTINCT unnest(chunk_ids) AS id FROM nodes
+                           WHERE tenant_id = $1 AND chunk_ids IS NOT NULL),
+              version_ids AS (SELECT DISTINCT unnest(chunk_ids) AS id FROM versions
+                              WHERE tenant_id = $1 AND chunk_ids IS NOT NULL),
+              held AS ((SELECT id FROM node_ids EXCEPT SELECT id FROM version_ids LIMIT $2 / 4)
+                       UNION ALL
+                       (SELECT id FROM version_ids EXCEPT SELECT id FROM node_ids LIMIT $2 / 4)
+                       UNION ALL
+                       (SELECT id FROM node_ids INTERSECT SELECT id FROM version_ids
+                        LIMIT $2 / 4))
+         SELECT id FROM held
+         UNION ALL
+         SELECT gen_random_uuid() FROM generate_series(1, $2 - (SELECT count(*) FROM held))",
+    )
+    .bind(tenant)
+    .bind(RELEASE_CHECK_IDS)
+    .fetch_all(owner)
+    .await
+    .unwrap();
+    assert_eq!(i64::try_from(ids.len()), Ok(RELEASE_CHECK_IDS));
+    ids
+}
+
+/// `CHUNKS_PER_OBJECT_FILE` chunk ids on every object file of the large tenant and its
+/// neighbours, and on their versions, half of the large tenant's versions with chunks of
+/// their own (an older content); a chunked file (with a version) for every spread tenant; then
+/// `ANALYZE`; then `PLANNED_TENANT_CHUNKED_FILES` more for `spread_tenant`, which the
+/// statistics still show as small.
+async fn seed_chunk_ids(owner: &sqlx::PgPool, tenant: TenantId, spread_tenant: Uuid) {
+    sqlx::query(
+        "UPDATE nodes n
+         SET chunk_ids = ARRAY(SELECT gen_random_uuid() FROM generate_series(1, $1)
+                               WHERE n.id IS NOT NULL),
+             content_blocks = decode(repeat('00', 32 * $1::int), 'hex'),
+             size_bytes = $1 * $2
+         WHERE chunk_ids IS NOT NULL",
+    )
+    .bind(CHUNKS_PER_OBJECT_FILE)
+    .bind(CHUNK_BYTES)
+    .execute(owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE versions v
+         SET chunk_ids = n.chunk_ids, content_blocks = n.content_blocks, size_bytes = n.size_bytes
+         FROM nodes n
+         WHERE n.tenant_id = v.tenant_id AND n.id = v.node_id AND n.chunk_ids IS NOT NULL",
+    )
+    .execute(owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE versions v
+         SET chunk_ids = ARRAY(SELECT gen_random_uuid() FROM generate_series(1, $2)
+                               WHERE v.change_id IS NOT NULL)
+         WHERE tenant_id = $1 AND chunk_ids IS NOT NULL AND change_id % 8 = 0",
+    )
+    .bind(tenant)
+    .bind(CHUNKS_PER_OBJECT_FILE)
+    .execute(owner)
+    .await
+    .unwrap();
+    add_spread_chunked_files(owner, None, 1, 1).await;
+    sqlx::raw_sql("ANALYZE nodes; ANALYZE versions;")
+        .execute(owner)
+        .await
+        .unwrap();
+    add_spread_chunked_files(
+        owner,
+        Some(&[spread_tenant]),
+        2,
+        PLANNED_TENANT_CHUNKED_FILES + 1,
+    )
+    .await;
+}
+
+/// Chunked files `first..=last` (one chunk and a version each) for the tenants `only`, or for
+/// every spread tenant. A tenant needs an anchor at `SPREAD_FOLDER` whose id is its own.
+async fn add_spread_chunked_files(
+    owner: &sqlx::PgPool,
+    only: Option<&[Uuid]>,
+    first: i64,
+    last: i64,
+) {
+    sqlx::query(
+        "WITH files AS (
+             INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_blocks,
+                                chunk_ids, content_hash, size_bytes, created_by, modified_by)
+             SELECT a.tenant_id, $1 || '/chunked' || i, 'file', a.tenant_id,
+                    decode(repeat('00', 32), 'hex'), ARRAY[gen_random_uuid()],
+                    sha256('x'::bytea), $2, 's', 's'
+             FROM nodes a CROSS JOIN generate_series($4::bigint, $5) i
+             WHERE a.path = $1 AND a.id = a.tenant_id
+               AND ($3::uuid[] IS NULL OR a.tenant_id = ANY($3))
+             RETURNING tenant_id, id, path, acl_node_id, content_blocks, chunk_ids)
+         INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind,
+                               content_blocks, chunk_ids, content_hash,
+                               size_bytes, window_days, policy_node_id, updated_at)
+         SELECT f.tenant_id, substring(f.path FROM '[0-9]+$')::bigint, f.id, f.path, $1,
+                'create', f.content_blocks, f.chunk_ids, sha256('x'::bytea), $2,
+                30, f.acl_node_id, now()
+         FROM files f",
+    )
+    .bind(SPREAD_FOLDER)
+    .bind(CHUNK_BYTES)
+    .bind(only)
+    .bind(first)
+    .bind(last)
+    .execute(owner)
+    .await
+    .unwrap();
+}
+
+/// Tenants besides the minority one in its partition, for the check command's plans.
+const CROWD_TENANTS: i64 = 100;
+/// Chunked files, pending uploads and queued deletes of each crowd tenant.
+const CROWD_ROWS_PER_TENANT: i64 = 200;
+/// Pending uploads and queued deletes of the minority tenant.
+const MINORITY_QUEUE_ROWS: i64 = 3;
+
+/// The check command streams all of a tenant's manifests, pending uploads and queued
+/// deletes, once each: by design it reads every row of the tenant, and nothing of another
+/// partition. In a custom plan and in a generic one as executed (a connection checking tenant
+/// after tenant ends up with generic plans), each of its four statements scans only the
+/// tenant's partition of its table. For a small tenant among many in its partition, the
+/// common case, that scan is an index scan narrowed by `tenant_id`, never the partition read
+/// whole. The large tenant and the spread tenant that grew to 4,000 rows dominate their
+/// partitions, so reading the partition whole is a fair choice for them: they may.
+async fn chunks_check_reads_only_the_tenants_rows(seeded: &Seeded) -> TenantId {
+    let minority = seed_crowded_partition(seeded).await;
+    let statements = [
+        ("check: node manifests", NODE_MANIFESTS_SQL),
+        ("check: version manifests", VERSION_MANIFESTS_SQL),
+        ("check: pending uploads", PENDING_UPLOADS_SQL),
+        ("check: queued deletes", QUEUED_DELETES_SQL),
+    ];
+    for (tenant_label, planned, dominates_its_partition) in [
+        ("the large tenant", seeded.tenant, true),
+        (
+            "a small tenant that grew to dominate its partition",
+            TenantId::new(seeded.spread_tenant),
+            true,
+        ),
+        (
+            "a small tenant among many in its partition",
+            minority,
+            false,
+        ),
+    ] {
+        let mut tx = seeded.app.state.db.tenant_read_tx(planned).await.unwrap();
+        let nodes_partition: String =
+            sqlx::query_scalar("SELECT tableoid::regclass::text FROM nodes LIMIT 1")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let suffix = nodes_partition.strip_prefix("nodes").unwrap().to_owned();
+        for (label, sql) in statements {
+            let custom: Value =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}")))
+                    .bind(planned)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let generic = plan_generic_executed(&mut tx, label, sql, |q| q.bind(planned)).await;
+            for (kind, plan) in [("custom", &custom), ("generic, executed", &generic)] {
+                let relations: Vec<&str> = plan_nodes(plan)
+                    .into_iter()
+                    .map(|node| text_field(node, "Relation Name"))
+                    .filter(|relation| !relation.is_empty())
+                    .collect();
+                assert!(
+                    relations.len() == 1 && relations[0].ends_with(&suffix),
+                    "{label} for {tenant_label} ({kind} plan) does not scan only the tenant's \
+                     partition (*{suffix}):\n{plan:#}"
+                );
+                if dominates_its_partition {
+                    continue;
+                }
+                assert!(
+                    !seq_scans(plan, ""),
+                    "{label} for {tenant_label} ({kind} plan) reads its partition whole:\n{plan:#}"
+                );
+                assert!(
+                    index_conditions(plan)
+                        .iter()
+                        .any(|cond| cond.trim_start_matches('(').starts_with("tenant_id =")),
+                    "{label} for {tenant_label} ({kind} plan) is no index scan led by \
+                     tenant_id:\n{plan:#}"
+                );
+            }
+        }
+        tx.rollback().await.unwrap();
+    }
+    minority
+}
+
+/// A spread tenant other than the planned one, with a chunked file, a version and a few
+/// queue rows, and `CROWD_TENANTS` more tenants in its partition with
+/// `CROWD_ROWS_PER_TENANT` rows each in all four tables the check reads; then fresh
+/// statistics. Returns the spread tenant.
+async fn seed_crowded_partition(seeded: &Seeded) -> TenantId {
+    let owner = seeded.app.owner_pool().await;
+    let (minority, remainder): (Uuid, i32) = sqlx::query_as(
+        "SELECT n.tenant_id, substring(n.tableoid::regclass::text FROM '[0-9]+$')::int
+         FROM nodes n
+         WHERE n.path = $1 AND n.id = n.tenant_id AND n.tenant_id <> $2
+           AND n.tableoid <> (SELECT p.tableoid FROM nodes p WHERE p.tenant_id = $2 LIMIT 1)
+         LIMIT 1",
+    )
+    .bind(SPREAD_FOLDER)
+    .bind(seeded.spread_tenant)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    let crowd: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT u, u, $1, 'dir', u, 's', 's'
+         FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, $2 * 32)) t
+         WHERE satisfies_hash_partition('nodes'::regclass, 32, $3, u)
+         LIMIT $2
+         RETURNING tenant_id",
+    )
+    .bind(SPREAD_FOLDER)
+    .bind(CROWD_TENANTS)
+    .bind(remainder)
+    .fetch_all(owner)
+    .await
+    .unwrap();
+    add_spread_chunked_files(owner, Some(&crowd), 1, CROWD_ROWS_PER_TENANT).await;
+    let queue_rows = [
+        (crowd.as_slice(), CROWD_ROWS_PER_TENANT),
+        (&[minority][..], MINORITY_QUEUE_ROWS),
+    ];
+    for (tenants, rows) in queue_rows {
+        sqlx::query(
+            "WITH ids AS (SELECT t.id AS tenant_id, gen_random_uuid() AS chunk_id
+                          FROM unnest($1::uuid[]) AS t(id) CROSS JOIN generate_series(1, $2)),
+                  uploads AS (INSERT INTO object_uploads (tenant_id, chunk_id)
+                              SELECT tenant_id, chunk_id FROM ids)
+             INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
+             SELECT tenant_id, chunk_id, now() + interval '1 hour' FROM ids",
+        )
+        .bind(tenants)
+        .bind(rows)
+        .execute(owner)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(
+        "ANALYZE nodes; ANALYZE versions; ANALYZE object_uploads; ANALYZE object_deletes;",
+    )
+    .execute(owner)
+    .await
+    .unwrap();
+    TenantId::new(minority)
 }

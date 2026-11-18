@@ -141,8 +141,9 @@ save-report lines.
 | Metadata record freshness | 1 s |
 | Content cache | disk LRU, 1 GiB, in the mount's own folder (see below) |
 | Whole-file fetch threshold | 8 MiB (larger files use ranges) |
-| Range chunk | 1 MiB |
-| Read-ahead (`read_ahead_chunks`) | 4 chunks ahead of a sequential reader |
+| Range (the cache unit of a large file) | 1 MiB of a 4 MiB chunk (a constant) |
+| Read-ahead (`read_ahead_ranges`) | 4 ranges ahead of a sequential reader |
+| Manifests kept | 256 versions, least recently used dropped first |
 | Metadata request timeout | 10 s |
 | Transfer timeouts | downloads: 10 s without progress; uploads: deadline from size and a minimum rate |
 | Retries | 3 attempts, 100 ms / 400 ms / 1.6 s, each cut to a random 50-100 % (jitter) |
@@ -327,8 +328,8 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
     its use starts afresh (after it went idle), and an answer to a subscribe still in flight
     does not confirm it; after `access_changed` its next use subscribes it again.
   - A line for a folder the mount no longer subscribes is ignored.
-  A file's content is not touched: the content cache is keyed by version, so the next open
-  fetches the new one.
+  A file's content is not touched: the content cache is keyed by version (a large file's by
+  chunk id), so the next open fetches the new version, and only the ranges it does not hold.
 - **Kernel.** For a line that changes what the mount holds, the feed task drops the kernel's
   name (`inval_entry` on the parent's inode) and the inode's attributes (`inval_inode`), when
   the mount has those inodes. It holds no mount lock and runs the calls on a blocking thread:
@@ -366,7 +367,9 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
 
 ### Content
 
-- **Content cache:** a disk LRU keyed by `(node_id, version)`.
+- **Content cache:** a disk LRU keyed by `(node_id, version)` for a file up to 8 MiB, and by
+  `(chunk id, range index)` for a larger one (see "Large files"). Content for a key never
+  changes, so a hit needs no check.
 - **Small files** (≤ 8 MiB) are fetched whole on open:
   - If a fresh metadata record's ETag matches the cached copy, open sends **no request**
     and sets `FOPEN_KEEP_CACHE`, so the kernel page cache is reused.
@@ -383,29 +386,51 @@ The mount keeps one websocket to the server, `GET /v1/feed` (spec
     answers `412`: the record and the kernel's cached size are dropped, and the open
     re-stats once and decides again, so a file now large switches to ranged reads. A
     second `412` fails the open with `ESTALE`, logged.
-- **Large files** (> 8 MiB) fetch nothing on open. Reads become `Range` requests in
-  1 MiB chunks, cached per chunk under the same version key. A sequential reader keeps
-  `read_ahead_chunks` (4) chunks fetched ahead of it. Each chunk is fetched once:
-  concurrent reads of it join one request, and it gets at most one read-ahead. A kernel
-  read of a cached chunk reads only the bytes it asks for, and a downloaded chunk is
-  written to the cache off the reader's path. A failed read-ahead is not logged; a read
-  that fails is. `head` and `tail` on a 50 MB file read about 1 MiB.
-  - **Pinned to a version.** The handle records the ETag it was opened at, and every
-    ranged `GET` sends `If-Match` with it, so chunks from different versions never mix.
-    If another writer saved a new version meanwhile, the server returns `412`: the read
-    returns `ESTALE` (seen as `EIO` through the page cache, see "Known limitations") and
+- **Large files** (> 8 MiB) fetch nothing on open, not even the manifest. The first read
+  (or hole read) of a version fetches its manifest (`GET ?manifest` with `If-Match`), once:
+  concurrent reads join it, and the mount keeps the manifests of the files it read and of
+  its last saves in a bounded map (256). The cache unit is a 1 MiB range of a 4 MiB chunk,
+  keyed `(chunk id, range index)`; a miss is a ranged `GET` of the file, pinned with
+  `If-Match`, inside one chunk (the file's last range may be short). Chunk ids are never
+  reused, so a range another mount's save did not change is never fetched again: after a
+  4 KiB write to one chunk elsewhere, a re-read fetches the new manifest and that chunk's
+  four ranges. A manifest whose `chunk_bytes` is not 4 MiB fails the read with `EIO` and one
+  line in `/.mindmount/errors` (mount and server ship together: no second read path). A file
+  stored inline on the server (a manifest with no chunks) is read as one piece, cached whole
+  by version. A sequential reader keeps `read_ahead_ranges` (4) ranges fetched ahead of it.
+  Each range is fetched once: concurrent reads of it join one request, and it gets at most
+  one read-ahead. A kernel read of a cached range reads only the bytes it asks for, and a
+  downloaded range is written to the cache off the reader's path. A failed read-ahead is not
+  logged; a read that fails is. `head` and `tail` on a 50 MB file read about 1 MiB.
+  - **Own saves keep the cache warm.** A save of a file over 8 MiB asks for the new
+    version's manifest (`?manifest` on the `PUT` or `PATCH`), which is added to the map
+    under the new version's key; the old version's manifest ages out of the map as the least
+    recently used. Off the reply path (two saves at a time), the mount caches every range of
+    the new version it fully holds: written bytes, plus base bytes it holds in the cache for
+    the buffer's holes. A range it does not fully hold is not cached, and neither is a range
+    already cached (a range of an unchanged chunk has the same chunk id; a read may have
+    cached one meanwhile). One save warms at most a quarter of the cache's capacity (256 MiB
+    of the 1 GiB default), in file order, then stops: local disk is cheaper than another
+    download, a file up to that size stays fully warm, and one save cannot flush the cache.
+  - **The kernel's copy.** The version served is recorded apart from the cache key (a range
+    key names no version), so a version change still drops the kernel's attributes and pages.
+  - **Pinned to a version.** The handle records the ETag it was opened at, and the manifest
+    request and every ranged `GET` send `If-Match` with it, so ranges from different versions
+    never mix.
+    If another writer saved a new version meanwhile, the server returns `412` (to the
+    manifest request or to a range): the read returns `ESTALE` (seen as `EIO` through the page cache, see "Known limitations") and
     a line goes to `/.mindmount/errors`. Re-opening reads the new
     version. Old versions are not kept readable for open handles.
   - **A file open for writing on this mount** is read through its partial buffer by every
     handle opened while it is being written (see "Writing", "Hole reads"): written bytes come
-    from the buffer, holes are fetched as the same version-pinned chunks, pinned to the
+    from the buffer, holes are fetched as the same version-pinned ranges, pinned to the
     buffer's base. Since those handles share that base, a save by one never makes another's
     reads `ESTALE`; a save by another writer does (a replaced version is not kept readable). A
     read-only handle opened before the write state existed keeps reading ranges pinned to its
     own version (see "Known limitations").
 - Content in Postgres (≤ 256 KB by default, text or binary) is always under the
-  threshold, so it is fetched whole in one request. Blob-stored files serve ranges
-  straight from S3.
+  threshold, so it is fetched whole in one request. A file over the threshold is a
+  manifest of chunks on the server, which serves each range from the chunks it covers.
 
 ### Recursive reads
 
@@ -482,8 +507,9 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   of a delta. A cut followed by growth reads zeros, not base bytes.
 - **Hole reads.** A hole is a range of the base that is neither held nor written. A read of a
   hole (through any handle that reads the buffer, a read-only one included) fetches it first:
-  from the content cache when it holds the base version, else as version-pinned 1 MiB ranges
-  (which also fill the content cache), written straight into the temp file, and only where
+  from the content cache when it holds the base version whole, else through the base's
+  manifest (fetched at the first hole read; opening for writing still fetches nothing) as
+  1 MiB ranges by chunk id, version-pinned (which also fill the content cache), written straight into the temp file, and only where
   nothing is held, so a write is never overwritten by base bytes and a small edit of a
   multi-gigabyte file uses bounded memory. A `412` (another writer replaced the base) is
   `ESTALE` and loses the buffer, as a lost save does. Handles on the same mount opened while
@@ -528,11 +554,12 @@ is used: the folders they touch are listed again, the rest of the read stays usa
         Holes are copied on the server, never fetched: `>>` onto a 1 GiB log sends about the
         new bytes. It carries no expected hash (`If-Match` and the codec's tests guard it);
       - a **rewrite delta** for a file cut to 0 and written again (`O_TRUNC`, as an editing
-        agent saves): when the base is over the inline limit and every chunk of it is in the
-        content cache at the cut (the file was read through this mount), a signature of the
+        agent saves): when the base is over the inline limit and every range of it is in the
+        content cache at the cut, found through its kept manifest (none is fetched at the
+        cut) (the file was read through this mount), a signature of the
         base is computed in the background, and the save diffs the new content against it
         (one pass, one hash), sending `x-mindmount-content-hash`. Without a signature (the
-        file was not read here, or a chunk was evicted) the rewrite is a full upload: the
+        file was not read here, or a range was evicted) the rewrite is a full upload: the
         mount never downloads a base to diff it. A rewrite whose delta reaches half the file
         (unrelated content) is a full upload too, after one full scan;
     - a **full upload** otherwise (a new file, an unknown base, a base or result within the
@@ -546,8 +573,8 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     `If-Match`, new key), so the save itself succeeds.
   - A file dirty only from an open with `O_TRUNC`, a plain create or a `truncate` is
     saved at its last `release`, because the shell's `>` closes a duplicate descriptor
-    before the command writes. So `echo two > f` and `cat a > b` record one change on
-    the server, not two.
+    before the command writes. So `echo two > f` records one change on the
+    server, not two. (`cat a > b` of a file on the mount is one copy request, see "Request counts".)
   - **Group commit.** A save at `flush` or `release` does not send at once. A file within the
     known inline limit (the tenant's, learned from each batch answer,
     starting at 256 KiB) with no upload of unknown outcome pending joins a **queue**, and
@@ -666,8 +693,9 @@ Request counts:
 
 | Operation | Write requests |
 |---|---|
-| `cat a > b` (b exists) | one save in a batch (`If-Match`; the truncation and the content are one change) |
-| `cat a > new` | one save in a batch (`If-None-Match: *`) |
+| `cat a > b` (a is a file on the mount, b exists and is truncated) | one `copy` request (`If-Match` on b), no bytes uploaded: cat copies a whole file with `copy_file_range`, and a destination of size 0 with no unsaved bytes takes it by reference |
+| `cat a > new` (a is a file on the mount) | one `copy` request (`If-None-Match: *`), no bytes uploaded |
+| `cat` from a pipe or a non-file into `b` or `new` | one save in a batch (`If-Match` for an existing `b`, `If-None-Match: *` for a new file; the truncation and the content are one change) |
 | `python: open(p, "w").write(s)` | one save in a batch |
 | `printf 'row\n' >> f`, `f` over the inline limit | 1 `PATCH` carrying about the new bytes; nothing downloaded |
 | `printf 'row\n' >> f`, `f` within the inline limit | one save in a batch (the file read from the cache or in one ranged read, saved whole) |
@@ -676,9 +704,53 @@ Request counts:
 | Editor-style save (temp file, fsync, rename) | 1 batch (the `fsync` sends it) + 1 move; no extra `PUT` for an exclusive temp file unless its name is on the immediate-claim list |
 | `touch new` | one save in a batch (empty) |
 | `rm -r` of a server tree | no request per file: the deletes go in batches; `rmdir` answers locally |
+| `cp a b` (coreutils 9.0+, any size up to about 4 GiB) | 1 copy request by reference (see "Copies"); no bytes sent or downloaded |
 | `ls`, `cat`, `stat` of a name in a folder just made | no request for a name the mount does not know |
 
 A batch is one request, however many files it carries (up to 1,000 or 64 MiB of bodies).
+
+### Copies
+
+`copy_file_range` (FUSE, kernel 4.20+) copies a whole file by reference: the server copies
+the source's manifest (or its inline content), and no byte goes through the mount. `cp`
+(coreutils 9.0+), Node `fs.copyFile` (libuv 1.39+) and Python 3.14 `shutil` reach it; git,
+rsync and Python 3.13 and older write the copy through read and write.
+
+- **A whole-file copy** is a call with `off_in = off_out = 0`, a destination of size 0 with
+  no unsaved bytes (nothing written; a pending `O_TRUNC` or create counts as empty), a `len`
+  of at least the source's size, and a size that fits `u32` (`fuser` 0.18's
+  `ReplyWrite::written`). The kernel caps one call at `u32::MAX` rounded down to the page
+  size (`fuse_write_out.size` is 32 bits), so a file over about 4 GiB arrives with a short
+  `len` and is not a whole-file copy. There is no continuation across calls.
+- **Then the mount**, for a source that is a file: saves the source's unsaved edits first;
+  waits, holding nothing, for the queue's pending create, save or delete of the destination
+  path (as an immediate claim waits for a queued delete); sends one `PUT` with
+  `x-mindmount-copy-source` and `x-mindmount-copy-source-if-match` (the version the source's
+  handle shows, or the one just saved), no body, `?manifest`, and `If-None-Match: *` when the
+  destination is not on the server, else `If-Match` of the version its empty state replaces
+  (for `cp` over an existing file, the version its pending `O_TRUNC` would replace; the
+  pending truncate is dropped). The destination's write state becomes the copied version,
+  clean: its `close` and last release save nothing, so `cp`'s release never uploads an empty
+  file over the copy. Its ranges have the source's chunk ids, so nothing new is cached; its
+  manifest is kept. The call answers the source's size.
+- **Every other call** (an offset, a short `len`, a destination with bytes, a source that is
+  not a file), and every refusal before the copy is sent or by the server (`412`: the source
+  changed; `404`: it is gone or unreadable; any other `4xx`; a failed save of the source),
+  answers `EOPNOTSUPP`. The kernel then copies that call itself through FUSE read and write
+  (`fuse_copy_file_range` falls back to a splice copy), so the program's call succeeds and
+  unsaved source bytes are read from this mount. The handler never answers `ENOSYS`, which
+  would turn copies off for the whole connection.
+- **A copy that may have landed** (no answer after the client's retries, a `5xx`, or a `2xx`
+  the mount cannot read) is not `EOPNOTSUPP`, which would claim nothing was copied and let
+  the kernel's own copy save over it. The destination's write state is lost, so its `close`
+  and last release upload nothing; its record here and the kernel's attributes are dropped,
+  so the next `stat` shows the server's file; and the call fails as a save does (`EIO`, or
+  `ETIMEDOUT`), with a `save` line in `/.mindmount/errors`.
+- **The 64-bit request.** Kernels with `FUSE_COPY_FILE_RANGE_64` send it first; `fuser` 0.18
+  does not know the opcode and answers `ENOSYS`, and the kernel then sends the 32-bit
+  request for this and every later call on the connection (checked against Linux 7.0's
+  `fs/fuse/file.c`).
+- The handler uses the source's and the destination's folders, as open, read and write do.
 
 ### The base ETag
 
@@ -742,7 +814,8 @@ retries include reading the response body: a connection cut after the headers is
 retried the same way.
 
 **Keys and lost answers in the queue.** Each queued item carries a key, kept with its entry.
-After a lost answer (timeout, dropped connection, `5xx` after the client's retries) every item
+After a lost answer (timeout, dropped connection, `5xx` after the client's retries, or a `2xx`
+whose body cannot be read, which proves the batch landed) every item
 keeps its key and stays queued, and waiters get the error (`EIO` or `ETIMEDOUT`): a batch that
 fails as a whole fails every `fsync` waiting on it, including that of a file still queued behind
 it. The sender
@@ -766,9 +839,12 @@ request would; when it survives the token reload, the batch's files are marked r
 way, so they are sent again only once written again.
 
 **A pending upload keeps its key across flushes.** When an upload's outcome stays
-unknown after the client's retries (timeout, dropped connection, `5xx`), the mount keeps
-its key and the kind of request it was sent with, and the next `flush` or `fsync` sends the
-same kind under that same key, with the same `If-Match`, the buffer as it is *now*: a pending
+unknown after the client's retries (timeout, dropped connection, `5xx`, or a `2xx` whose body
+or `ETag` cannot be read, which proves the save landed), the mount keeps its key, the kind of
+request it was sent with and whether it asked for the manifest, and the next `flush` or `fsync`
+sends the same kind, and the same `?manifest` flag, under that same key, with the same
+`If-Match`, the buffer as it is *now* (a replay answers as the first request was answered, so a
+save that grew past 8 MiB meanwhile still asks for no manifest under its old key): a pending
 `PUT` stays a `PUT`, and **a pending `PATCH` stays a `PATCH`** (a rewrite diffs again, or is sent
 as a range delta when its signature was cancelled meanwhile; the half-file rule does not
 apply to a retry, and a retried `PATCH` fetches no holes), because the server replays a key
@@ -964,14 +1040,14 @@ has no fixed capacity, and tools that check free space before writing then go ah
   they are pruned (see "Metadata"). A long-running mount over a large tree grows slowly.
 - The cold 50 MB read measures 0.36–0.43 s (116–141 MB/s), short of the ≥ 150 MB/s
   target (README "Mount benchmark" has the runs). Range requests no longer gate the
-  reader (four chunks are read ahead); what remains is the kernel's read path: FUSE
+  reader (four ranges are read ahead); what remains is the kernel's read path: FUSE
   cannot raise read-ahead above the kernel's offer (128 KiB by default), so a sequential
   read is about 400 FUSE round trips of 128 KiB. A larger backing-device `read_ahead_kb`
   or larger FUSE reads (`max_pages`) would be needed; not done in v1.
 
 - A create inside an empty folder that a rename is replacing is not held back (only the
   rename's source is).
-- A large file saved remotely while open: the mount answers the next chunk read with
+- A large file saved remotely while open: the mount answers the next range read with
   `ESTALE`, but ordinary (page-cached) reads surface it as `EIO`, because the kernel
   reports any failed page read as `EIO`. `O_DIRECT` reads surface `ESTALE`. Either way no
   mixed bytes are returned and `/.mindmount/errors` records the conflict.
@@ -989,12 +1065,17 @@ has no fixed capacity, and tools that check free space before writing then go ah
   buffer: its base is the version this mount served, so reads through the buffer and `fstat`
   show the old content and size until the save fails with `ESTALE`.
 - **A rewrite is a full upload** when the file was not read through this mount, when one of
-  its chunks was evicted before the `O_TRUNC`, or when it is rewritten in place without a
-  truncation (every byte written counts as changed). A second rewrite of a large file right
-  after the first downloads it again before it can diff: the mount caches its own saves only
-  up to `whole_file_max_bytes`.
-- **A database-like file writes a full new object per save** on the server (copied inside
-  object storage, so it costs no network from the mount); chunked storage would fix it.
+  its ranges was evicted before the `O_TRUNC`, or when it is rewritten in place without a
+  truncation (every byte written counts as changed). A second rewrite right after the first
+  can diff: the first save warmed the cache with every range it held.
+- **A save of a database-like file writes only the 4 MiB chunks it touches**: a delta keeps the
+  chunk ids of the blocks it leaves in place, so an append or a commit to one place costs about
+  one chunk. Scattered writes still rewrite every block they touch (256 random 4 KiB writes
+  into 1 GiB touch about 162 of its 256 blocks, about 650 MiB of object storage, none of it
+  sent by the mount), and an insert near the top of a file rewrites every later block.
+- **A file over about 4 GiB is not copied by reference**: one `copy_file_range` reply cannot
+  carry its size, so the kernel copies it through read and write, a full upload. Only a call
+  that covers the whole file is a copy by reference; other tools write the copy.
 - **`>>` onto a file within the inline limit** reads it (from the cache, or one ranged read) and
   saves it whole through group commit: deltas are for files over the inline limit.
 
@@ -1010,8 +1091,9 @@ has no fixed capacity, and tools that check free space before writing then go ah
    `target_if_match` without `overwrite: true` is `400`: it would never be checked.
 3. **Delta write.** `PATCH /v1/files/{*path}` with `If-Match` (required) and a librsync
    delta against that version as the body; the server builds the new content from the old
-   object and the delta (S3 part copies for a base of 16 MiB or more) and stores it exactly
-   as a `PUT` of the full content would be. An optional `x-mindmount-content-hash` (also on
+   content and the delta, block by block (a block the delta leaves in place keeps its chunk;
+   every other block is a new chunk), and stores it exactly as a `PUT` of the full content
+   would be. An optional `x-mindmount-content-hash` (also on
    `PUT`) is checked against the result: `422 content_mismatch` stores nothing. It replaced
    an earlier append route. Design: `docs/specs/2026-11-15-large-file-writes.md`.
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after
@@ -1106,7 +1188,7 @@ database, never on a developer's machine.
      entries listed, folder move, `rm -r`, `mkdir -p` then write, `npm install`
      rejected, read-only modes, links as symlinks.
    - Two mounts: changes visible within 1 s with no torn reads; a lost save returns
-     `ESTALE` and is logged; a remote save between two chunk reads of a large file
+     `ESTALE` and is logged; a remote save between two range reads of a large file
      returns `ESTALE` rather than mixed bytes.
    - Change feed across two mounts: a polling loop, a folder quiet for 60 s and a
      read-then-write script each see the other mount's change within 1 s (no refused save);

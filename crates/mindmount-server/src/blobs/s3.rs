@@ -1,58 +1,29 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
-use object_store::signer::Signer;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, WriteMultipart};
-use tokio::sync::OnceCell;
+use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload};
 
-use super::s3_compose::S3ComposedUpload;
-use super::{
-    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, ComposedUpload,
-};
-use crate::config::{BlobConfig, UploadLimits};
+use super::{BlobError, BlobMeta, BlobStore, ByteRange, ByteStream};
+use crate::chunks::key::ChunkKey;
+use crate::config::BlobConfig;
 use crate::error::error_chain;
+use crate::telemetry::{self, ObjectRequest};
 
 /// The store named in an error built here.
-pub(super) const STORE_NAME: &str = "S3";
+const STORE_NAME: &str = "S3";
 /// The error of a key that no answer of a bulk delete named.
 const UNANSWERED_DELETE: &str = "the delete request did not answer for this key";
+/// Keys per S3 `DeleteObjects` request.
+const KEYS_PER_DELETE_REQUEST: usize = 1_000;
 
 pub struct S3BlobStore {
     store: Arc<AmazonS3>,
-    /// The AWS SDK client, for what `object_store` lacks (part copies). Its configuration
-    /// loads asynchronously and the store is built synchronously, so it is built on first use.
-    sdk: OnceCell<aws_sdk_s3::Client>,
-    config: BlobConfig,
-    part_bytes: usize,
-    parts_in_flight: usize,
-}
-
-/// An AWS SDK client for the configured bucket: the endpoint, region and path style of
-/// `config`, credentials from the standard AWS chain (never the config file). Checksums are
-/// sent only where S3 requires them, as `object_store` does, so every S3-compatible store
-/// accepts the requests.
-pub async fn sdk_client(config: &BlobConfig) -> aws_sdk_s3::Client {
-    use aws_sdk_s3::config::{
-        Builder, Region, RequestChecksumCalculation, ResponseChecksumValidation,
-    };
-    let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .region(Region::new(config.region.clone()))
-        .load()
-        .await;
-    let mut builder = Builder::from(&shared)
-        .force_path_style(config.force_path_style)
-        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-        .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
-    if let Some(endpoint) = config.endpoint_str() {
-        builder = builder.endpoint_url(endpoint);
-    }
-    aws_sdk_s3::Client::from_conf(builder.build())
 }
 
 fn map_error(error: object_store::Error) -> BlobError {
@@ -64,7 +35,7 @@ fn map_error(error: object_store::Error) -> BlobError {
 
 impl S3BlobStore {
     /// Credentials come from the standard AWS environment chain, never from the config file.
-    pub fn new(config: &BlobConfig, limits: &UploadLimits) -> Result<Self, BlobError> {
+    pub fn new(config: &BlobConfig) -> Result<Self, BlobError> {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
             .with_region(&config.region)
@@ -77,72 +48,23 @@ impl S3BlobStore {
         let store = builder.build().map_err(map_error)?;
         Ok(Self {
             store: Arc::new(store),
-            sdk: OnceCell::new(),
-            config: config.clone(),
-            part_bytes: limits.upload_part_bytes,
-            parts_in_flight: limits.upload_parts_in_flight,
         })
-    }
-}
-
-struct S3Upload {
-    writer: WriteMultipart,
-    /// Parts already sent and not yet acknowledged; one more part is always being filled, so
-    /// at most `upload_parts_in_flight` parts are buffered at once.
-    max_pending_parts: usize,
-}
-
-#[async_trait]
-impl BlobUpload for S3Upload {
-    async fn write(&mut self, chunk: Bytes) -> Result<(), BlobError> {
-        self.writer
-            .wait_for_capacity(self.max_pending_parts)
-            .await
-            .map_err(map_error)?;
-        self.writer.put(chunk);
-        Ok(())
-    }
-
-    async fn finish(self: Box<Self>) -> Result<(), BlobError> {
-        self.writer.finish().await.map(|_| ()).map_err(map_error)
-    }
-
-    async fn abort(self: Box<Self>) -> Result<(), BlobError> {
-        self.writer.abort().await.map_err(map_error)
     }
 }
 
 #[async_trait]
 impl BlobStore for S3BlobStore {
-    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError> {
-        let upload = self
-            .store
-            .put_multipart(&Path::from(key.as_str()))
+    async fn put(&self, key: &ChunkKey, bytes: Bytes) -> Result<(), BlobError> {
+        telemetry::count_object_requests(ObjectRequest::Put, 1);
+        self.store
+            .put(&Path::from(key.as_str()), PutPayload::from(bytes))
             .await
-            .map_err(map_error)?;
-        Ok(Box::new(S3Upload {
-            writer: WriteMultipart::new_with_chunk_size(upload, self.part_bytes),
-            max_pending_parts: self.parts_in_flight.saturating_sub(1).max(1),
-        }))
+            .map(|_| ())
+            .map_err(map_error)
     }
 
-    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>, BlobError> {
-        let client = self
-            .sdk
-            .get_or_init(|| sdk_client(&self.config))
-            .await
-            .clone();
-        let upload = S3ComposedUpload::start(
-            client,
-            self.config.bucket.clone(),
-            key,
-            self.parts_in_flight,
-        )
-        .await?;
-        Ok(Box::new(upload))
-    }
-
-    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
+    async fn get(&self, key: &ChunkKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
+        telemetry::count_object_requests(ObjectRequest::Get, 1);
         let options = GetOptions {
             range: range.map(|r| GetRange::Bounded(r.start..r.end_exclusive)),
             ..GetOptions::default()
@@ -155,7 +77,7 @@ impl BlobStore for S3BlobStore {
         Ok(result.into_stream().map_err(map_error).boxed())
     }
 
-    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
+    async fn head(&self, key: &ChunkKey) -> Result<Option<BlobMeta>, BlobError> {
         match self.store.head(&Path::from(key.as_str())).await {
             Ok(meta) => Ok(Some(BlobMeta { size: meta.size })),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -163,16 +85,13 @@ impl BlobStore for S3BlobStore {
         }
     }
 
-    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        match self.store.delete(&Path::from(key.as_str())).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(other) => Err(map_error(other)),
-        }
-    }
-
     /// A failure of a whole request names no key, and a key's own error may not either, so
     /// each key the answers did not confirm gets every error seen.
-    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<(), BlobError>)> {
+    async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)> {
+        telemetry::count_object_requests(
+            ObjectRequest::Delete,
+            keys.len().div_ceil(KEYS_PER_DELETE_REQUEST),
+        );
         let locations: Vec<object_store::Result<Path>> = keys
             .iter()
             .map(|key| Ok(Path::from(key.as_str())))
@@ -215,12 +134,11 @@ impl BlobStore for S3BlobStore {
             .collect()
     }
 
-    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
-        let url = self
-            .store
-            .signed_url(http::Method::GET, &Path::from(key.as_str()), ttl)
-            .await
-            .map_err(map_error)?;
-        Ok(url.to_string())
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>> {
+        self.store
+            .list(Some(&Path::from(prefix)))
+            .map_ok(|meta| ChunkKey::listed(meta.location.to_string()))
+            .map_err(map_error)
+            .boxed()
     }
 }

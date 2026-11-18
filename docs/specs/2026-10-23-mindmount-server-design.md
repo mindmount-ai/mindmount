@@ -31,7 +31,9 @@ and enforces every rule behind one HTTP API.
 - A multi-tenant file service. Tenants are fully isolated from each other.
 - Files, implicit folders, and admin-managed links to files and folders.
 - Small files, text or binary, stored in Postgres up to a size limit; larger files in
-  S3-compatible object storage. Each upload is its own object; no content is shared by hash.
+  S3-compatible object storage as a manifest of 4 MiB chunks, each its own object. Chunks are
+  shared by reference between a file, its versions, its restores and its copies, never by hash
+  and never across tenants.
 - Streaming upload and download with bounded server memory, whatever the file size.
 - Per-folder and per-file ACLs for users, groups, and the whole tenant, enforced inside
   every query (read, list, tree, glob, grep, history).
@@ -80,8 +82,9 @@ apps/mindmount/
 | Subcommand | Purpose |
 |---|---|
 | `serve` | Run the API server and its background jobs |
-| `migrate` | Apply database migrations (`--s3-lifecycle` also sets the bucket's abort-incomplete-multipart rule) |
+| `migrate` | Apply database migrations |
 | `keys generate` | Write a development signing key pair |
+| `chunks check` | Report chunk objects no file holds and chunks a file holds that are gone (see "The chunks check command") |
 | `token mint` | Sign a development JWT (`--tenant --sub --groups --scope --paths --ttl`) |
 | `ls`, `cat`, `put`, `mv`, `rm`, `grep`, `glob`, `log` | Thin CLI over `mindmount-client`, for testing and scripts |
 
@@ -230,8 +233,8 @@ CREATE TABLE nodes (
     external_key   TEXT,              -- optional client-assigned stable key
     content_text   TEXT COMPRESSION lz4,    -- file: searchable text; the content of a small text file
     content_bytes  BYTEA COMPRESSION lz4,   -- file: original bytes of a small binary file
-    object_key     TEXT,              -- file: its own S3 object, for content over the inline limit
-    content_blocks BYTEA,             -- file in S3: its block hashes, 32 bytes per 4 MiB block
+    chunk_ids      UUID[],            -- file over the inline limit: its chunk ids in order, with content_blocks its manifest
+    content_blocks BYTEA,             -- file in S3: its block hashes, 32 bytes per chunk
     content_hash   BYTEA,             -- file: the content hash, inline or in S3
     size_bytes     BIGINT,            -- file: exact byte size
     media_type     TEXT,
@@ -255,19 +258,19 @@ CREATE TABLE nodes (
            AND traverse IS NOT NULL AND history IS NULL)),
     CONSTRAINT nodes_dir_shape CHECK (kind <> 'dir' OR (target_id IS NULL AND traverse IS NULL)),
     CONSTRAINT nodes_file_has_content CHECK (kind <> 'file'
-           OR (num_nonnulls(content_bytes, object_key) <= 1
-               AND num_nonnulls(content_text, content_bytes, object_key) >= 1)),
+           OR (num_nonnulls(content_bytes, chunk_ids) <= 1
+               AND num_nonnulls(content_text, content_bytes, chunk_ids) >= 1)),
     -- the one check text extraction drops, to keep extracted text beside the original bytes
     CONSTRAINT nodes_file_text_is_alone CHECK (kind <> 'file' OR content_text IS NULL
-           OR num_nonnulls(content_bytes, object_key) = 0),
+           OR num_nonnulls(content_bytes, chunk_ids) = 0),
     -- text that is the content has the file's size, so extracted text cannot pose as content
     CONSTRAINT nodes_text_content_matches_size CHECK (kind <> 'file'
-           OR content_bytes IS NOT NULL OR object_key IS NOT NULL
+           OR content_bytes IS NOT NULL OR chunk_ids IS NOT NULL
            OR octet_length(content_text) = size_bytes),
     CONSTRAINT nodes_link_has_no_content CHECK (kind <> 'link'
-           OR num_nonnulls(content_text, content_bytes, object_key) = 0),
+           OR num_nonnulls(content_text, content_bytes, chunk_ids) = 0),
     CONSTRAINT nodes_dir_has_no_content CHECK (kind <> 'dir'
-           OR num_nonnulls(content_text, content_bytes, object_key) = 0)
+           OR num_nonnulls(content_text, content_bytes, chunk_ids) = 0)
 ) PARTITION BY HASH (tenant_id);
 
 CREATE UNIQUE INDEX ON nodes (tenant_id, path)
@@ -276,26 +279,41 @@ CREATE INDEX ON nodes (tenant_id, path) WHERE kind = 'link';
 CREATE INDEX ON nodes (tenant_id, name, path);                       -- basename glob
 CREATE INDEX ON nodes (tenant_id, target_id) WHERE target_id IS NOT NULL;
 CREATE UNIQUE INDEX ON nodes (tenant_id, external_key) WHERE external_key IS NOT NULL;
-CREATE INDEX nodes_object_key ON nodes (tenant_id, object_key) WHERE object_key IS NOT NULL;
+CREATE INDEX nodes_chunk_ids ON nodes USING gin (chunk_ids) WITH (fastupdate = off);
 ```
 
 `history` is also constrained: `history IS NOT TRUE` or the window is 1 to 365 and `history_since`
-is set. `nodes_object_key` is not unique: one key can be referenced by a node and any number of
-versions, and by more than one node after a restore to another path.
+is set. `nodes_chunk_ids` is a GIN index, which the unused-chunk check (see "Content storage")
+probes once per chunk id to find the rows that hold it. A chunk id can be held by a node and any
+number of versions, and by more than one node after a restore to another path or a copy.
+`fastupdate` is off: with it on, every probe scans the partition's whole pending list, and a
+check of 1,000 ids for a large tenant took about 1.4 s against about 6-8 ms.
 
-**Read rule.** A file's bytes are `content_bytes` if set, else the object at `object_key` if
-set, else `content_text`. `content_text` is the file's searchable text: today the content of a
-small text file, later also text extracted from a binary document. It is the content only
-when `content_bytes` and `object_key` are both `NULL`, and the checks
+**Read rule.** A file's bytes are `content_bytes` if set, else the chunks named by `chunk_ids`
+if set, else `content_text`. `content_text` is the file's searchable text: today the content of
+a small text file, later also text extracted from a binary document. It is the content only
+when `content_bytes` and `chunk_ids` are both `NULL`, and the checks
 `nodes_file_has_content` and `nodes_text_content_matches_size` keep it so.
+
+**Manifest.** The `chunk_ids` of a file over the inline limit, with its `content_blocks`, are
+its manifest: chunk i holds bytes `i × 4 MiB` up to `(i + 1) × 4 MiB` (the last chunk may be
+shorter), and chunk i's object is `{prefix}/tenants/{tenant}/chunks/{chunk id}`. A chunk id is a
+random UUID v4, never reused, and a chunk's object never changes. The manifest has at least one
+chunk and no `NULL` id (`nodes_chunk_ids_are_ids`). Every file over the inline limit is a
+manifest, even with one chunk; there is no other way to store it. A manifest is not in the
+node, stat, listing, feed or version-list columns: 4 KiB per GiB in every row would cost every
+listing. Reads, writes, copies and `at` reads load it with their own primary-key query in the
+same transaction.
 
 **Content hash.** `content_hash` is the Dropbox content hash: the SHA-256 of each 4 MiB block,
 then the SHA-256 of those digests in order (32 bytes; lowercase hex in the API). It is not the
 `sha256sum` of the file. Content in S3 keeps its block hashes in `content_blocks`, next to
-`object_key` (both set or both `NULL`, and `32 × ⌈size / 4 MiB⌉` bytes long; migration
-`0009_content_hash.sql`), so a delta write rehashes only the blocks it touches. Every row that
-copies an `object_key` (a version, a merge, a baseline, a restore, a move) copies
-`content_blocks` with it. Inline content keeps none: its hash is computed from its bytes.
+`chunk_ids` (both set or both `NULL`, and `32 × cardinality(chunk_ids)` bytes long, which is
+`32 × ⌈size / 4 MiB⌉` by the size check; migrations `0009_content_hash.sql` and
+`0011_chunked_storage.sql`): one hash per chunk, so a delta write rehashes only the blocks it
+touches. Every row that copies a manifest (a version, a merge, a baseline, a restore, a copy, a
+move) copies `chunk_ids` and `content_blocks` together. Inline content keeps none: its hash is
+computed from its bytes.
 
 There is deliberately no `(tenant_id, acl_node_id)` index. The VFS benchmarks showed it
 leads the planner into slow plans.
@@ -315,8 +333,8 @@ CREATE TABLE versions (
     kind            TEXT NOT NULL CHECK (kind IN ('save', 'create', 'restore', 'move',
                                                   'delete', 'baseline')),
     content         BYTEA COMPRESSION lz4,  -- its own copy of the inline bytes
-    object_key      TEXT,                   -- its S3 key, shared with the node and other versions
-    content_blocks  BYTEA,                  -- the block hashes of that object, with the key
+    chunk_ids       UUID[],                 -- its manifest, shared with the node and other versions
+    content_blocks  BYTEA,                  -- the block hashes of those chunks, with the ids
     content_hash    BYTEA,                  -- after merges; NULL on a delete version
     size_bytes      BIGINT,
     window_days     INTEGER NOT NULL,       -- copied from the policy when it is made
@@ -331,13 +349,13 @@ CREATE INDEX versions_path ON versions (tenant_id, path, change_id DESC);
 CREATE INDEX versions_parent ON versions (tenant_id, parent_path, path, change_id DESC);
 CREATE INDEX versions_policy ON versions (tenant_id, policy_node_id);
 CREATE INDEX versions_expiry ON versions (tenant_id, expires_at) WHERE expires_at IS NOT NULL;
-CREATE INDEX versions_object_key ON versions (tenant_id, object_key) WHERE object_key IS NOT NULL;
+CREATE INDEX versions_chunk_ids ON versions USING gin (chunk_ids) WITH (fastupdate = off);
 ```
 
-Constraints (migration `0008_file_history.sql`): `content` and `object_key` are never both set;
-a delete version has none of `content`, `object_key` and `content_hash`; every other version
-has one of `content` and `object_key`; `superseded_by` and `expires_at` are both set or both
-null. A version's op, actor, carrier and start time are those of its `changes` row; `changes` is
+Constraints (migration `0008_file_history.sql`, recreated with `chunk_ids` by
+`0011_chunked_storage.sql`): `content` and `chunk_ids` are never both set; a delete version has
+none of `content`, `chunk_ids` and `content_hash`; every other version has one of `content` and
+`chunk_ids`; `superseded_by` and `expires_at` are both set or both null. A version's op, actor, carrier and start time are those of its `changes` row; `changes` is
 never pruned, so the join always finds it.
 
 `folder_versions` records when a folder existed while its parent's history was on, so a
@@ -348,15 +366,17 @@ primary key `(tenant_id, change_id, path)`. Folders stay implicit; these rows ho
 
 ### `object_uploads` and `object_deletes`
 
-- `object_uploads (tenant_id, object_key, started_at, heartbeat_at)`: a **pending upload**, one
-  row per S3 key an in-flight request may still store. Primary key `(tenant_id, object_key)`.
-- `object_deletes (tenant_id, object_key, queued_at, attempts, next_attempt_at)`: the **delete
-  queue**: keys whose object is to be deleted once `next_attempt_at` passes. Primary key
-  `(tenant_id, object_key)`.
+- `object_uploads (tenant_id, chunk_id, started_at, heartbeat_at)`: a **pending upload**, one
+  row per chunk id an in-flight request may still store. Primary key `(tenant_id, chunk_id)`.
+- `object_deletes (tenant_id, chunk_id, queued_at, attempts, next_attempt_at)`: the **delete
+  queue**: chunk ids whose object is to be deleted, once `next_attempt_at` passes and a check
+  finds that no row holds the id. Primary key `(tenant_id, chunk_id)`.
 
-An object under the tenant prefix is at any moment referenced by a `nodes` or `versions` row, or
-is exactly one `object_uploads` row or one `object_deletes` row, never both kinds. "Content
-storage" defines how rows move between them.
+A chunk object under the tenant prefix is at any moment held by a manifest (`nodes` or
+`versions`), a pending upload, or the delete queue, or already deleted; each move between them
+is one transaction. The delete queue is not exclusive: a remover queues the ids that leave its
+row even when another row still holds them, and the worker drops the row of an id still held.
+"Content storage" defines how ids move between them.
 
 ### `acl_entries`
 
@@ -478,16 +498,17 @@ tests cover each one:
    anchors when it can write every carrier in it: those operations never widen access,
    because a link grants nothing beyond its target's ACL and a moved carrier keeps its
    entries.
-5. Every file has exactly one of inline content (`content_text` or `content_bytes`) or
-   `object_key`, plus `content_hash` and `size_bytes`.
+5. Every file has exactly one of inline content (`content_text` or `content_bytes`) or a
+   manifest (`chunk_ids`), plus `content_hash` and `size_bytes`.
 6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
    the deepest carrier among its ancestors. Creation, moves, and ACL changes keep this
    true (see "Writes", "Move", "ACL changes").
 7. The content invariant: every version inside its window (a delete version excepted) and every
-   live file has its content, inline bytes or a key whose object exists and is not in the
-   delete queue. An S3 object is queued for deletion only when no node and no version references
-   its key (see "Content storage"). Every version holds its own content, so versions can be
-   removed in any order.
+   live file has its content, inline bytes or a manifest whose chunk objects all exist. A chunk
+   object is deleted only after a check finds that no node and no version holds its id (see
+   "Content storage"). Versions share chunks with the live file and with each other by
+   reference, so a chunk lives until the last row that holds it is gone, and versions can still
+   be removed in any order.
 8. Every live file in a folder whose history is on has a version that is not ended, and
    `nodes.history_change_id` names it (see "Versions on the write path").
 
@@ -526,10 +547,10 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 
 | Endpoint | Behaviour |
 |---|---|
-| `GET /v1/files/{*path}` | Stream the content. Supports `Range`. `?at=<change id or RFC 3339 time>` reads the file that was at the path at that moment (`fs:versions`; `404` when no version answers). `?redirect=presigned` returns `302` to a short-lived S3 URL (files stored in S3 only). |
+| `GET /v1/files/{*path}` | Stream the content. Supports `Range`. `?at=<change id or RFC 3339 time>` reads the file that was at the path at that moment (`fs:versions`; `404` when no version answers). `?manifest` answers `200` with the file's manifest as JSON instead of its bytes (see "Manifests and reads"); it honours `If-Match` and `at` as a read does, and a file within the inline limit answers an empty chunk list with its size. Every file streams through the server, whatever its storage: there is no redirect to object storage. |
 | `HEAD /v1/files/{*path}` | Metadata in headers only. |
-| `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`), `Content-Digest: sha-256=…` (integrity check of the body) and `x-mindmount-content-hash` (the expected content hash, 64 lowercase hex; a mismatch is `422 content_mismatch` and nothing is stored). Returns metadata, including `content_hash`, and the new ETag. |
-| `PATCH /v1/files/{*path}` | A delta write: the body is a librsync delta against the version `If-Match` names (required; `If-None-Match` is refused). Optional `x-mindmount-content-hash` and `Content-Digest` (of the delta) as on `PUT`. Answers as `PUT` (see "Delta writes"). |
+| `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`), `Content-Digest: sha-256=…` (integrity check of the body) and `x-mindmount-content-hash` (the expected content hash, 64 lowercase hex; a mismatch is `422 content_mismatch` and nothing is stored). Returns metadata, including `content_hash`, and the new ETag; with `?manifest`, the same JSON plus a `manifest` field (the format of `GET ?manifest`). With `x-mindmount-copy-source: <path>` (percent-encoded, with its leading `/`) and no body, it copies that file by reference instead (see "Copies"). A retry under one `Idempotency-Key` must send the same flags: a replay returns the first answer as it was given, so a retry that adds `?manifest` gets an answer without a manifest. |
+| `PATCH /v1/files/{*path}` | A delta write: the body is a librsync delta against the version `If-Match` names (required; `If-None-Match` is refused). Optional `x-mindmount-content-hash` and `Content-Digest` (of the delta) as on `PUT`. Answers as `PUT`, `?manifest` included (see "Delta writes"). |
 | `DELETE /v1/files/{*path}` | Delete one file. Accepts `If-Match`. |
 | `POST /v1/edit` | `{path, old, new, replace_all, if_version}`: atomic replacement on the server. |
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
@@ -581,7 +602,7 @@ connection's send queue is full.
 | `POST /v1/links` | `{path, target, traverse}`: create a file or folder link. Missing folder targets become anchors. |
 | `DELETE /v1/links?path=` | Remove a link. The target is unaffected. |
 | `PUT /v1/anchors` | `{path, history: "on" \| "off" \| null, window_days?}`: create an anchor, or set its history policy (see "History policy"). `window_days` is 1 to 365 (default 30) and only with `"on"`; `null` inherits. |
-| `GET /v1/anchors?path=&cursor=&limit=` | Each anchor at or below `path` with its policy, window, `history_since`, and, for an anchor that made versions, its version count and content bytes in Postgres and in S3. Paged. |
+| `GET /v1/anchors?path=&cursor=&limit=` | Each anchor at or below `path` with its policy, window, `history_since`, and, for an anchor that made versions, its version count and content bytes in Postgres and in S3 (logical bytes: a chunk that several versions share counts once per version). Paged. |
 | `DELETE /v1/anchors?path=` | Remove an anchor. Its ACL entries are removed and its inheriting nodes fall back to the parent's carrier (see "ACL changes"). Rejected while links target it. An anchor that carries a history stamp (`history_since` or `history_until`) is kept as an inherit anchor, so the refusal of folder views before or after its history still finds it; a repeated `DELETE` answers 204 and changes nothing else. |
 | `POST /v1/history/purge` | `{path, before?, dry_run?}`: remove versions and ended folder rows at or below `path` that started before `before` (default: all); never the newest version of a file. `dry_run` answers the count and bytes only. See "Purge". |
 | `PUT /v1/acl` | `{path, entries[]}`: replace the explicit entries at a path, creating the carrier if needed (see "ACL changes"). A file path makes the file its own carrier. |
@@ -636,80 +657,176 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
 
 ### Streaming uploads
 
-1. **Inline or blob.** The server reads up to the tenant's inline limit (default 256 KB).
+1. **Inline or chunks.** The server reads up to the tenant's inline limit (default 256 KB).
    If the stream ends there, the file is stored in Postgres (compressed by Postgres with
    lz4), whatever its content: valid UTF-8 without a NUL byte in `content_text`, anything
-   else in `content_bytes`. Otherwise it registers a pending upload for a new object key (see
-   "Content storage"), starts an S3 multipart upload, sends the buffered prefix, and keeps
-   streaming. Every write sets one of `content_text`, `content_bytes` and `object_key` and
-   clears the other two in the same statement.
+   else in `content_bytes`. Otherwise the buffered prefix and the rest of the stream are cut
+   into 4 MiB chunks. Each chunk gets a new chunk id and is registered as a pending upload
+   (see "Content storage") before its first byte, then written to S3 with one plain `PUT`.
+   Every write sets one of `content_text`, `content_bytes` and `chunk_ids` (with
+   `content_blocks`) and clears the others in the same statement.
    Design: `docs/specs/2026-11-12-small-files-in-postgres.md`.
-2. **Hash while uploading.** Every chunk updates the content hash (and its block hashes) and
-   fills an 8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two
-   parts are in flight. A plain SHA-256 is computed too when, and only when, a
-   `Content-Digest` was sent.
-3. **Bounded memory.** About 16 MiB per upload. A server-wide semaphore caps concurrent
-   large uploads (default 32); further uploads wait. `max_file_bytes` is checked as bytes
-   arrive.
-4. **Complete.** Finalize the hashes, check `Content-Digest` if it was sent (on mismatch:
-   abort with `invalid_request`) and the expected content hash if it was sent (on mismatch:
-   abort with `content_mismatch`), then complete the multipart upload.
-5. **Store the key inside the write transaction**, as defined in "Content storage": the
-   transaction removes the pending upload row, and fails with `unavailable` if the delete worker
-   already queued the key. Identical uploads are not deduplicated: each is its own object.
-6. **Failure or disconnect.** Abort the multipart upload. A refused or failed write moves its key
-   from the pending uploads to the delete queue; a pending upload whose heartbeat stopped is
-   moved there by the delete worker. As a safety net, a bucket lifecycle rule aborts incomplete
-   multipart uploads after one day.
+2. **Hash while uploading.** Every body chunk updates the content hash, and each full 4 MiB
+   block's hash is that chunk's entry in `content_blocks`. At most
+   `limits.upload_chunks_in_flight` (default 4) chunk `PUT`s are in flight at once. A plain
+   SHA-256 is computed too when, and only when, a `Content-Digest` was sent.
+3. **Bounded memory.** About one chunk being filled plus `limits.upload_chunks_in_flight` chunks
+   being sent (4 MiB each). A server-wide semaphore caps concurrent large uploads (default
+   32); further uploads wait. `max_file_bytes` is checked as bytes arrive.
+4. **Complete.** Wait for the last chunk `PUT`, finalize the hashes, check `Content-Digest`
+   if it was sent (on mismatch: refuse with `invalid_request`) and the expected content hash
+   if it was sent (on mismatch: refuse with `content_mismatch`).
+5. **Adopt the chunks inside the write transaction**, as defined in "Content storage": the
+   transaction removes the request's pending upload rows, and fails with `unavailable` if the
+   delete worker already queued one. Every chunk of a full upload is new: nothing compares
+   blocks with the old content, and identical uploads are not deduplicated.
+6. **Failure or disconnect.** A refused or failed write queues its chunk ids (one small
+   transaction when the request ends); a pending upload whose heartbeat stopped is moved to
+   the queue by the delete worker.
 
 ### Content storage
 
-An object in S3 is deleted only through the delete queue, written by the transaction that
-removes the last row that references its key. No content is shared by hash, and no sweep
-deletes by inference. This part works in every folder, with history on or off.
+A chunk object in S3 is deleted only through the delete queue, after a check that no row holds
+its id. No content is shared by hash, and no sweep deletes by inference. This part works in
+every folder, with history on or off.
 
-- **Keys.** Every upload is a new object `{prefix}/tenants/{tenant}/blobs/{uuid}`, named by the
-  node's `object_key`. One key can be referenced by one node and any number of versions, and by
-  more than one node after a restore to another path. Nothing copies an S3 object whole; a
-  delta write builds a new object partly from ranges of its base (see "Delta writes"), which
-  stays its own object under its own key.
-- **Pending upload.** Before the first byte of a large body goes to S3, an `object_uploads` row
-  is inserted for the new key in its own short transaction. Until the request's write
-  transaction ends, a task refreshes `heartbeat_at` every minute. The write transaction that
-  stores the key runs `DELETE FROM object_uploads ... RETURNING`: no row returned means the
-  worker already queued the key, and the write fails with `unavailable` (retry); its request
-  queues the key again, since a slow upload may have created the object after the worker deleted
-  it. A refused or failed write moves the key from `object_uploads` to `object_deletes`. The
-  worker moves rows whose heartbeat is older than 15 minutes to the queue. Nothing lists the
-  bucket.
-- **Overwrite and delete.** Inline content goes with its row. When a write replaces or deletes
-  a file whose content is in S3, it calls `release_keys` for the old key after its node write, in
-  the same transaction: the key is queued only if no other node and no version references it.
-  An unversioned save of an inline file runs no extra statement.
-- **Shared keys and their locks.** Two transactions that remove the last two references to one
-  key at once would each still see the other's row and both skip the queue (a leak); a remover
-  could also queue a key while another transaction commits a new reference to it (the content
-  lost after the grace). So everything that adds or removes a key reference takes the same
-  transaction-scoped advisory lock per key (keys sorted, one statement), and an adder re-checks,
-  in the statement that adds the reference, that a referencing row still exists and the key is
-  not queued; otherwise the add fails cleanly (`unavailable`; a restore whose source version
-  went answers `not_found`). The lock order everywhere: path locks, node rows, version rows,
-  folder locks, key locks.
+- **Keys.** Every chunk is a new object `{prefix}/tenants/{tenant}/chunks/{chunk id}`, named by
+  an id in a manifest. One chunk id can be held by one node and any number of versions, and by
+  more than one node after a restore to another path or a copy. Chunks are shared only by
+  reference, by an operation that names its source: a save keeps the ids of the blocks it did
+  not touch, a restore reuses its version's manifest, a copy reuses its source's. Nothing
+  copies an S3 object.
+- **Pending upload.** A new chunk's id is registered in `object_uploads` before its first byte
+  goes to S3, in one statement for each batch of chunks (`limits.upload_chunks_in_flight`
+  ids) and in its own short transaction, before any locked transaction of the request. One
+  task refreshes `heartbeat_at` of all the request's rows every minute, in one statement per
+  beat, until the request's write transaction ends. The write transaction that stores the
+  chunks runs `DELETE FROM object_uploads ... RETURNING` (**adopt**): too few rows returned
+  means the worker already queued an id, and the write fails with `unavailable` (retry). A
+  request that ends otherwise removes its rows and queues every id, since a slow upload may
+  have created an object after the worker deleted it. The worker moves rows whose heartbeat is
+  older than 15 minutes to the queue. Nothing lists the bucket.
+- **Overwrite and delete.** Inline content goes with its row. Whatever takes chunk ids out of a
+  row (a save replacing the node's manifest, a merge replacing a version's, a delete or move
+  over a file, expiry, purge, a folder delete, a batch, a restore that replaces a file)
+  queues the ids that leave the row, in one statement at the end of its transaction: an
+  `INSERT INTO object_deletes ... ON CONFLICT DO UPDATE`, ids distinct and in id order, so that
+  every remover and the worker lock queue rows in one order. A save queues only the ids its
+  new manifest lacks. An id another row still holds is queued anyway; the worker drops it. An
+  id already queued is due at the later of its time and the new one, so the last drop of an id
+  always gets the full grace. No lock is taken and no index is read at drop time. An
+  unversioned save of an inline file runs no extra statement.
+- **Why queueing without a check is safe.** A chunk id enters a manifest only by copying it
+  from a row the transaction holds locked (`FOR SHARE` or `FOR UPDATE`: a save its node, a
+  restore its source version, a copy its source node, a baseline its node), or by adopting the
+  transaction's own pending upload. Chunk ids are never reused. So once no committed row holds
+  an id, no row ever will again, and its object can be deleted whenever the worker gets to
+  it. A restore needs no guard against a queued id: it holds its source row, and the worker
+  drops a queued id that is still held. A later dedup by hash would add ids from no held row
+  and would bring its own lock.
+- **The unused-chunk check.** `mindmount_unused_chunks(ids uuid[])` returns the ids that no
+  node and no version of the current tenant holds. It is a `SECURITY DEFINER` function, because
+  under row-level security Postgres uses an index only for leakproof operators and the array
+  operator `@>` is not one, so the GIN index would never be used. The tenant comes from
+  `mindmount.tenant`, never from a parameter; with none set, the function returns nothing. It
+  reads only the caller's tenant's rows and returns only ids the caller passed, so an id of
+  another tenant is answered "unused" from the caller's rows, and its S3 key is built under the
+  caller's prefix: no other tenant's object can be deleted through it. Each id is one probe of
+  the GIN index of the tenant's own partition of each table.
 - **Delete worker.** The job `object_deletes` (`jobs.object_delete_interval_secs`, default 60).
-  Per tenant, in batches of 1,000: a short transaction claims due rows (`FOR UPDATE SKIP
-  LOCKED`) by moving their `next_attempt_at` 5 minutes ahead and commits; the objects are
-  deleted with `delete_many`; a second transaction deletes the rows done. No transaction stays
-  open across S3 calls. "Not found" counts as done, so the job is safe to run twice. A failed key
-  increments `attempts` and moves `next_attempt_at` by exponential backoff (from 1 minute,
-  capped at 1 hour); failures are logged with the tenant and counted in
-  `mindmount_object_delete_failures_total`.
-- **Grace.** A queued key's first `next_attempt_at` is `now()` plus the larger of 1 hour and
-  `limits.presign_ttl_secs`, so a read that started or a presigned URL handed out before
-  the drop works until it ends or expires. An upload that never committed waits one hour only:
-  no read and no presigned URL can name it.
+  Per tenant, it first moves stale pending uploads to the queue, then works through due rows in
+  batches of 1,000, in three short transactions with none open across an S3 call:
+  1. **Claim:** due rows (`FOR UPDATE SKIP LOCKED`) get `next_attempt_at` 5 minutes ahead (a
+     lease), and the new time of each is returned.
+  2. **Check:** in a tenant transaction, one statement calls `mindmount_unused_chunks` on the
+     claimed ids and keeps those whose queue row still has the claimed time, read in one
+     snapshot. A remover queues in the transaction that drops, so a check that sees the drop
+     also sees the re-queue that moved the time, and the id waits another full grace.
+  3. **Delete and settle:** the kept ids are deleted with `delete_many` (S3 `DeleteObjects`),
+     then in one transaction the rows are locked in chunk-id order and removed: those of the
+     deleted ids, and those of every other claimed id (still held, or re-queued) that are
+     still at their claimed time.
+  "Not found" counts as done, so the job is safe to run twice. A failed delete increments
+  `attempts` and moves `next_attempt_at` by exponential backoff (from 1 minute, capped at 1
+  hour), leaving its row; failures are logged with the tenant and counted in
+  `mindmount_object_delete_failures_total`. A check that fails, or that runs with no tenant set
+  (an error that is logged, with nothing deleted), counts its batch as failed and leaves its
+  rows claimed until the lease ends, then they are tried again.
+- **Grace.** A queued chunk id's first `next_attempt_at` is `clock_timestamp()` (not the
+  transaction's `now()`, so a long remover transaction still moves a row the worker claimed
+  past its claimed time) plus a fixed 1 hour, so a read that started before the drop works
+  until it ends (a download slower than that can fail
+  if its version is dropped meanwhile). Nothing but a read can name a chunk, since there is no
+  presigned URL. An upload that never committed waits one hour too.
+- **Accounting.** `mindmount_object_bytes_written_total{how="uploaded"}` counts chunk bytes
+  sent to S3 (there is no copy inside S3), and `mindmount_object_requests_total{op}` counts S3
+  requests by `put`, `get` and `delete`.
 
-Downloads stream from S3 chunk by chunk, with `Range` support, and are never buffered in
-full.
+### Manifests and reads
+
+`GET /v1/files/{path}?manifest`, honouring `If-Match` and `at`, answers `200` with JSON:
+
+```json
+{"chunk_bytes": 4194304, "size": 1073741824,
+ "chunks": [{"id": "6f1c…", "hash": "<64 hex>"}, …]}
+```
+
+Chunk i covers bytes `i × chunk_bytes` up to `min((i + 1) × chunk_bytes, size)`, and `hash` is its
+block hash. A file within the inline limit answers `"chunks": []` with its size, so clients need
+no special case. It is about 110 bytes per chunk: 28 KB for 1 GiB. The same object is the
+`manifest` field of a `PUT` or `PATCH` sent with `?manifest`. Chunk ids are visible to anyone who
+can read the file; no route takes a chunk id, so an id is not a handle.
+
+File bytes stream through the server: a `Range` (or the whole file) maps to the chunks it
+covers, each is one ranged S3 `GET`, in order, 4 in flight, so the response reads ahead, and
+nothing is buffered in full. The read's snapshot ends before the body streams; the delete grace
+keeps the chunks of a version that is dropped meanwhile. A chunk read that fails because S3 is
+down answers `503` with `Retry-After`. A chunk missing from S3 while a manifest names it is `500`
+before the first byte of the body, or a cut response after it, with an error line naming the
+tenant and chunk id (never the bucket endpoint); `chunks check` reports it.
+
+### Copies
+
+`PUT /v1/files/{dest}` with `x-mindmount-copy-source: <path>` (percent-encoded, with its leading
+`/`) and, optionally, `x-mindmount-copy-source-if-match: <etag>`, and no body (a copy header with
+a body is `400`). The destination's `If-Match` and `If-None-Match` apply as for any `PUT`, and
+`?manifest` works. The token must read the source and write the destination; a source it cannot
+read is `404`, the same as a missing one, a folder is `is_a_directory`, and a source whose ETag
+is not `if-match` is `412`. The copy takes the source's path lock shared and the destination's
+exclusive, and holds the source node `FOR SHARE`, because a save to the source is an `UPDATE`
+and must wait. An inline source copies its bytes (and searchable text); a large source's
+`chunk_ids` and `content_blocks` are copied as they are, with no S3 call. History, the change
+row (`create` for a new file, `write` otherwise) and the response are the write path's. A copy
+under an `Idempotency-Key` is recorded with its source and source tag, so the key matches only a
+retry with the same source, destination and source tag; the same key with another source answers
+`412`. Copies across tenants cannot happen: paths are per tenant.
+
+### The chunks check command
+
+`mindmount-server chunks check [--tenant T] [--queue-orphans]`, run with the server's config and
+the app role, one tenant at a time under row-level security. For each tenant it lists
+`{prefix}/tenants/{t}/chunks/` (S3 `ListObjectsV2`, paged), then, in one `REPEATABLE READ`
+snapshot taken after the listing, streams the tenant's manifests, pending uploads and delete
+queue against the listed ids. It makes two reports, as JuiceFS splits `gc` and `fsck`:
+
+- **Orphans:** listed objects that no manifest holds and that are neither pending nor queued,
+  each confirmed with a `HEAD` before it is reported. No grace is needed: at any moment a chunk
+  object is in a manifest, a pending upload or the queue, or already deleted. One short
+  exception: a pending upload the worker found stale and deleted, whose slow `PUT` lands
+  afterwards, is an orphan until its request queues it again; a second run no longer reports it.
+  A `PUT` that lands more than about 1 h 15 min late (the 15-minute stale limit plus the grace),
+  re-queued by its upload guard between the worker's delete and its settle, can stay an orphan:
+  the settle removes the row of a deleted id. `chunks check` reports it, and `--queue-orphans`
+  queues it.
+- **Missing:** manifest ids with no listed object, confirmed again with a fresh read and a
+  `HEAD`. This report never changes anything.
+
+Output is one JSON line per finding and a summary line on stdout; logs go to stderr. Exit code
+`0` when nothing is found, `1` when anything is reported, `2` when the check failed for a tenant
+or at all. `--tenant` takes the tenant's database id (the uuid in the chunk keys and in
+`tenants.id`), not the external tenant name that `token mint --tenant` takes. `--queue-orphans`
+only queues the orphans in `object_deletes`, due after the usual grace: the worker's own check
+guards the delete, so the command never deletes.
 
 ### Writes (`PUT`, `batch`)
 
@@ -728,13 +845,13 @@ full.
    - locks the node row (`SELECT … FOR UPDATE`) or confirms it is absent;
    - checks `If-Match` / `If-None-Match`;
    - rejects writing a file at a path that has nodes under it (`is_a_directory`);
-   - for content in S3, removes the pending upload row (see "Content storage");
+   - for new chunks, adopts the request's pending uploads (see "Content storage");
    - inserts the node with the inherited `acl_node_id`, or updates it **keeping its
      existing `acl_node_id`** (a file that is its own carrier stays one); `version + 1`;
    - writes the audit row (`create` or `write`) with the node's carrier;
    - writes or merges the version if the folder's history is on, and ends the file's newest
      version if it is not (see "Versions on the write path");
-   - queues the keys that lost their last reference (`release_keys`);
+   - queues the chunk ids that left the row (see "Content storage");
    - commits.
 3. **Locks.** Shared locks on every ancestor of the physical path, an exclusive lock on
    the physical path itself, taken in sorted order. They serialize "create file `/a`"
@@ -771,7 +888,7 @@ the change on the network.
 1. **Check the request**: `If-Match` present, the expected hash (if any) well formed.
 2. **Read the base** in a short read transaction: resolve, write access, the node and version
    equal to `If-Match` (else `412 version_conflict`, after which a recorded key answers its
-   replay), its storage (inline bytes, or key, size and `content_blocks`), the tenant's
+   replay), its storage (inline bytes, or its manifest and size), the tenant's
    settings. No body byte is read before it ends.
 3. **Build the new content**, holding an upload slot. The body is parsed as it arrives by a
    streaming decoder (`mindmount-proto`, module `delta`): `LITERAL` bytes follow in the body,
@@ -779,26 +896,29 @@ the change on the network.
    opcode, a zero-length command, a `COPY` past the base, data after `END` or a body that ends
    before it is `400 invalid_request`; a result over `max_file_bytes` is `413`, found while
    parsing.
-   - A base in S3 of at least 16 MiB (`PART_COPY_MIN_BASE_BYTES`) takes the **part-copy
-     path**: the result is cut into S3 parts in order, each either a copy of one range of the
-     base (`UploadPartCopy`, `bytes=first-last`) or uploaded bytes (literals plus base bytes
-     read to widen a short copy into a legal part). Every part but the last is at least
-     5 MiB, an uploaded part at most 8 MiB, at most 10,000 parts (a `max_file_bytes` that
-     could need more is refused at start-up), each base byte read at most once. The
-     multipart upload starts only once the result passes the inline limit, so a result
-     within it is stored inline.
-   - Any other base (inline, or under 16 MiB) takes the **stream-copy path**: the result is
-     produced in order (literals, and ranged reads of the base) and stored by the same
-     ingest as a `PUT`.
-   - **Rehash.** A 4 MiB result block that is exactly a base block reuses its stored hash;
-     every other block is hashed from its bytes, read from the base where needed. An append
-     rehashes the last block, a change in place the blocks it touches, an insert every block
-     after it. The expected hash, if sent, is checked before the object is completed; a
-     mismatch aborts it (`422 content_mismatch`, the key queued for deletion).
-   - A base object gone meanwhile (replaced, then deleted after its grace) answers `412`.
+   - A base in chunks is built **block by block**. An output block that the delta's `COPY`
+     commands cover exactly as base block i, at the same position, keeps base chunk i's id and
+     block hash: nothing is read or written for it. This is by reference to the base the delta
+     names, never by comparing hashes, so a block shifted by whole blocks is not reused. Any
+     other block is built from its literals and ranged `GET`s of the base chunks its copies
+     name (only those bytes), hashed, and written as a new chunk, registered as a pending
+     upload first, as an upload's chunks are. An append rewrites the last block and adds the
+     new ones, a change in place rewrites the blocks it touches, and an insert shifts every
+     later block and rewrites them.
+   - An inline base is small: the result is produced in order (literals, and slices of the
+     base) and stored by the same ingest as a `PUT`, inline or as new chunks.
+   - **Rehash.** The content hash comes from the block hashes, as for a `PUT`: kept blocks
+     keep theirs and every other block is hashed from its bytes. The expected hash, if sent,
+     is checked before the write commits; a mismatch refuses it (`422 content_mismatch`) and
+     its new chunks are queued.
+   - A base chunk gone meanwhile (the base replaced, then deleted after its grace) answers
+     `412`.
 4. **Commit** as a `PUT` does, with the `If-Match` precondition: the audit row (`write`), the
-   version rules (a save), `release_keys` for the replaced key, the idempotency record (kind
-   `patch`). A lost race is `412` and the new key is queued.
+   version rules (a save), the queue of the chunk ids the new manifest dropped, the
+   idempotency record (kind `patch`). The node row is locked `FOR UPDATE` only here, and the
+   write is refused with `412` if the version moved since the base was read; an unchanged
+   version means the locked row still holds the kept ids. A lost race is `412` and the new
+   chunks are queued.
 
 No transaction or lock is held while the server talks to S3.
 
@@ -811,14 +931,15 @@ drained: a refusal by an extractor (authentication, a bad `Idempotency-Key`, a p
 token's `paths`) is not. A retried `PATCH` body over 8 MiB answered early can still lose its
 answer to a reset.
 
-`mindmount_object_bytes_written_total{how="uploaded"|"copied"}` counts bytes sent to S3 and
-bytes copied inside it, for every write.
+`mindmount_object_bytes_written_total{how="uploaded"}` counts the chunk bytes sent to S3 by
+every write; a save writes at most 4 MiB for each block it touches, plus the bytes of a new
+upload.
 
 ### Edit
 
 1. Lock the row and check `if_version`.
-2. The file must be text: content in `content_text`, or a text object in S3 of at most 5 MB,
-   which is fetched, edited and stored again. Binary content, in Postgres or S3, gives
+2. The file must be text: content in `content_text`, or a file in chunks of at most 5 MB,
+   which is fetched, edited and stored again as new chunks. Binary content, in Postgres or S3, gives
    `invalid_request` ("file is not UTF-8 text").
 3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
    several without `replace_all`, gives `invalid_request`.
@@ -927,8 +1048,9 @@ Every committed change of a file whose folder is versioned now makes a version, 
 locks and the node row lock the write already holds; a file in a folder not versioned now never
 gets a new version.
 
-- **Content.** A version holds its own content, copied when it is made: the inline bytes, or the
-  same S3 key as the live file (never an S3 copy). A delete version has none.
+- **Content.** A version holds its own content, copied when it is made: the inline bytes, or a
+  copy of the live file's manifest, which shares its chunks (no S3 call), so a chunk is released
+  only when no node and no version holds its id. A delete version has none.
 - **Kinds.** `save` (write, edit, delta write), `create`, `restore`, `move`, `delete`, `baseline`.
   Metadata, ACL and link changes make none. A save whose hash equals the live file's makes none.
 - **Newest version.** Every new version supersedes the file's previous newest version and becomes
@@ -947,10 +1069,12 @@ gets a new version.
 
 The `maintenance` job removes, per tenant, versions and folder versions whose `expires_at` has
 passed, oldest first, locking node rows (skipping locked ones), then version rows. Rows are
-deleted, a `history_change_id` naming a removed version is cleared, and `release_keys` queues the
-keys nothing else references. It sets the gauges `mindmount_history_versions{tenant}` and
-`mindmount_history_bytes{tenant}`. Every version holds its own content, so the order never
-matters.
+deleted, a `history_change_id` naming a removed version is cleared, and the chunk ids that left
+the rows are queued in one statement, with no cap and no lock (the delete worker deletes the
+ones no row holds). It sets the gauges `mindmount_history_versions{tenant}` and
+`mindmount_history_bytes{tenant}`; the bytes are logical (a chunk several versions share counts
+once per version), not storage. Every version holds its own copy of its content or manifest, so
+the order never matters.
 
 ### Purge
 
@@ -1007,7 +1131,7 @@ access, as in Google Drive: whoever may read a file now sees its history.
 - **Restore** needs `fs:versions` and `fs:write`: read access to the source (as above) and write
   access on every touched path, checked up front. It writes new versions and never rewrites
   history, so it can be undone. A file comes back to `to` (default `path`) as a `restore`
-  change, reusing the version's S3 key or inline bytes (no S3 call); a deleted file restored to
+  change, copying the version's manifest (its chunks are shared) or inline bytes (no S3 call); a deleted file restored to
   a free path returns as itself, with its old node id, and its history continues. A taken path is
   `already_exists` unless `to` names another path or `overwrite` is set. A folder restore is all
   or nothing in one transaction under an exclusive path lock: inside folders versioned now it
@@ -1140,7 +1264,8 @@ it subscribed, so it can answer from its cache past 1 s.
 - Read endpoints run in a `REPEATABLE READ READ ONLY` transaction, so the metadata, ETag
   and content of a response all come from one snapshot. Readers never take locks.
 - Content in Postgres, text or binary, is returned directly by the read rule, with `Range`
-  support and no presigned redirect. Content in S3 is streamed from there, with `Range` support.
+  support. Content in S3 is streamed from its chunks through the server, with `Range` support
+  (see "Manifests and reads").
 - Every response carries an `ETag`; `If-None-Match` returns `304`. A read at a moment's ETag
   is `"{node_id}:c{change_id}:{first 8 hex of content_hash}"` and honours `If-None-Match` and
   `If-Match` the same way.
@@ -1169,9 +1294,9 @@ it subscribed, so it can answer from its cache past 1 s.
   `time`, `bytes`, `scopes` or `limit`, instead of failing.
 - A failure partway through never leaves a partial file:
   - an S3 error aborts the upload before any database change;
-  - a database error after the upload leaves its key in the pending uploads or the delete
-    queue, and the delete worker removes the object. A write whose pending upload was already
-    queued, or whose key reference lost its last reference first, answers `unavailable` (retry).
+  - a database error after the upload leaves its chunk ids in the pending uploads or the delete
+    queue, and the delete worker removes the objects. A write whose pending upload was already
+    queued answers `unavailable` (retry).
 
 ## Limits
 
@@ -1212,23 +1337,23 @@ The work of each job:
 
 - **Expiry** (`maintenance`), as defined in "Expiry".
 - **Idempotency-key prune** (`maintenance`): keys older than `jobs.idempotency_retention_secs`.
-- **Delete worker** (`object_deletes`), as defined in "Content storage": deletes queued objects
-  after their grace, and moves pending uploads whose heartbeat stopped to the queue.
+- **Delete worker** (`object_deletes`), as defined in "Content storage": deletes the objects
+  of queued chunk ids that no row holds, after their grace, and moves pending uploads whose
+  heartbeat stopped to the queue.
 
 ## Object storage
 
 ```rust
 #[async_trait]
 pub trait BlobStore: Send + Sync {
-    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>>;
-    /// A new object from uploaded and copied parts: the part-copy path of a delta write.
-    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>>;
-    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream>;
-    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>>;
-    async fn delete(&self, key: &BlobKey) -> Result<()>;
-    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<Url>;
+    /// Writes `bytes` as the whole object `key`, with one plain S3 `PUT`.
+    async fn put(&self, key: &ChunkKey, bytes: Bytes) -> Result<(), BlobError>;
+    async fn get(&self, key: &ChunkKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError>;
+    async fn head(&self, key: &ChunkKey) -> Result<Option<BlobMeta>, BlobError>;
     /// Deletes up to 1,000 keys in one call (S3 DeleteObjects); a missing key counts as done.
-    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<()>)>;
+    async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)>;
+    /// Every key under a folder prefix, paged as the stream is read: only `chunks check` lists.
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>>;
 }
 ```
 
@@ -1245,7 +1370,7 @@ force_path_style = true
 `S3BlobStore` wraps `object_store`'s S3 client. GCS and Azure become new config variants
 and implementations later. Local development and tests use `adobe/s3mock:4.7.0`, the
 image the rest of the repository already uses. s3mock does not verify signatures, so
-tests can assert that presigned URLs are produced, not that they expire.
+tests can assert that a chunk is written, read in ranges and deleted.
 
 ## Testing
 
@@ -1258,7 +1383,7 @@ tests can assert that presigned URLs are produced, not that they expire.
 - **Integration tests** against Postgres 17 and RustFS in containers, covering every
   endpoint, plus these suites:
   - **Tenant isolation:** a token for tenant A reaches nothing of tenant B through any
-    endpoint, including links, lookup, changes, versions, readable-ids and presigned URLs.
+    endpoint, including links, lookup, changes, versions, readable-ids and chunk reads.
   - **ACL matrix:** users, groups, `tenant:*`, explicit versus inherited entries,
     admin-only carriers, the `paths` restriction (including on `fs:admin` tokens).
   - **ACL changes:** restricting a folder immediately hides its existing files; nested
@@ -1276,10 +1401,14 @@ tests can assert that presigned URLs are produced, not that they expire.
     a folder move during writes, a write through a link while the link's target moves,
     an ACL change during writes.
   - **Streaming:** peak RSS stays bounded while uploading 1 GiB; abort on disconnect.
-  - **Content storage:** a key is queued only when its last reference goes; two last removals
-    queue it once; an adder racing the last remover never loses content; a pending upload's
-    heartbeat, and a write whose pending upload the worker queued first fails; the delete worker's
-    grace, lease, backoff and "not found".
+  - **Content storage:** an id is deleted only after the check finds that no row holds it; a
+    restore or copy racing the release of its chunks, and expiry racing a save, never lose
+    content (each ends with `chunks check` finding nothing); an id re-queued between the
+    worker's claim and check, and between its check and settle, keeps its object and row; a
+    pending upload's heartbeat, and a write whose pending upload the worker queued first
+    fails; the delete worker's grace, lease, backoff and "not found"; the unused-chunk check
+    answers from the caller's tenant only, and nothing with no tenant set; a save writes at most
+    4 MiB for each block it touches; the copy route; `chunks check` and its exit codes.
   - **Batch writes:** all or nothing with `item_index`; `external_key_conflict`; two items
     nesting through a link are rejected.
   - **Resource bounds:** `replace_all` growth, prefix read-batch over many empty files,

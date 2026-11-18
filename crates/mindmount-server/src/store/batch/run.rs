@@ -9,6 +9,7 @@ use mindmount_proto::limits::BATCH_MAX_ITEMS;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
 
 use super::bulk::check_and_write;
 use super::first_nesting_ancestor;
@@ -25,6 +26,7 @@ use crate::store::files::delete_and_remember;
 use crate::store::ids::TenantId;
 use crate::store::locking::{LockTarget, Locked, TxEnd, with_locked_attempt};
 use crate::store::media::guess_media_type;
+use crate::store::object_queue::queue_dropped;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve_targets};
@@ -345,7 +347,7 @@ fn follow_mode(item: &BatchItem) -> FollowFinal {
 ///
 /// The checks before this ran the prefetch statement, which already row-locked every file the
 /// items reach. What the single-file code still takes item by item, in list order, not in the
-/// one sorted pass of the bulk run, is its folder locks, key locks and version rows, so two
+/// one sorted pass of the bulk run, is its folder locks and version rows, so two
 /// batches (or a batch and a restore, a purge or a history change) can deadlock here. An
 /// item's deadlock or serialization failure is therefore the outer error, not the item's: it
 /// ends the batch, and `with_locked_attempt` runs the whole batch again in a fresh
@@ -360,6 +362,8 @@ pub(super) async fn run_one_by_one(
 ) -> AppResult<Vec<AppResult<ItemDone>>> {
     let mut access = op.access();
     let mut results = Vec::with_capacity(pending.len());
+    // The chunk ids the committed items dropped, queued once after the last item.
+    let mut dropped = Vec::new();
     for (item, resolved) in pending {
         // The token's paths come first, as on the single-file routes, so an item outside them
         // learns nothing from how its path resolved.
@@ -375,6 +379,7 @@ pub(super) async fn run_one_by_one(
             }
         };
         let item_op = op.clone().with_idempotency_key(item.key());
+        let mut item_dropped = Vec::new();
         let mut savepoint = conn.begin().await?;
         let outcome = match item {
             BatchItem::Put(put) => {
@@ -390,6 +395,7 @@ pub(super) async fn run_one_by_one(
                     body,
                     resolved,
                     inline_max_bytes,
+                    &mut item_dropped,
                 )
                 .await
             }
@@ -401,6 +407,7 @@ pub(super) async fn run_one_by_one(
                     &mut access,
                     delete,
                     resolved,
+                    &mut item_dropped,
                 )
                 .await
             }
@@ -408,6 +415,7 @@ pub(super) async fn run_one_by_one(
         let outcome = match outcome {
             Ok(done) => {
                 savepoint.commit().await?;
+                dropped.append(&mut item_dropped);
                 Ok(done)
             }
             Err(error) if error.is_transaction_conflict() => {
@@ -421,6 +429,7 @@ pub(super) async fn run_one_by_one(
         };
         results.push(outcome);
     }
+    queue_dropped(conn, op.tenant, &dropped).await?;
     Ok(results)
 }
 
@@ -434,6 +443,7 @@ async fn run_put(
     body: &Bytes,
     resolved: &Resolved,
     inline_max_bytes: usize,
+    dropped: &mut Vec<Uuid>,
 ) -> AppResult<ItemDone> {
     let precondition = put_precondition(put)?;
     if let Some(key) = &put.external_key {
@@ -466,9 +476,10 @@ async fn run_put(
         precondition,
         kind: WriteKind::Replace,
         reinsert_node: None,
+        with_manifest: false,
     };
     let settings = WriteSettings::from_config(&state.config);
-    let outcome = write_and_remember(conn, op, &write, resolved, &settings).await?;
+    let outcome = write_and_remember(conn, op, &write, resolved, &settings, dropped).await?;
     let entry = outcome.entry(&put.path);
     Ok(if outcome.created {
         ItemDone::Created(entry)
@@ -484,10 +495,11 @@ async fn run_delete(
     access: &mut Access<'_>,
     delete: &BatchDelete,
     resolved: &Resolved,
+    dropped: &mut Vec<Uuid>,
 ) -> AppResult<ItemDone> {
     let precondition = if_match_precondition(delete.if_match.as_ref())?;
     let settings = WriteSettings::from_config(&state.config);
-    delete_and_remember(conn, op, access, resolved, precondition, &settings).await?;
+    delete_and_remember(conn, op, access, resolved, precondition, &settings, dropped).await?;
     Ok(ItemDone::Deleted)
 }
 

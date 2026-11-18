@@ -23,7 +23,7 @@ use super::{Condition, Entry, EntryKind, Queue};
 use crate::attr::Ino;
 use crate::buffer::{GroupSend, PendingUpload, SaveKind, WriteState};
 use crate::core::listings::ListingChange;
-use crate::core::write::{Attempt, UploadOutcome, outcome_unknown};
+use crate::core::write::{Attempt, UploadOutcome, may_have_landed, outcome_unknown};
 use crate::core::{Binding, Inner, MountCore, log_failure_records};
 use crate::errno::{Errno, LoggedOp, Op, errno_for, is_not_found};
 use crate::locks::InodeGuard;
@@ -1185,6 +1185,7 @@ impl MountCore {
                     key: put.send.key,
                     sent_len: put.send.sent_len,
                     kind: SaveKind::Put,
+                    with_manifest: false,
                 });
                 let errno = self.log_failure(Op::Save, &put.path, Errno::EIO, MISSING_RECORD);
                 self.keep_save_error(put.ino, errno);
@@ -1203,6 +1204,7 @@ impl MountCore {
             result,
             sent_hash: Some(put.hash),
             kind: SaveKind::Put,
+            manifest: None,
         };
         // Any item may be a put back after a lost answer, sent again with its key: an answer
         // for other bytes than these is that earlier attempt's (rule 4).
@@ -1217,6 +1219,7 @@ impl MountCore {
                 key: put.send.key,
                 sent_len: put.send.sent_len,
                 kind: SaveKind::Put,
+                with_manifest: false,
             });
         }
         let new_etag = match &outcome {
@@ -1224,7 +1227,7 @@ impl MountCore {
             _ => None,
         };
         let result = self
-            .apply_upload_outcome(&mut state, &put.path, outcome)
+            .apply_upload_outcome(&mut state, &put.path, outcome, None)
             .await;
         if let Some(etag) = new_etag {
             self.inner.group_commit.rebase_put(&put.entry.path, etag);
@@ -1304,6 +1307,7 @@ fn replay_lost_key(state: &mut WriteState, entry: &Entry) {
             key: entry.key,
             sent_len: entry.body_len,
             kind: SaveKind::Put,
+            with_manifest: false,
         });
     }
 }
@@ -1341,11 +1345,12 @@ fn batch_put(put: &CopiedPut, body: String) -> BatchItem {
 }
 
 /// A batch request the server is known not to have applied (spec "A whole batch refused"),
-/// or `None` for a lost answer. A `400` or `413` is `EIO` whatever a single request's would
+/// or `None` for a lost answer (no answer, a `5xx`, or a `2xx` that cannot be read, which
+/// proves the batch landed). A `400` or `413` is `EIO` whatever a single request's would
 /// be: the sender, not the program, made the request. A `401` or `403` (or a token the
 /// mount cannot send) fails each item as the single request would.
 fn refusal(error: &ClientError) -> Option<Refusal> {
-    if outcome_unknown(error) {
+    if may_have_landed(error) {
         return None;
     }
     let (errno, detail) = match error {
@@ -1429,6 +1434,20 @@ mod tests {
         };
         let back = back.expect("put back");
         assert_eq!((back.key, back.sent, hidden), (entry.key, true, true));
+    }
+
+    /// The batch twin of a single save's rule: a `2xx` whose body cannot be read proves the
+    /// batch landed, so it is no refusal. Every put keeps its key and is sent again, and the
+    /// replay answers as the first request did.
+    #[test]
+    fn a_batch_answered_2xx_with_an_unreadable_body_is_not_refused() {
+        let unreadable = ClientError::Decode {
+            what: "BatchResponse".to_owned(),
+            source: serde_json::from_str::<u8>("not json").unwrap_err(),
+        };
+        assert!(refusal(&unreadable).is_none(), "keeps every key");
+        let missing_header = ClientError::MissingHeader("etag");
+        assert!(refusal(&missing_header).is_none(), "keeps every key");
     }
 
     /// A save blocked on back-pressure when shutdown closes the sender goes on: nothing will

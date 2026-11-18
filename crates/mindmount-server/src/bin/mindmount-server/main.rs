@@ -8,9 +8,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use mindmount_server::config::Config;
+use mindmount_server::telemetry::{LogOutput, init_tracing};
 
+mod chunks;
 mod keys;
-mod lifecycle;
 mod migrate;
 mod token;
 
@@ -43,19 +44,34 @@ enum Command {
         #[command(subcommand)]
         command: token::TokenCommand,
     },
+    /// Check chunk objects against the database. Exits 2, not 1, on an error.
+    Chunks {
+        #[command(subcommand)]
+        command: chunks::ChunksCommand,
+    },
+}
+
+impl Command {
+    /// `chunks check` prints its result on stdout, so its logs go to stderr.
+    fn log_output(&self) -> LogOutput {
+        match self {
+            Self::Chunks { .. } => LogOutput::Stderr,
+            _ => LogOutput::Stdout,
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let tracer_provider = match mindmount_server::telemetry::init_tracing() {
+    let cli = Cli::parse();
+    let tracer_provider = match init_tracing(cli.command.log_output()) {
         Ok(provider) => provider,
         Err(error) => {
             eprintln!("Error: {error:?}");
             return ExitCode::FAILURE;
         }
     };
-    let cli = Cli::parse();
-    let code = outcome(run(cli).await);
+    let code = run(cli.command).await;
     if let Some(provider) = tracer_provider
         && let Err(error) = provider.shutdown()
     {
@@ -64,15 +80,19 @@ async fn main() -> ExitCode {
     code
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
-    match cli.command {
-        Command::Serve { config } => {
-            mindmount_server::app::serve(Config::load(config.as_deref())?).await
-        }
-        Command::Migrate(args) => args.run().await,
-        Command::Keys { command } => command.run().await,
-        Command::Token { command } => command.run().await,
+async fn run(command: Command) -> ExitCode {
+    match command {
+        Command::Serve { config } => outcome(serve(config).await),
+        Command::Migrate(args) => outcome(args.run().await),
+        Command::Keys { command } => outcome(command.run().await),
+        Command::Token { command } => outcome(command.run().await),
+        // Exit 1 means a finding there, so its errors exit 2.
+        Command::Chunks { command } => command.run().await,
     }
+}
+
+async fn serve(config: Option<PathBuf>) -> anyhow::Result<()> {
+    mindmount_server::app::serve(Config::load(config.as_deref())?).await
 }
 
 /// Errors print as `Error: ...` and exit 1.

@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::invariant;
 use super::write::{VersionRow, large, seed, versions_at};
-use crate::blobs::object_key;
+use crate::blobs::chunk_ids;
 use crate::common::{self, TestApp, assert_refused};
 
 /// Sends `PUT /v1/anchors` with `body` as root.
@@ -136,9 +136,9 @@ async fn turning_history_on_makes_a_baseline_for_each_file() {
     let big = only(&big);
     assert_eq!(big.content, None);
     assert_eq!(
-        big.object_key,
-        Some(object_key(&app, "/docs/big.bin").await),
-        "the same key, no copy"
+        big.chunk_set(),
+        Some(chunk_ids(&app, "/docs/big.bin").await),
+        "the same chunks, no copy"
     );
     assert!(versions_at(&app, "/other.md").await.is_empty());
     let sub = folder_rows(&app, "/docs/sub").await;

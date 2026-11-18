@@ -441,7 +441,7 @@ pub async fn stored_content(app: &TestApp, path: &str) -> StoredContent {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let (text, bytes, in_object_storage) = sqlx::query_as(
-        "SELECT content_text, content_bytes, object_key IS NOT NULL FROM nodes WHERE path = $1",
+        "SELECT content_text, content_bytes, chunk_ids IS NOT NULL FROM nodes WHERE path = $1",
     )
     .bind(path)
     .fetch_one(&mut *tx)

@@ -1,4 +1,4 @@
-use crate::blobs::{object_key, queued};
+use crate::blobs::{chunk_ids, queued};
 use crate::common;
 use crate::object_queue::{WrappedApp, pending};
 
@@ -530,7 +530,7 @@ async fn editing_a_large_text_file_uploads_outside_the_lock() {
     let app = &wrapped.app;
     lower_inline_limit(app, LOW_INLINE_LIMIT).await;
     app.root().seed_text("/long.md", LONG_TEXT).await;
-    let old_key = object_key(app, "/long.md").await;
+    let old_ids = chunk_ids(app, "/long.md").await;
 
     wrapped.gate.arm();
     let request = edit("/long.md", "long", "short", false, None);
@@ -551,10 +551,10 @@ async fn editing_a_large_text_file_uploads_outside_the_lock() {
         app.root().get_file("/long.md").await.text().await.unwrap(),
         "a fairly short line of text"
     );
-    assert_ne!(object_key(app, "/long.md").await, old_key);
+    assert!(chunk_ids(app, "/long.md").await.is_disjoint(&old_ids));
     assert_eq!(pending(app).await, BTreeSet::new());
-    assert_eq!(queued(app).await, BTreeSet::from([old_key]));
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    assert_eq!(queued(app).await, old_ids);
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }
 
 #[tokio::test]
@@ -585,5 +585,5 @@ async fn a_large_edit_racing_a_write_answers_version_conflict() {
     })
     .await;
     assert_eq!(pending(app).await, BTreeSet::new());
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    common::bucket::assert_every_chunk_accounted_for(app).await;
 }

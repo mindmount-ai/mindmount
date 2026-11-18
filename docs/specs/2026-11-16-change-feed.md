@@ -955,8 +955,9 @@ so the next use asks the server (found during the build: a line built before an 
 would bring the file back). Write responses carry no change position, so ordering a line
 against an own write by position is not possible today; a possible follow-up. Otherwise the
 mount applies it as the line-kind table says, to `MetaCache`, the folder's listing and the subtree
-snapshot. A file's content is not touched: the content cache is keyed by (node, version), so
-the next open fetches the new version. The group commit queue's view still wins over any
+snapshot. A file's content is not touched: the content cache is keyed by (node, version) for a file
+up to 8 MiB, so the next open fetches the new version, and by chunk id and range for a larger
+file, so the next read fetches only the ranges whose chunks changed. The group commit queue's view still wins over any
 record, as it does over server answers today.
 
 **Listings.** A listing of a confirmed folder is kept with its entries while the folder is

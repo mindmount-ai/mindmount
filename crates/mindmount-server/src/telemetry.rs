@@ -9,6 +9,7 @@ use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -19,6 +20,7 @@ const REQUESTS_TOTAL: &str = "mindmount_http_requests_total";
 const REQUEST_DURATION: &str = "mindmount_http_request_duration_seconds";
 const OBJECT_DELETE_FAILURES: &str = "mindmount_object_delete_failures_total";
 const OBJECT_BYTES_WRITTEN: &str = "mindmount_object_bytes_written_total";
+const OBJECT_REQUESTS: &str = "mindmount_object_requests_total";
 const HISTORY_VERSIONS: &str = "mindmount_history_versions";
 const HISTORY_BYTES: &str = "mindmount_history_bytes";
 const FEED_CONNECTIONS: &str = "mindmount_feed_connections";
@@ -109,31 +111,40 @@ pub fn count_object_delete_failures(failures: usize) {
     }
 }
 
-/// How bytes reached object storage: sent by this server, or copied inside the store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObjectWrite {
-    Uploaded,
-    Copied,
+/// Counts chunk bytes this server uploaded to object storage, when each chunk's `PUT` is
+/// sent, so a benchmark can tell a delta write from a full upload. Bytes are only ever
+/// uploaded (no copy inside the store), so the one label is `how="uploaded"`.
+pub fn record_uploaded_bytes(bytes: u64) {
+    metrics::counter!(OBJECT_BYTES_WRITTEN, "how" => "uploaded").increment(bytes);
 }
 
-impl ObjectWrite {
+/// The kind of an object-storage request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectRequest {
+    Put,
+    Get,
+    Delete,
+}
+
+impl ObjectRequest {
     fn label(self) -> &'static str {
         match self {
-            Self::Uploaded => "uploaded",
-            Self::Copied => "copied",
+            Self::Put => "put",
+            Self::Get => "get",
+            Self::Delete => "delete",
         }
     }
 }
 
-/// Counts bytes written to object storage, so a benchmark can tell a delta write from a full
-/// upload: `Uploaded` counts bytes when they are handed to an upload (a part queued, not yet
-/// acknowledged), `Copied` the ranges handed to a part copy. Labelled by kind only.
-pub fn record_object_bytes(how: ObjectWrite, bytes: u64) {
-    metrics::counter!(OBJECT_BYTES_WRITTEN, "how" => how.label()).increment(bytes);
+/// Counts requests sent to object storage, labelled by kind, for the "per save" reports.
+pub fn count_object_requests(op: ObjectRequest, requests: usize) {
+    if requests > 0 {
+        metrics::counter!(OBJECT_REQUESTS, "op" => op.label()).increment(requests as u64);
+    }
 }
 
-/// The tenant's history size: its versions, and the content they hold (inline bytes plus
-/// object sizes). Labelled by tenant only: a per-folder label would make unbounded series.
+/// The tenant's history size: its versions, and the logical bytes they hold (inline bytes
+/// plus each chunked version's size; chunks shared between versions count once per version). Labelled by tenant only: a per-folder label would make unbounded series.
 pub fn set_history_size(tenant: TenantId, versions: i64, bytes: i64) {
     let labels = [("tenant", tenant.to_string())];
     metrics::gauge!(HISTORY_VERSIONS, &labels).set(versions as f64);
@@ -217,10 +228,28 @@ pub async fn render_metrics() -> String {
     metrics_handle().render()
 }
 
-/// Console logs always (JSON when `MINDMOUNT_LOG_FORMAT=json`); OTLP traces when
+/// Where console logs go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogOutput {
+    /// The server's logs.
+    Stdout,
+    /// A command whose stdout is its result (`chunks check` prints JSON lines there).
+    Stderr,
+}
+
+impl LogOutput {
+    fn writer(self) -> BoxMakeWriter {
+        match self {
+            Self::Stdout => BoxMakeWriter::new(std::io::stdout),
+            Self::Stderr => BoxMakeWriter::new(std::io::stderr),
+        }
+    }
+}
+
+/// Console logs always, to `output` (JSON when `MINDMOUNT_LOG_FORMAT=json`); OTLP traces when
 /// `OTEL_EXPORTER_OTLP_ENDPOINT` is set. The caller shuts the returned provider down on exit
 /// to flush spans.
-pub fn init_tracing() -> anyhow::Result<Option<SdkTracerProvider>> {
+pub fn init_tracing(output: LogOutput) -> anyhow::Result<Option<SdkTracerProvider>> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     let json_logs = std::env::var(LOG_FORMAT_ENV)
@@ -234,8 +263,8 @@ pub fn init_tracing() -> anyhow::Result<Option<SdkTracerProvider>> {
         .map(|provider| tracing_opentelemetry::layer().with_tracer(provider.tracer(SERVICE_NAME)));
     tracing_subscriber::registry()
         .with(filter)
-        .with(json_logs.then(|| fmt::layer().json()))
-        .with((!json_logs).then(fmt::layer))
+        .with(json_logs.then(|| fmt::layer().json().with_writer(output.writer())))
+        .with((!json_logs).then(|| fmt::layer().with_writer(output.writer())))
         .with(otel_layer)
         .init();
     Ok(provider)

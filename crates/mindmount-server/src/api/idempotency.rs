@@ -9,7 +9,7 @@ use mindmount_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use super::responses::entry_response;
+use super::responses::written_answer_response;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
@@ -65,14 +65,14 @@ pub async fn or_replay(
     }
 }
 
-/// The recorded answer as the operation first gave it: a `PUT`'s entry with its `ETag`
-/// header, a move's result, or a delete's bare status.
+/// The recorded answer as the operation first gave it: a write's entry (with its manifest
+/// when it was asked for) and its `ETag` header, a move's result, or a delete's bare status.
 fn replayed(remembered: Remembered, keyed: KeyedOperation<'_>) -> AppResult<Response> {
     let Remembered { outcome, body } = remembered;
     let status = success_status(outcome);
     Ok(match keyed {
-        KeyedOperation::Put(_) | KeyedOperation::Patch(_) => {
-            entry_response(status, stored_body(body)?)
+        KeyedOperation::Put(_) | KeyedOperation::Patch(_) | KeyedOperation::Copy { .. } => {
+            written_answer_response(status, &stored_body(body)?)
         }
         KeyedOperation::Move { .. } => {
             (status, Json(stored_body::<MoveResponse>(body)?)).into_response()

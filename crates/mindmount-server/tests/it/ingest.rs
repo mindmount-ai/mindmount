@@ -7,28 +7,34 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
+use futures::stream::BoxStream;
+use mindmount_proto::content_hash::BLOCK_BYTES;
 use mindmount_proto::error::ErrorCode;
 use mindmount_server::blobs::{
-    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, ComposedUpload,
-    build_blob_store,
+    BlobError, BlobMeta, BlobStore, ByteRange, ByteStream, build_blob_store,
 };
+use mindmount_server::chunks::key::ChunkKey;
+use mindmount_server::chunks::manifest::Manifest;
 use mindmount_server::db::Db;
 use mindmount_server::error::AppError;
-use mindmount_server::ingest::{
-    ExpectedContent, IngestLimits, Stored, StoredObject, content_hash_of, ingest,
-};
+use mindmount_server::ingest::{ExpectedContent, IngestLimits, Stored, content_hash_of, ingest};
 use mindmount_server::store::ids::{Sha256, TenantId};
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
-const PART_BYTES: usize = 8 * 1024 * 1024;
+const KEY_PREFIX: &str = "ingest-test";
+const CHUNKS_IN_FLIGHT: usize = 4;
 const SLOT_WAIT: Duration = Duration::from_millis(50);
+/// How long a test waits for a dropped upload to be queued.
+const QUEUE_WAIT: Duration = Duration::from_secs(20);
 
 fn limits(inline_max: usize, max_file_bytes: u64) -> IngestLimits {
     IngestLimits {
         inline_max,
         max_file_bytes,
-        part_bytes: PART_BYTES,
-        key_prefix: "ingest-test".into(),
+        chunks_in_flight: CHUNKS_IN_FLIGHT,
+        upload_heartbeat: mindmount_server::chunks::upload::UPLOAD_HEARTBEAT,
+        key_prefix: KEY_PREFIX.into(),
         slot_wait: SLOT_WAIT,
     }
 }
@@ -44,114 +50,75 @@ fn chunks(
     )
 }
 
-/// A pool on the test database: a large body registers its upload there.
+/// A pool on the test database: a large body registers its chunks there.
 async fn test_db() -> Db {
     Db::connect(&common::env().app_db_url, 2).await.unwrap()
 }
 
 fn real_store() -> Arc<dyn BlobStore> {
-    build_blob_store(&mindmount_testkit::test_config().blobs, &Default::default()).unwrap()
+    build_blob_store(&mindmount_testkit::test_config().blobs).unwrap()
 }
 
-/// Counts how uploads end, and records the largest single write. With `fail_abort`, every
-/// abort reports a failure (after aborting the real upload, so the test leaves nothing behind).
+/// Counts the chunk `PUT`s and records the largest.
+#[derive(Clone)]
 struct RecordingStore {
     inner: Arc<dyn BlobStore>,
-    finished: Arc<AtomicUsize>,
-    aborted: Arc<AtomicUsize>,
-    largest_write: Arc<AtomicUsize>,
-    fail_abort: bool,
-}
-
-struct RecordingUpload {
-    inner: Box<dyn BlobUpload>,
-    finished: Arc<AtomicUsize>,
-    aborted: Arc<AtomicUsize>,
-    largest_write: Arc<AtomicUsize>,
-    fail_abort: bool,
+    puts: Arc<AtomicUsize>,
+    largest_put: Arc<AtomicUsize>,
 }
 
 impl RecordingStore {
-    fn new() -> Self {
+    fn shared() -> Arc<dyn BlobStore> {
+        Arc::new(Self::counting())
+    }
+
+    fn counting() -> Self {
         Self {
             inner: real_store(),
-            finished: Default::default(),
-            aborted: Default::default(),
-            largest_write: Default::default(),
-            fail_abort: false,
+            puts: Default::default(),
+            largest_put: Default::default(),
         }
-    }
-
-    fn failing_abort() -> Self {
-        Self {
-            fail_abort: true,
-            ..Self::new()
-        }
-    }
-}
-
-#[async_trait]
-impl BlobUpload for RecordingUpload {
-    async fn write(&mut self, chunk: Bytes) -> Result<(), BlobError> {
-        self.largest_write.fetch_max(chunk.len(), Ordering::SeqCst);
-        self.inner.write(chunk).await
-    }
-    async fn finish(self: Box<Self>) -> Result<(), BlobError> {
-        self.finished.fetch_add(1, Ordering::SeqCst);
-        self.inner.finish().await
-    }
-    async fn abort(self: Box<Self>) -> Result<(), BlobError> {
-        self.aborted.fetch_add(1, Ordering::SeqCst);
-        self.inner.abort().await?;
-        if self.fail_abort {
-            return Err(BlobError::NotFound);
-        }
-        Ok(())
     }
 }
 
 #[async_trait]
 impl BlobStore for RecordingStore {
-    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError> {
-        Ok(Box::new(RecordingUpload {
-            inner: self.inner.start_upload(key).await?,
-            finished: self.finished.clone(),
-            aborted: self.aborted.clone(),
-            largest_write: self.largest_write.clone(),
-            fail_abort: self.fail_abort,
-        }))
+    async fn put(&self, key: &ChunkKey, bytes: Bytes) -> Result<(), BlobError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.largest_put.fetch_max(bytes.len(), Ordering::SeqCst);
+        self.inner.put(key, bytes).await
     }
-    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>, BlobError> {
-        self.inner.compose_upload(key).await
-    }
-    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
+    async fn get(&self, key: &ChunkKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
         self.inner.get(key, range).await
     }
-    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
+    async fn head(&self, key: &ChunkKey) -> Result<Option<BlobMeta>, BlobError> {
         self.inner.head(key).await
     }
-    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        self.inner.delete(key).await
-    }
-    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<(), BlobError>)> {
+    async fn delete_many(&self, keys: &[ChunkKey]) -> Vec<(ChunkKey, Result<(), BlobError>)> {
         self.inner.delete_many(keys).await
     }
-    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
-        self.inner.presign_get(key, ttl).await
+    fn list(&self, prefix: &str) -> BoxStream<'static, Result<ChunkKey, BlobError>> {
+        self.inner.list(prefix)
     }
 }
 
-fn assert_upload_aborted(store: &RecordingStore) {
-    assert_eq!(
-        store.aborted.load(Ordering::SeqCst),
-        1,
-        "upload must be aborted"
-    );
-    assert_eq!(
-        store.finished.load(Ordering::SeqCst),
-        0,
-        "no object may be completed"
-    );
+/// The ids queued for `tenant`, once there are `count` of them.
+async fn queued_ids(db: &Db, tenant: TenantId, count: usize) -> Vec<Uuid> {
+    tokio::time::timeout(QUEUE_WAIT, async {
+        loop {
+            let mut tx = db.tenant_tx(tenant).await.unwrap();
+            let ids: Vec<Uuid> = sqlx::query_scalar("SELECT chunk_id FROM object_deletes")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+            if ids.len() >= count {
+                return ids;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the dropped upload is queued")
 }
 
 /// A `Content-Digest` no body has.
@@ -168,7 +135,7 @@ async fn ingest_small(data: &[u8]) -> mindmount_server::ingest::Ingested {
     ingest(
         chunks(data, 3),
         &test_db().await,
-        blobs.as_ref(),
+        &blobs,
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
         ExpectedContent::default(),
@@ -178,15 +145,22 @@ async fn ingest_small(data: &[u8]) -> mindmount_server::ingest::Ingested {
     .unwrap()
 }
 
-async fn object_bytes(blobs: &dyn BlobStore, key: &BlobKey) -> Vec<u8> {
-    blobs
-        .get(key, None)
-        .await
-        .unwrap()
-        .map_ok(|b| b.to_vec())
-        .try_concat()
-        .await
-        .unwrap()
+/// The bytes of `manifest`'s chunks of `tenant`, in order.
+async fn chunk_bytes(blobs: &dyn BlobStore, tenant: TenantId, manifest: &Manifest) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for id in &manifest.ids {
+        let key = ChunkKey::new(KEY_PREFIX, tenant, *id);
+        let chunk: Vec<u8> = blobs
+            .get(&key, None)
+            .await
+            .unwrap()
+            .map_ok(|b| b.to_vec())
+            .try_concat()
+            .await
+            .unwrap();
+        bytes.extend(chunk);
+    }
+    bytes
 }
 
 #[tokio::test]
@@ -247,86 +221,86 @@ async fn an_empty_body_is_text() {
 async fn a_body_one_byte_over_the_limit_goes_to_s3() {
     let blobs = real_store();
     let slots = Semaphore::new(1);
+    let tenant = TenantId::new_v4();
 
     let binary = vec![0xff_u8; 1025];
     let result = ingest(
         chunks(&binary, 300),
         &test_db().await,
-        blobs.as_ref(),
-        TenantId::new_v4(),
+        &blobs,
+        tenant,
         &limits(1024, 1 << 20),
         ExpectedContent::default(),
         &slots,
     )
     .await
     .unwrap();
-    let Stored::Blob(StoredObject { key, .. }) = result.stored else {
-        panic!("expected blob, got {:?}", result.stored)
+    let Stored::Chunks(manifest) = result.stored else {
+        panic!("expected chunks, got {:?}", result.stored)
     };
-    assert_eq!(object_bytes(blobs.as_ref(), &key).await, binary);
+    assert_eq!(chunk_bytes(blobs.as_ref(), tenant, &manifest).await, binary);
 
     let large = "a".repeat(5000);
     let result = ingest(
         chunks(large.as_bytes(), 700),
         &test_db().await,
-        blobs.as_ref(),
-        TenantId::new_v4(),
+        &blobs,
+        tenant,
         &limits(1024, 1 << 20),
         ExpectedContent::default(),
         &slots,
     )
     .await
     .unwrap();
-    let Stored::Blob(object) = result.stored else {
-        panic!("expected blob")
+    let Stored::Chunks(manifest) = result.stored else {
+        panic!("expected chunks")
     };
     assert_eq!(
-        object_bytes(blobs.as_ref(), &object.key).await,
+        chunk_bytes(blobs.as_ref(), tenant, &manifest).await,
         large.as_bytes()
     );
     assert_eq!(result.hash, content_hash_of(large.as_bytes()));
     assert_eq!(
-        (object.hash, object.size, object.blocks.len()),
-        (result.hash, 5000, 1),
-        "the object carries its hash, size and block hashes"
+        (manifest.size, manifest.ids.len(), manifest.blocks.len()),
+        (5000, 1, 1),
+        "the manifest carries its size, ids and block hashes"
     );
 }
 
 #[tokio::test]
-async fn writes_to_the_blob_store_never_exceed_the_part_size() {
-    let store = RecordingStore::new();
+async fn a_body_is_cut_into_chunks_of_one_block() {
+    let store = RecordingStore::counting();
+    let blobs: Arc<dyn BlobStore> = Arc::new(store.clone());
     let slots = Semaphore::new(1);
-    let data = vec![b'x'; 3 * 1024];
-    let small_parts = IngestLimits {
-        part_bytes: 1000,
-        ..limits(10, 1 << 20)
-    };
-    let one_big_chunk = futures::stream::iter(vec![Ok::<_, AppError>(Bytes::from(data.clone()))]);
+    let block = usize::try_from(BLOCK_BYTES).unwrap();
+    let data = vec![b'x'; 2 * block + 5];
+    let one_big_piece = futures::stream::iter(vec![Ok::<_, AppError>(Bytes::from(data.clone()))]);
     let result = ingest(
-        one_big_chunk,
+        one_big_piece,
         &test_db().await,
-        &store,
+        &blobs,
         TenantId::new_v4(),
-        &small_parts,
+        &limits(10, 1 << 30),
         ExpectedContent::default(),
         &slots,
     )
     .await
     .unwrap();
-    assert_eq!(store.largest_write.load(Ordering::SeqCst), 1000);
-    assert_eq!(store.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 3);
+    assert_eq!(store.largest_put.load(Ordering::SeqCst), block);
     assert_eq!(result.size, data.len() as u64);
 }
 
 #[tokio::test]
 async fn oversized_upload_is_rejected_while_streaming() {
-    let store = RecordingStore::new();
+    let store = RecordingStore::counting();
+    let blobs: Arc<dyn BlobStore> = Arc::new(store.clone());
     let slots = Semaphore::new(1);
     let data = vec![b'x'; 10_000];
     let error = ingest(
         chunks(&data, 1000),
         &test_db().await,
-        &store,
+        &blobs,
         TenantId::new_v4(),
         &limits(100, 5_000),
         ExpectedContent::default(),
@@ -335,7 +309,7 @@ async fn oversized_upload_is_rejected_while_streaming() {
     .await
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::TooLarge);
-    assert_upload_aborted(&store);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0, "no chunk was whole");
 }
 
 #[tokio::test]
@@ -345,7 +319,7 @@ async fn digest_mismatch_is_rejected() {
     let error = ingest(
         chunks(b"abc", 3),
         &test_db().await,
-        blobs.as_ref(),
+        &blobs,
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
         wrong_digest(),
@@ -356,80 +330,47 @@ async fn digest_mismatch_is_rejected() {
     assert_eq!(error.code, ErrorCode::InvalidRequest);
 }
 
+/// A mismatch is known only once the body has ended, after its chunks are written: their
+/// pending uploads are queued, so the delete worker deletes them.
 #[tokio::test]
-async fn digest_mismatch_on_a_blob_completes_no_object() {
-    let store = RecordingStore::new();
-    let slots = Semaphore::new(1);
-    let data = vec![b'x'; 5000];
-    let error = ingest(
-        chunks(&data, 700),
-        &test_db().await,
-        &store,
-        TenantId::new_v4(),
-        &limits(100, 1 << 20),
-        wrong_digest(),
-        &slots,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert_upload_aborted(&store);
-}
-
-/// A content hash mismatch on a body over the inline limit aborts the upload: no object.
-#[tokio::test]
-async fn hash_mismatch_on_a_blob_completes_no_object() {
-    let store = RecordingStore::new();
-    let slots = Semaphore::new(1);
-    let data = vec![b'x'; 5000];
-    let error = ingest(
-        chunks(&data, 700),
-        &test_db().await,
-        &store,
-        TenantId::new_v4(),
-        &limits(100, 1 << 20),
-        ExpectedContent {
-            digest: None,
-            hash: Some(content_hash_of(b"other")),
-        },
-        &slots,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::ContentMismatch);
-    assert_upload_aborted(&store);
-}
-
-/// A digest mismatch aborts the upload; when the abort itself fails, the failure is
-/// logged (the bucket's lifecycle rule reaps the upload later).
-#[tokio::test]
-async fn a_failed_abort_is_logged() {
-    let store = RecordingStore::failing_abort();
-    let slots = Semaphore::new(1);
-    let (_guard, logs) = common::logs::capture();
-    let error = ingest(
-        chunks(&[b'x'; 2_000], 700),
-        &test_db().await,
-        &store,
-        TenantId::new_v4(),
-        &limits(100, 1 << 20),
-        wrong_digest(),
-        &slots,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert_upload_aborted(&store);
-    assert!(
-        logs.text().contains("multipart abort failed"),
-        "{}",
-        logs.text()
-    );
+async fn a_mismatch_on_a_chunked_body_queues_its_chunks() {
+    let mismatches = [
+        (wrong_digest(), ErrorCode::InvalidRequest),
+        (
+            ExpectedContent {
+                digest: None,
+                hash: Some(content_hash_of(b"other")),
+            },
+            ErrorCode::ContentMismatch,
+        ),
+    ];
+    for (expected, code) in mismatches {
+        let store = RecordingStore::counting();
+        let blobs: Arc<dyn BlobStore> = Arc::new(store.clone());
+        let slots = Semaphore::new(1);
+        let db = test_db().await;
+        let tenant = TenantId::new_v4();
+        let error = ingest(
+            chunks(&[b'x'; 5000], 700),
+            &db,
+            &blobs,
+            tenant,
+            &limits(100, 1 << 20),
+            expected,
+            &slots,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+        assert_eq!(queued_ids(&db, tenant, 1).await.len(), 1, "{code:?}");
+    }
 }
 
 #[tokio::test]
-async fn interrupted_stream_fails_and_aborts() {
-    let store = RecordingStore::new();
+async fn an_interrupted_stream_fails_and_writes_nothing() {
+    let store = RecordingStore::counting();
+    let blobs: Arc<dyn BlobStore> = Arc::new(store.clone());
     let slots = Semaphore::new(1);
     let body = futures::stream::iter(vec![
         Ok(Bytes::from(vec![b'x'; 2000])),
@@ -440,7 +381,7 @@ async fn interrupted_stream_fails_and_aborts() {
     let error = ingest(
         body,
         &test_db().await,
-        &store,
+        &blobs,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
         ExpectedContent::default(),
@@ -449,14 +390,14 @@ async fn interrupted_stream_fails_and_aborts() {
     .await
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert_upload_aborted(&store);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0);
 }
 
 /// A fault of the source that is not the client's (the base a delta write reads)
 /// reaches the caller as it is, not as a 400.
 #[tokio::test]
 async fn a_storage_error_in_the_stream_passes_through_unchanged() {
-    let store = RecordingStore::new();
+    let blobs = RecordingStore::shared();
     let slots = Semaphore::new(1);
     let body = futures::stream::iter(vec![
         Ok(Bytes::from(vec![b'x'; 2000])),
@@ -465,7 +406,7 @@ async fn a_storage_error_in_the_stream_passes_through_unchanged() {
     let error = ingest(
         body,
         &test_db().await,
-        &store,
+        &blobs,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
         ExpectedContent::default(),
@@ -474,20 +415,19 @@ async fn a_storage_error_in_the_stream_passes_through_unchanged() {
     .await
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::Unavailable);
-    assert_upload_aborted(&store);
 }
 
 /// Every slot is held: the upload waits at most the slot wait, then is told to retry.
 #[tokio::test]
 async fn a_full_upload_queue_answers_unavailable_after_the_slot_wait() {
-    let store = RecordingStore::new();
+    let blobs = RecordingStore::shared();
     let no_slots = Semaphore::new(0);
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
         ingest(
             chunks(&[b'x'; 2_000], 500),
             &test_db().await,
-            &store,
+            &blobs,
             TenantId::new_v4(),
             &limits(100, 1 << 20),
             ExpectedContent::default(),

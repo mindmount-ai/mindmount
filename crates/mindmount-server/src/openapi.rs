@@ -42,7 +42,11 @@ use crate::api::{admin, batch, browse, feed, files, history, patch, search, tree
         history::restore_handler,
         history::purge_handler,
         feed::feed_handler,
-    )
+    ),
+    components(schemas(
+        mindmount_proto::types::Manifest,
+        mindmount_proto::types::WrittenWithManifest
+    ))
 )]
 pub struct ApiDoc;
 
@@ -91,6 +95,22 @@ pub mod error_responses {
     #[derive(IntoResponses)]
     #[response(status = 503, headers(("x-mindmount-not-started" = String, description = "true: the request did not start and may be sent again")))]
     pub struct UnavailableNotStarted(pub ApiError);
+}
+
+/// Response bodies documented as one of several shapes, for the document only.
+pub mod bodies {
+    use mindmount_proto::types::{EntryMeta, WrittenWithManifest};
+    use utoipa::ToSchema;
+
+    /// A write's answer: its entry, or with `?manifest` its entry and the written file's
+    /// manifest.
+    #[derive(ToSchema)]
+    #[serde(untagged)]
+    #[allow(dead_code)] // describes a body in the document; never built
+    pub enum WrittenBody {
+        Entry(EntryMeta),
+        WithManifest(WrittenWithManifest),
+    }
 }
 
 /// Parameters many operations share, defined once. A handler lists them in `params(..)`

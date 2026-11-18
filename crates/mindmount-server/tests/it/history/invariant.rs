@@ -48,11 +48,12 @@ impl Model {
 
 /// Every rule of the content invariant:
 /// - every version still in its window, except a delete version, has its own content;
-/// - every node and version that names one key holds the same block hashes and content hash
-///   for it: a key is never copied without its blocks;
-/// - each object under the tenant prefix is referenced by a node or a version, or is exactly
-///   one pending upload or one queued delete, never two of those; every key a node or a
-///   version references is in the bucket, and neither pending nor queued;
+/// - every node and version that names one chunk id holds the same block hash for it: a
+///   chunk is never copied without its block's hash;
+/// - each object under the tenant prefix is held by a node or a version, pending, or queued
+///   for delete; every chunk id a node or a version holds is in the bucket and not pending,
+///   and may also be queued (by design: the delete worker checks a queued id against its
+///   holders before it deletes);
 /// - every live file whose folder is versioned now has a pointer naming its one version that
 ///   has not ended, and every version that has not ended is named by its live file's pointer
 ///   (a delete or a later change always ends it);
@@ -61,8 +62,8 @@ impl Model {
 /// - every read `?at=` and every view `list?at=` the model knows answers as the model says.
 pub(crate) async fn check(app: &TestApp, model: Option<&Model>) {
     every_version_in_its_window_has_content(app).await;
-    every_key_has_one_set_of_blocks(app).await;
-    common::bucket::assert_every_object_has_one_owner(app).await;
+    every_chunk_has_one_block_hash(app).await;
+    common::bucket::assert_every_chunk_accounted_for(app).await;
     let state = State::read(app).await;
     every_versioned_file_points_at_its_current_version(&state);
     every_current_version_is_its_files_newest(&state);
@@ -129,18 +130,21 @@ async fn every_known_read_answers_as_the_model_says(app: &TestApp, model: &Model
     }
 }
 
-async fn every_key_has_one_set_of_blocks(app: &TestApp) {
+/// A chunk id has one block hash wherever a manifest names it: manifests are copied whole.
+async fn every_chunk_has_one_block_hash(app: &TestApp) {
     let tenant = app.tenant_id().await;
-    let split: Vec<String> = sqlx::query_scalar(
-        "SELECT object_key FROM (
-             SELECT object_key, content_blocks, content_hash FROM nodes
-             WHERE tenant_id = $1 AND object_key IS NOT NULL
+    let split: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM (
+             SELECT u.id, substr(n.content_blocks, (u.at - 1)::int * 32 + 1, 32) AS hash
+             FROM nodes n, unnest(n.chunk_ids) WITH ORDINALITY AS u(id, at)
+             WHERE n.tenant_id = $1
              UNION ALL
-             SELECT object_key, content_blocks, content_hash FROM versions
-             WHERE tenant_id = $1 AND object_key IS NOT NULL
+             SELECT u.id, substr(v.content_blocks, (u.at - 1)::int * 32 + 1, 32)
+             FROM versions v, unnest(v.chunk_ids) WITH ORDINALITY AS u(id, at)
+             WHERE v.tenant_id = $1
          ) AS named
-         GROUP BY object_key
-         HAVING count(DISTINCT content_blocks) > 1 OR count(DISTINCT content_hash) > 1",
+         GROUP BY id
+         HAVING count(DISTINCT hash) > 1",
     )
     .bind(tenant)
     .fetch_all(app.owner_pool().await)
@@ -148,7 +152,7 @@ async fn every_key_has_one_set_of_blocks(app: &TestApp) {
     .unwrap();
     assert!(
         split.is_empty(),
-        "keys named with different block hashes: {split:?}"
+        "chunks named with different block hashes: {split:?}"
     );
 }
 
@@ -156,7 +160,7 @@ async fn every_version_in_its_window_has_content(app: &TestApp) {
     let tenant = app.tenant_id().await;
     let empty: Vec<i64> = sqlx::query_scalar(
         "SELECT change_id FROM versions
-         WHERE tenant_id = $1 AND kind <> 'delete' AND content IS NULL AND object_key IS NULL
+         WHERE tenant_id = $1 AND kind <> 'delete' AND content IS NULL AND chunk_ids IS NULL
            AND (expires_at IS NULL OR expires_at > now())",
     )
     .bind(tenant)

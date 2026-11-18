@@ -27,7 +27,7 @@ const LINK: &str = "link";
 
 /// The batch's reads, one CTE each, every row tagged with its kind and carried as `jsonb`:
 /// - `below`: the `nodes_below_sql!` statement unchanged (`$1` to `$5`);
-/// - `locked`: each file in `$6` as `locked_file` reads one (its version, S3 object and
+/// - `locked`: each file in `$6` as `locked_file` reads one (its version, chunk ids and
 ///   newest version in its history), row-locked as `locked_file` locks one. The final
 ///   `SELECT` reads the CTE, so its rows are locked;
 /// - `recalled`: the keys in `$7` recorded within the retention `$8`. The cutoff is a scalar
@@ -41,7 +41,7 @@ pub const BATCH_PREFETCH_SQL: &str = concat!(
     nodes_below_sql!(),
     "),
      locked AS (
-         SELECT id, version, object_key, history_change_id FROM nodes
+         SELECT id, version, chunk_ids, history_change_id FROM nodes
          WHERE tenant_id = $1 AND id = ANY($6::uuid[]) FOR UPDATE
      ),
      recalled AS (

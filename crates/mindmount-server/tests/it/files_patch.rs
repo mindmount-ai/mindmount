@@ -3,12 +3,9 @@
 //! compares what was stored with the same delta applied here, and the stored content hash and
 //! block hashes with `ContentHasher` over that result, then checks the history invariant.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::channel::mpsc;
 use mindmount_proto::content_hash::{ContentHash, ContentHasher};
@@ -17,44 +14,41 @@ use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::types::EntryMeta;
 use mindmount_proto::wire::{CONTENT_HASH_HEADER, IDEMPOTENCY_KEY_HEADER, TENANT_HEADER};
-use mindmount_server::app::AppState;
-use mindmount_server::blobs::{
-    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, ComposedUpload,
-};
+use mindmount_server::chunks::key::ChunkKey;
 use reqwest::{Method, Response};
 use sha2::Digest;
 
-use crate::blobs::{LARGE_FILE_BYTES, object_key, put_large, queued};
+use crate::blobs::{LARGE_FILE_BYTES, chunk_ids, put_large, queued};
 use crate::common::{self, Actor, TestApp, assert_refused, etag_of, wait_until};
 use crate::history::invariant;
 use crate::history::policy::history_on;
 use crate::history::write::{kinds, same_minute, versions_at};
 
-/// Over two 4 MiB blocks and under the 16 MiB part-copy threshold: the stream-copy path.
+/// Over two 4 MiB blocks: three chunks.
 const OBJECT_BASE_BYTES: usize = 9 * 1024 * 1024;
 
 /// One delta command, as a test writes it.
 #[derive(Clone)]
-enum Command {
+pub(crate) enum Command {
     Copy { offset: u64, len: u64 },
     Literal(Vec<u8>),
 }
 
 use Command::{Copy, Literal};
 
-fn copy(offset: usize, len: usize) -> Command {
+pub(crate) fn copy(offset: usize, len: usize) -> Command {
     Copy {
         offset: offset as u64,
         len: len as u64,
     }
 }
 
-fn literal(bytes: impl AsRef<[u8]>) -> Command {
+pub(crate) fn literal(bytes: impl AsRef<[u8]>) -> Command {
     Literal(bytes.as_ref().to_vec())
 }
 
 /// The commands as a whole delta: the magic, the commands, END.
-fn encode(commands: &[Command]) -> Vec<u8> {
+pub(crate) fn encode(commands: &[Command]) -> Vec<u8> {
     let mut delta = DELTA_MAGIC.to_vec();
     for command in commands {
         match command {
@@ -70,7 +64,7 @@ fn encode(commands: &[Command]) -> Vec<u8> {
 }
 
 /// The commands applied to `base` here, as the server must apply them.
-fn applied(base: &[u8], commands: &[Command]) -> Vec<u8> {
+pub(crate) fn applied(base: &[u8], commands: &[Command]) -> Vec<u8> {
     let mut result = Vec::new();
     for command in commands {
         match command {
@@ -209,7 +203,7 @@ async fn append_to_an_inline_file() {
 }
 
 #[tokio::test]
-async fn change_in_place_under_16_mib() {
+async fn change_in_place_in_a_chunked_file() {
     let app = TestApp::spawn().await;
     let base = pattern(OBJECT_BASE_BYTES);
     let etag = put_bytes(&app, "/big.bin", base.clone()).await;
@@ -223,7 +217,7 @@ async fn change_in_place_under_16_mib() {
 }
 
 #[tokio::test]
-async fn insert_shifts_the_tail_under_16_mib() {
+async fn insert_shifts_the_tail_of_a_chunked_file() {
     let app = TestApp::spawn().await;
     let base = pattern(OBJECT_BASE_BYTES);
     let etag = put_bytes(&app, "/big.bin", base.clone()).await;
@@ -244,7 +238,7 @@ async fn cut_to_a_few_bytes_is_stored_inline() {
     let app = TestApp::spawn().await;
     let base = pattern(OBJECT_BASE_BYTES);
     let etag = put_bytes(&app, "/big.bin", base.clone()).await;
-    let old_key = object_key(&app, "/big.bin").await;
+    let old = chunk_ids(&app, "/big.bin").await;
     patch_and_check(
         &app,
         "/big.bin",
@@ -254,11 +248,7 @@ async fn cut_to_a_few_bytes_is_stored_inline() {
         false,
     )
     .await;
-    assert_eq!(
-        queued(&app).await,
-        BTreeSet::from([old_key]),
-        "the replaced object is queued"
-    );
+    assert_eq!(queued(&app).await, old, "the replaced chunks are queued");
 }
 
 #[tokio::test]
@@ -351,23 +341,37 @@ async fn changed_base_is_412() {
     assert_stored(&app, "/f.md", b"two", false).await;
 }
 
-/// A base object missing from storage (`NoSuchKey`) answers as a replaced base does.
+/// A base chunk missing from storage (`NoSuchKey`) answers as a replaced base does, and is
+/// not logged as an error: once its grace has passed, a replaced base is expected to be gone.
 #[tokio::test]
-async fn a_missing_base_object_is_412() {
+async fn a_missing_base_chunk_is_412() {
     let app = TestApp::spawn().await;
     let base = pattern(LARGE_FILE_BYTES);
     let etag = put_bytes(&app, "/big.bin", base).await;
-    let key = BlobKey::from_stored(object_key(&app, "/big.bin").await);
-    app.state.blobs.delete(&key).await.unwrap();
+    let tenant = app.tenant_id().await;
+    let keys: Vec<ChunkKey> = chunk_ids(&app, "/big.bin")
+        .await
+        .into_iter()
+        .map(|id| ChunkKey::new(&app.state.config.blobs.prefix, tenant, id))
+        .collect();
+    app.state.blobs.delete_many(&keys).await;
     let delta = encode(&[copy(0, 10)]);
+    let (_guard, logs) = common::logs::capture();
     let response = patch(&app, "/big.bin", Some(&etag), delta, &[]).await;
     assert_refused(response, 412, ErrorCode::VersionConflict).await;
+    let text = logs.text();
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("ERROR") && line.contains("missing from object storage")),
+        "{text}"
+    );
 }
 
-/// The keys registered as pending uploads, as the table owner reads them.
-async fn pending_uploads(app: &TestApp) -> BTreeSet<String> {
+/// The chunk ids registered as pending uploads, as the table owner reads them.
+async fn pending_uploads(app: &TestApp) -> BTreeSet<uuid::Uuid> {
     let tenant = app.tenant_id().await;
-    sqlx::query_scalar("SELECT object_key FROM object_uploads WHERE tenant_id = $1")
+    sqlx::query_scalar("SELECT chunk_id FROM object_uploads WHERE tenant_id = $1")
         .bind(tenant)
         .fetch_all(app.owner_pool().await)
         .await
@@ -377,16 +381,17 @@ async fn pending_uploads(app: &TestApp) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-async fn lost_race_at_commit_is_412_and_queues_the_key() {
+async fn lost_race_at_commit_is_412_and_queues_the_chunks() {
     let app = TestApp::spawn().await;
     let etag = put_bytes(&app, "/f.bin", b"base".to_vec()).await;
-    let new_bytes = vec![9u8; LARGE_FILE_BYTES + 1024];
+    let chunk = usize::try_from(mindmount_proto::content_hash::BLOCK_BYTES).unwrap();
+    let new_bytes = vec![9u8; chunk + 1024];
     let mut delta = DELTA_MAGIC.to_vec();
     put_literal_header(&mut delta, new_bytes.len() as u64);
     delta.extend_from_slice(&new_bytes);
     delta.push(END);
-    // The first part crosses the inline limit, so the upload starts before the rest is sent.
-    let (first, rest) = delta.split_at(LARGE_FILE_BYTES + 64);
+    // The first part holds a whole chunk, so its upload starts before the rest is sent.
+    let (first, rest) = delta.split_at(chunk + 64);
     let (sender, receiver) = mpsc::unbounded::<Result<Bytes, std::io::Error>>();
     sender
         .unbounded_send(Ok(Bytes::copy_from_slice(first)))
@@ -411,7 +416,7 @@ async fn lost_race_at_commit_is_412_and_queues_the_key() {
     drop(sender);
     let response = sending.await.unwrap().unwrap();
     assert_refused(response, 412, ErrorCode::VersionConflict).await;
-    wait_until("the lost write's key is queued", async || {
+    wait_until("the lost write's chunks are queued", async || {
         queued(&app).await.contains(&upload).then_some(())
     })
     .await;
@@ -442,7 +447,7 @@ async fn result_over_max_file_bytes_is_413() {
 }
 
 #[tokio::test]
-async fn expected_hash_mismatch_is_422_and_queues_the_key() {
+async fn expected_hash_mismatch_is_422_and_queues_the_chunks() {
     let app = TestApp::spawn().await;
     let (other, _) = hashed(b"something else");
     let mismatch = [(CONTENT_HASH_HEADER, other.to_hex())];
@@ -462,7 +467,7 @@ async fn expected_hash_mismatch_is_422_and_queues_the_key() {
     let grow = [copy(0, LARGE_FILE_BYTES), literal("more")];
     let response = patch(&app, "/big.bin", Some(&large_tag), encode(&grow), &mismatch).await;
     assert_refused(response, 422, ErrorCode::ContentMismatch).await;
-    wait_until("the refused delta's key is queued", async || {
+    wait_until("the refused delta's chunks are queued", async || {
         (queued(&app).await.len() == 1).then_some(())
     })
     .await;
@@ -587,26 +592,28 @@ async fn a_replayed_answer_reaches_a_client_that_sends_its_whole_body_first() {
 }
 
 #[tokio::test]
-async fn a_delta_save_merges_and_releases_the_old_key_like_put() {
+async fn a_delta_save_merges_and_queues_the_old_chunks_like_put() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     put_large(&app, "/docs/big.bin", 1).await;
     invariant::check(&app, None).await;
     same_minute(&app).await;
     // The pair must share a minute: the invariant is checked after it, not between.
+    let created = chunk_ids(&app, "/docs/big.bin").await;
     let base = vec![2u8; LARGE_FILE_BYTES];
     let etag = put_bytes(&app, "/docs/big.bin", base.clone()).await;
-    let merged_away = object_key(&app, "/docs/big.bin").await;
+    let merged_away = chunk_ids(&app, "/docs/big.bin").await;
     let commands = [copy(0, LARGE_FILE_BYTES), literal("tail")];
     patch_and_check(&app, "/docs/big.bin", &base, &etag, &commands, true).await;
     let versions = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&versions), ["create", "save"]);
     assert_eq!(
-        versions[1].object_key,
-        Some(object_key(&app, "/docs/big.bin").await),
-        "the merge takes the node's new key"
+        versions[1].chunk_set(),
+        Some(chunk_ids(&app, "/docs/big.bin").await),
+        "the merge takes the node's new chunks"
     );
-    assert_eq!(queued(&app).await, BTreeSet::from([merged_away]));
+    let dropped: BTreeSet<uuid::Uuid> = created.union(&merged_away).copied().collect();
+    assert_eq!(queued(&app).await, dropped);
 }
 
 #[tokio::test]
@@ -616,349 +623,16 @@ async fn identical_result_makes_no_version() {
     let base = vec![1u8; LARGE_FILE_BYTES];
     let etag = put_bytes(&app, "/docs/big.bin", base.clone()).await;
     invariant::check(&app, None).await;
-    let old = object_key(&app, "/docs/big.bin").await;
+    let old = chunk_ids(&app, "/docs/big.bin").await;
     let commands = [copy(0, 100), copy(100, LARGE_FILE_BYTES - 100)];
     patch_and_check(&app, "/docs/big.bin", &base, &etag, &commands, true).await;
     let versions = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&versions), ["create"], "no version, no merge");
-    assert_eq!(versions[0].object_key.as_deref(), Some(old.as_str()));
-    assert_eq!(queued(&app).await, BTreeSet::new());
-}
-
-// The part-copy path: bases of at least 16 MiB in object storage. On RustFS a part copy is a
-// real disk copy, so the bases are only a little over the threshold.
-
-const MIB: usize = 1024 * 1024;
-/// Over `PART_COPY_MIN_BASE_BYTES`, with a short last block (four 4 MiB blocks and 1 MiB + 5).
-const PART_COPY_BASE_BYTES: usize = 17 * MIB + 5;
-const PART_MIN_BYTES: u64 = 5 * 1024 * 1024;
-
-/// What a `CountingStore` saw: bytes handed to upload parts and to part copies, the bytes of
-/// ranged reads, the size of each part by number, and how composed uploads ended.
-#[derive(Default)]
-struct Counts {
-    uploaded: AtomicU64,
-    copied: AtomicU64,
-    ranged_reads: AtomicU64,
-    ranged_gets: AtomicUsize,
-    parts: Mutex<BTreeMap<u16, u64>>,
-    composed: AtomicUsize,
-    completed: AtomicUsize,
-    aborted: AtomicUsize,
-}
-
-impl Counts {
-    fn part(&self, number: u16, len: u64) {
-        self.parts.lock().unwrap().insert(number, len);
-    }
-
-    /// Every part but the last is at least S3's minimum, and parts are numbered from 1 on.
-    fn assert_parts_legal(&self) {
-        let parts = self.parts.lock().unwrap();
-        let numbers: Vec<u16> = parts.keys().copied().collect();
-        let last = u16::try_from(numbers.len()).unwrap();
-        assert_eq!(numbers, (1..=last).collect::<Vec<_>>());
-        let sizes: Vec<u64> = parts.values().copied().collect();
-        if let Some((_, all_but_last)) = sizes.split_last() {
-            assert!(
-                all_but_last.iter().all(|len| *len >= PART_MIN_BYTES),
-                "a short part: {sizes:?}"
-            );
-        }
-    }
-}
-
-/// The server's blob store, counting what the part-copy path sends and reads.
-struct CountingStore {
-    inner: Arc<dyn BlobStore>,
-    counts: Arc<Counts>,
-}
-
-struct CountingUpload {
-    inner: Box<dyn ComposedUpload>,
-    counts: Arc<Counts>,
-}
-
-#[async_trait]
-impl ComposedUpload for CountingUpload {
-    async fn upload_part(&mut self, number: u16, bytes: Bytes) -> Result<(), BlobError> {
-        let len = bytes.len() as u64;
-        self.counts.uploaded.fetch_add(len, Ordering::SeqCst);
-        self.counts.part(number, len);
-        self.inner.upload_part(number, bytes).await
-    }
-    async fn copy_part(
-        &mut self,
-        number: u16,
-        source: &BlobKey,
-        range: ByteRange,
-    ) -> Result<(), BlobError> {
-        let len = range.end_exclusive - range.start;
-        self.counts.copied.fetch_add(len, Ordering::SeqCst);
-        self.counts.part(number, len);
-        self.inner.copy_part(number, source, range).await
-    }
-    async fn complete(self: Box<Self>) -> Result<(), BlobError> {
-        self.counts.completed.fetch_add(1, Ordering::SeqCst);
-        self.inner.complete().await
-    }
-    async fn abort(self: Box<Self>) -> Result<(), BlobError> {
-        self.counts.aborted.fetch_add(1, Ordering::SeqCst);
-        self.inner.abort().await
-    }
-}
-
-#[async_trait]
-impl BlobStore for CountingStore {
-    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError> {
-        self.inner.start_upload(key).await
-    }
-    async fn compose_upload(&self, key: &BlobKey) -> Result<Box<dyn ComposedUpload>, BlobError> {
-        self.counts.composed.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(CountingUpload {
-            inner: self.inner.compose_upload(key).await?,
-            counts: self.counts.clone(),
-        }))
-    }
-    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
-        if let Some(range) = range {
-            let len = range.end_exclusive - range.start;
-            self.counts.ranged_reads.fetch_add(len, Ordering::SeqCst);
-            self.counts.ranged_gets.fetch_add(1, Ordering::SeqCst);
-        }
-        self.inner.get(key, range).await
-    }
-    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
-        self.inner.head(key).await
-    }
-    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        self.inner.delete(key).await
-    }
-    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<(), BlobError>)> {
-        self.inner.delete_many(keys).await
-    }
-    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
-        self.inner.presign_get(key, ttl).await
-    }
-}
-
-/// An app whose blob store counts, and a file of `PART_COPY_BASE_BYTES` at `/big.bin`.
-async fn part_copy_app() -> (TestApp, Arc<Counts>, Vec<u8>, ETag) {
-    part_copy_app_of(PART_COPY_BASE_BYTES).await
-}
-
-/// `part_copy_app` with a base of `base_len` bytes.
-async fn part_copy_app_of(base_len: usize) -> (TestApp, Arc<Counts>, Vec<u8>, ETag) {
-    let counts = Arc::new(Counts::default());
-    let store_counts = counts.clone();
-    let app = TestApp::spawn_with_state(move |state: &mut AppState| {
-        state.blobs = Arc::new(CountingStore {
-            inner: state.blobs.clone(),
-            counts: store_counts,
-        });
-    })
-    .await;
-    let base = pattern(base_len);
-    let etag = put_bytes(&app, "/big.bin", base.clone()).await;
-    (app, counts, base, etag)
-}
-
-/// The `how` series of the object-bytes counter, 0 before the first write of that kind.
-async fn object_bytes_written(app: &TestApp, how: &str) -> u64 {
-    let series = format!("mindmount_object_bytes_written_total{{how=\"{how}\"}}");
-    let body = app
-        .client
-        .get(app.metrics_url("/metrics"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    body.lines()
-        .find_map(|line| line.strip_prefix(series.as_str()))
-        .map_or(0, |value| value.trim().parse().unwrap())
-}
-
-/// The keys queued besides `known`, once there is one.
-async fn newly_queued(app: &TestApp, known: &str) -> String {
-    wait_until("the refused delta's key is queued", async || {
-        queued(app)
-            .await
-            .into_iter()
-            .find(|key| key.as_str() != known)
-    })
-    .await
-}
-
-#[tokio::test]
-async fn append_to_a_large_file_copies_and_rehashes_the_last_block() {
-    let (app, counts, base, etag) = part_copy_app().await;
-    let copied_before = object_bytes_written(&app, "copied").await;
-    let tail = vec![b'+'; 1000];
-    let commands = [copy(0, PART_COPY_BASE_BYTES), literal(&tail)];
-    let expected = applied(&base, &commands);
-    let response = patch(&app, "/big.bin", Some(&etag), encode(&commands), &[]).await;
-    assert_eq!(response.status(), 200);
-    let (uploaded, copied, read) = (
-        counts.uploaded.load(Ordering::SeqCst),
-        counts.copied.load(Ordering::SeqCst),
-        counts.ranged_reads.load(Ordering::SeqCst),
-    );
-    // The result's head (the inline limit plus one byte) is read and topped up to a 5 MiB
-    // upload part from the base; the rest of the base is one copy part; the tail is the last
-    // upload part.
-    let base_len = PART_COPY_BASE_BYTES as u64;
-    assert_eq!(copied, base_len - PART_MIN_BYTES);
-    assert_eq!(uploaded, PART_MIN_BYTES + tail.len() as u64);
-    // Read once: the first 5 MiB for the upload part, the rest of the block it ends in (to
-    // 8 MiB), and the base's short last block, which the tail now follows. Blocks 2 and 3
-    // keep the base's hashes.
-    let last_block = base_len - 16 * MIB as u64;
-    assert_eq!(read, 8 * MIB as u64 + last_block);
-    counts.assert_parts_legal();
-    assert!(object_bytes_written(&app, "copied").await - copied_before >= copied);
-    assert_stored(&app, "/big.bin", &expected, true).await;
-}
-
-#[tokio::test]
-async fn change_in_place_in_a_large_file() {
-    let (app, counts, base, etag) = part_copy_app().await;
-    // Far enough in that the copy before the change is long enough to copy.
-    let at = 12 * MIB + 17;
-    let commands = [
-        copy(0, at),
-        literal(vec![0xAB; 4096]),
-        copy(at + 4096, PART_COPY_BASE_BYTES - at - 4096),
-    ];
-    patch_and_check(&app, "/big.bin", &base, &etag, &commands, true).await;
-    assert!(
-        counts.copied.load(Ordering::SeqCst) > 0,
-        "parts were copied"
-    );
-    counts.assert_parts_legal();
-}
-
-#[tokio::test]
-async fn insert_near_the_top_of_a_large_file() {
-    let (app, counts, base, etag) = part_copy_app().await;
-    let commands = [
-        copy(0, 1000),
-        literal(b"inserted"),
-        copy(1000, PART_COPY_BASE_BYTES - 1000),
-    ];
-    patch_and_check(&app, "/big.bin", &base, &etag, &commands, true).await;
-    assert!(
-        counts.copied.load(Ordering::SeqCst) > 0,
-        "parts were copied"
-    );
-    counts.assert_parts_legal();
-    // Every block after the insert is shifted, so none keeps its hash, yet the base is read
-    // in five ranged reads: the first copy and the rest of the head (the inline limit), the
-    // top-up of the first upload part, the copy part's blocks up to 16 MiB in one read, and
-    // its last block once the result ended.
-    assert_eq!(counts.ranged_gets.load(Ordering::SeqCst), 5);
-}
-
-/// Writes of 16 bytes at 0, 4 KiB, 8 MiB and the end of a 22 MiB base: the copies before
-/// 8 MiB are too short for a part once the upload part before them is topped up, so they are
-/// read into upload parts; the copy after 8 MiB is long enough to stay a copy part. Every
-/// part is legal.
-#[tokio::test]
-async fn scattered_short_copies_widen_into_legal_parts() {
-    let base_len = 22 * MIB;
-    let (app, counts, base, etag) = part_copy_app_of(base_len).await;
-    let (page, eight_mib, end) = (4096, 8 * MIB, base_len);
-    let commands = [
-        literal([1u8; 16]),
-        copy(16, page - 16),
-        literal([2u8; 16]),
-        copy(page + 16, eight_mib - page - 16),
-        literal([3u8; 16]),
-        copy(eight_mib + 16, end - eight_mib - 32),
-        literal([4u8; 16]),
-    ];
-    patch_and_check(&app, "/big.bin", &base, &etag, &commands, true).await;
-    assert!(
-        counts.copied.load(Ordering::SeqCst) > 0,
-        "the copy after 8 MiB is a copy part"
-    );
-    counts.assert_parts_legal();
-}
-
-#[tokio::test]
-async fn cut_of_a_large_file_to_a_few_bytes_is_stored_inline() {
-    let (app, counts, base, etag) = part_copy_app().await;
-    let old_key = object_key(&app, "/big.bin").await;
-    let commands = [copy(4_200_000, 5), literal([0u8])];
-    patch_and_check(&app, "/big.bin", &base, &etag, &commands, false).await;
+    assert_eq!(versions[0].chunk_set(), Some(old.clone()));
     assert_eq!(
-        counts.composed.load(Ordering::SeqCst),
-        0,
-        "no upload started"
+        chunk_ids(&app, "/docs/big.bin").await,
+        old,
+        "the delta copies the base's block whole at its position: the file keeps its chunk"
     );
-    assert_eq!(queued(&app).await, BTreeSet::from([old_key]));
-}
-
-#[tokio::test]
-async fn expected_hash_mismatch_aborts_the_multipart_upload() {
-    let (app, counts, base, etag) = part_copy_app().await;
-    let old_key = object_key(&app, "/big.bin").await;
-    let mismatch = [(CONTENT_HASH_HEADER, hashed(b"something else").0.to_hex())];
-    let grow = [copy(0, PART_COPY_BASE_BYTES), literal("more")];
-    let response = patch(&app, "/big.bin", Some(&etag), encode(&grow), &mismatch).await;
-    assert_refused(response, 422, ErrorCode::ContentMismatch).await;
-    let refused = newly_queued(&app, &old_key).await;
-    assert_eq!(counts.aborted.load(Ordering::SeqCst), 1);
-    assert_eq!(counts.completed.load(Ordering::SeqCst), 0);
-    let object = app.state.blobs.head(&BlobKey::from_stored(refused)).await;
-    assert!(object.unwrap().is_none(), "no object under the refused key");
-    assert_stored(&app, "/big.bin", &base, true).await;
-}
-
-/// A `Content-Digest` of the delta is checked once its body has ended, after the parts were
-/// sent: the upload is aborted and its key queued.
-#[tokio::test]
-async fn content_digest_mismatch_on_a_large_result_aborts_the_upload() {
-    let (app, counts, base, etag) = part_copy_app().await;
-    let old_key = object_key(&app, "/big.bin").await;
-    let wrong = [(
-        "content-digest",
-        format!("sha-256=:{}:", "A".repeat(43) + "="),
-    )];
-    let grow = [copy(0, PART_COPY_BASE_BYTES), literal("more")];
-    let response = patch(&app, "/big.bin", Some(&etag), encode(&grow), &wrong).await;
-    assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-    let refused = newly_queued(&app, &old_key).await;
-    assert_eq!(counts.aborted.load(Ordering::SeqCst), 1);
-    let object = app.state.blobs.head(&BlobKey::from_stored(refused)).await;
-    assert!(object.unwrap().is_none(), "no object under the refused key");
-    assert_stored(&app, "/big.bin", &base, true).await;
-}
-
-/// A base object missing from storage answers `412`, whether a ranged read or a part copy
-/// finds it gone. An 8 MiB literal first makes the second delta's only use of the base one
-/// copy part whose blocks all keep the base's hashes, so no read happens.
-#[tokio::test]
-async fn a_base_object_gone_answers_412() {
-    let (app, counts, _, etag) = part_copy_app().await;
-    let key = BlobKey::from_stored(object_key(&app, "/big.bin").await);
-    app.state.blobs.delete(&key).await.unwrap();
-    let read_first = encode(&[copy(0, PART_COPY_BASE_BYTES), literal("more")]);
-    let response = patch(&app, "/big.bin", Some(&etag), read_first, &[]).await;
-    assert_refused(response, 412, ErrorCode::VersionConflict).await;
-
-    let copy_only = encode(&[literal(vec![5u8; 8 * MIB]), copy(0, PART_COPY_BASE_BYTES)]);
-    let response = patch(&app, "/big.bin", Some(&etag), copy_only, &[]).await;
-    assert_refused(response, 412, ErrorCode::VersionConflict).await;
-    assert!(
-        counts.copied.load(Ordering::SeqCst) > 0,
-        "a part copy was tried"
-    );
-    assert_eq!(counts.completed.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        counts.aborted.load(Ordering::SeqCst),
-        0,
-        "complete aborts it"
-    );
+    assert_eq!(queued(&app).await, BTreeSet::new(), "nothing dropped");
 }

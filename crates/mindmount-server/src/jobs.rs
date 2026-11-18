@@ -18,6 +18,7 @@ use tracing::Instrument;
 
 use crate::app::AppState;
 use crate::config::JobsConfig;
+use crate::db::Db;
 use crate::error::{AppResult, DbContext, error_chain};
 use crate::expiry::{ExpiryPass, run_expiry_pass};
 use crate::store::ids::TenantId;
@@ -195,7 +196,7 @@ async fn attempt(state: &AppState, job: &Job) -> AppResult<JobOutcome> {
 /// Every tenant: history expiry and the idempotency-key prune. One tenant's failure is logged and does not stop the
 /// others.
 pub async fn run_maintenance(state: &AppState) -> AppResult<()> {
-    for tenant in list_tenants(state).await? {
+    for tenant in list_tenants(&state.db).await? {
         if let Err(error) = run_for_tenant(state, tenant).await {
             tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
         }
@@ -203,9 +204,10 @@ pub async fn run_maintenance(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) async fn list_tenants(state: &AppState) -> AppResult<Vec<TenantId>> {
+/// Every tenant's id. `tenants` has no row-level security: the app role reads all of it.
+pub async fn list_tenants(db: &Db) -> AppResult<Vec<TenantId>> {
     let tenants = sqlx::query_scalar("SELECT id FROM tenants")
-        .fetch_all(state.db.pool())
+        .fetch_all(db.pool())
         .await
         .db("list_tenants")?;
     Ok(tenants)
@@ -221,7 +223,6 @@ pub async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()>
         Ok(expired) if *expired != ExpiryPass::default() => tracing::info!(
             versions = expired.removed,
             folder_rows = expired.folder_rows,
-            bytes_queued = expired.bytes_queued,
             "history expiry"
         ),
         Ok(_) => {}

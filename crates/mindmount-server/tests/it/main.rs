@@ -11,6 +11,7 @@ mod audit;
 mod batch;
 mod blobs;
 mod browse;
+mod chunks;
 mod client;
 mod client_routes;
 mod commands;

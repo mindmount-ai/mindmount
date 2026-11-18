@@ -10,6 +10,8 @@ import uuid
 import pytest
 
 API = os.environ["MINDMOUNT_URL"]
+# The server's Prometheus listener, reached over the compose network only (no published port).
+METRICS = os.environ["MINDMOUNT_METRICS_URL"]
 TOXIPROXY = os.environ["TOXIPROXY_URL"]
 TENANT = "default"
 MOUNT_A = "/share/a/fs"
@@ -180,6 +182,34 @@ def delta(before, after):
 def errors_of(mount):
     with open(f"{mount}/.mindmount/errors") as errors:
         return errors.read()
+
+
+# One Prometheus text sample: the name, its labels (if any) and its value.
+_METRIC_SAMPLE = re.compile(r"^(\w+)(?:\{([^}]*)\})?\s+(\S+)")
+_METRIC_LABEL = re.compile(r'(\w+)="([^"]*)"')
+
+
+def server_metric(name, labels=None):
+    """The sum of the server's `name` samples whose labels include `labels`. A metric not
+    recorded yet is absent from /metrics, which reads as 0."""
+    with urllib.request.urlopen(METRICS, timeout=10) as response:
+        text = response.read().decode()
+    total = 0.0
+    for line in text.splitlines():
+        sample = _METRIC_SAMPLE.match(line)
+        if not sample or sample.group(1) != name:
+            continue
+        have = dict(_METRIC_LABEL.findall(sample.group(2) or ""))
+        if all(have.get(key) == value for key, value in (labels or {}).items()):
+            total += float(sample.group(3))
+    return total
+
+
+def cache_bytes(mount):
+    """The bytes the mount's content cache holds, from its status file."""
+    with open(f"{mount}/.mindmount/status") as status:
+        line = next(line for line in status.read().splitlines() if line.startswith("cache_bytes:"))
+    return int(line.split()[1].split("/")[0])
 
 
 def toxiproxy(method, route, body=None):

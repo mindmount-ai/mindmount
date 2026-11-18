@@ -341,7 +341,7 @@ pub const LIST_ANCHORS_SQL: &str = "SELECT n.path, n.history, n.history_window_d
      CROSS JOIN LATERAL (
          SELECT count(*) AS versions,
                 coalesce(sum(octet_length(v.content)), 0)::bigint AS bytes_inline,
-                coalesce(sum(v.size_bytes) FILTER (WHERE v.object_key IS NOT NULL), 0)::bigint
+                coalesce(sum(v.size_bytes) FILTER (WHERE v.chunk_ids IS NOT NULL), 0)::bigint
                     AS bytes_object
          FROM versions v WHERE v.tenant_id = $1 AND v.policy_node_id = n.id) s
      WHERE n.tenant_id = $1 AND n.kind = 'dir'

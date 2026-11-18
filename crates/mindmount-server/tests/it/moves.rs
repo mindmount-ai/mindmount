@@ -235,14 +235,14 @@ async fn an_overwriting_move_replaces_the_file() {
 }
 
 #[tokio::test]
-async fn moving_over_a_large_file_queues_its_object() {
+async fn moving_over_a_large_file_queues_its_chunks() {
     let app = TestApp::spawn().await;
     crate::blobs::put_large(&app, "/big.bin", 1).await;
-    let key = crate::blobs::object_key(&app, "/big.bin").await;
+    let ids = crate::blobs::chunk_ids(&app, "/big.bin").await;
     app.root().seed_text("/small.md", "x").await;
     assert_eq!(mv(&app, "/small.md", "/big.bin", true).await.status(), 200);
     assert_eq!(text(&app.root(), "/big.bin").await, "x");
-    assert_eq!(crate::blobs::queued(&app).await, [key].into());
+    assert_eq!(crate::blobs::queued(&app).await, ids);
 }
 
 #[tokio::test]

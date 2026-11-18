@@ -23,12 +23,13 @@ mod open;
 mod release;
 mod rewrite;
 mod upload;
+mod warm;
 
 #[cfg(any(test, feature = "test-seams"))]
 pub use rewrite::SignatureHold;
 
 pub(super) use release::ReleasedWrites;
-pub(super) use upload::{Attempt, UploadOutcome, outcome_unknown};
+pub(super) use upload::{Attempt, UploadOutcome, may_have_landed, outcome_unknown};
 
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
 const RECORD_WITHOUT_ETAG: &str = "record has no ETag";

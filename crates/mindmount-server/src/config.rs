@@ -9,8 +9,6 @@ use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
 use reqwest::Url;
 use serde::{Deserialize, Deserializer};
 
-use crate::blobs::{MAX_FILE_BYTES_CEILING, S3_MAX_PARTS, S3_MIN_PART_BYTES};
-
 const ENV_PREFIX: &str = "MINDMOUNT_";
 const AUTH_MODE_ENV: &str = "MINDMOUNT_AUTH_MODE";
 const REDACTED: &str = "<redacted>";
@@ -43,16 +41,6 @@ pub enum ConfigError {
         inline_max_bytes: usize,
         max_inline_setting: usize,
     },
-    /// A part-copy plan of a file cannot exceed 10,000 parts, and its parts are at least 5 MiB
-    /// except the last, so a larger limit could allow a plan that cannot run; no fallback
-    /// exists, so the server refuses to start instead.
-    #[error(
-        "limits.max_file_bytes ({max_file_bytes}) must not exceed {limit} bytes ({parts} parts of at least {part_bytes} bytes)",
-        limit = MAX_FILE_BYTES_CEILING,
-        parts = S3_MAX_PARTS,
-        part_bytes = S3_MIN_PART_BYTES,
-    )]
-    MaxFileBytesBeyondPartCount { max_file_bytes: u64 },
     #[error("limits.db_max_connections must be at least 3 when jobs.enabled is true")]
     TooFewConnectionsForJobs,
     #[error("blobs.prefix {0:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]")]
@@ -318,10 +306,8 @@ pub struct UploadLimits {
     pub max_file_bytes: u64,
     pub edit_blob_max_bytes: u64,
     pub large_upload_concurrency: usize,
-    pub upload_part_bytes: usize,
-    pub upload_parts_in_flight: usize,
-    #[serde(rename = "presign_ttl_secs", deserialize_with = "duration_from_secs")]
-    pub presign_ttl: Duration,
+    /// Chunk `PUT`s in flight per upload; their ids are registered this many at a time.
+    pub upload_chunks_in_flight: usize,
     #[serde(
         rename = "body_idle_timeout_secs",
         deserialize_with = "duration_from_secs"
@@ -340,9 +326,7 @@ impl Default for UploadLimits {
             max_file_bytes: 5 * GIB,
             edit_blob_max_bytes: 5_000_000,
             large_upload_concurrency: 32,
-            upload_part_bytes: 8 * MIB,
-            upload_parts_in_flight: 2,
-            presign_ttl: Duration::from_secs(300),
+            upload_chunks_in_flight: 4,
             body_idle_timeout: BODY_IDLE_TIMEOUT,
             upload_slot_wait: UPLOAD_SLOT_WAIT,
         }
@@ -350,29 +334,24 @@ impl Default for UploadLimits {
 }
 
 impl UploadLimits {
-    fn positive_limits(&self) -> [NamedLimit; 7] {
+    fn positive_limits(&self) -> [NamedLimit; 5] {
         [
             ("max_file_bytes", self.max_file_bytes),
-            ("upload_part_bytes", widen(self.upload_part_bytes)),
-            ("upload_parts_in_flight", widen(self.upload_parts_in_flight)),
+            (
+                "upload_chunks_in_flight",
+                widen(self.upload_chunks_in_flight),
+            ),
             (
                 "large_upload_concurrency",
                 widen(self.large_upload_concurrency),
             ),
-            ("presign_ttl_secs", self.presign_ttl.as_secs()),
             ("body_idle_timeout_secs", self.body_idle_timeout.as_secs()),
             ("upload_slot_wait_secs", self.upload_slot_wait.as_secs()),
         ]
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())?;
-        if self.max_file_bytes > MAX_FILE_BYTES_CEILING {
-            return Err(ConfigError::MaxFileBytesBeyondPartCount {
-                max_file_bytes: self.max_file_bytes,
-            });
-        }
-        Ok(())
+        require_positive(&self.positive_limits())
     }
 }
 
@@ -985,19 +964,17 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 36] = [
+        const KEYS: [&str; 34] = [
             "max_file_bytes",
             "inline_max_bytes",
             "edit_blob_max_bytes",
             "read_batch_max_bytes",
             "list_max",
             "large_upload_concurrency",
-            "upload_part_bytes",
-            "upload_parts_in_flight",
+            "upload_chunks_in_flight",
             "max_link_hops",
             "metadata_header_max_bytes",
             "context_header_max_bytes",
-            "presign_ttl_secs",
             "max_inline_setting",
             "metadata_max_bytes",
             "batch_max_paths",
@@ -1037,36 +1014,34 @@ mod tests {
             assert_eq!(limits.batch.read_batch_max_bytes, 104);
             assert_eq!(limits.listing.list_max, 105);
             assert_eq!(limits.upload.large_upload_concurrency, 106);
-            assert_eq!(limits.upload.upload_part_bytes, 107);
-            assert_eq!(limits.upload.upload_parts_in_flight, 108);
-            assert_eq!(limits.links.max_link_hops, 109);
-            assert_eq!(limits.metadata.metadata_header_max_bytes, 110);
-            assert_eq!(limits.metadata.context_header_max_bytes, 111);
-            assert_eq!(limits.upload.presign_ttl, Duration::from_secs(112));
-            assert_eq!(limits.tenant_defaults.max_inline_setting, 113);
-            assert_eq!(limits.metadata.metadata_max_bytes, 114);
-            assert_eq!(limits.batch.batch_max_paths, 115);
-            assert_eq!(limits.search.search_link_depth, 116);
-            assert_eq!(limits.search.search_max_scopes, 117);
-            assert_eq!(limits.search.glob_max, 118);
-            assert_eq!(limits.search.glob_default, 119);
-            assert_eq!(limits.search.search_time_budget, Duration::from_millis(120));
-            assert_eq!(limits.search.grep_max, 121);
-            assert_eq!(limits.search.grep_default, 122);
-            assert_eq!(limits.search.grep_max_scan_bytes, 123);
-            assert_eq!(limits.search.grep_max_context, 124);
-            assert_eq!(limits.search.regex_size_limit, 125);
-            assert_eq!(limits.listing.tree_default_depth, 126);
-            assert_eq!(limits.listing.tree_max_depth, 127);
-            assert_eq!(limits.listing.tree_per_dir, 128);
-            assert_eq!(limits.listing.tree_max_entries, 129);
-            assert_eq!(limits.database.db_max_connections, 130);
-            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(131));
-            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(132));
-            assert_eq!(limits.batch.buffered_body_concurrency, 133);
-            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(134));
-            assert_eq!(limits.listing.max_subtree_nodes, 135);
-            assert_eq!(limits.history.max_restore_files, 136);
+            assert_eq!(limits.upload.upload_chunks_in_flight, 107);
+            assert_eq!(limits.links.max_link_hops, 108);
+            assert_eq!(limits.metadata.metadata_header_max_bytes, 109);
+            assert_eq!(limits.metadata.context_header_max_bytes, 110);
+            assert_eq!(limits.tenant_defaults.max_inline_setting, 111);
+            assert_eq!(limits.metadata.metadata_max_bytes, 112);
+            assert_eq!(limits.batch.batch_max_paths, 113);
+            assert_eq!(limits.search.search_link_depth, 114);
+            assert_eq!(limits.search.search_max_scopes, 115);
+            assert_eq!(limits.search.glob_max, 116);
+            assert_eq!(limits.search.glob_default, 117);
+            assert_eq!(limits.search.search_time_budget, Duration::from_millis(118));
+            assert_eq!(limits.search.grep_max, 119);
+            assert_eq!(limits.search.grep_default, 120);
+            assert_eq!(limits.search.grep_max_scan_bytes, 121);
+            assert_eq!(limits.search.grep_max_context, 122);
+            assert_eq!(limits.search.regex_size_limit, 123);
+            assert_eq!(limits.listing.tree_default_depth, 124);
+            assert_eq!(limits.listing.tree_max_depth, 125);
+            assert_eq!(limits.listing.tree_per_dir, 126);
+            assert_eq!(limits.listing.tree_max_entries, 127);
+            assert_eq!(limits.database.db_max_connections, 128);
+            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(129));
+            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(130));
+            assert_eq!(limits.batch.buffered_body_concurrency, 131);
+            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(132));
+            assert_eq!(limits.listing.max_subtree_nodes, 133);
+            assert_eq!(limits.history.max_restore_files, 134);
             Ok(())
         });
     }
@@ -1078,13 +1053,13 @@ mod tests {
             jail.create_file(
                 "mindmount.toml",
                 &format!(
-                    "{MINIMAL}\n[limits]\nmax_link_hops = 3\nsearch_time_budget_ms = 250\npresign_ttl_secs = 60\ndb_max_connections = 7\n[limits.history]\nmax_restore_files = 5\n"
+                    "{MINIMAL}\n[limits]\nmax_link_hops = 3\nsearch_time_budget_ms = 250\nupload_chunks_in_flight = 6\ndb_max_connections = 7\n[limits.history]\nmax_restore_files = 5\n"
                 ),
             )?;
             let limits = Config::load(Some(Path::new("mindmount.toml")))?.limits;
             assert_eq!(limits.links.max_link_hops, 3);
             assert_eq!(limits.search.search_time_budget, Duration::from_millis(250));
-            assert_eq!(limits.upload.presign_ttl, Duration::from_secs(60));
+            assert_eq!(limits.upload.upload_chunks_in_flight, 6);
             assert_eq!(limits.database.db_max_connections, 7);
             assert_eq!(limits.history.max_restore_files, 5);
             Ok(())
@@ -1095,12 +1070,10 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 24] = [
+        const POSITIVE: [&str; 22] = [
             "max_file_bytes",
-            "upload_part_bytes",
-            "upload_parts_in_flight",
+            "upload_chunks_in_flight",
             "large_upload_concurrency",
-            "presign_ttl_secs",
             "body_idle_timeout_secs",
             "upload_slot_wait_secs",
             "read_batch_max_bytes",
@@ -1132,29 +1105,6 @@ mod tests {
             });
         }
         assert!(Limits::default().validate().is_ok());
-    }
-
-    #[test]
-    fn max_file_bytes_beyond_ten_thousand_parts_is_refused() {
-        let limit = MAX_FILE_BYTES_CEILING;
-        for (max_file_bytes, accepted) in [(limit, true), (limit + 1, false)] {
-            Jail::expect_with(|jail| {
-                jail.create_file("mindmount.toml", MINIMAL)?;
-                jail.set_env("MINDMOUNT_LIMITS__MAX_FILE_BYTES", max_file_bytes);
-                let loaded = Config::load(Some(Path::new("mindmount.toml")));
-                if accepted {
-                    loaded?;
-                } else {
-                    let message = loaded.expect_err("a limit beyond 10,000 parts").to_string();
-                    assert!(
-                        message.contains(&max_file_bytes.to_string())
-                            && message.contains(&limit.to_string()),
-                        "{message}"
-                    );
-                }
-                Ok(())
-            });
-        }
     }
 
     #[test]

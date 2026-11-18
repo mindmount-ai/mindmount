@@ -12,6 +12,7 @@ pub mod errno;
 pub mod feed;
 pub(crate) mod inodes;
 pub(crate) mod locks;
+pub(crate) mod lru;
 pub(crate) mod meta;
 pub mod names;
 pub mod notify;
@@ -30,5 +31,6 @@ pub mod workdir;
 
 pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr, StatFs};
 pub use config::{ConfigError, EntryOwner, MountConfig, MountSettings};
+pub use content::{RANGE_BYTES, RANGES_PER_CHUNK};
 pub use core::{MountCore, ShutdownReport};
 pub use errno::Errno;

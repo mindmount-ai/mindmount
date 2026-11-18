@@ -337,7 +337,7 @@ async fn anchors_lists_policy_and_history_size() {
     seed(&app, "/docs/private/p.md", "unversioned").await;
     let tenant = app.tenant_id().await;
     let object_bytes: i64 = sqlx::query_scalar(
-        "SELECT size_bytes FROM versions WHERE tenant_id = $1 AND object_key IS NOT NULL",
+        "SELECT size_bytes FROM versions WHERE tenant_id = $1 AND chunk_ids IS NOT NULL",
     )
     .bind(tenant)
     .fetch_one(app.owner_pool().await)

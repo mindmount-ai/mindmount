@@ -4,12 +4,10 @@
 //! a version, so nothing without one goes); in a folder not versioned now a file only returns
 //! to a free path. A link, an anchor, a folder or a file that may not be replaced on a path
 //! the view needs refuses the whole restore. Links and anchors are never touched. Content is
-//! reused (a version's key gains a reference, or its inline bytes are copied), so no S3 call
-//! runs.
+//! reused (a version's manifest is copied, or its inline bytes are), so no S3 call runs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
-use std::time::Duration;
 
 use mindmount_proto::api::{RestoreRequest, RestoreResponse};
 use mindmount_proto::error::ErrorCode;
@@ -20,7 +18,6 @@ use sqlx::PgConnection;
 
 use super::RestoreAuditFields;
 use crate::app::AppState;
-use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, Readable, check_requested_path, paths_allow};
 use crate::store::at::{self, ViewFile, no_history};
@@ -31,16 +28,14 @@ use crate::store::ids::TenantId;
 use crate::store::locking::{LockPath, Locked, with_locked_retry};
 use crate::store::media::guess_media_type;
 use crate::store::node::{NodeRow, has_descendants, locked_files, select_nodes};
-use crate::store::object_queue::lock_keys;
+use crate::store::object_queue::queue_dropped;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved};
 use crate::store::sql_count;
 use crate::store::subtree::in_subtree;
 use crate::store::versions::source_gone;
-use crate::store::write::{
-    Locks, WriteContent, WriteKind, WriteRequest, WriteSettings, write_locked,
-};
+use crate::store::write::{Locks, WriteContent, WriteKind, WriteRequest, write_locked};
 
 /// What one folder restore may hold in its transaction.
 #[derive(Debug, Clone, Copy)]
@@ -66,7 +61,6 @@ pub async fn restore_folder(
         max_files: state.config.limits.history.max_restore_files,
         max_nodes: state.config.limits.listing.max_subtree_nodes,
     };
-    let delete_grace = WriteSettings::from_config(&state.config).delete_grace;
     let target = LockPath {
         path: folder,
         follow: FollowFinal::Yes,
@@ -76,17 +70,7 @@ pub async fn restore_folder(
         op.tenant,
         target,
         "the restore",
-        |Locked { tx, resolved, .. }| {
-            Box::pin(restore_locked(
-                tx,
-                op,
-                resolved,
-                n,
-                req,
-                limits,
-                delete_grace,
-            ))
-        },
+        |Locked { tx, resolved, .. }| Box::pin(restore_locked(tx, op, resolved, n, req, limits)),
     )
     .await
 }
@@ -100,7 +84,6 @@ async fn restore_locked(
     n: ChangeId,
     req: &RestoreRequest,
     limits: FolderLimits,
-    delete_grace: Duration,
 ) -> AppResult<RestoreResponse> {
     let tenant = op.tenant;
     let shown = &folder.requested;
@@ -140,7 +123,7 @@ async fn restore_locked(
     plan.check_writable(conn, op, &mut access).await?;
     taken.refuse()?;
     plan.check_size(limits.max_files)?;
-    plan.run(conn, op, &readable, delete_grace).await
+    plan.run(conn, op, &readable).await
 }
 
 /// What the restore does, decided from the view and the folder now before any lock beyond
@@ -299,22 +282,22 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// Locks, in the lock order, every row, version, folder and key the files need, then
-    /// deletes, writes and returns them (none takes a lock again) and updates the folder
-    /// rows once. A file to delete that a link targets refuses the restore: the delete would
-    /// remove the link, and a restore never touches links.
+    /// Locks, in the lock order, every row, version and folder the files need, then deletes,
+    /// writes and returns them (none takes a lock again), updates the folder rows once and,
+    /// last, queues the chunk ids the deletes and writes dropped. A file to delete that a link
+    /// targets refuses the restore: the delete would remove the link, and a restore never
+    /// touches links.
     async fn run(
         self,
         conn: &mut PgConnection,
         op: &Operation,
         readable: &Readable,
-        delete_grace: Duration,
     ) -> AppResult<RestoreResponse> {
         let tenant = op.tenant;
         let deleted: HashSet<NodeId> = self.deletes.iter().map(|node| node.id).collect();
         // The sources too, live ones elsewhere included: a save or move of a source holds its
-        // row and its key lock and then changes its newest version, which this restore holds
-        // `FOR SHARE` while it waits for the key lock (the file restore's deadlock).
+        // row and then changes its newest version, which this restore holds `FOR SHARE`, so
+        // the rows come first in the lock order.
         let mut row_ids: Vec<NodeId> = deleted.iter().copied().collect();
         for (file, node) in &self.writes {
             row_ids.extend([node.id, file.node_id]);
@@ -331,7 +314,7 @@ impl<'a> Plan<'a> {
             .map(|(file, _)| file.change_id)
             .chain(self.returns.iter().map(|(file, _)| file.change_id))
             .collect();
-        let reused = lock_source_versions(conn, tenant, &sources).await?;
+        lock_source_versions(conn, tenant, &sources).await?;
 
         let mut affected = AffectedFolders::default();
         let created_or_removed: Vec<&FsPath> = self
@@ -344,15 +327,7 @@ impl<'a> Plan<'a> {
         let folders = affected.into_vec();
         lock_folders(conn, tenant, &folders).await?;
 
-        let replaced = self
-            .deletes
-            .iter()
-            .map(|node| node.id)
-            .chain(self.writes.iter().map(|(_, node)| node.id))
-            .filter_map(|id| rows.get(&id).and_then(|row| row.object_key.as_ref()));
-        let keys: Vec<&BlobKey> = reused.iter().chain(replaced).collect();
-        lock_keys(conn, tenant, &keys).await?;
-
+        let mut dropped = Vec::new();
         let mut answer = RestoreResponse::default();
         let mut last_change: Option<ChangeId> = None;
         for node in &self.deletes {
@@ -366,13 +341,13 @@ impl<'a> Plan<'a> {
                 locked,
             };
             let change =
-                delete_file_locked(conn, tenant, &op.ctx, &file, delete_grace, Locks::Held).await?;
+                delete_file_locked(conn, tenant, &op.ctx, &file, Locks::Held, &mut dropped).await?;
             last_change = last_change.max(Some(change));
             answer.deleted.push(resolved.requested);
         }
         for (file, node) in &self.writes {
             let resolved = self.resolved_at(&file.path, Some((*node).clone()), node.carrier_id)?;
-            let change = restore_one(conn, op, file, &resolved, None, delete_grace).await?;
+            let change = restore_one(conn, op, file, &resolved, None, &mut dropped).await?;
             last_change = last_change.max(Some(change));
             answer.written.push(resolved.requested);
         }
@@ -382,13 +357,14 @@ impl<'a> Plan<'a> {
             // folder), comes back as itself; a live one elsewhere is copied.
             let undelete = !rows.contains_key(&file.node_id) || deleted.contains(&file.node_id);
             let reinsert = undelete.then_some(file.node_id);
-            let change = restore_one(conn, op, file, &resolved, reinsert, delete_grace).await?;
+            let change = restore_one(conn, op, file, &resolved, reinsert, &mut dropped).await?;
             last_change = last_change.max(Some(change));
             answer.returned.push(resolved.requested);
         }
         if let Some(change) = last_change {
             update_folders(conn, tenant, change, &folders, FolderEnds::NONE_REMOVED).await?;
         }
+        queue_dropped(conn, tenant, &dropped).await?;
         answer.written.sort();
         answer.returned.sort();
         answer.deleted.sort();
@@ -423,7 +399,7 @@ async fn restore_one(
     file: &ViewFile,
     resolved: &Resolved,
     reinsert_node: Option<NodeId>,
-    delete_grace: Duration,
+    dropped: &mut Vec<uuid::Uuid>,
 ) -> AppResult<ChangeId> {
     let fields = RestoreAuditFields {
         source_node_id: file.node_id,
@@ -446,8 +422,9 @@ async fn restore_one(
         precondition: Precondition::None,
         kind: WriteKind::Restore,
         reinsert_node,
+        with_manifest: false,
     };
-    let outcome = write_locked(conn, &op, &write, resolved, delete_grace, Locks::Held).await?;
+    let outcome = write_locked(conn, &op, &write, resolved, Locks::Held, dropped).await?;
     Ok(outcome.change_id)
 }
 
@@ -554,22 +531,21 @@ async fn changed_since(
 }
 
 /// Locks the source versions `FOR SHARE`, in change order, in one statement, so expiry skips
-/// them and purge waits while the restore adds references to their keys.
-const LOCK_SOURCE_VERSIONS_SQL: &str = "SELECT change_id, object_key FROM versions
+/// them and purge waits while the restore copies their chunk ids (the invariant's held rows).
+const LOCK_SOURCE_VERSIONS_SQL: &str = "SELECT change_id FROM versions
      WHERE tenant_id = $1 AND change_id = ANY($2) AND kind <> 'delete'
      ORDER BY change_id FOR SHARE";
 
-/// The source versions' keys, once they are locked; a version gone meanwhile (expired or
-/// purged) is `not_found`.
+/// Locks the source versions; a version gone meanwhile (expired or purged) is `not_found`.
 async fn lock_source_versions(
     conn: &mut PgConnection,
     tenant: TenantId,
     changes: &[ChangeId],
-) -> AppResult<Vec<BlobKey>> {
+) -> AppResult<()> {
     if changes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let rows: Vec<(ChangeId, Option<BlobKey>)> = sqlx::query_as(LOCK_SOURCE_VERSIONS_SQL)
+    let rows: Vec<ChangeId> = sqlx::query_scalar(LOCK_SOURCE_VERSIONS_SQL)
         .bind(tenant)
         .bind(changes)
         .fetch_all(&mut *conn)
@@ -578,7 +554,7 @@ async fn lock_source_versions(
     if rows.len() < changes.len() {
         return Err(source_gone("a version"));
     }
-    Ok(rows.into_iter().filter_map(|(_, key)| key).collect())
+    Ok(())
 }
 
 /// The links that target `$2`, read after the targets' rows are locked (a new link takes

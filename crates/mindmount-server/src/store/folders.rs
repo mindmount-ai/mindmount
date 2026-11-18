@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use mindmount_proto::api::DeleteFolderResponse;
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
@@ -15,12 +15,11 @@ use super::folder_versions::{
 use super::history_policy::{HistoryPolicy, subtree_anchors};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::LinkRow;
-use super::object_queue::{delete_grace, release_keys};
+use super::object_queue::queue_dropped;
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, WrittenRow, in_subtree, subtree};
 use super::versions::HistoryWrites;
 use crate::app::AppState;
-use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
@@ -85,7 +84,7 @@ async fn links_into_from_outside(
         .collect())
 }
 
-/// Deletes the subtree's rows; returns each one's S3 key and newest version.
+/// Deletes the subtree's rows; returns each one's chunk ids and newest version.
 async fn delete_subtree(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -95,7 +94,7 @@ async fn delete_subtree(
     let deleted: Vec<WrittenRow> = sqlx::query_as(concat!(
         "DELETE FROM nodes WHERE tenant_id = $1 AND ",
         in_subtree!("path"),
-        " RETURNING id, object_key, history_change_id"
+        " RETURNING id, chunk_ids, history_change_id"
     ))
     .bind(tenant)
     .bind(root.as_str())
@@ -148,14 +147,13 @@ struct FolderDeleteHistory<'a> {
 /// The history statements of a folder delete (spec 5), in the lock order: the folder locks,
 /// then one statement for the delete versions of the files versioned now, one to end the
 /// newest version of the others, one for the folders (those inside, those above, and those
-/// of the links elsewhere that went with their targets), and last one release of every key
-/// the subtree held. A delete adds no key reference, so it takes no key lock up front. Each
-/// path's policy is evaluated with the anchors inside the subtree.
+/// of the links elsewhere that went with their targets), and last one statement queueing
+/// every chunk id the subtree held. Each path's policy is evaluated with the anchors inside
+/// the subtree.
 async fn record_folder_delete_history(
     conn: &mut PgConnection,
     tenant: TenantId,
     history: &FolderDeleteHistory<'_>,
-    delete_grace: Duration,
 ) -> AppResult<()> {
     let FolderDeleteHistory {
         resolved,
@@ -202,17 +200,18 @@ async fn record_folder_delete_history(
     if let Some(last) = changes.values().copied().max() {
         update_folders(conn, tenant, last, &folders, FolderEnds::Chain(&removed)).await?;
     }
-    let keys: Vec<&BlobKey> = deleted
+    let dropped: Vec<Uuid> = deleted
         .values()
-        .filter_map(|row| row.object_key.as_ref())
+        .filter_map(|row| row.chunk_ids.as_deref())
+        .flatten()
+        .copied()
         .collect();
-    release_keys(conn, tenant, &keys, delete_grace).await?;
-    Ok(())
+    queue_dropped(conn, tenant, &dropped).await
 }
 
 /// Deletes the folder at `path` and everything under it in one transaction, all or nothing:
 /// the caller needs write access on every carrier in the subtree. Links elsewhere that point
-/// into it go with it, and the content in S3 is released in the same transaction. The caller
+/// into it go with it, and the chunk ids of its files are queued in the same transaction. The caller
 /// must hold `fs:write` and have passed `check_requested_path`.
 pub async fn delete_folder(
     state: &AppState,
@@ -223,7 +222,6 @@ pub async fn delete_folder(
         path,
         follow: FollowFinal::No,
     };
-    let delete_grace = delete_grace(&state.config);
     with_locked_retry(
         state,
         op.tenant,
@@ -249,7 +247,7 @@ pub async fn delete_folder(
                     deleted: &deleted,
                     changes: &changes,
                 };
-                record_folder_delete_history(tx, op.tenant, &history, delete_grace).await?;
+                record_folder_delete_history(tx, op.tenant, &history).await?;
                 let deleted = rows.iter().filter(|row| row.kind == NodeKind::File).count();
                 Ok(DeleteFolderResponse {
                     deleted: deleted as u64,

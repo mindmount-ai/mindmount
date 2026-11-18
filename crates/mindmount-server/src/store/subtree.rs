@@ -2,9 +2,9 @@ use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 use super::node::HistoryFlag;
-use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::sql_count;
@@ -46,11 +46,13 @@ pub struct SubtreeRow {
 }
 
 /// What a move or delete of a subtree reads back from each row it writes, under the row
-/// lock that write takes: the content's S3 key and the file's newest version.
+/// lock that write takes: the file's newest version and, for a folder delete, the chunk ids
+/// it drops (a move returns none: its rows keep their content).
 #[derive(Debug, sqlx::FromRow)]
 pub struct WrittenRow {
     pub id: NodeId,
-    pub object_key: Option<BlobKey>,
+    #[sqlx(default)]
+    pub chunk_ids: Option<Vec<Uuid>>,
     pub history_change_id: Option<ChangeId>,
 }
 

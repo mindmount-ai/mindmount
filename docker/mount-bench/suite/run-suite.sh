@@ -48,6 +48,12 @@ MOUNT_ROOT=/share/fs
 # The mount's status file: its change feed lines are read before and after each mount step.
 STATUS_FILE=$MOUNT_ROOT/.mindmount/status
 VISIBLE_LIMIT_SECONDS=60
+# The mount trusts its record of a file this long (mount spec "Freshness"); a re-read step's
+# set-up waits past it after the other writer's commit, so the step itself finds the change.
+PAST_FRESHNESS_SECONDS=1.1
+# The SQLite history step's folder (history on, on the mount) and its window.
+HISTORY_FOLDER_NAME=history
+HISTORY_WINDOW_DAYS=30
 
 fail() { echo "run-suite.sh: $*" >&2; exit 1; }
 # Node code that imports steps.mjs. Its path goes in the environment: as argv[1], steps.mjs would
@@ -366,18 +372,19 @@ large_fixture() { node "$suite/large/setup.mjs" "$1" "$LARGE_FIXTURES"; }
 # fields (given as $1), and the mount's byte counters around the step (run.sh answers `counters`
 # with "<tx> <rx>"; local disk has none).
 large_finish() {
-  local after="" exit_code=$2
+  local after="" exit_code=$2 manifest_bytes=""
   # A failed scenario has no result line: the step is logged failed, with no byte fields.
   ((exit_code == 0)) || return 0
   if [[ $place == mount ]]; then
     request counters
     after=$answer
     [[ $after != failed ]] || fail "the counters request failed after the step"
-    node "$suite/metrics.mjs" --object-bytes "$BENCH_METRICS_URL" > "$work/object-after.json" \
-      || fail "cannot read the object-storage bytes from $BENCH_METRICS_URL after the step"
+    node "$suite/metrics.mjs" --object-storage "$BENCH_METRICS_URL" > "$work/object-after.json" \
+      || fail "cannot read the object-storage counters from $BENCH_METRICS_URL after the step"
+    manifest_bytes=$(manifest_bytes "${large_manifest_path#"$MOUNT_ROOT"}") || fail "cannot read the manifest of $large_manifest_path"
   fi
   OBJECT_BEFORE="$work/object-before.json" OBJECT_AFTER="$work/object-after.json" SCENARIO_FILE="$work/scenario.json" SETTLED="{$1}" COUNTERS_BEFORE="$counters_before" COUNTERS_AFTER="$after" \
-    SAVE_ROUTES=$SAVE_ROUTES node -e '
+    MANIFEST_BYTES="${manifest_bytes:-}" SAVE_ROUTES=$SAVE_ROUTES node -e '
       const { readFileSync } = require("node:fs");
       const env = process.env;
       const scenario = JSON.parse(readFileSync(env.SCENARIO_FILE, "utf8"));
@@ -392,10 +399,32 @@ large_finish() {
         const [objectBefore, objectAfter] = [object(env.OBJECT_BEFORE), object(env.OBJECT_AFTER)];
         fields.object_uploaded_bytes = objectAfter.uploaded - objectBefore.uploaded;
         fields.object_copied_bytes = objectAfter.copied - objectBefore.copied;
+        // null for a server without the request counter, so the report prints "-".
+        fields.object_requests = objectAfter.requests && Object.fromEntries(
+          Object.entries(objectAfter.requests).map(([op, count]) => [op, count - (objectBefore.requests?.[op] ?? 0)]),
+        );
+        fields.manifest_bytes = env.MANIFEST_BYTES === "null" ? null : Number(env.MANIFEST_BYTES);
         fields.saves = JSON.parse(env.SAVE_ROUTES).reduce((sum, key) => sum + (routes[key]?.count ?? 0), 0);
       }
       console.log(JSON.stringify(fields).slice(1, -1));
     ' || return
+}
+
+# manifest_bytes SERVER_PATH: the size of the file's manifest as the server answers it
+# (`GET ?manifest`, the manifest a save's answer carries; an inline file answers one with no
+# chunks), or null when there is no file (404). Any other answer fails.
+manifest_bytes() {
+  # shellcheck disable=SC2016  # JavaScript template strings
+  node --input-type=module -e '
+    const [api, path] = process.argv.slice(1);
+    const response = await fetch(`${api}/v1/files${path}?manifest`, { signal: AbortSignal.timeout(30_000) });
+    if (response.ok) console.log((await response.arrayBuffer()).byteLength);
+    else if (response.status === 404) console.log("null");
+    else {
+      console.error(`GET ${path}?manifest answered ${response.status}: ${await response.text()}`);
+      process.exit(1);
+    }
+  ' "$BENCH_API_URL" "$1"
 }
 
 # large_cmd SCRIPT ARGS...: a scenario script; its one line of output is kept for large_finish.
@@ -433,11 +462,11 @@ sqlite_changed_bytes() {
   export BENCH_SQLITE_CHANGED_BYTES
 }
 
-# large_put_csv FIXTURE DIR FILE: the file arrives through the server's API, not the mount, and is
-# waited for until the mount shows it whole. The rewrite steps measure editing a file this mount did
-# not just save: the mount does not cache the content of its own large saves (a known gap, the spec's
-# "Out of scope"), so a copy through the mount would leave the rewrite without a base to diff.
-large_put_csv() {
+# large_put FIXTURE DIR FILE: the file arrives through the server's API, not the mount, and is
+# waited for until the mount shows it whole. The rewrite steps measure editing a file this mount
+# did not just save, the re-read and cold-read steps reading one, and the copy copying one the
+# server holds.
+large_put() {
   local fixture=$1 dir=$2 file=$3 size deadline=$((EPOCHSECONDS + VISIBLE_LIMIT_SECONDS))
   node "$suite/large/put.mjs" "$BENCH_API_URL" "${dir#"$MOUNT_ROOT"}/$file" "$fixture" || fail "cannot upload $file through the API"
   size=$(stat -c %s "$fixture")
@@ -447,27 +476,86 @@ large_put_csv() {
   done
 }
 
-# large_run NAME DIR KIND SCRIPT ARGS...: untimed set-up (the file copied in and synced, the
-# rewrites read it once, as an editor does, so the content cache holds its chunks), then settle,
-# so that the copy's save at release lands first; then the byte counters, then the timed script.
+# Waits until the mount's content cache stops growing (two reads of its status a second apart
+# agree), at most VISIBLE_LIMIT_SECONDS: a read's ranges are cached off the reader's path, and a
+# re-read step starts from a cache that holds what the set-up read.
+wait_cache_filled() {
+  local deadline=$((EPOCHSECONDS + VISIBLE_LIMIT_SECONDS)) previous="" current
+  for (( ; ; )); do
+    current=$(sed -n 's/^cache_bytes: \([0-9]*\)\/.*/\1/p' "$STATUS_FILE") || return
+    [[ -n $current ]] || { echo "no cache_bytes line in $STATUS_FILE" >&2; return 1; }
+    [[ $current != "$previous" ]] || return 0
+    ((EPOCHSECONDS < deadline)) || { echo "the content cache still grew after $VISIBLE_LIMIT_SECONDS s" >&2; return 1; }
+    previous=$current
+    sleep 1
+  done
+}
+
+# large_history_folder DIR: the SQLite history step's folder. On the mount it is made by turning
+# history on there (the anchor creates the folder), then waited for until the mount shows it.
+large_history_folder() {
+  local dir=$1 deadline=$((EPOCHSECONDS + VISIBLE_LIMIT_SECONDS))
+  if [[ $place != mount ]]; then
+    mkdir "$dir"
+    return
+  fi
+  # shellcheck disable=SC2016  # JavaScript template strings
+  node --input-type=module -e '
+    const [api, path, windowDays] = process.argv.slice(1);
+    const response = await fetch(`${api}/v1/anchors`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path, history: "on", window_days: Number(windowDays) }),
+    });
+    if (!response.ok) {
+      console.error(`PUT /v1/anchors for ${path} answered ${response.status}: ${await response.text()}`);
+      process.exit(1);
+    }' "$BENCH_API_URL" "${dir#"$MOUNT_ROOT"}" "$HISTORY_WINDOW_DAYS" || return
+  until [[ -d $dir ]]; do
+    ((EPOCHSECONDS < deadline)) || { echo "the mount does not show $dir within $VISIBLE_LIMIT_SECONDS s" >&2; return 1; }
+    sleep 1
+  done
+}
+
+# large_run NAME DIR KIND HOW SCRIPT ARGS...: untimed set-up, then settle, so that the set-up's
+# saves land first; then the byte counters, then the timed script. HOW is how the file arrives:
+#   copy     copied in through the mount (or on local disk) and synced
+#   history  the same, into a folder with history on (large_history_folder)
+#   api      on the mount uploaded through the server's API (large_put); on local disk copied
+#   read     as api, then read once, as an editor does, so the content cache holds it
+#   commit   as read, then another writer commits one page (reread.mjs commit) and the set-up
+#            waits past the mount's freshness window
 large_run() {
-  local name=$1 dir=$2 kind=$3 fixture file
-  shift 3
+  local name=$1 dir=$2 kind=$3 how=$4 fixture file
+  shift 4
   if $group_failed; then
     step "$name" "$dir" true
     return
   fi
   fixture=$(large_fixture "$kind") || fail "cannot make the $kind file for '$name'"
   file=$(basename "$fixture")
-  if [[ $kind == csv && $place == mount ]]; then
-    large_put_csv "$fixture" "$dir" "$file"
+  [[ $how != history ]] || large_history_folder "$dir" || fail "cannot make the history folder $dir"
+  if [[ $how =~ ^(api|read|commit)$ && $place == mount ]]; then
+    large_put "$fixture" "$dir" "$file"
   else
     cp "$fixture" "$dir/$file" && sync "$root/$SYNC_MARKER_NAME" || fail "cannot copy $file into $dir"
   fi
-  case $kind in
-    csv) cat "$dir/$file" > /dev/null || fail "cannot read $dir/$file" ;;
-    sqlite) sqlite_changed_bytes "$fixture" || fail "no changed bytes for '$name'" ;;
-  esac
+  if [[ $how =~ ^(read|commit)$ ]]; then
+    cat "$dir/$file" > /dev/null || fail "cannot read $dir/$file"
+  fi
+  if [[ $how == commit && $place == mount ]]; then
+    wait_cache_filled || fail "the content cache did not settle after reading $dir/$file"
+    node "$suite/large/reread.mjs" commit "$dir/$file" "$BENCH_API_URL" "${dir#"$MOUNT_ROOT"}/$file" \
+      || fail "cannot commit a page to $dir/$file through the API"
+    sleep "$PAST_FRESHNESS_SECONDS"
+  elif [[ $how == commit ]]; then
+    node "$suite/large/reread.mjs" commit "$dir/$file" || fail "cannot commit a page to $dir/$file"
+  fi
+  if [[ $kind == sqlite && $how == copy ]]; then
+    sqlite_changed_bytes "$fixture" || fail "no changed bytes for '$name'"
+  fi
+  large_manifest_path="$dir/$file"
+  [[ $script_copies != true ]] || large_manifest_path="$dir/$file.copy"
   counters_before=""
   if [[ $place == mount ]]; then
     echo '{}' > "$work/empty.json"
@@ -475,15 +563,15 @@ large_run() {
     request counters
     counters_before=$answer
     [[ $counters_before != failed ]] || fail "the counters request failed"
-    node "$suite/metrics.mjs" --object-bytes "$BENCH_METRICS_URL" > "$work/object-before.json" \
-      || fail "cannot read the object-storage bytes from $BENCH_METRICS_URL"
+    node "$suite/metrics.mjs" --object-storage "$BENCH_METRICS_URL" > "$work/object-before.json" \
+      || fail "cannot read the object-storage counters from $BENCH_METRICS_URL"
   fi
   rm -f "$work/scenario.json"
   step_finish=large_finish
   step_excluded=large_waited
   step "$name" "$dir" large_cmd "$@"
-  # Untimed: the mount then deletes the object, and the next set-up's settle waits for that.
-  rm -f "$dir/$file" "$dir/$file-journal"
+  # Untimed: the mount then deletes the objects, and the next set-up's settle waits for that.
+  rm -f "$dir/$file" "$dir/$file-journal" "$dir/$file.copy"
 }
 
 # --- groups: each step name comes from steps.mjs, the report's list ----------------------------
@@ -534,12 +622,23 @@ grep_step() {
 
 large_step() {
   local name=$1 dir=$2
+  script_copies=false
   case $name in
-    "append 1 KB to a 1 GiB log") large_run "$name" "$dir" log append.mjs "$dir" ;;
-    "SQLite single-row commits on a 100 MB database") large_run "$name" "$dir" sqlite sqlite.mjs "$dir" ;;
-    "256 random 4 KiB writes across 1 GiB") large_run "$name" "$dir" random random-writes.mjs "$dir" ;;
-    "rewrite a 200 MB CSV, one line changed") large_run "$name" "$dir" csv rewrite.mjs "$dir" --change ;;
-    "rewrite a 200 MB CSV, one line inserted") large_run "$name" "$dir" csv rewrite.mjs "$dir" --insert ;;
+    "append 1 KB to a 1 GiB log") large_run "$name" "$dir" log copy append.mjs "$dir" ;;
+    "SQLite single-row commits on a 100 MB database") large_run "$name" "$dir" sqlite copy sqlite.mjs "$dir" ;;
+    "256 random 4 KiB writes across 1 GiB") large_run "$name" "$dir" random copy random-writes.mjs "$dir" ;;
+    "rewrite a 200 MB CSV, one line changed") large_run "$name" "$dir" csv read rewrite.mjs "$dir" --change ;;
+    "rewrite a 200 MB CSV, one line inserted") large_run "$name" "$dir" csv read rewrite.mjs "$dir" --insert ;;
+    "a second mount re-reads the 1 GiB file after a small commit") large_run "$name" "$dir" random commit reread.mjs read "$dir" random ;;
+    "cp a 1 GiB file")
+      script_copies=true
+      large_run "$name" "$dir" random api copy.mjs "$dir"
+      ;;
+    "cold random 4 KiB reads across 1 GiB") large_run "$name" "$dir" random api cold-reads.mjs "$dir" ;;
+    "re-read a 6 MiB file after a small commit") large_run "$name" "$dir" small commit reread.mjs read "$dir" small ;;
+    "SQLite, 50 commits with history on")
+      large_run "$name" "$dir/$HISTORY_FOLDER_NAME" sqlite history sqlite-history.mjs "$dir/$HISTORY_FOLDER_NAME"
+      ;;
     *) fail "no command for large step '$name'" ;;
   esac
 }

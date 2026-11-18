@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use mindmount_proto::ids::ETag;
+use mindmount_proto::ids::{ETag, NodeId, Version};
 
 use crate::attr::Ino;
 use crate::buffer::{WriteFacts, WriteState};
@@ -60,6 +60,9 @@ pub(crate) struct ServedVersion {
     pub size: u64,
 }
 
+/// A version of a file: what the kernel's pages and size are of.
+pub(crate) type FileVersion = (NodeId, Version);
+
 /// A version this mount saved, and when its content changed here.
 struct SavedChange {
     etag: ETag,
@@ -70,8 +73,8 @@ struct SavedChange {
 struct FileState {
     /// The version this mount last served for the file: the base of a later save.
     served: Option<ServedVersion>,
-    /// The whole version whose pages and size the kernel may hold for this inode.
-    kernel_version: Option<ContentKey>,
+    /// The version whose pages and size the kernel may hold for this inode.
+    kernel_version: Option<FileVersion>,
     /// The whole version cached on disk for this inode.
     cached: Option<CachedWhole>,
     /// The version this mount's own save produced, with the time of the change it saved.
@@ -125,10 +128,10 @@ impl FileTable {
         Some(kept.errno)
     }
 
-    /// Records that the program was served version `key` (the base of a later save), and
-    /// says whether the kernel's copy is still that version.
-    pub fn note_served(&self, ino: Ino, key: ContentKey, served: ServedVersion) -> KernelCopy {
-        let version = ContentKey::whole(key.node_id, key.version);
+    /// Records that the program was served `version` (the base of a later save), and says
+    /// whether the kernel's copy is still that version. The version is given apart from any
+    /// cache key: a large file's ranges are keyed by chunk, which names no version.
+    pub fn note_served(&self, ino: Ino, version: FileVersion, served: ServedVersion) -> KernelCopy {
         let previous = {
             let mut files = self.files.lock().unwrap();
             let file = files.entry(ino).or_default();
@@ -154,7 +157,7 @@ impl FileTable {
         &self,
         ino: Ino,
         served: Option<ServedVersion>,
-        version: Option<ContentKey>,
+        version: Option<FileVersion>,
     ) {
         let mut files = self.files.lock().unwrap();
         let file = files.entry(ino).or_default();
@@ -286,7 +289,6 @@ impl FileTable {
 
 #[cfg(test)]
 mod tests {
-    use mindmount_proto::ids::{NodeId, Version};
     use uuid::Uuid;
 
     use crate::buffer::WriteBuffer;
@@ -297,6 +299,10 @@ mod tests {
 
     fn key(version: Version) -> ContentKey {
         ContentKey::whole(NodeId::new(Uuid::nil()), version)
+    }
+
+    fn of(version: Version) -> FileVersion {
+        (NodeId::new(Uuid::nil()), version)
     }
 
     fn served(etag: &str) -> ServedVersion {
@@ -319,7 +325,7 @@ mod tests {
     fn the_first_version_served_finds_no_kernel_copy() {
         let table = FileTable::default();
         assert_eq!(
-            table.note_served(INO, key(Version::new(1)), served("e1")),
+            table.note_served(INO, of(Version::new(1)), served("e1")),
             KernelCopy::Unknown
         );
     }
@@ -327,10 +333,9 @@ mod tests {
     #[test]
     fn serving_the_same_version_again_keeps_the_kernel_copy() {
         let table = FileTable::default();
-        table.note_served(INO, key(Version::new(1)), served("e1"));
-        let chunk = ContentKey::chunk(NodeId::new(Uuid::nil()), Version::new(1), 3);
+        table.note_served(INO, of(Version::new(1)), served("e1"));
         assert_eq!(
-            table.note_served(INO, chunk, served("e1")),
+            table.note_served(INO, of(Version::new(1)), served("e1")),
             KernelCopy::Current
         );
     }
@@ -338,9 +343,9 @@ mod tests {
     #[test]
     fn serving_another_version_outdates_the_kernel_copy() {
         let table = FileTable::default();
-        table.note_served(INO, key(Version::new(1)), served("e1"));
+        table.note_served(INO, of(Version::new(1)), served("e1"));
         assert_eq!(
-            table.note_served(INO, key(Version::new(2)), served("e2")),
+            table.note_served(INO, of(Version::new(2)), served("e2")),
             KernelCopy::Outdated
         );
     }
@@ -349,7 +354,7 @@ mod tests {
     fn the_base_is_the_last_version_served() {
         let table = FileTable::default();
         assert_eq!(table.served(INO), None);
-        table.note_served(INO, key(Version::new(1)), served("e1"));
+        table.note_served(INO, of(Version::new(1)), served("e1"));
         assert_eq!(table.served(INO), Some(served("e1")));
         table.set_served(INO, Some(served("e2")));
         assert_eq!(table.served(INO), Some(served("e2")));
@@ -358,11 +363,11 @@ mod tests {
     #[test]
     fn a_save_from_the_kernels_pages_makes_them_current() {
         let table = FileTable::default();
-        table.note_served(INO, key(Version::new(1)), served("e1"));
-        table.note_saved_from_kernel(INO, Some(served("e2")), Some(key(Version::new(2))));
+        table.note_served(INO, of(Version::new(1)), served("e1"));
+        table.note_saved_from_kernel(INO, Some(served("e2")), Some(of(Version::new(2))));
         assert_eq!(table.served(INO), Some(served("e2")));
         assert_eq!(
-            table.note_served(INO, key(Version::new(2)), served("e2")),
+            table.note_served(INO, of(Version::new(2)), served("e2")),
             KernelCopy::Current
         );
     }

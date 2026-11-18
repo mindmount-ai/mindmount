@@ -12,10 +12,9 @@ use mindmount_proto::api::MoveRequest;
 use super::invariant::{self, Model};
 use super::policy::{history_off, history_on};
 use super::write::{contents, delete, kinds, large, pointer, seed, touch_metadata, versions_at};
-use crate::blobs::{object_key, queued};
-use mindmount_proto::error::ErrorCode;
+use crate::blobs::{chunk_ids, queued};
 
-use crate::common::{TestApp, assert_refused, p};
+use crate::common::{self, TestApp, p};
 use crate::folders::delete_folder;
 
 /// Moves `from` to `to` as root (replacing a file there when `overwrite`), then checks the
@@ -147,21 +146,20 @@ async fn moving_in_writes_a_move_version_with_its_own_content() {
     assert_eq!(inline[0].superseded_by, None);
     assert_eq!(pointer(&app, "/docs/a.md").await, Some(inline[0].change_id));
 
-    let key = object_key(&app, "/docs/big.bin").await;
+    let ids = chunk_ids(&app, "/docs/big.bin").await;
     let stored = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&stored), ["move"]);
-    assert_eq!(
-        stored[0].object_key.as_deref(),
-        Some(key.as_str()),
-        "the same key"
-    );
+    assert_eq!(stored[0].chunk_set(), Some(ids.clone()), "the same chunks");
 
     delete(&app, "/docs/big.bin").await;
     assert_eq!(
         queued(&app).await,
-        BTreeSet::new(),
-        "the move version keeps the key"
+        ids,
+        "queued by the delete, though the move version keeps them"
     );
+    common::clock::age(&app, crate::object_queue::PAST_THE_GRACE_MINUTES).await;
+    crate::object_queue::delete_pass(&app).await;
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }
 
 #[tokio::test]
@@ -239,23 +237,20 @@ async fn moving_over_a_file_in_a_versioned_folder_writes_its_delete_version() {
     history_on(&app, "/docs", 30).await;
     seed(&app, "/docs/a.md", "a").await;
     large(&app, "/docs/b.bin", 1).await;
-    let replaced_key = object_key(&app, "/docs/b.bin").await;
+    let replaced = chunk_ids(&app, "/docs/b.bin").await;
     large(&app, "/docs/c.bin", 2).await;
-    let moved_key = object_key(&app, "/docs/c.bin").await;
+    let moved = chunk_ids(&app, "/docs/c.bin").await;
 
     move_to(&app, "/docs/c.bin", "/docs/b.bin", true).await;
     let versions = versions_at(&app, "/docs/b.bin").await;
     assert_eq!(kinds(&versions), ["create", "delete", "move"]);
-    assert_eq!(
-        versions[0].object_key.as_deref(),
-        Some(replaced_key.as_str())
-    );
+    assert_eq!(versions[0].chunk_set(), Some(replaced.clone()));
     assert_eq!(versions[1].superseded_by, Some(versions[1].change_id));
-    assert_eq!(versions[2].object_key.as_deref(), Some(moved_key.as_str()));
+    assert_eq!(versions[2].chunk_set(), Some(moved));
     assert_eq!(
         queued(&app).await,
-        BTreeSet::new(),
-        "every key is still referenced"
+        replaced,
+        "the replaced file's chunks, which its version still holds"
     );
 
     move_to(&app, "/docs/a.md", "/docs/b.bin", true).await;
@@ -273,7 +268,7 @@ async fn a_folder_delete_writes_delete_versions_and_ends_its_folders() {
     history_on(&app, "/docs", 30).await;
     seed(&app, "/docs/f/a.md", "a").await;
     large(&app, "/docs/f/g/b.bin", 1).await;
-    let key = object_key(&app, "/docs/f/g/b.bin").await;
+    let ids = chunk_ids(&app, "/docs/f/g/b.bin").await;
     seed(&app, "/plain/t.md", "t").await;
     app.link("/docs/f/g/l", "/plain/t.md", false).await;
     invariant::check(&app, None).await;
@@ -288,8 +283,12 @@ async fn a_folder_delete_writes_delete_versions_and_ends_its_folders() {
     );
     let large_versions = versions_at(&app, "/docs/f/g/b.bin").await;
     assert_eq!(kinds(&large_versions), ["create", "delete"]);
-    assert_eq!(large_versions[0].object_key.as_deref(), Some(key.as_str()));
-    assert_eq!(queued(&app).await, BTreeSet::new());
+    assert_eq!(large_versions[0].chunk_set(), Some(ids.clone()));
+    assert_eq!(
+        queued(&app).await,
+        ids,
+        "queued, though the version holds them"
+    );
     for folder in ["/docs/f", "/docs/f/g"] {
         let rows = super::policy::folder_rows(&app, folder).await;
         assert_eq!(
@@ -330,45 +329,32 @@ async fn a_folder_delete_ends_the_newest_version_of_a_file_no_longer_versioned()
     );
 }
 
+/// A queued chunk does not stop a row from holding it: a move into history copies the
+/// chunks even while they are queued (by an earlier drop), and the worker keeps them.
 #[tokio::test]
-async fn a_move_whose_key_was_queued_meanwhile_is_unavailable_and_changes_nothing() {
+async fn a_move_copies_queued_chunks_and_the_worker_keeps_them() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     large(&app, "/plain/big.bin", 1).await;
-    let key = object_key(&app, "/plain/big.bin").await;
+    let ids = chunk_ids(&app, "/plain/big.bin").await;
     let tenant = app.tenant_id().await;
+    let queued_ids: Vec<uuid::Uuid> = ids.iter().copied().collect();
     sqlx::query(
-        "INSERT INTO object_deletes (tenant_id, object_key, next_attempt_at)
-         VALUES ($1, $2, now() + interval '1 hour')",
+        "INSERT INTO object_deletes (tenant_id, chunk_id, next_attempt_at)
+         SELECT $1, id, now() - interval '1 minute' FROM unnest($2::uuid[]) AS id",
     )
     .bind(tenant)
-    .bind(&key)
+    .bind(&queued_ids)
     .execute(app.owner_pool().await)
     .await
     .unwrap();
 
-    let request = MoveRequest {
-        from: p("/plain/big.bin"),
-        to: p("/docs/big.bin"),
-        overwrite: false,
-        target_if_match: None,
-    };
-    let response = app.root().move_path(&request).await;
-    assert_refused(response, 503, ErrorCode::Unavailable).await;
-    assert_eq!(
-        object_key(&app, "/plain/big.bin").await,
-        key,
-        "the file did not move"
-    );
-    assert!(versions_at(&app, "/docs/big.bin").await.is_empty());
-
-    // The queue row stands in for a race the test lost on purpose; without it the state is
-    // as before the move.
-    sqlx::query("DELETE FROM object_deletes WHERE tenant_id = $1 AND object_key = $2")
-        .bind(tenant)
-        .bind(&key)
-        .execute(app.owner_pool().await)
-        .await
-        .unwrap();
-    invariant::check(&app, None).await;
+    move_to(&app, "/plain/big.bin", "/docs/big.bin", false).await;
+    assert_eq!(chunk_ids(&app, "/docs/big.bin").await, ids);
+    let versions = versions_at(&app, "/docs/big.bin").await;
+    assert_eq!(versions[0].chunk_set(), Some(ids.clone()));
+    let pass = crate::object_queue::delete_pass(&app).await;
+    assert_eq!((pass.deleted, pass.held), (0, ids.len()), "{pass:?}");
+    assert_eq!(queued(&app).await, BTreeSet::new());
+    common::bucket::assert_every_chunk_accounted_for(&app).await;
 }

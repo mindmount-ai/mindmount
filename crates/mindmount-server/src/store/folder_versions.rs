@@ -129,7 +129,8 @@ impl FolderEnds<'_> {
 const UNKNOWN_CARRIER: uuid::Uuid = uuid::Uuid::nil();
 
 /// Locks `folders`, then starts and ends their rows as of `change`: for a change that adds
-/// or removes an entry and takes no key lock (a link, an anchor). Nothing to do runs nothing.
+/// or removes an entry and writes no file content (a link, an anchor). Nothing to do runs
+/// nothing.
 pub async fn lock_and_update_folders(
     conn: &mut PgConnection,
     tenant: TenantId,

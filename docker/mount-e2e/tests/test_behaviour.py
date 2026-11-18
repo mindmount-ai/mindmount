@@ -17,7 +17,7 @@ import urllib.parse
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      answers_trusted_by_feed, delta, editor_save, errors_of, get, put,
+                      answers_trusted_by_feed, cache_bytes, delta, editor_save, errors_of, get, put,
                       requests_of, run_bounded, status_value, sync_mount, toxiproxy,
                       wait_until, wait_until_visible, batch_put)
 
@@ -73,15 +73,15 @@ def test_echo_over_an_existing_file_records_one_change(folder):
     assert operations == ["write", "create"]
 
 
-def test_cat_into_a_new_file_costs_one_upload(folder):
+def test_cat_into_a_new_file_is_one_copy_request(folder):
     put(f"{folder}/src", "content")
     before = requests_of(MOUNT_A)
     sh(f"cat {MOUNT_A}{folder}/src > {MOUNT_A}{folder}/dst")
     sync_mount(MOUNT_A)
-    # The one save is an item of one `batch` request, not a `put`.
+    # cat copies a whole file with copy_file_range, which the mount sends as one copy by reference.
     used = delta(before, requests_of(MOUNT_A))
-    assert used["batch"] == 1 and used["put"] == 0, used
-    assert get(f"{folder}/dst") == b"content"
+    assert used["copy"] == 1 and used["batch"] == 0 and used["put"] == 0, used
+    assert get(f"{folder}/dst") == get(f"{folder}/src") == b"content"
 
 
 def test_mkstemp_fchmod_replace(folder):
@@ -669,13 +669,6 @@ def large_file(folder, name):
     data = os.urandom(LARGE_FILE_BYTES)
     put(f"{folder}/{name}", data)
     return data
-
-
-def cache_bytes(mount):
-    """The bytes the mount's content cache holds, from its status file."""
-    with open(f"{mount}/.mindmount/status") as status:
-        line = next(line for line in status.read().splitlines() if line.startswith("cache_bytes:"))
-    return int(line.split()[1].split("/")[0])
 
 
 def test_append_to_a_large_file_sends_a_delta(folder):

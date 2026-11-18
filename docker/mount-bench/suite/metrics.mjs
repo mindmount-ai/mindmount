@@ -1,6 +1,6 @@
 // The server's request counts and time by "METHOD route": node metrics.mjs URL prints them as JSON,
-// node metrics.mjs --object-bytes URL the object-storage bytes written, and node metrics.mjs --feed
-// URL the change feed's counters, gauges and check-time histogram.
+// node metrics.mjs --object-storage URL the object-storage bytes written and requests made, and
+// node metrics.mjs --feed URL the change feed's counters, gauges and check-time histogram.
 import { pathToFileURL } from "node:url";
 
 const REQUESTS_METRIC = "mindmount_http_requests_total{";
@@ -49,24 +49,32 @@ export function diffMetrics(before, after) {
   return diff;
 }
 
-// The bytes the server wrote to object storage so far, by how: uploaded by the server, or copied
-// inside object storage. A server without the counter has none: both are 0.
+// What the server did in object storage so far: the bytes it wrote, by how (uploaded by the
+// server, or copied inside object storage), and its requests by operation (put, get, delete,
+// ...). A server without a counter has none: its bytes are 0, its requests null.
 const OBJECT_BYTES_METRIC = "mindmount_object_bytes_written_total{";
+const OBJECT_REQUESTS_METRIC = "mindmount_object_requests_total{";
 
-export function parseObjectBytes(text) {
-  const bytes = { uploaded: 0, copied: 0 };
+export function parseObjectStorage(text) {
+  const storage = { uploaded: 0, copied: 0, requests: {} };
+  const value = (line) => Number(line.slice(line.lastIndexOf("}") + 1).trim().split(/\s+/)[0]);
   for (const line of text.split("\n")) {
-    if (!line.startsWith(OBJECT_BYTES_METRIC)) continue;
-    const how = /how="([^"]*)"/.exec(line)?.[1];
-    if (how in bytes) bytes[how] += Number(line.slice(line.lastIndexOf("}") + 1).trim().split(/\s+/)[0]);
+    if (line.startsWith(OBJECT_BYTES_METRIC)) {
+      const how = /how="([^"]*)"/.exec(line)?.[1];
+      if (how === "uploaded" || how === "copied") storage[how] += value(line);
+    } else if (line.startsWith(OBJECT_REQUESTS_METRIC)) {
+      const op = /op="([^"]*)"/.exec(line)?.[1];
+      if (op) storage.requests[op] = (storage.requests[op] ?? 0) + value(line);
+    }
   }
-  return bytes;
+  if (!Object.keys(storage.requests).length) storage.requests = null;
+  return storage;
 }
 
-export async function fetchObjectBytes(url) {
+export async function fetchObjectStorage(url) {
   const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return parseObjectBytes(await response.text());
+  return parseObjectStorage(await response.text());
 }
 
 // The change feed's server metrics. Counters and the histogram only grow while the server runs,
@@ -226,7 +234,7 @@ export async function fetchMetrics(url) {
   return parseMetrics(await response.text());
 }
 
-const MODES = { "--object-bytes": fetchObjectBytes, "--feed": fetchFeed };
+const MODES = { "--object-storage": fetchObjectStorage, "--feed": fetchFeed };
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const mode = MODES[process.argv[2]];

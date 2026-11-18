@@ -30,6 +30,15 @@ pub const CONTENT_HASH_HEADER: &str = "x-mindmount-content-hash";
 /// `true` on a `503` the server sent before the handler started: the request did nothing, so
 /// a client may send it again even when it is not idempotent.
 pub const NOT_STARTED_HEADER: &str = "x-mindmount-not-started";
+/// On a `PUT` with no body: copy the file at this path (percent-encoded, as in a file URL,
+/// with its leading `/`) to the request's path, by reference (chunked storage spec, section 5).
+pub const COPY_SOURCE_HEADER: &str = "x-mindmount-copy-source";
+/// With `COPY_SOURCE_HEADER`: the source's ETag; the copy answers `412` once the source
+/// changed.
+pub const COPY_SOURCE_IF_MATCH_HEADER: &str = "x-mindmount-copy-source-if-match";
+/// The query flag (`?manifest`) asking a file read for the file's manifest instead of its
+/// bytes, and a `PUT` or `PATCH` for the written file's manifest beside its entry.
+pub const MANIFEST_QUERY: &str = "manifest";
 
 pub mod routes {
     /// Prefix of a file URL; the percent-encoded file path follows it.

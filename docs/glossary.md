@@ -26,13 +26,6 @@ English. A new internal term is added here first.
   exist: local (no delay), cloud-like (about 1 ms to Postgres and 20 ms to S3) and remote mount
   (cloud-like plus 50 ms between the mount and the server). The real-S3 run is the cloud-like
   profile with a real bucket in place of the S3 container and its 20 ms delay.
-- **Blob**: file content stored in S3 storage instead of in Postgres. Every upload is its own
-  object, named by a random key; content is never shared by hash, so two files with the same
-  bytes are two objects. The file that stored it references it by key (`object_key`), and
-  later its versions do too. Every row that names a key also stores the object's block
-  hashes (`content_blocks`, see "Content hash"). Once no file and no version references a
-  key, the object is queued for deletion (the `object_deletes` table) and deleted after a
-  grace period.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
@@ -40,22 +33,37 @@ English. A new internal term is added here first.
   server sends a line for each change in the mount's subscribed folders, and a feed cursor
   about every 250 ms. While it is connected, the mount answers from its cache in those folders
   with no request.
+- **Chunk**: one 4 MiB block of a file over the inline limit, stored as its own S3 object
+  (the last chunk of a file can be shorter). A chunk never changes: a save writes new chunks
+  for the blocks it changes and keeps the others by reference. Chunks are shared only by
+  reference (a version, a restore, a copy), never by hash and never across tenants. A chunk is
+  deleted only after no file and no version holds its chunk id (see "Delete queue").
+- **Chunk id**: a chunk's random identity (UUID v4), never reused. Its S3 key is
+  `{prefix}/tenants/{tenant}/chunks/{chunk id}`. Anyone who can read the file can see its
+  chunk ids; no route takes a chunk id.
 - **Content cache**: the mount's copy of file content on local disk, kept under
-  `--cache-dir` and checked against the file's ETag before use, so a file read twice is
-  downloaded once.
+  `--cache-dir`, so a file read twice is downloaded once. A file up to 8 MiB is kept whole,
+  keyed by its version (node id and version, from its ETag). A larger file is kept by 1 MiB
+  ranges of its chunks, keyed by (chunk id, range index) through the file's manifest, so a
+  chunk another save did not change is not downloaded again. Content for a key never
+  changes, so a cached copy needs no check.
 - **Content hash**: a file's identity (`content_hash`): the Dropbox content hash, SHA-256 of
   each 4 MiB block, then SHA-256 of those block digests in order. It is not the `sha256sum` of
   the file. The server computes it for every write; a write that sends the expected hash
   (`x-mindmount-content-hash`) is refused with `422 content_mismatch` when it differs.
-  `mindmount hash <file>` prints it for a local file. The block hashes of a blob are stored
-  with its key, so a change to some blocks rehashes only those.
-- **Delete queue**: S3 keys that no file and no version references any more (the
-  `object_deletes` table), deleted by a background job after a grace period.
+  `mindmount hash <file>` prints it for a local file. The block hashes of a file over the
+  inline limit are its chunks' (its manifest), so a change to some blocks rehashes only those.
+- **Delete queue**: chunk ids a file or a version dropped (the `object_deletes` table): every
+  write, delete, move, restore, expiry or purge that takes ids out of a row queues them, with
+  no lock, whether or not another row still holds them. After a grace period the delete
+  worker checks each id (`mindmount_unused_chunks`) and deletes the object only when no file
+  and no version holds it; the row of an id still held is dropped.
 - **Delta write**: a `PATCH` of a file whose body is a librsync delta against the version
   `If-Match` names: literals carry new bytes, copies take ranges of that version. The server
-  builds the result and stores it as a `PUT` of the whole would be (inline or a new blob,
-  same history and idempotency rules), so a change to a large file sends only what
-  changed.
+  builds the result in 4 MiB blocks and stores it under a `PUT`'s rules (inline within the
+  inline limit, same history and idempotency rules). A block the copies take whole from the
+  base at the same position keeps that base chunk; every other block is a new chunk. So a
+  change to a large file sends, and writes, only the blocks it touches.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
   yet. Example: after `write()` and before `close()`. After `close()` a new file's save, a save left to the last
   release, or a save whose close wait failed may still wait in the group commit queue.
@@ -91,7 +99,7 @@ English. A new internal term is added here first.
 - **Implicit folder**: a folder that exists only because something is stored under it. It
   has no row of its own and disappears when its last entry goes.
 - **Inline content**: any file, text or binary, whose body ends within the tenant's inline
-  limit (256 KB by default), stored directly in Postgres instead of as a blob, by the upload
+  limit (256 KB by default), stored directly in Postgres instead of as chunks, by the upload
   rule: text (valid UTF-8 without NUL) in the `content_text` column, anything else in
   `content_bytes`. Only text inline content is searched by server grep and returned by
   read-batch.
@@ -111,6 +119,10 @@ English. A new internal term is added here first.
     state, upload or name changes.
   File locks a program takes on the mount (`flock`, `fcntl`) are not sent to the server, so
   they do not reach other mounts or API clients.
+- **Manifest**: the list of a file's chunks in order, as chunk ids (`chunk_ids`) with their
+  block hashes (`content_blocks`), stored on the file's row and on each of its versions.
+  Chunk i holds bytes i × 4 MiB up to (i + 1) × 4 MiB. One chunk id can appear in many
+  manifests.
 - **Mount**: the `mindmount mount` command, and the folder it serves. It shows a tenant's
   files (or one subtree) as an ordinary Linux folder, so any program can read and write
   them. It runs only on Linux, through FUSE.
@@ -125,9 +137,10 @@ English. A new internal term is added here first.
   one mount shares it.
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
-- **Pending upload**: an S3 upload in progress, registered (the `object_uploads` table)
-  before its first byte, so an upload whose write never commits is found and deleted
-  without listing the bucket.
+- **Pending upload**: a new chunk being written, its id registered (the `object_uploads`
+  table) before its first byte, a few ids per statement. The write that stores the chunks
+  removes their rows in its transaction; a write that never commits queues them (see
+  "Delete queue"), so they are found and deleted without listing the bucket.
 - **Point-in-time view**: a folder as it was at a change or a time (`list?at=`), one level:
   the files and folders directly in it then. It is refused where history did not cover that
   moment (before a history start under it, after history was turned off there, or where
@@ -137,11 +150,12 @@ English. A new internal term is added here first.
   each changed range. Built from the partial buffer's ranges alone (no diff, no download),
   and sent without an expected content hash.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
-  blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
-  two are empty; otherwise it is searchable text only.
+  chunks of its manifest (`chunk_ids`), else `content_text`. So `content_text` is the file's
+  content only when the other two are empty; otherwise it is searchable text only.
 - **Restore**: writing a file's or folder's content as it was at a moment back as new
   versions (`POST /v1/restore`); it never rewrites history, so a restore can be undone. A
-  restored file reuses the version's S3 key or copies its inline bytes, so no S3 call runs. A
+  restored file copies the version's manifest (its chunks are shared) or its inline bytes, so
+  no S3 call runs. A
   deleted file comes back with its own node id (an undelete), and its history continues.
 - **Resumed version**: an ended version made current again when history turns back on for
   its file and nothing changed the file since; no baseline is needed then.
@@ -159,8 +173,8 @@ English. A new internal term is added here first.
 - **Searchable text**: the text server grep searches for a file, kept in the file's
   `content_text` column. Today it is the content of a small text file; later it will also
   be text extracted from a binary document (a docx turned into markdown). By the read rule
-  it is served as the file's content only when the file has neither `content_bytes` nor a
-  blob.
+  it is served as the file's content only when the file has neither `content_bytes` nor
+  chunks.
 - **Status folder**: the read-only virtual folder `/.mindmount/` at the mount root. Its
   `status` file reports the mount's health and its `errors` file lists recent problems,
   such as saves that failed.
@@ -172,11 +186,12 @@ English. A new internal term is added here first.
   valid past 1 s while the cursor keeps arriving.
 - **Upload rule**: where a written body is stored. A body that ends within the tenant's
   inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
-  `content_bytes`. A larger body goes to S3 as a blob.
+  `content_bytes`. A larger body goes to S3 as new 4 MiB chunks (a manifest).
 - **Version**: a stored state of a file in its history, made by each change of the file in a
   folder whose history is on (a save, create, delete, move or restore; saves by one actor in
   one minute merge into one version). Each version keeps its own copy of inline content, and
-  shares the S3 key with the live file and other versions; a delete version has no content.
+  its own copy of the manifest, whose chunks it shares with the live file and other versions;
+  a delete version has no content.
 - **Version number**: the counter of a file's changes. It goes up on every write, edit or
   metadata change of the file, and the ETag names it. Example: a conditional save with
   `If-Match` on version number 3 fails if someone already wrote version number 4.

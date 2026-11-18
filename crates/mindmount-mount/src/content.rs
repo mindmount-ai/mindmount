@@ -1,33 +1,38 @@
-use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::hash::Hash;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use mindmount_proto::content_hash::BLOCK_BYTES;
 use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::types::EntryMeta;
 use uuid::Uuid;
 
+use crate::lru::Lru;
+
 /// A cache copy moves at most this much at a time (Concurrency model rule 6).
 const COPY_CHUNK_BYTES: usize = 1 << 20;
 
-/// What a cached file holds: a whole version, or one range chunk of it.
+/// The cache unit of a file over `whole_file_max_bytes`: a range of one chunk. It divides
+/// the chunk size, so a range never crosses a chunk.
+pub const RANGE_BYTES: u64 = 1 << 20;
+/// Ranges in one full chunk.
+pub const RANGES_PER_CHUNK: u64 = BLOCK_BYTES / RANGE_BYTES;
+const _: () = assert!(BLOCK_BYTES.is_multiple_of(RANGE_BYTES) && RANGES_PER_CHUNK == 4);
+
+/// What a cached file holds: a whole version of a file up to `whole_file_max_bytes`, or one
+/// range of a chunk of a larger file (chunked-storage spec, "6. The mount"). Chunk ids are
+/// never reused, so a range's content never changes, whatever versions share the chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ContentKey {
-    pub node_id: NodeId,
-    pub version: Version,
-    pub chunk: Option<u64>,
+pub enum ContentKey {
+    Whole { node: NodeId, version: Version },
+    Range { chunk: Uuid, index: u8 },
 }
 
 impl ContentKey {
-    pub fn whole(node_id: NodeId, version: Version) -> Self {
-        Self {
-            node_id,
-            version,
-            chunk: None,
-        }
+    pub fn whole(node: NodeId, version: Version) -> Self {
+        Self::Whole { node, version }
     }
 
     /// The whole version a record names. Only a record with both a node and a version names
@@ -38,91 +43,17 @@ impl ContentKey {
             .map(|(node, version)| Self::whole(node, version))
     }
 
-    pub fn chunk(node_id: NodeId, version: Version, index: u64) -> Self {
-        Self {
-            node_id,
-            version,
-            chunk: Some(index),
-        }
+    /// Range `index` of chunk `chunk`: bytes `index × RANGE_BYTES` up to `RANGE_BYTES` more of
+    /// the chunk.
+    pub fn range(chunk: Uuid, index: u8) -> Self {
+        Self::Range { chunk, index }
     }
 
     fn file_name(&self) -> String {
-        match self.chunk {
-            None => format!("{}-{}-whole", self.node_id, self.version),
-            Some(index) => format!("{}-{}-{index}", self.node_id, self.version),
+        match self {
+            Self::Whole { node, version } => format!("{node}-{version}-whole"),
+            Self::Range { chunk, index } => format!("{chunk}-range-{index}"),
         }
-    }
-}
-
-/// Values by key, in order of last use.
-struct Lru<K, V> {
-    entries: HashMap<K, Used<V>>,
-    /// The same keys by last use, oldest first: eviction finds its victim at once.
-    by_last_use: BTreeMap<u64, K>,
-    clock: u64,
-}
-
-struct Used<V> {
-    value: V,
-    last_use: u64,
-}
-
-impl<K, V> Default for Lru<K, V> {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            by_last_use: BTreeMap::new(),
-            clock: 0,
-        }
-    }
-}
-
-impl<K: Copy + Eq + Hash, V> Lru<K, V> {
-    fn contains(&self, key: &K) -> bool {
-        self.entries.contains_key(key)
-    }
-
-    /// The value of `key`, which becomes the most recently used.
-    fn touch(&mut self, key: &K) -> Option<&V> {
-        let tick = self.next_tick();
-        let used = self.entries.get_mut(key)?;
-        let previous = std::mem::replace(&mut used.last_use, tick);
-        self.by_last_use.remove(&previous);
-        self.by_last_use.insert(tick, *key);
-        Some(&used.value)
-    }
-
-    /// Stores `value` as the most recently used; returns the value it replaced.
-    fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let tick = self.next_tick();
-        let replaced = self.entries.insert(
-            key,
-            Used {
-                value,
-                last_use: tick,
-            },
-        );
-        if let Some(old) = &replaced {
-            self.by_last_use.remove(&old.last_use);
-        }
-        self.by_last_use.insert(tick, key);
-        replaced.map(|old| old.value)
-    }
-
-    fn remove(&mut self, key: &K) -> Option<V> {
-        let used = self.entries.remove(key)?;
-        self.by_last_use.remove(&used.last_use);
-        Some(used.value)
-    }
-
-    /// The least recently used key other than `keep`.
-    fn oldest_except(&self, keep: &K) -> Option<K> {
-        self.by_last_use.values().find(|key| *key != keep).copied()
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
     }
 }
 
@@ -135,7 +66,7 @@ struct Index {
     evictions: u64,
 }
 
-/// A bounded on-disk LRU of file content keyed by (node id, version[, chunk]). Content for
+/// A bounded on-disk LRU of file content keyed by `ContentKey`. Content for
 /// a key never changes, so a hit needs no validation. Evicted files that are still open
 /// keep working (unlinked inodes stay readable on Unix).
 pub struct ContentCache {
@@ -306,31 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lru_gives_up_its_oldest_entry_first() {
-        let mut lru = Lru::default();
-        lru.insert('a', 1);
-        lru.insert('b', 2);
-        lru.insert('c', 3);
-        assert_eq!(lru.oldest_except(&'z'), Some('a'));
-        assert_eq!(lru.oldest_except(&'a'), Some('b'));
-        assert_eq!(lru.remove(&'a'), Some(1));
-        assert_eq!(lru.oldest_except(&'z'), Some('b'));
-    }
-
-    #[test]
-    fn touching_or_reinserting_makes_an_entry_the_newest() {
-        let mut lru = Lru::default();
-        lru.insert('a', 1);
-        lru.insert('b', 2);
-        assert_eq!(lru.touch(&'a'), Some(&1));
-        assert_eq!(lru.oldest_except(&'z'), Some('b'));
-        assert_eq!(lru.insert('b', 20), Some(2));
-        assert_eq!(lru.oldest_except(&'z'), Some('a'));
-        assert_eq!(lru.touch(&'m'), None);
-        assert!(lru.contains(&'b'));
-    }
-
-    #[test]
     fn stores_and_returns_content_by_version() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ContentCache::new(dir.path().join("c"), 1024).unwrap();
@@ -418,11 +324,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = ContentCache::new(dir.path().join("c"), 64 << 20).unwrap();
         let (source, content) = numbered_source(dir.path(), LEN);
-        let node = NodeId::new_v4();
+        let chunk = Uuid::new_v4();
         for round in 0..ROUNDS {
             let keys = [
-                ContentKey::chunk(node, Version::new(1), round * 2),
-                ContentKey::chunk(node, Version::new(1), round * 2 + 1),
+                ContentKey::range(chunk, u8::try_from(round * 2).unwrap()),
+                ContentKey::range(chunk, u8::try_from(round * 2 + 1).unwrap()),
             ];
             std::thread::scope(|scope| {
                 for key in keys {
@@ -456,21 +362,13 @@ mod tests {
     fn evicts_the_least_recently_used_entry() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ContentCache::new(dir.path().join("c"), 10).unwrap();
-        let node = NodeId::new_v4();
-        cache
-            .insert(ContentKey::chunk(node, Version::new(1), 0), b"aaaa")
-            .unwrap();
-        cache
-            .insert(ContentKey::chunk(node, Version::new(1), 1), b"bbbb")
-            .unwrap();
-        cache
-            .get(&ContentKey::chunk(node, Version::new(1), 0))
-            .unwrap(); // 0 is now the most recent
-        cache
-            .insert(ContentKey::chunk(node, Version::new(1), 2), b"cccc")
-            .unwrap();
-        assert!(cache.contains(&ContentKey::chunk(node, Version::new(1), 0)));
-        assert!(!cache.contains(&ContentKey::chunk(node, Version::new(1), 1)));
+        let chunk = Uuid::new_v4();
+        cache.insert(ContentKey::range(chunk, 0), b"aaaa").unwrap();
+        cache.insert(ContentKey::range(chunk, 1), b"bbbb").unwrap();
+        cache.get(&ContentKey::range(chunk, 0)).unwrap(); // 0 is now the most recent
+        cache.insert(ContentKey::range(chunk, 2), b"cccc").unwrap();
+        assert!(cache.contains(&ContentKey::range(chunk, 0)));
+        assert!(!cache.contains(&ContentKey::range(chunk, 1)));
         assert!(cache.used_bytes() <= 10);
         assert_eq!(cache.evictions(), 1);
     }

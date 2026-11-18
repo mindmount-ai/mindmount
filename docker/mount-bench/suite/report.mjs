@@ -7,10 +7,10 @@
 // No gate on times, ratios or requests. The one verdict is the large group's bytes table: its Gate
 // column says whether a step sent more than its limit; it never changes the exit code.
 import os from "node:os";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { REAL_S3, STEPS } from "./steps.mjs";
+import { REAL_S3, REPORTED_ONLY_STEPS, STEPS } from "./steps.mjs";
 
 const LOCAL_PASSES = 3;
 const BYTES_PER_GB = 2 ** 30;
@@ -157,7 +157,12 @@ function localEntry(steps, group, step) {
 }
 
 // The large group's step-log fields; the other groups have none.
-const BYTE_FIELDS = ["tx_bytes", "rx_bytes", "open_rx_bytes", "changed_bytes", "saves", "file_bytes", "commits", "channel_seconds", "object_uploaded_bytes", "object_copied_bytes"];
+const BYTE_FIELDS = [
+  "tx_bytes", "rx_bytes", "open_rx_bytes", "changed_bytes", "saves", "file_bytes", "commits", "channel_seconds",
+  "object_uploaded_bytes", "object_copied_bytes", "object_requests", "manifest_bytes",
+  "copy_requests", "reads", "read_ms_median", "read_ms_p99", "object_deletes_rows",
+  "range_requests", "manifest_requests", "get_requests", "cache_bytes_before",
+];
 
 function profileEntry(steps, profile, group, step) {
   const line = steps.find((s) => s.place === "mount" && s.profile === profile && s.group === group && s.step === step);
@@ -178,14 +183,59 @@ function profileEntry(steps, profile, group, step) {
 
 const everyStep = (header) => header.groups.flatMap((group) => STEPS[group].map((step) => [group, step]));
 
-export function buildResults(header, steps) {
+// `storage`, by profile: what run.sh recorded after the large group (readStorage); none for a
+// run without the large group.
+export function buildResults(header, steps, storage = {}) {
   return {
     header,
     local: everyStep(header).map(([group, step]) => localEntry(steps, group, step)),
     profiles: Object.fromEntries(
       expectedProfiles(header).map((profile) => [profile, everyStep(header).map(([group, step]) => profileEntry(steps, profile, group, step))]),
     ),
+    ...(Object.keys(storage).length ? { storage } : {}),
   };
+}
+
+// --- after the large group: run.sh's storage files ---------------------------------------------
+
+const CHECK_TIMES = ["before-release", "after-release"];
+
+const readJson = (path) => (existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null);
+
+// One `chunks check`: its exit status (null when it did not run), its summary line (the last
+// JSON line) and its findings (the lines before it).
+function readCheck(outDir, profile, when) {
+  const base = join(outDir, `chunks-check-${profile}-${when}`);
+  if (!existsSync(`${base}.exit`)) return { exit: null, summary: null, findings: 0 };
+  const lines = existsSync(`${base}.jsonl`) ? nonEmptyLines(readFileSync(`${base}.jsonl`, "utf8")) : [];
+  let summary = null;
+  try {
+    summary = lines.length ? JSON.parse(lines.at(-1)) : null;
+  } catch {
+    summary = null;
+  }
+  return { exit: Number(readFileSync(`${base}.exit`, "utf8").trim()), summary, findings: Math.max(lines.length - 1, 0) };
+}
+
+// The large group's storage files of each profile, or nothing when the group did not run.
+export function readStorage(header, outDir) {
+  if (!header.groups.includes(LARGE_GROUP)) return {};
+  return Object.fromEntries(
+    expectedProfiles(header).map((profile) => {
+      const before = readJson(join(outDir, `release-${profile}-before.json`));
+      const after = readJson(join(outDir, `release-${profile}-after.json`));
+      const release = readJson(join(outDir, `release-${profile}.json`));
+      const deletes = before?.requests && after?.requests ? (after.requests.delete ?? 0) - (before.requests.delete ?? 0) : null;
+      return [
+        profile,
+        {
+          postgres: readJson(join(outDir, `storage-${profile}.json`)),
+          release: release && { ...release, object_delete_requests: deletes },
+          checks: Object.fromEntries(CHECK_TIMES.map((when) => [when, readCheck(outDir, profile, when)])),
+        },
+      ];
+    }),
+  );
 }
 
 // Every expected step that is missing, failed or was skipped, one line each.
@@ -197,6 +247,11 @@ export function incompleteSteps(results) {
   for (const [profile, entries] of Object.entries(results.profiles)) {
     for (const entry of entries) {
       if (!ranOk(entry)) problems.push(`${profile} / ${entry.group} / ${entry.step}: ${mountStatus(entry)}`);
+    }
+  }
+  for (const [profile, storage] of Object.entries(results.storage ?? {})) {
+    for (const [when, check] of Object.entries(storage.checks)) {
+      if (check.exit !== 0) problems.push(`${profile} / chunks check ${when}: ${checkStatus(check)}`);
     }
   }
   return problems;
@@ -244,9 +299,31 @@ export function bytesGate(entry) {
   return { limit, pass: entry.tx_bytes <= limit && openOk };
 }
 
-// The large group's steps of a profile that ran and have their byte counts.
-export const largeEntries = (entries) =>
-  entries.filter((entry) => entry.group === LARGE_GROUP && ranOk(entry) && typeof entry.tx_bytes === "number");
+const measuredLarge = (entry) => entry.group === LARGE_GROUP && ranOk(entry) && typeof entry.tx_bytes === "number";
+
+// The large group's gated steps of a profile that ran and have their byte counts.
+export const largeEntries = (entries) => entries.filter((entry) => measuredLarge(entry) && !REPORTED_ONLY_STEPS.includes(entry.step));
+
+// The large group's reported-only steps (reads, the copy, the long-history SQLite run) that ran
+// and have their byte counts.
+export const reportedOnlyEntries = (entries) => entries.filter((entry) => measuredLarge(entry) && REPORTED_ONLY_STEPS.includes(entry.step));
+
+const OBJECT_OPS = ["put", "get", "delete"];
+
+// "put 3, get 0, delete 0", each divided by `per` (1 decimal when it is not whole); "-" for a run
+// without the counters.
+function formatObjectRequests(requests, per = 1) {
+  if (!requests || per <= 0) return NO_VALUE;
+  const value = (count) => (Number.isInteger(count / per) ? formatCount(count / per) : (count / per).toFixed(1));
+  return OBJECT_OPS.map((op) => `${op} ${value(requests[op] ?? 0)}`).join(", ");
+}
+
+const formatManifest = (entry) => (typeof entry.manifest_bytes === "number" ? formatBytes(entry.manifest_bytes) : NO_VALUE);
+
+function formatObjectWritten(entry) {
+  const hasObjectBytes = typeof entry.object_uploaded_bytes === "number" && typeof entry.object_copied_bytes === "number";
+  return hasObjectBytes ? `${formatBytes(entry.object_uploaded_bytes)} + ${formatBytes(entry.object_copied_bytes)}` : NO_VALUE;
+}
 
 // One row per large step. Per-save columns divide by the step's saves, so a run of 3 SQLite
 // commits and a run of 100 compare; the step's time already leaves out the waits for the byte counters. A SQLite step also shows
@@ -255,19 +332,118 @@ function bytesTable(entries) {
   const lines = [
     `Bytes the mount sent on its network interface, against its limit (${SENT_PER_CHANGED_BYTE} × changed + ${SENT_PER_SAVE_BYTES / KIB} KiB × saves), and what a full upload of the file sends per save:`,
     "",
-    "| Step | Sent | Changed | Saves | Limit | Gate | Open received | Full upload per save | Per save: time, bytes | Per commit: time, bytes | Object storage written (uploaded + copied) |",
-    "|---|---|---|---|---|---|---|---|---|---|---|",
+    "| Step | Sent | Changed | Saves | Limit | Gate | Open received | Full upload per save | Per save: time, bytes | Per commit: time, bytes | Object storage written (uploaded + copied) | Object requests per save | Manifest of the saved version |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
   ];
   for (const entry of largeEntries(entries)) {
     const { limit, pass } = bytesGate(entry);
     const open = entry.open_rx_bytes === null ? NO_VALUE : formatBytes(entry.open_rx_bytes);
     const perSave = entry.saves > 0 ? `${formatSeconds(entry.seconds / entry.saves)}, ${formatBytes(entry.tx_bytes / entry.saves)}` : NO_VALUE;
     const perCommit = entry.commits ? `${formatSeconds(entry.seconds / entry.commits)}, ${formatBytes(entry.tx_bytes / entry.commits)}` : NO_VALUE;
-    const hasObjectBytes = typeof entry.object_uploaded_bytes === "number" && typeof entry.object_copied_bytes === "number";
-    const objectWritten = hasObjectBytes ? `${formatBytes(entry.object_uploaded_bytes)} + ${formatBytes(entry.object_copied_bytes)}` : NO_VALUE;
     lines.push(
-      `| \`${entry.step}\` | ${formatBytes(entry.tx_bytes)} | ${formatBytes(entry.changed_bytes)} | ${formatCount(entry.saves)} | ${formatBytes(limit)} | ${pass ? "pass" : "miss"} | ${open} | ${formatBytes(entry.file_bytes)} | ${perSave} | ${perCommit} | ${objectWritten} |`,
+      `| \`${entry.step}\` | ${formatBytes(entry.tx_bytes)} | ${formatBytes(entry.changed_bytes)} | ${formatCount(entry.saves)} | ${formatBytes(limit)} | ${pass ? "pass" : "miss"} | ${open} | ${formatBytes(entry.file_bytes)} | ${perSave} | ${perCommit} | ${formatObjectWritten(entry)} | ${formatObjectRequests(entry.object_requests, entry.saves)} | ${formatManifest(entry)} |`,
     );
+  }
+  lines.push(
+    "",
+    "Object requests are the server's requests to object storage over the step (`mindmount_object_requests_total`), per save. " +
+      "The manifest is the saved version's, as `GET ?manifest` answers it after the step: the manifest a save's answer carries (`-`: the file was missing, a 404, or the step has no manifest value; an inline file answers 200 with an empty manifest, so its byte size shows).",
+  );
+  return lines;
+}
+
+// The re-read step's received bytes against the file and the commit's chunk; the copy's
+// requests; the cold reads' latencies; the long-history run's delete queue.
+function reportedOnlyDetail(entry) {
+  if (entry.copy_requests !== undefined && entry.copy_requests !== null) return `copy requests: ${formatCount(entry.copy_requests)}`;
+  if (typeof entry.reads === "number") {
+    const p99 = entry.read_ms_p99 === null ? `${NO_VALUE} (too few reads for a p99)` : `${formatMs(entry.read_ms_p99)} ms`;
+    return `${formatCount(entry.reads)} reads; per read: median ${formatMs(entry.read_ms_median)} ms, p99 ${p99}, received ${formatBytes(entry.rx_bytes / entry.reads)}`;
+  }
+  if (entry.commits) {
+    const samples = entry.object_deletes_rows;
+    const queue = samples ? `; \`object_deletes\` rows by commit: ${samples.map(({ commits, rows }) => `${commits}: ${formatCount(rows)}`).join(", ")}` : "";
+    return `per commit: ${formatSeconds(entry.seconds / entry.commits)}, ${formatBytes(entry.tx_bytes / entry.commits)} sent${queue}`;
+  }
+  const received = `received ${formatBytes(entry.rx_bytes)} of a ${formatBytes(entry.file_bytes)} file`;
+  if (typeof entry.range_requests !== "number") return received;
+  const cache = typeof entry.cache_bytes_before === "number" ? formatBytes(entry.cache_bytes_before) : NO_VALUE;
+  const gets = entry.get_requests ? `, whole-file gets ${formatCount(entry.get_requests)}` : "";
+  return `${received}; ranges ${formatCount(entry.range_requests)}, manifest ${formatCount(entry.manifest_requests)}${gets}; ` +
+    `the cache held ${cache} before, all files together`;
+}
+
+function reportedOnlyTable(entries) {
+  const lines = [
+    "Reported only, never gated: reads after another writer's commit, a copy, cold reads and SQLite with a long history. " +
+      "Received and sent are the mount's network bytes over the step (sent includes the TCP acknowledgements of what it receives).",
+    "",
+    "The two re-read steps: another writer commits one 4 KiB page as a delta `PATCH` through the API (what a second mount sends); " +
+      "the benchmark's one mount is the second mount that re-reads. Ranges and manifest are that mount's requests during the re-read " +
+      "(a large file's ranges are 1 MiB; the changed 4 MiB chunk is 4 ranges, more means ranges were evicted or not cached).",
+    "",
+    "| Step | Time | Received | Sent | Object storage written (uploaded + copied) | Object requests | Manifest | Detail |",
+    "|---|---|---|---|---|---|---|---|",
+  ];
+  for (const entry of reportedOnlyEntries(entries)) {
+    lines.push(
+      `| \`${entry.step}\` | ${formatSeconds(entry.seconds)} | ${formatBytes(entry.rx_bytes)} | ${formatBytes(entry.tx_bytes)} | ${formatObjectWritten(entry)} | ${formatObjectRequests(entry.object_requests)} | ${formatManifest(entry)} | ${reportedOnlyDetail(entry)} |`,
+    );
+  }
+  return lines;
+}
+
+function checkStatus(check) {
+  if (check.exit === null) return "did not run";
+  const summary = check.summary
+    ? ` (${formatCount(check.summary.listed)} chunk objects listed, ${formatCount(check.summary.orphans)} orphans, ${formatCount(check.summary.missing)} missing)`
+    : "";
+  if (check.exit === 0) return `clean, exit 0${summary}`;
+  return `${check.exit === 1 ? "FOUND" : "FAILED"}, exit ${check.exit}${summary}`;
+}
+
+// After the large group: Postgres's sizes and GIN pending lists, the delete queue, the delete
+// worker's timing and the two checks.
+export function storageSection(storage) {
+  const lines = ["", "After the large group:", ""];
+  const postgres = storage.postgres;
+  if (postgres) {
+    const sizes = Object.entries(postgres.sizes).map(([name, bytes]) => `\`${name}\` ${formatBytes(bytes)}`);
+    lines.push(`- Postgres sizes (\`pg_relation_size\` summed over each partition tree): ${sizes.join(", ")}.`);
+    const partitions = postgres.gin_partitions;
+    const pendingPages = partitions.reduce((sum, index) => sum + index.pending_pages, 0);
+    const pendingTuples = partitions.reduce((sum, index) => sum + index.pending_tuples, 0);
+    const maxPages = partitions.reduce((max, index) => Math.max(max, index.pending_pages), 0);
+    const fastupdateOff = partitions.filter((index) => index.reloptions.split(",").includes("fastupdate=off")).length;
+    lines.push(
+      `- GIN pending list (\`pgstatginindex\` of each of the ${formatCount(partitions.length)} partition indexes): ${formatCount(pendingPages)} pending pages ` +
+        `(at most ${formatCount(maxPages)} in one), ${formatCount(pendingTuples)} pending tuples. ` +
+        `\`fastupdate\` is off on ${formatCount(fastupdateOff)} of them, which keeps no pending list: entries go straight into the index.`,
+    );
+    lines.push(`- \`object_deletes\` rows: ${formatCount(postgres.object_deletes_rows)} (each waits out the delete grace of an hour).`);
+  } else {
+    lines.push("- Postgres sizes: not recorded.");
+  }
+  const release = storage.release;
+  if (!release) {
+    lines.push("- Delete worker: not timed.");
+  } else if (release.rows_due === 0) {
+    lines.push("- Delete worker: the queue was empty, nothing to time.");
+  } else {
+    const took = release.timed_out
+      ? `timed out after ${formatSeconds(release.waited_seconds)}`
+      : release.claim_seen
+        ? `${formatSeconds(release.seconds)} from its first claim to its finish`
+        : `claimed and settled between two reads ${release.poll_seconds} s apart`;
+    const count = release.object_delete_requests;
+    const deletes = count === null ? "" : `, ${formatCount(count)} object-storage delete ${count === 1 ? "request" : "requests"}`;
+    lines.push(
+      `- Delete worker, with all ${formatCount(release.rows_due)} queued rows made due at once: ${took}; ` +
+        `${formatSeconds(release.waited_seconds)} including the wait for the job's turn; ${formatCount(release.rows_left)} rows left${deletes}.`,
+    );
+  }
+  for (const [when, check] of Object.entries(storage.checks)) {
+    lines.push(`- \`chunks check\` ${when.replace("-", " ")}: ${checkStatus(check)}.`);
   }
   return lines;
 }
@@ -337,6 +513,8 @@ function profileTable(results, profile) {
   lines.push(...feedTable(entries));
   lines.push(...profileNotes(results, profile, entries));
   if (largeEntries(entries).length) lines.push("", ...bytesTable(entries));
+  if (reportedOnlyEntries(entries).length) lines.push("", ...reportedOnlyTable(entries));
+  if (results.storage?.[profile]) lines.push(...storageSection(results.storage[profile]));
   return [...lines, ""];
 }
 
@@ -482,14 +660,14 @@ export function renderReport(results) {
 
 function build(headerPath, stepsPath, outDir) {
   const header = JSON.parse(readFileSync(headerPath, "utf8"));
-  const results = buildResults(header, parseStepLog(readFileSync(stepsPath, "utf8")));
+  const results = buildResults(header, parseStepLog(readFileSync(stepsPath, "utf8")), readStorage(header, outDir));
   const report = renderReport(results);
   writeFileSync(join(outDir, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
   writeFileSync(join(outDir, "report.md"), report);
   process.stdout.write(report);
   const problems = incompleteSteps(results);
   if (problems.length) {
-    console.error(`report.mjs: ${problems.length} expected step(s) did not run and succeed:\n${problems.join("\n")}`);
+    console.error(`report.mjs: ${problems.length} expected step(s) or check(s) did not run and succeed:\n${problems.join("\n")}`);
     process.exitCode = 1;
   }
 }

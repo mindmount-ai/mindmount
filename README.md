@@ -218,10 +218,10 @@ Nothing else keeps history, and nothing else gets slower.
   per subfolder).
   Turning it off removes nothing: versions age out under their own window. `anchor ls /work`
   shows each anchor's policy, start, version count and bytes in Postgres and in S3.
-- **What a version is.** Each version holds its own content: a copy of the inline bytes, or the
-  same S3 key as the live file (an S3 object is never copied, and is deleted only once no file
-  and no version references it). Saves by the same actor in the same clock minute merge into
-  one version, and a save that changes nothing makes none; the audit log still records every
+- **What a version is.** Each version holds its own content: a copy of the inline bytes, or a
+  copy of the live file's manifest (its chunks are shared and never copied in S3, and a chunk's
+  object is deleted only once no file and no version holds its id). Saves by the same actor in
+  the same clock minute merge into one version, and a save that changes nothing makes none; the audit log still records every
   save. A move, a delete and a restore are versions too.
 - **Reading the past.** A moment is a change id or an RFC 3339 time. `mindmount history
   <path>` lists the versions of the file now at the path, following renames; for a folder (or
@@ -293,7 +293,10 @@ Conditional and retried requests:
   needs `If-Match` and refuses `If-None-Match`.
 - `PUT`, `PATCH`, `DELETE` and `POST /v1/move` accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
-  `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
+  `jobs.idempotency_retention_secs`; after that the key is free for a new operation). Send
+  the same flags on a retry: it gets the first answer as it was given, so a retry that adds
+  `?manifest` gets an answer without a manifest. A key reused for another operation, or for a
+  copy of another source, is `412`.
 - `POST /v1/batch` takes a key per item (`key`, as `Idempotency-Key`), and the client retries
   a batch whose every item has one like a keyed `PUT`. `POST /v1/edit` takes no key. A `503`
   with `x-mindmount-not-started: true` (the buffered-body cap) means the request did nothing,
@@ -312,10 +315,25 @@ Conditional and retried requests:
   refused whole with `400`.
 - `PATCH /v1/files/{path}` with `If-Match` applies a librsync delta (the body) to that
   version: a delta write, answered as a `PUT` of the result would be. The server builds the
-  new object from the old one (S3 part copies for a base of 16 MiB or more), so an append or
-  a small change sends about its own size. A malformed delta is `400`, a base no longer
+  new content from the old one, block by block: a 4 MiB block the delta leaves in place keeps
+  its chunk, and only the blocks it touches are written, so an append or a small change sends,
+  and writes, about the size of the blocks it touches. A malformed delta is `400`, a base no longer
   current `412`, a result over the file size limit `413`. There is no append route: an append
   is a delta of one copy and the new bytes.
+- **Chunks and manifests.** A file over the inline limit is stored as 4 MiB chunks, each its
+  own S3 object. `GET /v1/files/{path}?manifest` answers the file's manifest as JSON instead
+  of its bytes: `{"chunk_bytes", "size", "chunks": [{"id", "hash"}]}`, chunk i covering bytes
+  `i × chunk_bytes` up to the next chunk. It honours `If-Match` and `at`, and a file within the
+  inline limit answers an empty `chunks` list. `PUT` and `PATCH` with `?manifest` answer the
+  written file's entry plus its `manifest`. Every file streams through the server, with
+  `Range`: there is no redirect to object storage.
+- **Copy by reference.** `PUT /v1/files/{dest}` with `x-mindmount-copy-source: <path>`
+  (percent-encoded, with its leading `/`), no body, and optionally
+  `x-mindmount-copy-source-if-match: <etag>` copies a file without moving its bytes: the
+  destination holds the same chunks. The token must read the source and write the destination;
+  a source it cannot read is `404`, a changed source `412`, and a copy header with a body
+  `400`. The destination's `If-Match`, `If-None-Match`, `Idempotency-Key` and `?manifest` work
+  as on any `PUT`.
 - **The content hash.** Every file's `content_hash` (in `stat`, `list`, write answers, the
   audit log and versions) is the Dropbox content hash: the SHA-256 of each 4 MiB block, then
   the SHA-256 of those digests in order, as lowercase hex. It is not the file's `sha256sum`;
@@ -416,13 +434,19 @@ compresses full-page images in the write-ahead log.
    fails with "out of shared memory".
 
 3. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
-   (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
-   `mindmount-server migrate --database-url … --s3-lifecycle --config mindmount.toml`.
+   (env vars, IAM role / IRSA). Every object is written with one plain `PUT`, so the bucket
+   needs no lifecycle rule. `mindmount-server chunks check [--tenant <database id>]
+   [--queue-orphans]` lists a tenant's chunk objects and reports the ones no file, version,
+   pending upload or queued delete holds (orphans) and the chunks a file or version holds whose
+   object is gone (missing). It prints one JSON line per finding and a summary, logs to stderr,
+   and exits 0 when nothing is found, 1 when anything is reported and 2 when the check failed.
+   `--queue-orphans` only queues the orphans for the delete worker, which checks each id again
+   before it deletes an object.
 
 4. **Background jobs** run inside `serve`: `maintenance` (history expiry and idempotency-key
-   prune, every `jobs.maintenance_interval_secs`, 5 min) and `object_deletes` (deletes S3
-   objects no file or version references any more, after a grace of at least one hour, and
-   retries failures with backoff; every `jobs.object_delete_interval_secs`, 60 s). Each instance checks every 30 s whether a job is
+   prune, every `jobs.maintenance_interval_secs`, 5 min) and `object_deletes` (deletes the S3
+   objects of chunks no file or version holds any more, after a grace of one hour, checking each
+   chunk id first, and retries failures with backoff; every `jobs.object_delete_interval_secs`, 60 s). Each instance checks every 30 s whether a job is
    due; the last finish of each job is a row in the `job_runs` table, so the schedule is shared
    and survives restarts. A job runs on one instance at a time: the instance that runs it holds
    that job's Job lock, a Postgres transaction-scoped advisory lock, for the whole run.
@@ -587,9 +611,14 @@ How it behaves:
 - Names and attributes are cached for 1 s (longer in a subscribed folder, see above), folder
   listings are fetched on every `opendir` (except in a subscribed folder the feed keeps up to
   date), and file content is cached on disk, validated by the file's ETag. Files
-  larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
-  fetched whole; a sequential reader keeps four chunks fetched ahead
-  (`read_ahead_chunks`). A file that grows past 8 MiB just before it is opened is still
+  larger than 8 MiB are read with ranged requests instead of being fetched whole, and
+  cached by chunk: 1 MiB ranges of the file's 4 MiB chunks, keyed by chunk id. Opening
+  such a file fetches nothing; its first read fetches the file's manifest (which chunk
+  holds which bytes) once per version. A range of a chunk another mount's save did not
+  change is never downloaded again, so re-reading a large file after a small change
+  elsewhere fetches only the changed chunk. This mount's own save of a large file leaves
+  the ranges it holds in the cache. A sequential reader keeps four ranges fetched ahead
+  (`read_ahead_ranges`). A file that grows past 8 MiB just before it is opened is still
   read by ranges, never downloaded whole. If another writer saves a new version of a
   large file while it is open, reads fail rather than mix versions: `EIO` for ordinary
   (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
@@ -598,7 +627,8 @@ How it behaves:
 - Opening a file for writing downloads nothing (one metadata lookup), however large it is.
   The file's write buffer holds only what was written or read: a read of a part not held (a
   hole) fetches it first as 1 MiB ranges of the version the buffer started from (from the
-  content cache when it has them), never over written bytes. If another writer replaced that
+  content cache when it has them; the first hole read fetches the file's manifest), never
+  over written bytes. If another writer replaced that
   version, the read fails with `ESTALE` and the buffer is lost, as a lost save is. Handles
   that read it through this mount's write buffer (opened while it is being written) share
   it, so one's save never makes another's reads fail; a read-only handle opened before the
@@ -608,8 +638,8 @@ How it behaves:
 - A change to a file over the inline limit is sent as a delta write (`PATCH`): an append or
   writes at offsets (`>>`, `dd conv=notrunc`, a database) send about the bytes written, with
   nothing downloaded; a rewrite of the whole file (`O_TRUNC`, as an editor or an agent
-  saves) sends a librsync delta against the version this mount read, when every chunk of it
-  is still in the content cache. A new file, a file within the inline limit, a delta of half
+  saves) sends a librsync delta against the version this mount read or saved, when every
+  range of it is still in the content cache. A new file, a file within the inline limit, a delta of half
   the file or more, and a rewrite of a file not read here send the whole file. Full uploads
   and rewrites carry the expected content hash; a delta the server refuses with
   `422 content_mismatch` is listed in `/.mindmount/errors` as a mount bug and sent again whole.
@@ -653,6 +683,14 @@ How it behaves:
   lost exclusive create). For a new file's queued save, an error reaches `close` only for a descriptor
   opened before the failure, and once; otherwise the next `fsync` of the file reports it. There are no conflict
   copies.
+- `cp a b` (coreutils 9.0+; also Node `fs.copyFile` and Python 3.14 `shutil`) copies a whole
+  file by reference with `copy_file_range`: one request, no bytes sent or downloaded, for any
+  file up to about 4 GiB. The source's unsaved edits are saved first, and `cp` over an
+  existing file replaces the version it truncated. Any other copy call (an offset, part of a
+  file), or a copy the server refuses (the source changed or is gone), is copied by the
+  kernel through read and write. A copy whose answer is lost may have landed: `cp` then
+  fails with `EIO` (a `save` line in `/.mindmount/errors`) and the mount saves nothing over
+  the destination; check it and copy again.
 - Within one mount, a reader sees writes that are not saved yet.
 - A file replaced by a folder (or the reverse) on another client shows as the new kind;
   descriptors already open on the old file keep reading it and save nothing. A folder made
@@ -668,7 +706,7 @@ How it behaves:
   `mkdir` or `rmdir` in it (or of its own `mkdir`) when that is later than the server's; the
   server gives a folder that exists only through its files no time. A queued save landing
   does not change it.
-- `cat a > b` and `echo two > f` save once. A file changed only by `O_TRUNC`, a plain
+- `echo two > f` saves once, and `cat a > b` of a file on the mount is one copy request with no bytes uploaded. A file changed only by `O_TRUNC`, a plain
   create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
   released, just after `close()` returns. Other mounts and API clients do not see the file
   until its batch is answered (not while another descriptor keeps it open). `>>` onto a file
@@ -684,8 +722,9 @@ How it behaves:
   inside show within about 1 s.
 - After a lost answer (timeout, dropped connection, `5xx`) the queued saves and deletes keep
   their idempotency keys and are sent again in the background (100 ms, doubling, up to 5 s),
-  so a save is never applied twice. A direct save keeps its key and its kind for the next
-  `flush` or `fsync`: a lost `PATCH` is retried as a `PATCH`, and when the answer may be the
+  so a save is never applied twice. A direct save keeps its key, its kind and its
+  `?manifest` flag for the next `flush` or `fsync` (as it does when a `2xx` answer cannot be
+  read): a lost `PATCH` is retried as a `PATCH`, and when the answer may be the
   earlier attempt's, one more save follows with a new key (so a lost answer costs about three
   times the change on the network). While one at or below a path is being retried, `rename`,
   `unlink` and `rmdir` of that path fail with `EIO` or `ETIMEDOUT` and change nothing. A batch
@@ -765,8 +804,7 @@ Unknown keys are an error.
 | `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted without the change feed, and how long after the feed's last cursor it stays trusted with it (must be above 0) |
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
-| `range_chunk_bytes` | `1048576` | Size of a ranged read (above 0, at most 67108864) |
-| `read_ahead_chunks` | `4` | Chunks fetched ahead of a sequential reader of a large file (0: none) |
+| `read_ahead_ranges` | `4` | 1 MiB ranges fetched ahead of a sequential reader of a large file (0: none) |
 | `max_in_flight` | `64` | Requests to the server at the same time |
 | `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |
 | `group_commit_window_ms` | `10` | How long saves wait in the queue before they are sent as one batch; `0` sends as soon as no batch is in flight |
@@ -878,12 +916,18 @@ spec:
 - A write-only open after another writer's change shows the old version through the buffer
   (its content and size) until its save fails with `ESTALE`.
 - A rewrite is sent whole when the file was not read through this mount, when one of its
-  chunks was evicted from the cache before the `O_TRUNC`, or when it is rewritten in place
-  without truncation. A second rewrite of a large file right after the first downloads it
-  again: the mount keeps its own saves in the cache only up to `whole_file_max_bytes`.
-- Each save of a large file writes a full new object on the server (copied inside object
-  storage, not sent by the mount), so a database committing often costs object-storage work,
-  not network.
+  ranges was evicted from the cache before the `O_TRUNC`, or when it is rewritten in place
+  without truncation.
+- Files of 8 MiB or less are cached by version: after a small change by another mount, the
+  next read downloads such a file whole again (at most 8 MiB).
+- A file over about 4 GiB is copied through read and write (a full upload), not by
+  reference: one `copy_file_range` reply cannot carry its size. git, rsync and Python 3.13
+  and older always write their copies.
+- A save of a large file writes only the 4 MiB chunks it touches. A database committing in one
+  place costs about one chunk, but writes scattered over a file rewrite every block they touch
+  (256 random 4 KiB writes into 1 GiB touch about 162 of its 256 blocks, about 650 MiB of
+  object storage, none of it sent by the mount), and an insert near the top of a file rewrites
+  every later block.
 
 ## Mount benchmark
 
@@ -926,8 +970,8 @@ the cold read 0.75 s.
 
 What the request counts rest on:
 
-- A range chunk is fetched once: concurrent reads of the same chunk (the kernel's 128 KiB
-  pieces in flight, a read-ahead) join one request, and each chunk gets at most one
+- A range is fetched once: concurrent reads of the same range (the kernel's 128 KiB
+  pieces in flight, a read-ahead) join one request, and each range gets at most one
   read-ahead. Before this, a cold 50 MB read sent 166–182 ranges for 50 chunks.
 - A repeat recursive walk leaves content out of its subtree pages while the content cache
   has evicted nothing since the walk that brought the content; unchanged files open from

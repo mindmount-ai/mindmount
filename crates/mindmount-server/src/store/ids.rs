@@ -23,7 +23,7 @@ impl TenantId {
 }
 
 /// The hyphenated UUID. Row-level security compares `mindmount.tenant` with this text, and
-/// blob keys and advisory lock keys embed it, so it must stay exactly `Uuid`'s form.
+/// chunk keys and advisory lock keys embed it, so it must stay exactly `Uuid`'s form.
 impl fmt::Display for TenantId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)

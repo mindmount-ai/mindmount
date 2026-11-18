@@ -12,10 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use fuser::{
-    BsdFileFlags, Errno as FuseErrno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Notifier, OpenFlags, RenameFlags,
-    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    BsdFileFlags, CopyFileRangeFlags, Errno as FuseErrno, FileAttr, FileHandle, FileType,
+    Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Notifier,
+    OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use tokio::runtime::Handle;
 
@@ -528,6 +528,36 @@ impl Filesystem for Mindmount {
         let data = Bytes::copy_from_slice(data);
         self.respond(reply, move |core| async move {
             core.write(fh.into(), offset, data).await
+        });
+    }
+
+    /// Chunked-storage spec, "6. The mount": a whole-file copy is one copy request by
+    /// reference; every other call is `EOPNOTSUPP`, so the kernel copies it through read and
+    /// write. Never `ENOSYS`, which would turn copies off for the connection.
+    fn copy_file_range(
+        &self,
+        _req: &Request,
+        ino_in: INodeNo,
+        fh_in: FileHandle,
+        offset_in: u64,
+        ino_out: INodeNo,
+        fh_out: FileHandle,
+        offset_out: u64,
+        len: u64,
+        _flags: CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        self.respond(reply, move |core| async move {
+            core.copy_file_range(
+                ino_in.into(),
+                fh_in.into(),
+                offset_in,
+                ino_out.into(),
+                fh_out.into(),
+                offset_out,
+                len,
+            )
+            .await
         });
     }
 

@@ -247,6 +247,7 @@ mod tests {
             key: Uuid::new_v4(),
             sent_len: state.size(),
             kind,
+            with_manifest: false,
         });
     }
 
