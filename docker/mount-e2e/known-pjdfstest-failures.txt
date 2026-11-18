@@ -1,5 +1,5 @@
 # pjdfstest failures the mount is expected to have, one per line: <dir>/<file>.t:<n>  # <reason>.
-# Reasons (README "Mount limitations"; spec "Folders", "Links", "Permissions and modes"):
+# Reasons (docs/mount.md "Limitations"; spec "Folders", "Links", "Permissions and modes"):
 #   modes not stored    chmod succeeds and is not stored; modes come from can_write.
 #   owners not stored   chown succeeds and is not stored; every entry shows --uid/--gid,
 #                       so tests that hand a folder to another user then act as that user fail.

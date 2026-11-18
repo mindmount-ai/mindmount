@@ -104,7 +104,7 @@ apps/mindmount/
 - Stateless; scales horizontally. State lives in Postgres and object storage; the only state
   in memory is the change feed's folder subscriptions, which a mount sends again to whichever
   instance it reconnects to. Several instances may
-  share one database and one bucket (see "Background jobs" and the README's "Several instances").
+  share one database and one bucket (see "Background jobs" and "Several instances" in docs/production.md).
 - `/health` is liveness. `/ready` answers `200 {"status":"ready"}`, or
   `503 {"status":"shutting_down"}` once shutdown starts; it reads only the shutdown flag. On shutdown
   the instance keeps serving for `shutdown_drain_secs` (default 5) with `/ready` at 503 and
