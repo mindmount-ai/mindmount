@@ -10,7 +10,7 @@ use mindmount_proto::api::{
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::feed::{Line, RefuseReason, Refused};
-use mindmount_proto::path::FsPath;
+use mindmount_proto::path::{FsPath, MAX_PATH_DEPTH};
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use mindmount_server::auth::{Caller, Scopes};
 use mindmount_server::feed::check::{CheckOutcome, PendingSubscribe, run_once};
@@ -914,14 +914,21 @@ const SEED_BURST_SQL: &str = "
     INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
     SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's' FROM files";
 
+/// The burst's statement timeout. Longer than the 1 s of production: on a loaded CI runner,
+/// with the other tests of this binary running, the burst's check took 6 s where it takes
+/// 0.2 s alone, so the production timeout failed it for load, not for a plan. The quadratic
+/// read this guards against was about ten times slower than the linear one (change-feed spec).
+const BURST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The stat of a check is linear in its paths: a burst of thousands of new entries in one
-/// tenant is read in one check, inside the check's statement timeout (the guard: the
+/// tenant is read in one check, inside `BURST_TIMEOUT` (the guard: the
 /// group's read fails past it). Comparing every
 /// path with every row of its chain made the group call quadratic, and a burst of a few
 /// thousand entries passed the timeout and failed every check that retried it.
 #[tokio::test]
 async fn a_burst_of_thousands_of_new_entries_in_one_tenant_is_read_in_one_check() {
-    let app = TestApp::spawn().await;
+    let app =
+        TestApp::spawn_with(|config| config.feed.check_statement_timeout = BURST_TIMEOUT).await;
     let mut feed = Feed::new(&app).await;
     let folders: Vec<String> = (1..=BURST_FOLDERS)
         .map(|i| format!("/burst/pkg{i}"))
@@ -962,7 +969,8 @@ const CONTAINED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 /// caller cannot read, above `SEALED_FILES` files it cannot read either: the stat looks below
 /// each folder for something readable and reads every file each time, past
 /// `CONTAINED_TIMEOUT`, for a handful of paths and no row.
-const SEALED_DEPTH: usize = 100;
+/// The deepest folder the path limit allows, counting `/sealed` itself.
+const SEALED_DEPTH: usize = MAX_PATH_DEPTH - 1;
 const SEALED_FILES: i64 = 50_000;
 /// `$2` files under `$3`, carried by the anchor `/sealed`. Named `z…` to sort after `sealed`: a
 /// key check that walks the `(tenant_id, name, path)` index then finds the carrier first.

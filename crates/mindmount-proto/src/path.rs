@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_SEGMENT_BYTES: usize = 255;
+/// Deepest path, in segments. The byte limit alone allows ~2000 one-letter segments, and
+/// `ancestors` builds a string per level, so a hostile path would cost quadratic memory.
+pub const MAX_PATH_DEPTH: usize = 128;
 
 /// Characters escaped inside one URL path segment.
 const SEGMENT_ESCAPES: &AsciiSet = &CONTROLS
@@ -38,6 +41,8 @@ pub enum PathError {
     NotAbsolute,
     #[error("path is longer than {MAX_PATH_BYTES} bytes")]
     TooLong,
+    #[error("path is deeper than {MAX_PATH_DEPTH} segments")]
+    TooDeep,
     #[error("a path segment is longer than {MAX_SEGMENT_BYTES} bytes")]
     SegmentTooLong,
     #[error("path contains an empty segment")]
@@ -82,8 +87,13 @@ impl FsPath {
         if raw.ends_with('/') {
             return Err(PathError::TrailingSlash);
         }
+        let mut depth = 0;
         for segment in raw[1..].split('/') {
             validate_segment(segment)?;
+            depth += 1;
+        }
+        if depth > MAX_PATH_DEPTH {
+            return Err(PathError::TooDeep);
         }
         Ok(())
     }
@@ -124,6 +134,11 @@ impl FsPath {
 
     pub fn name(&self) -> &str {
         self.0.rsplit('/').next().unwrap_or("")
+    }
+
+    /// The number of segments; the root has none.
+    pub fn depth(&self) -> usize {
+        self.segments().count()
     }
 
     pub fn segments(&self) -> impl Iterator<Item = &str> {
@@ -205,12 +220,16 @@ impl FsPath {
         FsPath(format!("{base}{rest}"))
     }
 
-    /// `rebase`, refused when the result would exceed `MAX_PATH_BYTES`. A short path reached
-    /// through a link to a deep folder can rebase past the limit.
+    /// `rebase`, refused when the result would exceed `MAX_PATH_BYTES` or `MAX_PATH_DEPTH`. A
+    /// short path reached through a link to a deep folder can rebase past either limit, and a
+    /// path over them could not be read back from the database (`parse` refuses it).
     pub fn try_rebase(&self, from: &FsPath, to: &FsPath) -> Result<FsPath, PathError> {
         let rebased = self.rebase(from, to);
         if rebased.0.len() > MAX_PATH_BYTES {
             return Err(PathError::TooLong);
+        }
+        if rebased.depth() > MAX_PATH_DEPTH {
+            return Err(PathError::TooDeep);
         }
         Ok(rebased)
     }
@@ -333,6 +352,23 @@ mod tests {
     }
 
     #[test]
+    fn try_rebase_refuses_a_result_deeper_than_the_limit() {
+        let deep = |depth: usize| p(&format!("/{}", vec!["d"; depth].join("/")));
+        // "/l/x" has one segment below the link; the target has `MAX_PATH_DEPTH - 1` or more.
+        let linked = p("/l/x");
+        assert_eq!(
+            linked
+                .try_rebase(&p("/l"), &deep(MAX_PATH_DEPTH - 1))
+                .map(|path| path.depth()),
+            Ok(MAX_PATH_DEPTH)
+        );
+        assert_eq!(
+            linked.try_rebase(&p("/l"), &deep(MAX_PATH_DEPTH)),
+            Err(PathError::TooDeep)
+        );
+    }
+
+    #[test]
     fn parses_valid_paths() {
         assert_eq!(p("/").as_str(), "/");
         assert_eq!(p("/a/b.md").as_str(), "/a/b.md");
@@ -353,6 +389,15 @@ mod tests {
         );
         let long = format!("/{}", vec!["y".repeat(200); 25].join("/"));
         assert_eq!(FsPath::parse(&long), Err(PathError::TooLong));
+    }
+
+    #[test]
+    fn depth_limit_is_inclusive() {
+        let at_limit = format!("/{}", vec!["a"; MAX_PATH_DEPTH].join("/"));
+        let over = format!("/{}", vec!["a"; MAX_PATH_DEPTH + 1].join("/"));
+        assert!(FsPath::parse(&at_limit).is_ok());
+        assert_eq!(FsPath::parse(&over), Err(PathError::TooDeep));
+        assert_eq!(FsPath::try_from(over), Err(PathError::TooDeep));
     }
 
     #[test]

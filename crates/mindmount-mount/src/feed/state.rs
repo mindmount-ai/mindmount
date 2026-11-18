@@ -7,6 +7,22 @@ use std::time::{Duration, Instant};
 use mindmount_proto::feed::{EndReason, RefuseReason, Refused};
 use mindmount_proto::path::FsPath;
 
+/// `subscribes` with no message naming more than `max_folders` folders: a larger one is split
+/// into several from the same cursor, which the server treats as one (its subscribes from one
+/// cursor merge).
+pub fn in_messages(subscribes: Vec<Subscribe>, max_folders: usize) -> Vec<Subscribe> {
+    let size = max_folders.max(1);
+    subscribes
+        .into_iter()
+        .flat_map(|(cursor, folders)| {
+            folders
+                .chunks(size)
+                .map(|part| (cursor.clone(), part.to_vec()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Folders subscribed at once, until `hello` names the server's `max_folders`.
 pub const DEFAULT_MAX_FOLDERS: usize = 2_000;
 /// A subscription ends this long after its folder's last use, until `hello` names the server's
@@ -185,6 +201,13 @@ impl FeedState {
             next_number: 0,
             unstarted: HashMap::new(),
         }
+    }
+
+    /// The most folders one subscribe or unsubscribe message may name: the server's
+    /// `max_folders` (the default until `hello`). The server ends a connection whose message
+    /// names more than twice that, and a resubscribe of every tracked folder can.
+    pub fn max_folders(&self) -> usize {
+        self.max_folders
     }
 
     pub fn freshness(&self) -> Duration {
@@ -600,6 +623,20 @@ mod tests {
     }
 
     /// A feed on connection 1 that received `hello` at `at`.
+    #[test]
+    fn a_large_subscribe_is_split_into_messages_of_at_most_max_folders() {
+        let folders: Vec<FsPath> = (0..5)
+            .map(|index| FsPath::parse(&format!("/f{index}")).unwrap())
+            .collect();
+        let split = in_messages(vec![("c".to_owned(), folders.clone())], 2);
+        let sizes: Vec<usize> = split.iter().map(|(_, part)| part.len()).collect();
+        assert_eq!(sizes, [2, 2, 1]);
+        assert!(split.iter().all(|(cursor, _)| cursor == "c"));
+        let rejoined: Vec<FsPath> = split.into_iter().flat_map(|(_, part)| part).collect();
+        assert_eq!(rejoined, folders);
+        assert!(in_messages(Vec::new(), 2).is_empty());
+    }
+
     fn started(max_folders: u32, at: Instant) -> FeedState {
         let mut feed = FeedState::new(SECOND);
         feed.on_reconnect(1);

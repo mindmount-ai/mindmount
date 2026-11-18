@@ -151,9 +151,12 @@ fn api_errno(status: u16, error: Option<&ApiError>, op: Op) -> Errno {
         Some(ErrorCode::TooLarge) => Errno::EFBIG,
         Some(ErrorCode::InvalidPath | ErrorCode::InvalidRequest) => Errno::EINVAL,
         Some(ErrorCode::VersionConflict) => conflict(),
-        Some(ErrorCode::ContentMismatch | ErrorCode::Unavailable | ErrorCode::Internal) => {
-            Errno::EIO
-        }
+        Some(
+            ErrorCode::ContentMismatch
+            | ErrorCode::DeltaTooComplex
+            | ErrorCode::Unavailable
+            | ErrorCode::Internal,
+        ) => Errno::EIO,
         None => match status {
             404 => Errno::ENOENT,
             401 | 403 => Errno::EACCES,
@@ -183,7 +186,9 @@ pub fn is_no_answer(error: &ClientError) -> bool {
 impl From<PathError> for Errno {
     fn from(error: PathError) -> Self {
         match error {
-            PathError::TooLong | PathError::SegmentTooLong => Errno::ENAMETOOLONG,
+            PathError::TooLong | PathError::TooDeep | PathError::SegmentTooLong => {
+                Errno::ENAMETOOLONG
+            }
             PathError::NotAbsolute
             | PathError::EmptySegment
             | PathError::DotSegment

@@ -18,6 +18,9 @@ pub enum ErrorCode {
     TooLarge,
     /// The content does not have the expected content hash the request carried.
     ContentMismatch,
+    /// A delta holds more COPY commands than `delta::MAX_DELTA_COPIES`; a full upload of the
+    /// same content is accepted.
+    DeltaTooComplex,
     Unavailable,
     Internal,
 }
@@ -29,6 +32,7 @@ crate::names::wire_names!(ErrorCode, "error code", {
     IsADirectory => "is_a_directory", LinkLoop => "link_loop",
     ExternalKeyConflict => "external_key_conflict", VersionConflict => "version_conflict",
     TooLarge => "too_large", ContentMismatch => "content_mismatch",
+    DeltaTooComplex => "delta_too_complex",
     Unavailable => "unavailable", Internal => "internal",
 });
 
@@ -63,7 +67,7 @@ mod tests {
     }
 
     /// Every variant. A new variant needs a line here and a bump of the length.
-    const ALL_CODES: [ErrorCode; 15] = [
+    const ALL_CODES: [ErrorCode; 16] = [
         ErrorCode::InvalidPath,
         ErrorCode::InvalidRequest,
         ErrorCode::Unauthenticated,
@@ -77,6 +81,7 @@ mod tests {
         ErrorCode::VersionConflict,
         ErrorCode::TooLarge,
         ErrorCode::ContentMismatch,
+        ErrorCode::DeltaTooComplex,
         ErrorCode::Unavailable,
         ErrorCode::Internal,
     ];

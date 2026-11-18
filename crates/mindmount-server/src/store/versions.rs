@@ -79,11 +79,23 @@ fn no_version_written() -> AppError {
     AppError::internal("a version's file row was not found where its write left it")
 }
 
+/// The content a version copies from a node row `n`, by the read rule: inline bytes, or the
+/// node's text as bytes, and none for a file in chunks (its manifest is copied instead). One
+/// literal, so every statement that copies a node into a version states the rule once.
+macro_rules! version_content_sql {
+    () => {
+        "CASE WHEN n.chunk_ids IS NULL
+              THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END"
+    };
+}
+pub(crate) use version_content_sql;
+
 /// One statement: `previous` ends the version the node pointed at (`$12`) as of this change
 /// if it is still current; `inserted` copies the node's content from its row (inline bytes,
 /// or its manifest); `pointer` points the node at the new version. A version
 /// that ends at its start (`$11`) is superseded by its own change.
-const RECORD_VERSION_SQL: &str = "WITH previous AS (
+const RECORD_VERSION_SQL: &str = concat!(
+    "WITH previous AS (
          UPDATE versions SET superseded_by = $2,
                 expires_at = now() + make_interval(days => window_days)
          WHERE tenant_id = $1 AND change_id = $12 AND superseded_by IS NULL
@@ -92,8 +104,9 @@ const RECORD_VERSION_SQL: &str = "WITH previous AS (
                                chunk_ids, content_blocks, content_hash, size_bytes,
                                window_days, policy_node_id, updated_at, superseded_by, expires_at)
          SELECT $1, $2, $3, $4, $5, $6,
-                CASE WHEN n.chunk_ids IS NULL
-                     THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
+                ",
+    version_content_sql!(),
+    ",
                 n.chunk_ids, n.content_blocks, $7, $8, $9, $10, now(),
                 CASE WHEN $11 THEN $2::bigint END,
                 CASE WHEN $11 THEN now() + make_interval(days => $9) END
@@ -104,7 +117,8 @@ const RECORD_VERSION_SQL: &str = "WITH previous AS (
          UPDATE nodes SET history_change_id = i.change_id
          FROM inserted i WHERE nodes.tenant_id = $1 AND nodes.id = $3
      )
-     SELECT count(*) FROM inserted";
+     SELECT count(*) FROM inserted"
+);
 
 /// `RECORD_VERSION_SQL` for a delete version: no content, and no pointer (the row is gone).
 const RECORD_DELETE_VERSION_SQL: &str = "WITH previous AS (
@@ -185,7 +199,8 @@ pub async fn record_versions(
 /// bytes, or its manifest; nothing for a delete); `pointer` points each node
 /// but a deleted one at its new version. A version that ends at its start (`ends`) is
 /// superseded by its own change.
-pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
+pub const RECORD_VERSIONS_SQL: &str = concat!(
+    "WITH r AS (
          SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[], $5::text[], $6::text[],
                               $7::bytea[], $8::bigint[], $9::int[], $10::uuid[], $11::bool[],
                               $12::bigint[])
@@ -201,8 +216,9 @@ pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
                                chunk_ids, content_blocks, content_hash, size_bytes,
                                window_days, policy_node_id, updated_at, superseded_by, expires_at)
          SELECT $1, r.change_id, r.node_id, r.path, r.parent_path, r.kind,
-                CASE WHEN n.chunk_ids IS NULL
-                     THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
+                ",
+    version_content_sql!(),
+    ",
                 n.chunk_ids, n.content_blocks, r.hash, r.size, r.window_days,
                 r.policy_node_id, now(),
                 CASE WHEN r.ends THEN r.change_id END,
@@ -216,7 +232,8 @@ pub const RECORD_VERSIONS_SQL: &str = "WITH r AS (
          FROM inserted i
          WHERE nodes.tenant_id = $1 AND nodes.id = i.node_id AND i.kind <> 'delete'
      )
-     SELECT count(*) FROM inserted";
+     SELECT count(*) FROM inserted"
+);
 
 /// What `try_merge` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,7 +279,8 @@ pub async fn try_merge(
 
 /// The merge rule is the `target` condition; the old chunk ids are read there, in the
 /// statement that replaces them, under the version's row lock.
-pub const MERGE_SQL: &str = "WITH target AS (
+pub const MERGE_SQL: &str = concat!(
+    "WITH target AS (
          SELECT v.change_id, v.chunk_ids AS old_ids FROM versions v
          JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
          WHERE v.tenant_id = $1 AND v.change_id = $2 AND v.node_id = $4
@@ -271,14 +289,16 @@ pub const MERGE_SQL: &str = "WITH target AS (
          FOR UPDATE OF v
      )
      UPDATE versions v
-     SET content = CASE WHEN n.chunk_ids IS NULL
-                        THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
+     SET content = ",
+    version_content_sql!(),
+    ",
          chunk_ids = n.chunk_ids, content_blocks = n.content_blocks,
          content_hash = n.content_hash,
          size_bytes = n.size_bytes, updated_at = now()
      FROM target t, nodes n
      WHERE v.tenant_id = $1 AND v.change_id = t.change_id AND n.tenant_id = $1 AND n.id = $4
-     RETURNING t.old_ids";
+     RETURNING t.old_ids"
+);
 
 /// A save that may merge into its file's newest version, for `try_merge_many`.
 #[derive(Debug, Clone, Copy)]
@@ -323,7 +343,8 @@ pub async fn try_merge_many(
 
 /// The merge rule is the `target` condition, per item; the old chunk ids are read there, in
 /// the statement that replaces them, under the version's row lock.
-pub const MERGE_MANY_SQL: &str = "WITH m AS (
+pub const MERGE_MANY_SQL: &str = concat!(
+    "WITH m AS (
          SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[]) AS m(newest, node_id, actor)
      ), target AS (
          SELECT v.change_id, v.node_id, v.chunk_ids AS old_ids FROM m
@@ -334,15 +355,17 @@ pub const MERGE_MANY_SQL: &str = "WITH m AS (
          FOR UPDATE OF v
      )
      UPDATE versions v
-     SET content = CASE WHEN n.chunk_ids IS NULL
-                        THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
+     SET content = ",
+    version_content_sql!(),
+    ",
          chunk_ids = n.chunk_ids, content_blocks = n.content_blocks,
          content_hash = n.content_hash,
          size_bytes = n.size_bytes, updated_at = now()
      FROM target t, nodes n
      WHERE v.tenant_id = $1 AND v.change_id = t.change_id AND n.tenant_id = $1
        AND n.id = t.node_id
-     RETURNING t.node_id, t.old_ids";
+     RETURNING t.node_id, t.old_ids"
+);
 
 /// A file whose newest version a change ends, for `end_newest_many`.
 #[derive(Debug, Clone, Copy)]

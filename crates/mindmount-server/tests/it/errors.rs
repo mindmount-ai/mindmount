@@ -182,6 +182,21 @@ async fn an_invalid_query_path_answers_invalid_path() {
     }
 }
 
+/// A path of 129 segments is refused like any other invalid path.
+#[tokio::test]
+async fn a_path_deeper_than_128_segments_is_invalid() {
+    let app = TestApp::spawn().await;
+    let deep = format!("/{}", vec!["d"; 129].join("/"));
+    let response = app
+        .root()
+        .request(Method::GET, &format!("/v1/tree?path={deep}"))
+        .send()
+        .await
+        .unwrap();
+    let error = common::assert_refused(response, 400, ErrorCode::InvalidPath).await;
+    assert_eq!(error.message, "path is deeper than 128 segments");
+}
+
 /// axum's own rejections answer in plain text with their own statuses; every one must be
 /// the API's JSON error with the request id, 400 or 413 as the OpenAPI document says.
 #[tokio::test]

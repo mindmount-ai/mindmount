@@ -15,6 +15,7 @@ use super::node::{HistoryFlag, NodeRow};
 use super::resolver::Resolved;
 use super::sql_count;
 use super::subtree::SubtreeRow;
+use super::versions::version_content_sql;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 
@@ -645,7 +646,8 @@ async fn insert_baselines(
 /// The baselines, one statement: the version each file's pointer names is ended by the
 /// baseline's change if it is still current, and each baseline copies the file's content
 /// from its row, which the caller holds.
-const INSERT_BASELINES_SQL: &str = "WITH b AS (
+const INSERT_BASELINES_SQL: &str = concat!(
+    "WITH b AS (
          SELECT * FROM unnest($2::uuid[], $3::bigint[], $4::text[], $5::text[],
                               $6::timestamptz[])
              AS b(node_id, change_id, path, parent_path, changed_at)
@@ -661,14 +663,16 @@ const INSERT_BASELINES_SQL: &str = "WITH b AS (
                                chunk_ids, content_blocks, content_hash, size_bytes,
                                window_days, policy_node_id, updated_at)
          SELECT $1, b.change_id, b.node_id, b.path, b.parent_path, 'baseline',
-                CASE WHEN n.chunk_ids IS NULL
-                     THEN coalesce(n.content_bytes, convert_to(n.content_text, 'UTF8')) END,
+                ",
+    version_content_sql!(),
+    ",
                 n.chunk_ids, n.content_blocks, n.content_hash, n.size_bytes, $7, $8,
                 b.changed_at
          FROM b JOIN nodes n ON n.tenant_id = $1 AND n.id = b.node_id
          RETURNING 1
      )
-     SELECT count(*) FROM inserted";
+     SELECT count(*) FROM inserted"
+);
 
 /// The folder a path is in, as `versions.parent_path` stores it.
 pub(crate) fn parent_path(path: &FsPath) -> &str {

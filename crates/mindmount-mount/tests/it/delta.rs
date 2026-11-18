@@ -11,6 +11,7 @@ use mindmount_mount::attr::{Fh, Ino};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{OpenMode, SetAttr};
+use mindmount_proto::delta::MAX_DELTA_COPIES;
 
 const MIB: usize = 1024 * 1024;
 /// Large enough that a small change is far below half of it, and over the inline limit.
@@ -496,4 +497,29 @@ async fn a_file_saved_by_a_delta_reads_back_whole() {
     assert_eq!(h.counts().since(&before)[RequestKind::Patch], 1);
     h.core.release(opened.fh).await;
     assert_same_bytes(&h.read_file("/f.bin").await.unwrap(), &model, "read back");
+}
+
+/// A delta of more COPY commands than the server accepts is never sent: the save is one full
+/// upload (the server would refuse the delta, and the save would fail with `EIO`).
+#[tokio::test]
+async fn a_save_with_more_copies_than_the_server_accepts_is_a_full_upload() {
+    let (h, _proxy) = Harness::behind_proxy().await;
+    let (mut model, ino) = seeded(&h).await;
+    let counts = h.counts();
+    let opened = h.core.open(ino, read_write()).await.unwrap();
+    // One changed byte at every second offset: a COPY of one byte between each pair.
+    let writes = usize::try_from(MAX_DELTA_COPIES).unwrap() + 4;
+    for index in 0..writes {
+        write(&h, opened.fh, 2 * index, b"\0", &mut model).await;
+    }
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    let used = h.counts().since(&counts);
+    assert_eq!(
+        (used[RequestKind::Patch], used[RequestKind::Put]),
+        (0, 1),
+        "{used}"
+    );
+    assert_same_bytes(&h.server_bytes("/f.bin").await, &model, "server");
 }

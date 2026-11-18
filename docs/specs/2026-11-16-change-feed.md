@@ -881,7 +881,7 @@ connection reads a subscribe's cursor, closes it with 1011. The closing frames g
 | Setting | Default | Meaning |
 |---|---|---|
 | `feed.max_connections` | 10,000 | Feeds one instance serves; one more is answered `503`. 0 refuses every feed. |
-| `feed.max_folders` | 2,000 | Folders one feed may subscribe; one more is refused with `limit`. |
+| `feed.max_folders` | 2,000 | Folders one feed may subscribe; one more is refused with `limit`. A message naming more than twice this ends the connection (1002); the mount splits its messages at this value. A cursor over 8 KiB is answered `start_over`. |
 | `feed.check_interval_ms` | 250 | From the start of one check to the start of the next (at least 1). |
 | `feed.idle_secs` | 20 | Sent in `hello`: how long the mount keeps an unused folder subscribed. |
 | `feed.connection_age_min_secs`, `feed.connection_age_max_secs` | 600, 900 | Each feed lives a random time between the two (min at most max). |

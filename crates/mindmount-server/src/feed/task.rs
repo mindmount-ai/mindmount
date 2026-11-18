@@ -295,8 +295,9 @@ impl CheckTask {
             } => self.add_pending(conn, folders, cursor),
             Command::Unsubscribe { conn, folders } => {
                 self.hub.unsubscribe(conn, &folders);
+                let dropped: HashSet<&FsPath> = folders.iter().collect();
                 for pending in self.pending.iter_mut().filter(|p| p.conn == conn) {
-                    pending.folders.retain(|folder| !folders.contains(folder));
+                    pending.folders.retain(|folder| !dropped.contains(folder));
                 }
                 self.pending.retain(|pending| !pending.folders.is_empty());
             }

@@ -570,7 +570,10 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     A save moves the base to the answered version; what is held stays held. A `422
     content_mismatch` on a delta is a mount bug: a line in `/.mindmount/errors` names the
     base, the expected hash and the refused key, and one full upload follows (same
-    `If-Match`, new key), so the save itself succeeds.
+    `If-Match`, new key), so the save itself succeeds. A delta of more than 65,536 `COPY`
+    commands (`MAX_DELTA_COPIES`) is not sent: the save is a full upload, and a rewrite delta
+    the server refuses with `422 delta_too_complex` is sent whole the same way, with no error
+    line.
   - A file dirty only from an open with `O_TRUNC`, a plain create or a `truncate` is
     saved at its last `release`, because the shell's `>` closes a duplicate descriptor
     before the command writes. So `echo two > f` records one change on the
@@ -1006,7 +1009,7 @@ has no fixed capacity, and tools that check free space before writing then go ah
 | `412` on a save or move | `ESTALE` (+ error line) |
 | `412` on an exclusive create | `EEXIST` |
 | `409`, wrong kind in the way | `ENOTDIR` / `EISDIR` / `EEXIST`, by operation |
-| `400`, invalid name or path | `EINVAL` / `ENAMETOOLONG` |
+| `400`, invalid name or path (a name or path too long, or a path deeper than 128 segments, is `ENAMETOOLONG`) | `EINVAL` / `ENAMETOOLONG` |
 | `413` | `EFBIG` |
 | `401` | re-read token, retry once; then `EACCES` (+ error line) |
 | `5xx`, connection error | `EIO` (+ error line) |

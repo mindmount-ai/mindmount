@@ -28,6 +28,16 @@ pub const CHECK_SAVEPOINT: &str = "feed_check";
 /// SQLSTATE class 22, data exception: Postgres's `pg_snapshot` input refused the text.
 const DATA_EXCEPTION_CLASS: &str = "22";
 
+/// Longest cursor text a mount may send. A real snapshot is `xmin:xmax:xip,...` with a short
+/// list of in-flight transactions; the limit keeps a hostile mount from making Postgres parse
+/// a message-sized string for each subscribe. A longer cursor is answered like one Postgres
+/// refuses: `start_over`, and nothing reaches the database.
+const MAX_CURSOR_BYTES: usize = 8 * 1024;
+
+fn within_cursor_limit(text: &str) -> bool {
+    text.len() <= MAX_CURSOR_BYTES
+}
+
 /// A Postgres snapshot (`pg_snapshot`, `xmin:xmax:xip,...`) as text: the feed cursor. It
 /// comes only from Postgres, as a check's snapshot or through `parse`'s cast, so every value
 /// is one the `pg_snapshot` input accepts.
@@ -39,6 +49,9 @@ impl FeedSnapshot {
     /// refuses it: a cursor the mount sent that is not a snapshot is answered `start_over`,
     /// and never reaches a read.
     pub async fn parse(conn: impl PgExecutor<'_>, text: &str) -> AppResult<Option<Self>> {
+        if !within_cursor_limit(text) {
+            return Ok(None);
+        }
         telemetry::count_feed_statements(1);
         let parsed = sqlx::query_scalar("SELECT $1::pg_snapshot::text")
             .bind(text)
@@ -353,6 +366,20 @@ pub async fn tenant_rows_between(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_of_exactly_the_limit_is_accepted_and_one_byte_more_is_not() {
+        assert!(within_cursor_limit(&"1".repeat(MAX_CURSOR_BYTES)));
+        assert!(!within_cursor_limit(&"1".repeat(MAX_CURSOR_BYTES + 1)));
+    }
+
+    #[tokio::test]
+    async fn a_cursor_over_the_limit_is_not_a_snapshot_and_never_reaches_the_database() {
+        // A pool that cannot connect: the call must answer before using it.
+        let pool = PgPool::connect_lazy("postgres://unreachable.invalid/none").unwrap();
+        let over = "1:".repeat(MAX_CURSOR_BYTES);
+        assert!(FeedSnapshot::parse(&pool, &over).await.unwrap().is_none());
+    }
 
     fn row(op: ChangeOp, is_link: Option<bool>) -> FeedRow {
         let node = NodeId::new_v4();

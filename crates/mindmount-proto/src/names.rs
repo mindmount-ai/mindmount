@@ -101,6 +101,7 @@ mod tests {
             ErrorCode::VersionConflict,
             ErrorCode::TooLarge,
             ErrorCode::ContentMismatch,
+            ErrorCode::DeltaTooComplex,
             ErrorCode::Unavailable,
             ErrorCode::Internal,
         ]);

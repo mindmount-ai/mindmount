@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use mindmount_proto::api::MoveResponse;
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
-use mindmount_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
+use mindmount_proto::path::{FsPath, MAX_PATH_BYTES, MAX_PATH_DEPTH, PathError};
 use mindmount_proto::types::{NodeKind, VersionKind};
 use sqlx::PgConnection;
 
@@ -203,8 +203,9 @@ async fn check_destination_carrier_writable(
     Ok(())
 }
 
-/// Rejects a move whose longest rebased path would exceed `MAX_PATH_BYTES`. A rebase keeps
-/// every segment, so the total length is the only rule it can break.
+/// Rejects a move whose longest or deepest rebased path would exceed `MAX_PATH_BYTES` or
+/// `MAX_PATH_DEPTH`. A rebase keeps every segment, so only these two totals can break a rule;
+/// a path over either could not be read back from the database.
 fn check_rebased_lengths(
     rows: &[SubtreeRow],
     source: &FsPath,
@@ -215,6 +216,10 @@ fn check_rebased_lengths(
     };
     if longest - source.as_str().len() + destination.as_str().len() > MAX_PATH_BYTES {
         return Err(AppError::invalid_path(PathError::TooLong));
+    }
+    let deepest = rows.iter().map(|row| row.path.depth()).max().unwrap_or(0);
+    if deepest - source.depth() + destination.depth() > MAX_PATH_DEPTH {
+        return Err(AppError::invalid_path(PathError::TooDeep));
     }
     Ok(())
 }
@@ -744,6 +749,19 @@ mod tests {
         let at_limit = row(path_under_s(MAX_PATH_BYTES - 1));
         let over = row(path_under_s(MAX_PATH_BYTES));
         assert!(check_rebased_lengths(&[], &source, &destination).is_ok());
+        assert!(check_rebased_lengths(&[at_limit], &source, &destination).is_ok());
+        let error = check_rebased_lengths(&[over], &source, &destination).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+    }
+
+    #[test]
+    fn a_rebase_may_reach_the_depth_limit_but_not_pass_it() {
+        let deep =
+            |depth: usize| FsPath::parse(&format!("/{}", vec!["d"; depth].join("/"))).unwrap();
+        // "/d" -> "/d/d" adds one segment to every moved path.
+        let (source, destination) = (deep(1), deep(2));
+        let at_limit = row(deep(MAX_PATH_DEPTH - 1));
+        let over = row(deep(MAX_PATH_DEPTH));
         assert!(check_rebased_lengths(&[at_limit], &source, &destination).is_ok());
         let error = check_rebased_lengths(&[over], &source, &destination).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidPath);

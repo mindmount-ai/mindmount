@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::shared::{Feed, Link};
+use super::state::in_messages;
 use crate::core::{Inner, KernelCall, MountCore};
 use crate::notify::KernelNotifier;
 
@@ -284,7 +285,8 @@ impl Runner {
             Some(Err(error)) => return self.failed(connection, error, None, false).await,
             None => return lost(false),
         }
-        for (cursor, folders) in resubscribes {
+        let max_folders = self.feed.state().max_folders();
+        for (cursor, folders) in in_messages(resubscribes, max_folders) {
             let subscribe = MountMessage::Subscribe { folders, cursor };
             if let Err(ended) = send(&mut connection, subscribe).await {
                 return Outcome::Ended {
@@ -451,18 +453,18 @@ impl Runner {
     /// Sends the subscribes and unsubscribes that are due; how the connection ended when a
     /// send failed or stalled.
     async fn flush(&self, connection: &mut FeedConnection) -> Result<(), Ended> {
-        let (unsubscribe, subscribes) = {
+        let (unsubscribe, subscribes, max_folders) = {
             let mut state = self.feed.state();
             let unsubscribe = state.due_unsubscribes(Instant::now());
-            (unsubscribe, state.take_subscribes())
+            (unsubscribe, state.take_subscribes(), state.max_folders())
         };
-        if !unsubscribe.is_empty() {
+        for folders in unsubscribe.chunks(max_folders.max(1)) {
             let message = MountMessage::Unsubscribe {
-                folders: unsubscribe,
+                folders: folders.to_vec(),
             };
             send(connection, message).await?;
         }
-        for (cursor, folders) in subscribes {
+        for (cursor, folders) in in_messages(subscribes, max_folders) {
             let message = MountMessage::Subscribe { folders, cursor };
             send(connection, message).await?;
         }
