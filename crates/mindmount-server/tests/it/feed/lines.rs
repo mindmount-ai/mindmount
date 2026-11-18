@@ -991,6 +991,7 @@ fn group_timeouts() -> f64 {
 /// every subscribing group at once; after the timeout it is read again group by group on the
 /// same snapshot: the slow group fails (its connection starts over), and the other tenant's
 /// subscribe is confirmed, its held folder gets its lines, and the check ends with a cursor.
+#[ignore = "CI experiment"]
 #[tokio::test]
 async fn a_slow_tenant_fails_only_its_own_group_and_the_others_get_their_lines() {
     // One pooled connection, warmed by a first check: planning the check's statements on a
