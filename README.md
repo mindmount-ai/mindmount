@@ -20,8 +20,8 @@ and the other does not, and `mindmount history` shows who changed what. No timin
 ![Two agents mount the same folder; one sees /finance, the other does not](docs/assets/demo.svg)
 -->
 
-> **Pre-release.** mindmount works today on Linux. Interfaces may still change, and there are
-> no release binaries yet: you build it from source.
+> **Pre-release.** Interfaces may still change, and there are no release binaries yet: you
+> build it from source.
 
 ## Why mindmount
 
@@ -154,7 +154,7 @@ flowchart LR
 |---|---|---|---|---|---|
 | Built for | A team of agents sharing files | One machine | Objects for any app | Code that people review and merge | One agent's state |
 | Where data lives | Postgres and an S3-compatible store | The machine's disk | The bucket | A repository in every clone | One SQLite database file |
-| Used as a folder | Linux mount | Yes | Through third-party tools | A checkout | Mount on Linux and macOS |
+| Used as a folder | Mount on Linux (macOS planned) | Yes | Through third-party tools | A checkout | Mount on Linux and macOS |
 | Other access | HTTP API, CLI | Local programs | S3 API | git commands | SDKs (TypeScript, Python, Rust), CLI |
 | Permissions | Per folder or file, per user, group or tenant | Unix users and modes | Bucket and IAM policies | Per repository, set by the hosting service | Each agent works in its own database file |
 | Record of changes | Audit log of every change | None | Access logs, depending on the provider | Commits, with their author | Tool calls and file operations, queried with SQL |
@@ -162,14 +162,14 @@ flowchart LR
 
 Unlike git, a save in mindmount lands as it happens, with no commit or merge step.
 
-**Does it run on macOS?** The server and the CLI do. The mount is Linux only for now; on a Mac,
-mount inside a Linux container, as the playground does.
+**Does it run on macOS?** The server and the CLI do. A macOS mount is planned (see
+[Feature & Status](#feature--status)); until then, mount inside a Linux container, as the
+playground does.
 
 ## Status and limitations
 
 - **Pre-release.** Interfaces may change. There are no release binaries or published images
   yet; build from source.
-- **Linux mount only.** No macOS or Windows mount yet.
 - **The mount is not a local disk.** No executable bits (run scripts with their interpreter),
   no hard links, and a save that loses a race with another writer fails rather than making a
   conflict copy. Some cache and editor-swap names, such as `__pycache__` and `*.swp`, are
