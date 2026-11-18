@@ -1009,7 +1009,7 @@ has no fixed capacity, and tools that check free space before writing then go ah
 | `412` on a save or move | `ESTALE` (+ error line) |
 | `412` on an exclusive create | `EEXIST` |
 | `409`, wrong kind in the way | `ENOTDIR` / `EISDIR` / `EEXIST`, by operation |
-| `400`, invalid name or path (a name or path too long, or a path deeper than 64 segments, is `ENAMETOOLONG`) | `EINVAL` / `ENAMETOOLONG` |
+| `400`, invalid name or path (a name or path too long, or a path deeper than 128 segments, is `ENAMETOOLONG`) | `EINVAL` / `ENAMETOOLONG` |
 | `413` | `EFBIG` |
 | `401` | re-read token, retry once; then `EACCES` (+ error line) |
 | `5xx`, connection error | `EIO` (+ error line) |

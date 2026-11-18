@@ -8,7 +8,7 @@ pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_SEGMENT_BYTES: usize = 255;
 /// Deepest path, in segments. The byte limit alone allows ~2000 one-letter segments, and
 /// `ancestors` builds a string per level, so a hostile path would cost quadratic memory.
-pub const MAX_PATH_DEPTH: usize = 64;
+pub const MAX_PATH_DEPTH: usize = 128;
 
 /// Characters escaped inside one URL path segment.
 const SEGMENT_ESCAPES: &AsciiSet = &CONTROLS

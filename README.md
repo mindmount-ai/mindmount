@@ -349,7 +349,7 @@ Conditional and retried requests:
   `content`; binary files, in Postgres or S3, return metadata only. A prefix read stops at
   the search time budget (`limits.search_time_budget_ms`) with `complete: false`, or answers
   `503` if it found nothing to return yet.
-- A path is at most 4096 bytes and 64 segments deep (`400 invalid_path`; on a mount,
+- A path is at most 4096 bytes and 128 segments deep (`400 invalid_path`; on a mount,
   `ENAMETOOLONG`). A delta holds at most 65,536 `COPY` commands (`422 delta_too_complex`); a
   mount sends the whole file instead. A feed message names at most twice `feed.max_folders`
   folders, and a feed cursor is at most 8 KiB; a longer one answers `start_over`.

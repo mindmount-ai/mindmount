@@ -521,7 +521,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 - **Paths:**
   - Absolute and normalized. Not allowed: `.` or `..`, empty segments, NUL bytes, or a
     trailing slash on a file.
-  - Each segment is at most 255 bytes; the whole path at most 4,096 bytes and 64 segments
+  - Each segment is at most 255 bytes; the whole path at most 4,096 bytes and 128 segments
     (`invalid_path`). A move or a link that would make a path past either limit is refused.
   - In URLs, each segment is percent-encoded UTF-8 and the server decodes exactly once,
     from the raw request URI. An encoded `/` (`%2F`) inside a segment is `invalid_path`.
@@ -1319,7 +1319,7 @@ All limits except the batch caps are configurable, and all apply per instance. D
 | `glob` results | 1,000 |
 | `grep` | 1,000 matches; 50 scopes; 10 s; 200 MB scanned without a literal |
 | Link hops when resolving / link depth when searching | 8 / 4 |
-| Path / segment / depth | 4,096 / 255 bytes / 64 segments |
+| Path / segment / depth | 4,096 / 255 bytes / 128 segments |
 | `COPY` commands per delta | 65,536 (`422 delta_too_complex`) |
 | Feed cursor / folders per feed message | 8 KiB / 2 x `feed.max_folders` |
 | Metadata header / context header | 4 KB / 1 KB |
