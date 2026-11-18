@@ -563,8 +563,13 @@ async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() 
 /// saved on top of it.
 #[tokio::test]
 async fn a_lost_save_retried_after_growing_past_the_whole_file_limit_saves_the_buffer() {
-    const WHOLE_FILE_MAX_BYTES: usize = 8 << 20;
-    let (h, proxy) = Harness::behind_proxy().await;
+    // Over the inline limit, so the save is a direct `PUT`; small enough for the proxy's
+    // 1 s client timeouts.
+    const WHOLE_FILE_MAX_BYTES: usize = 1 << 20;
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.whole_file_max_bytes = WHOLE_FILE_MAX_BYTES as u64;
+    })
+    .await;
     h.put("/big.bin", "v1").await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, truncate_mode()).await.unwrap();
