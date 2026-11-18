@@ -10,7 +10,7 @@ use mindmount_proto::api::{
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::feed::{Line, RefuseReason, Refused};
-use mindmount_proto::path::FsPath;
+use mindmount_proto::path::{FsPath, MAX_PATH_DEPTH};
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use mindmount_server::auth::{Caller, Scopes};
 use mindmount_server::feed::check::{CheckOutcome, PendingSubscribe, run_once};
@@ -962,8 +962,9 @@ const CONTAINED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 /// caller cannot read, above `SEALED_FILES` files it cannot read either: the stat looks below
 /// each folder for something readable and reads every file each time, past
 /// `CONTAINED_TIMEOUT`, for a handful of paths and no row.
-const SEALED_DEPTH: usize = 100;
-const SEALED_FILES: i64 = 50_000;
+/// The deepest folder the path limit allows, counting `/sealed` itself.
+const SEALED_DEPTH: usize = MAX_PATH_DEPTH - 1;
+const SEALED_FILES: i64 = 80_000;
 /// `$2` files under `$3`, carried by the anchor `/sealed`. Named `z…` to sort after `sealed`: a
 /// key check that walks the `(tenant_id, name, path)` index then finds the carrier first.
 const SEED_SEALED_SQL: &str = "
