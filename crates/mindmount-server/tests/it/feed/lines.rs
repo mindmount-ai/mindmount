@@ -927,7 +927,7 @@ static TIMING_SENSITIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 #[tokio::test]
 async fn a_burst_of_thousands_of_new_entries_in_one_tenant_is_read_in_one_check() {
     let _alone = TIMING_SENSITIVE.lock().await;
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_with(|config| config.feed.check_statement_timeout = std::time::Duration::from_secs(30)).await; // DIAG
     let mut feed = Feed::new(&app).await;
     let folders: Vec<String> = (1..=BURST_FOLDERS)
         .map(|i| format!("/burst/pkg{i}"))
@@ -945,6 +945,7 @@ async fn a_burst_of_thousands_of_new_entries_in_one_tenant_is_read_in_one_check(
     let started = std::time::Instant::now();
     let outcome = run_once(&app.state, &mut feed.hub, &feed.since, Vec::new()).await;
     let took = started.elapsed();
+    assert!(took < std::time::Duration::from_millis(900), "DIAG burst check took {took:?}"); // DIAG
 
     let outcome = outcome
         .unwrap_or_else(|error| panic!("the burst's check failed after {took:?}: {error:?}"));
