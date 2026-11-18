@@ -330,6 +330,9 @@ pub struct PendingUpload {
     /// result).
     pub sent_len: u64,
     pub kind: SaveKind,
+    /// The request asked for the written version's manifest (`?manifest`): a retry under the
+    /// key sends the same flag, since a replay answers as the first request was answered.
+    pub with_manifest: bool,
 }
 
 /// The request a save is sent with.
@@ -1285,6 +1288,7 @@ mod tests {
             key: Uuid::new_v4(),
             sent_len: 0,
             kind: SaveKind::Put,
+            with_manifest: false,
         }
     }
 

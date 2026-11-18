@@ -557,6 +557,49 @@ async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() 
     );
 }
 
+/// Server spec: a retry under one key sends the same flags. A save at the whole-file limit
+/// (no `?manifest`) lands with its answer lost, then the buffer grows past the limit: the
+/// retry still asks for no manifest, so the replayed answer decodes, and the newer bytes are
+/// saved on top of it.
+#[tokio::test]
+async fn a_lost_save_retried_after_growing_past_the_whole_file_limit_saves_the_buffer() {
+    const WHOLE_FILE_MAX_BYTES: usize = 8 << 20;
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/big.bin", "v1").await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
+    let mut expected = vec![b'a'; WHOLE_FILE_MAX_BYTES - 1];
+    h.core
+        .write(opened.fh, 0, Bytes::from(expected.clone()))
+        .await
+        .unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(
+        h.core.fsync(opened.fh).await,
+        Err(Errno::EIO),
+        "the response never arrived"
+    );
+    proxy.set(Mode::Pass);
+    let tail = b"grown";
+    h.core
+        .write(opened.fh, expected.len() as u64, Bytes::from_static(tail))
+        .await
+        .unwrap();
+    expected.extend_from_slice(tail);
+    h.core
+        .fsync(opened.fh)
+        .await
+        .expect("the replay, then the newer content");
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    assert!(h.server_bytes("/big.bin").await == expected);
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "no false conflict: {}",
+        h.core.error_log_text()
+    );
+}
+
 /// A save whose response is lost while the file stays open (`Mode::DropResponse`).
 async fn lose_a_save_response(h: &Harness, proxy: &common::proxy::Proxy, path: &str) -> Fh {
     h.put(path, "v1").await;

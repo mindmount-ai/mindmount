@@ -14,7 +14,7 @@ use crate::attr::{Fh, Ino, Kind, file_size};
 use crate::buffer::WriteState;
 use crate::core::file_table::ServedVersion;
 use crate::core::read::ReadSource;
-use crate::core::write::outcome_unknown;
+use crate::core::write::may_have_landed;
 use crate::core::{Binding, Handle, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op};
 use crate::locks::InodeGuard;
@@ -236,16 +236,6 @@ impl MountCore {
         self.inner.meta.lock().invalidate(path);
         self.remote_failure(Op::Save, path, error, RecordOnFailure::Keep)
     }
-}
-
-/// The copy may be on the server: its answer never arrived (a `5xx` after retries, a
-/// timeout, a dropped connection), or a `2xx` arrived that could not be read.
-fn may_have_landed(error: &ClientError) -> bool {
-    outcome_unknown(error)
-        || matches!(
-            error,
-            ClientError::Decode { .. } | ClientError::MissingHeader(_)
-        )
 }
 
 /// A destination the copy may replace: live, of size 0 (nothing written, or a pending

@@ -33,6 +33,16 @@ pub(in crate::core) fn outcome_unknown(error: &ClientError) -> bool {
     matches!(error, ClientError::Api { status, .. } if *status >= 500) || is_no_answer(error)
 }
 
+/// The write may be on the server: its answer never arrived (`outcome_unknown`), or a `2xx`
+/// arrived that could not be read, which proves it landed. Either way its key is kept.
+pub(in crate::core) fn may_have_landed(error: &ClientError) -> bool {
+    outcome_unknown(error)
+        || matches!(
+            error,
+            ClientError::Decode { .. } | ClientError::MissingHeader(_)
+        )
+}
+
 /// One upload request (a single request or a batch item): what it sent and how the server
 /// answered.
 pub(in crate::core) struct Attempt {
@@ -54,7 +64,8 @@ pub(in crate::core) enum UploadOutcome {
     ReplayedOlder(Fresh<EntryMeta>, SaveKind),
     /// The base version is gone (`ESTALE`): the save is lost.
     Conflict,
-    /// The response never arrived: the key is kept for the next commit (rule 4).
+    /// The response never arrived, or a `2xx` could not be read (`may_have_landed`): the key
+    /// is kept for the next commit (rule 4).
     OutcomeUnknown(ClientError),
     /// The server did not apply it: kept dirty, the next flush or fsync tries again.
     Failed(ClientError),
@@ -76,7 +87,7 @@ impl Attempt {
                 }
             }
             Err(error) if errno_for(&error, Op::Save) == Errno::ESTALE => UploadOutcome::Conflict,
-            Err(error) if outcome_unknown(&error) => UploadOutcome::OutcomeUnknown(error),
+            Err(error) if may_have_landed(&error) => UploadOutcome::OutcomeUnknown(error),
             Err(error) => UploadOutcome::Failed(error),
         }
     }
@@ -248,13 +259,15 @@ impl MountCore {
             .expect("a rewrite delta is chosen only onto a known base version");
         let body = delta_body(&delta).map_err(|error| self.buffer_failure(path, &error))?;
         let result_len = state.size();
+        let with_manifest = self.manifest_flag(state, key, result_len);
         state.start_upload(PendingUpload {
             key,
             sent_len: result_len,
             kind: SaveKind::Patch,
+            with_manifest,
         });
         let remote = &self.inner.remote;
-        let (result, manifest) = if self.wants_manifest(result_len) {
+        let (result, manifest) = if with_manifest {
             split_manifest(
                 remote
                     .patch_with_manifest(path, body, result_len, &if_match, Some(delta.hash), key)
@@ -321,13 +334,16 @@ impl MountCore {
             .upload_body(known_hash)
             .await
             .map_err(|error| self.buffer_failure(path, &error))?;
+        let len = state.size();
+        let with_manifest = self.manifest_flag(state, key, len);
         state.start_upload(PendingUpload {
             key,
-            sent_len: state.size(),
+            sent_len: len,
             kind: SaveKind::Put,
+            with_manifest,
         });
-        let (remote, len) = (&self.inner.remote, state.size());
-        let (result, manifest) = if self.wants_manifest(len) {
+        let remote = &self.inner.remote;
+        let (result, manifest) = if with_manifest {
             split_manifest(
                 remote
                     .put_with_manifest(path, body, Some(len), condition, key, Some(hash))
@@ -362,13 +378,15 @@ impl MountCore {
             .cloned()
             .expect("a range delta is chosen only onto a known base version");
         let body = range_delta_body(state).map_err(|error| self.buffer_failure(path, &error))?;
+        let (remote, len) = (&self.inner.remote, delta.result_len);
+        let with_manifest = self.manifest_flag(state, key, len);
         state.start_upload(PendingUpload {
             key,
-            sent_len: delta.result_len,
+            sent_len: len,
             kind: SaveKind::Patch,
+            with_manifest,
         });
-        let (remote, len) = (&self.inner.remote, delta.result_len);
-        let (result, manifest) = if self.wants_manifest(len) {
+        let (result, manifest) = if with_manifest {
             split_manifest(
                 remote
                     .patch_with_manifest(path, body, len, &if_match, None, key)
@@ -392,6 +410,17 @@ impl MountCore {
     /// the file is read by ranges, and the save warms them (`warm`).
     pub(in crate::core) fn wants_manifest(&self, result_len: u64) -> bool {
         result_len > self.inner.config.whole_file_max_bytes
+    }
+
+    /// Whether a save under `key` asks for the manifest. A retry sends the flag its key was
+    /// first sent with: the server replays the first answer as it was given, so a retry that
+    /// adds `?manifest` would get an answer without one (server spec, "Files"). A new key
+    /// decides by the file's size (`wants_manifest`).
+    fn manifest_flag(&self, state: &WriteState, key: Uuid, result_len: u64) -> bool {
+        match state.pending() {
+            Some(pending) if pending.key == key => pending.with_manifest,
+            _ => self.wants_manifest(result_len),
+        }
     }
 
     /// The save's answer `meta` becomes the buffer's base (`WriteState::rebase`, spec
@@ -513,6 +542,44 @@ impl MountCore {
                 )
             }
             Err(_) => format!("base={base} current=unknown"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed_put(error: ClientError) -> Attempt {
+        Attempt {
+            result: Err(error),
+            sent_hash: None,
+            kind: SaveKind::Put,
+            manifest: None,
+        }
+    }
+
+    /// A `2xx` proves the save landed, so an answer that cannot be read keeps the key, as a
+    /// lost one does: a new key on the old base would meet the version it made.
+    #[test]
+    fn an_unreadable_success_answer_is_an_unknown_outcome() {
+        let unreadable = serde_json::from_str::<u32>("<html>").unwrap_err();
+        let errors = [
+            ClientError::Decode {
+                what: "EntryMeta".to_owned(),
+                source: unreadable,
+            },
+            ClientError::MissingHeader("ETag"),
+        ];
+        for error in errors {
+            let shown = error.to_string();
+            assert!(
+                matches!(
+                    failed_put(error).outcome(false),
+                    UploadOutcome::OutcomeUnknown(_)
+                ),
+                "{shown}"
+            );
         }
     }
 }

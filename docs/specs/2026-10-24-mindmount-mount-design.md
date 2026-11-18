@@ -837,9 +837,12 @@ request would; when it survives the token reload, the batch's files are marked r
 way, so they are sent again only once written again.
 
 **A pending upload keeps its key across flushes.** When an upload's outcome stays
-unknown after the client's retries (timeout, dropped connection, `5xx`), the mount keeps
-its key and the kind of request it was sent with, and the next `flush` or `fsync` sends the
-same kind under that same key, with the same `If-Match`, the buffer as it is *now*: a pending
+unknown after the client's retries (timeout, dropped connection, `5xx`, or a `2xx` whose body
+or `ETag` cannot be read, which proves the save landed), the mount keeps its key, the kind of
+request it was sent with and whether it asked for the manifest, and the next `flush` or `fsync`
+sends the same kind, and the same `?manifest` flag, under that same key, with the same
+`If-Match`, the buffer as it is *now* (a replay answers as the first request was answered, so a
+save that grew past 8 MiB meanwhile still asks for no manifest under its old key): a pending
 `PUT` stays a `PUT`, and **a pending `PATCH` stays a `PATCH`** (a rewrite diffs again, or is sent
 as a range delta when its signature was cancelled meanwhile; the half-file rule does not
 apply to a retry, and a retried `PATCH` fetches no holes), because the server replays a key

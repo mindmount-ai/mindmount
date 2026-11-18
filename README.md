@@ -722,8 +722,9 @@ How it behaves:
   inside show within about 1 s.
 - After a lost answer (timeout, dropped connection, `5xx`) the queued saves and deletes keep
   their idempotency keys and are sent again in the background (100 ms, doubling, up to 5 s),
-  so a save is never applied twice. A direct save keeps its key and its kind for the next
-  `flush` or `fsync`: a lost `PATCH` is retried as a `PATCH`, and when the answer may be the
+  so a save is never applied twice. A direct save keeps its key, its kind and its
+  `?manifest` flag for the next `flush` or `fsync` (as it does when a `2xx` answer cannot be
+  read): a lost `PATCH` is retried as a `PATCH`, and when the answer may be the
   earlier attempt's, one more save follows with a new key (so a lost answer costs about three
   times the change on the network). While one at or below a path is being retried, `rename`,
   `unlink` and `rmdir` of that path fail with `EIO` or `ETIMEDOUT` and change nothing. A batch

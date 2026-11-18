@@ -1185,6 +1185,7 @@ impl MountCore {
                     key: put.send.key,
                     sent_len: put.send.sent_len,
                     kind: SaveKind::Put,
+                    with_manifest: false,
                 });
                 let errno = self.log_failure(Op::Save, &put.path, Errno::EIO, MISSING_RECORD);
                 self.keep_save_error(put.ino, errno);
@@ -1218,6 +1219,7 @@ impl MountCore {
                 key: put.send.key,
                 sent_len: put.send.sent_len,
                 kind: SaveKind::Put,
+                with_manifest: false,
             });
         }
         let new_etag = match &outcome {
@@ -1305,6 +1307,7 @@ fn replay_lost_key(state: &mut WriteState, entry: &Entry) {
             key: entry.key,
             sent_len: entry.body_len,
             kind: SaveKind::Put,
+            with_manifest: false,
         });
     }
 }
