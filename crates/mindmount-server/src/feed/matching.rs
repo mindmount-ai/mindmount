@@ -268,16 +268,22 @@ fn gives_no_candidates(op: ChangeOp) -> bool {
 
 /// Rows that can make a child appear or vanish in a folder above the row's parent. A content
 /// write deep below changes no implicit folder's entry, so it reaches only the parent.
+///
+/// No wildcard arm, so a new `ChangeOp` does not compile until someone classifies it here: a
+/// forgotten operation that adds entries would leave subscribed folders above the parent with a
+/// stale listing.
 fn can_add_or_remove_a_child(op: ChangeOp) -> bool {
-    matches!(
-        op,
+    match op {
         ChangeOp::Create
-            | ChangeOp::Delete
-            | ChangeOp::Move
-            | ChangeOp::Restore
-            | ChangeOp::Link
-            | ChangeOp::Unlink
-    )
+        | ChangeOp::Delete
+        | ChangeOp::Move
+        | ChangeOp::Restore
+        | ChangeOp::Link
+        | ChangeOp::Unlink => true,
+        ChangeOp::Write | ChangeOp::Edit | ChangeOp::Metadata => false,
+        // Admin rows never get here: `gives_no_candidates` answers them first.
+        ChangeOp::Acl | ChangeOp::Policy | ChangeOp::Purge => false,
+    }
 }
 
 #[cfg(test)]
