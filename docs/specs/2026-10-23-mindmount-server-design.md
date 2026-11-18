@@ -521,7 +521,8 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 - **Paths:**
   - Absolute and normalized. Not allowed: `.` or `..`, empty segments, NUL bytes, or a
     trailing slash on a file.
-  - Each segment is at most 255 bytes; the whole path at most 4,096 bytes.
+  - Each segment is at most 255 bytes; the whole path at most 4,096 bytes and 64 segments
+    (`invalid_path`). A move or a link that would make a path past either limit is refused.
   - In URLs, each segment is percent-encoded UTF-8 and the server decodes exactly once,
     from the raw request URI. An encoded `/` (`%2F`) inside a segment is `invalid_path`.
     The client library and CLI encode automatically.
@@ -1283,6 +1284,7 @@ it subscribed, so it can answer from its cache past 1 s.
 | 412 | `version_conflict` | `If-Match`, `if_version` or `if_unchanged_since` mismatch; a delta write's base gone |
 | 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit and a delta's result over `max_file_bytes` |
 | 422 | `content_mismatch` | The result's content hash differs from `x-mindmount-content-hash` (`PUT`, `PATCH`); nothing is stored |
+| 422 | `delta_too_complex` | A delta holds more than 65,536 `COPY` commands; nothing is stored, and the whole file is accepted |
 | 503 | `unavailable` | Postgres or S3 unreachable, a draining instance or one at `feed.max_connections` (`GET /v1/feed`), no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-mindmount-not-started: true` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
@@ -1317,7 +1319,9 @@ All limits except the batch caps are configurable, and all apply per instance. D
 | `glob` results | 1,000 |
 | `grep` | 1,000 matches; 50 scopes; 10 s; 200 MB scanned without a literal |
 | Link hops when resolving / link depth when searching | 8 / 4 |
-| Path / segment | 4,096 / 255 bytes |
+| Path / segment / depth | 4,096 / 255 bytes / 64 segments |
+| `COPY` commands per delta | 65,536 (`422 delta_too_complex`) |
+| Feed cursor / folders per feed message | 8 KiB / 2 x `feed.max_folders` |
 | Metadata header / context header | 4 KB / 1 KB |
 | Concurrent large uploads per instance | 32 |
 | Change feeds per instance / folders per feed (`feed.max_connections` / `feed.max_folders`) | 10,000 / 2,000 |

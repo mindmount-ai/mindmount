@@ -349,6 +349,10 @@ Conditional and retried requests:
   `content`; binary files, in Postgres or S3, return metadata only. A prefix read stops at
   the search time budget (`limits.search_time_budget_ms`) with `complete: false`, or answers
   `503` if it found nothing to return yet.
+- A path is at most 4096 bytes and 64 segments deep (`400 invalid_path`; on a mount,
+  `ENAMETOOLONG`). A delta holds at most 65,536 `COPY` commands (`422 delta_too_complex`); a
+  mount sends the whole file instead. A feed message names at most twice `feed.max_folders`
+  folders, and a feed cursor is at most 8 KiB; a longer one answers `start_over`.
 - An entry whose path through a link would be over 4096 bytes is left out of `list` and
   read-batch, as in `tree`, `glob` and `grep`. So a `list` or read-batch page can be empty
   while `next_cursor` is set: keep following it until it is null.
@@ -642,7 +646,9 @@ How it behaves:
   range of it is still in the content cache. A new file, a file within the inline limit, a delta of half
   the file or more, and a rewrite of a file not read here send the whole file. Full uploads
   and rewrites carry the expected content hash; a delta the server refuses with
-  `422 content_mismatch` is listed in `/.mindmount/errors` as a mount bug and sent again whole.
+  `422 content_mismatch` is listed in `/.mindmount/errors` as a mount bug and sent again whole. A delta of more than
+  65,536 `COPY` commands is never sent: the file goes whole (`422 delta_too_complex` from the
+  server is answered the same way).
 - Folder prefetch: when a program probes names that are not there (a package manager looking for
   files), the second miss in a folder within 1 s lists the folder once (one page of up to 1,000
   names) instead of asking the server about each name. For 1 s the listing answers lookups in
