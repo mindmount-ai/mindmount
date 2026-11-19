@@ -1,5 +1,4 @@
 #![allow(clippy::upper_case_acronyms)]
-#![allow(dead_code)]
 use std::io::{Read, Write};
 
 use byteorder::{ReadBytesExt, WriteBytesExt};
@@ -10,8 +9,11 @@ use tracing::{debug, error, trace, warn};
 use crate::context::RPCContext;
 use crate::nfs;
 use crate::rpc::*;
-use crate::vfs::VFSCapabilities;
+use crate::vfs::{CreateHow, VFSCapabilities};
 use crate::xdr::*;
+
+#[cfg(test)]
+pub(crate) mod tests;
 /*
 program NFS_PROGRAM {
  version NFS_V3 {
@@ -149,15 +151,33 @@ pub async fn handle_nfs(
         NFSProgram::NFSPROC3_MKDIR => nfsproc3_mkdir(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_SYMLINK => nfsproc3_symlink(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_READLINK => nfsproc3_readlink(xid, input, output, context).await?,
-        _ => {
+        NFSProgram::NFSPROC3_LINK => nfsproc3_link(xid, output)?,
+        NFSProgram::NFSPROC3_MKNOD => nfsproc3_mknod(xid, output)?,
+        NFSProgram::NFSPROC3_COMMIT | NFSProgram::INVALID => {
             warn!("Unimplemented message {:?}", prog);
             proc_unavail_reply_message(xid).serialize(output)?;
-        }, /*
-           NFSPROC3_MKNOD,
-           NFSPROC3_LINK,
-           NFSPROC3_COMMIT,
-           INVALID*/
+        },
     }
+    Ok(())
+}
+
+/// Hard links are not supported: `NFS3ERR_PERM`, as the FUSE mount answers `EPERM`, rather
+/// than an RPC error the client reports as an I/O error. `LINK3resfail` carries the file's
+/// attributes and the folder's wcc data, both left empty.
+fn nfsproc3_link(xid: u32, output: &mut impl Write) -> Result<(), anyhow::Error> {
+    make_success_reply(xid).serialize(output)?;
+    nfs::nfsstat3::NFS3ERR_PERM.serialize(output)?;
+    nfs::post_op_attr::Void.serialize(output)?;
+    nfs::wcc_data::default().serialize(output)?;
+    Ok(())
+}
+
+/// Device files, sockets and FIFOs are not supported: `NFS3ERR_PERM`, as `LINK`.
+/// `MKNOD3resfail` carries the folder's wcc data, left empty.
+fn nfsproc3_mknod(xid: u32, output: &mut impl Write) -> Result<(), anyhow::Error> {
+    make_success_reply(xid).serialize(output)?;
+    nfs::nfsstat3::NFS3ERR_PERM.serialize(output)?;
+    nfs::wcc_data::default().serialize(output)?;
     Ok(())
 }
 
@@ -364,7 +384,7 @@ pub async fn nfsproc3_read(
         Ok((bytes, eof)) => {
             let res = READ3resok {
                 file_attributes: obj_attr,
-                count: bytes.len() as u32,
+                count: u32::try_from(bytes.len())?,
                 eof,
                 data: bytes,
             };
@@ -457,12 +477,9 @@ pub async fn nfsproc3_fsinfo(
     Ok(())
 }
 
+// The ACCESS bits a read-only file system keeps (RFC 1813 lists the others).
 const ACCESS3_READ: u32 = 0x0001;
 const ACCESS3_LOOKUP: u32 = 0x0002;
-const ACCESS3_MODIFY: u32 = 0x0004;
-const ACCESS3_EXTEND: u32 = 0x0008;
-const ACCESS3_DELETE: u32 = 0x0010;
-const ACCESS3_EXECUTE: u32 = 0x0020;
 /*
 
  ACCESS3res NFSPROC3_ACCESS(ACCESS3args) = 4;
@@ -770,6 +787,72 @@ xdr_struct!(entryplus3, fileid, name, cookie, name_attributes, name_handle);
            post_op_attr dir_attributes;
       };
 */
+/// Room kept in a listing reply for the end of the entry list and the `eof` flag.
+const LISTING_REPLY_TAIL_BYTES: usize = 128;
+/// A guess at the bytes per entry, to turn a byte limit into how many entries to ask for.
+const ESTIMATED_ENTRY_BYTES: u32 = 16;
+/// Bytes of an entry counted against `READDIRPLUS`'s `dircount`, besides its name.
+const DIRCOUNT_ENTRY_BYTES: usize =
+    std::mem::size_of::<nfs::fileid3>() + std::mem::size_of::<u32>() + std::mem::size_of::<nfs::cookie3>();
+
+/// How many entries to ask the file system for, from the client's byte limit.
+fn estimated_entries(byte_limit: u32) -> usize {
+    usize::try_from(byte_limit / ESTIMATED_ENTRY_BYTES).unwrap_or(usize::MAX)
+}
+
+fn byte_limit(count: nfs::count3) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
+/// Writes a listing reply (`READDIR3resok` or `READDIRPLUS3resok`) with as many entries as fit
+/// in `max_reply_bytes` and `max_dircount_bytes`. A reply cut short sends `eof = false`; the
+/// client then asks again from the last cookie it got. The cookies and the verifier are the
+/// file system's, passed through as they are.
+fn write_listing<E: XDR + std::fmt::Debug>(
+    xid: u32,
+    output: &mut impl Write,
+    dir_attr: &nfs::post_op_attr,
+    result: crate::vfs::ReadDirResult,
+    max_reply_bytes: usize,
+    max_dircount_bytes: usize,
+    to_entry: impl Fn(crate::vfs::DirEntry) -> E,
+) -> Result<(), anyhow::Error> {
+    let max_bytes_allowed = max_reply_bytes.saturating_sub(LISTING_REPLY_TAIL_BYTES);
+    let mut accumulated_dircount: usize = 0;
+    let mut all_entries_written = true;
+    let mut counting_output = crate::write_counter::WriteCounter::new(output);
+
+    make_success_reply(xid).serialize(&mut counting_output)?;
+    nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
+    dir_attr.serialize(&mut counting_output)?;
+    result.verifier.serialize(&mut counting_output)?;
+    for entry in result.entries {
+        let added_dircount = DIRCOUNT_ENTRY_BYTES + entry.name.len();
+        let entry = to_entry(entry);
+        let mut write_buf: Vec<u8> = Vec::new();
+        // true flag for the entry3* list to mark that an entry follows
+        true.serialize(&mut write_buf)?;
+        entry.serialize(&mut write_buf)?;
+        if write_buf.len() + counting_output.bytes_written() < max_bytes_allowed
+            && added_dircount + accumulated_dircount < max_dircount_bytes
+        {
+            trace!("  -- dirent {:?}", entry);
+            counting_output.write_all(&write_buf)?;
+            accumulated_dircount += added_dircount;
+        } else {
+            trace!(" -- insufficient space. truncating");
+            all_entries_written = false;
+            break;
+        }
+    }
+    // false flag for the end of the entry list
+    false.serialize(&mut counting_output)?;
+    let eof = all_entries_written && result.end;
+    debug!("  -- readdir eof {:?}", eof);
+    eof.serialize(&mut counting_output)?;
+    Ok(())
+}
+
 pub async fn nfsproc3_readdirplus(
     xid: u32,
     input: &mut impl Read,
@@ -780,171 +863,36 @@ pub async fn nfsproc3_readdirplus(
     args.deserialize(input)?;
     debug!("nfsproc3_readdirplus({:?},{:?}) ", xid, args);
 
-    let dirid = context.vfs.fh_to_id(&args.dir);
-    // fail if unable to convert file handle
-    if let Err(stat) = dirid {
-        make_success_reply(xid).serialize(output)?;
-        stat.serialize(output)?;
-        nfs::post_op_attr::Void.serialize(output)?;
-        return Ok(());
-    }
-    let dirid = dirid.unwrap();
-    let dir_attr_maybe = context.vfs.getattr(dirid).await;
-
-    let dir_attr = match dir_attr_maybe {
+    let dirid = match context.vfs.fh_to_id(&args.dir) {
+        Ok(dirid) => dirid,
+        Err(stat) => {
+            make_success_reply(xid).serialize(output)?;
+            stat.serialize(output)?;
+            nfs::post_op_attr::Void.serialize(output)?;
+            return Ok(());
+        },
+    };
+    let dir_attr = match context.vfs.getattr(dirid).await {
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
-
-    let dirversion = if let Ok(ref dir_attr) = dir_attr_maybe {
-        let cvf_version = (dir_attr.mtime.seconds as u64) << 32 | (dir_attr.mtime.nseconds as u64);
-        cvf_version.to_be_bytes()
-    } else {
-        nfs::cookieverf3::default()
-    };
-    debug!(" -- Dir attr {:?}", dir_attr);
-    debug!(" -- Dir version {:?}", dirversion);
-    let has_version = args.cookieverf != nfs::cookieverf3::default();
-    // initial call should hve empty cookie verf
-    // subsequent calls should have cvf_version as defined above
-    // which is based off the mtime.
-    //
-    // TODO: This is *far* too aggressive. and unnecessary.
-    // The client should maintain this correctly typically.
-    //
-    // The way cookieverf is handled is quite interesting...
-    //
-    // There are 2 notes in the RFC of interest:
-    // 1. If the
-    // server detects that the cookie is no longer valid, the
-    // server will reject the READDIR request with the status,
-    // NFS3ERR_BAD_COOKIE. The client should be careful to
-    // avoid holding directory entry cookies across operations
-    // that modify the directory contents, such as REMOVE and
-    // CREATE.
-    //
-    // 2. One implementation of the cookie-verifier mechanism might
-    //  be for the server to use the modification time of the
-    //  directory. This might be overly restrictive, however. A
-    //  better approach would be to record the time of the last
-    //  directory modification that changed the directory
-    //  organization in a way that would make it impossible to
-    //  reliably interpret a cookie. Servers in which directory
-    //  cookies are always valid are free to use zero as the
-    //  verifier always.
-    //
-    //  Basically, as long as the cookie is "kinda" intepretable,
-    //  we should keep accepting it.
-    //  On testing, the Mac NFS client pretty much expects that
-    //  especially on highly concurrent modifications to the directory.
-    //
-    //  1. If part way through a directory enumeration we fail with BAD_COOKIE
-    //  if the directory contents change, the client listing may fail resulting
-    //  in a "no such file or directory" error.
-    //  2. if we cache readdir results. i.e. we think of a readdir as two parts a. enumerating everything first b. the
-    //     cookie is then used to paginate the enumeration we can run into file time synchronization issues. i.e. while
-    //     one listing occurs and another file is touched, the listing may report an outdated file status.
-    //
-    //     This cache also appears to have to be *quite* long lasting
-    //     as the client may hold on to a directory enumerator
-    //     with unbounded time.
-    //
-    //  Basically, if we think about how linux directory listing works
-    //  is that you just get an enumerator. There is no mechanic available for
-    //  "restarting" a pagination and this enumerator is assumed to be valid
-    //  even across directory modifications and should reflect changes
-    //  immediately.
-    //
-    //  The best solution is simply to really completely avoid sending
-    //  BAD_COOKIE all together and to ignore the cookie mechanism.
-    //
-    /*if args.cookieverf != nfs::cookieverf3::default() && args.cookieverf != dirversion {
-        info!(" -- Dir version mismatch. Received {:?}", args.cookieverf);
-        make_success_reply(xid).serialize(output)?;
-        nfs::nfsstat3::NFS3ERR_BAD_COOKIE.serialize(output)?;
-        dir_attr.serialize(output)?;
-        return Ok(());
-    }*/
-    // subtract off the final entryplus* field (which must be false) and the eof
-    let max_bytes_allowed = args.maxcount as usize - 128;
-    // args.dircount is bytes of just fileid, name, cookie.
-    // This is hard to ballpark, so we just divide it by 16
-    let estimated_max_results = args.dircount / 16;
-    let max_dircount_bytes = args.dircount as usize;
-    let mut ctr = 0;
-    match context.vfs.readdir(dirid, args.cookie, estimated_max_results as usize).await {
-        Ok(result) => {
-            // we count dir_count seperately as it is just a subset of fields
-            let mut accumulated_dircount: usize = 0;
-            let mut all_entries_written = true;
-
-            // this is a wrapper around a writer that also just counts the number of bytes
-            // written
-            let mut counting_output = crate::write_counter::WriteCounter::new(output);
-
-            make_success_reply(xid).serialize(&mut counting_output)?;
-            nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
-            dir_attr.serialize(&mut counting_output)?;
-            dirversion.serialize(&mut counting_output)?;
-            for entry in result.entries {
-                let obj_attr = entry.attr;
-                let handle = nfs::post_op_fh3::handle(context.vfs.id_to_fh(entry.fileid));
-
-                let entry = entryplus3 {
-                    fileid: entry.fileid,
-                    name: entry.name,
-                    cookie: entry.fileid,
-                    name_attributes: nfs::post_op_attr::attributes(obj_attr),
-                    name_handle: handle,
-                };
-                // write the entry into a buffer first
-                let mut write_buf: Vec<u8> = Vec::new();
-                let mut write_cursor = std::io::Cursor::new(&mut write_buf);
-                // true flag for the entryplus3* to mark that this contains an entry
-                true.serialize(&mut write_cursor)?;
-                entry.serialize(&mut write_cursor)?;
-                write_cursor.flush()?;
-                let added_dircount = std::mem::size_of::<nfs::fileid3>()                   // fileid
-                                    + std::mem::size_of::<u32>() + entry.name.len()  // name
-                                    + std::mem::size_of::<nfs::cookie3>(); // cookie
-                let added_output_bytes = write_buf.len();
-                // check if we can write without hitting the limits
-                if added_output_bytes + counting_output.bytes_written() < max_bytes_allowed
-                    && added_dircount + accumulated_dircount < max_dircount_bytes
-                {
-                    trace!("  -- dirent {:?}", entry);
-                    // commit the entry
-                    ctr += 1;
-                    counting_output.write_all(&write_buf)?;
-                    accumulated_dircount += added_dircount;
-                    trace!(
-                        "  -- lengths: {:?} / {:?} {:?} / {:?}",
-                        accumulated_dircount,
-                        max_dircount_bytes,
-                        counting_output.bytes_written(),
-                        max_bytes_allowed
-                    );
-                } else {
-                    trace!(" -- insufficient space. truncating");
-                    all_entries_written = false;
-                    break;
-                }
-            }
-            // false flag for the final entryplus* linked list
-            false.serialize(&mut counting_output)?;
-            // eof flag is only valid here if we wrote everything
-            if all_entries_written {
-                debug!("  -- readdir eof {:?}", result.end);
-                result.end.serialize(&mut counting_output)?;
-            } else {
-                debug!("  -- readdir eof {:?}", false);
-                false.serialize(&mut counting_output)?;
-            }
-            debug!(
-                "readir {}, has_version {},  start at {}, flushing {} entries, complete {}",
-                dirid, has_version, args.cookie, ctr, all_entries_written
-            );
-        },
+    let max_entries = estimated_entries(args.dircount);
+    match context.vfs.readdir(dirid, args.cookie, args.cookieverf, max_entries).await {
+        Ok(result) => write_listing(
+            xid,
+            output,
+            &dir_attr,
+            result,
+            byte_limit(args.maxcount),
+            byte_limit(args.dircount),
+            |entry| entryplus3 {
+                fileid: entry.fileid,
+                name: entry.name,
+                cookie: entry.cookie,
+                name_attributes: nfs::post_op_attr::attributes(entry.attr),
+                name_handle: nfs::post_op_fh3::handle(context.vfs.id_to_fh(entry.fileid)),
+            },
+        )?,
         Err(stat) => {
             error!("readdir error {:?} --> {:?} ", xid, stat);
             make_success_reply(xid).serialize(output)?;
@@ -963,103 +911,30 @@ pub async fn nfsproc3_readdir(
 ) -> Result<(), anyhow::Error> {
     let mut args = READDIR3args::default();
     args.deserialize(input)?;
-    debug!("nfsproc3_readdirplus({:?},{:?}) ", xid, args);
+    debug!("nfsproc3_readdir({:?},{:?}) ", xid, args);
 
-    let dirid = context.vfs.fh_to_id(&args.dir);
-    // fail if unable to convert file handle
-    if let Err(stat) = dirid {
-        make_success_reply(xid).serialize(output)?;
-        stat.serialize(output)?;
-        nfs::post_op_attr::Void.serialize(output)?;
-        return Ok(());
-    }
-    let dirid = dirid.unwrap();
-    let dir_attr_maybe = context.vfs.getattr(dirid).await;
-
-    let dir_attr = match dir_attr_maybe {
+    let dirid = match context.vfs.fh_to_id(&args.dir) {
+        Ok(dirid) => dirid,
+        Err(stat) => {
+            make_success_reply(xid).serialize(output)?;
+            stat.serialize(output)?;
+            nfs::post_op_attr::Void.serialize(output)?;
+            return Ok(());
+        },
+    };
+    let dir_attr = match context.vfs.getattr(dirid).await {
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
-
-    let dirversion = if let Ok(ref dir_attr) = dir_attr_maybe {
-        let cvf_version = (dir_attr.mtime.seconds as u64) << 32 | (dir_attr.mtime.nseconds as u64);
-        cvf_version.to_be_bytes()
-    } else {
-        nfs::cookieverf3::default()
-    };
-    debug!(" -- Dir attr {:?}", dir_attr);
-    debug!(" -- Dir version {:?}", dirversion);
-    let has_version = args.cookieverf != nfs::cookieverf3::default();
-    // subtract off the final entryplus* field (which must be false) and the eof
-    let max_bytes_allowed = args.dircount as usize - 128;
-    // args.dircount is bytes of just fileid, name, cookie.
-    // This is hard to ballpark, so we just divide it by 16
-    let estimated_max_results = args.dircount / 16;
-    let mut ctr = 0;
-    match context.vfs.readdir(dirid, args.cookie, estimated_max_results as usize).await {
+    let max_entries = estimated_entries(args.dircount);
+    match context.vfs.readdir(dirid, args.cookie, args.cookieverf, max_entries).await {
+        // READDIR has one limit, the reply's size; it is named `dircount` here.
         Ok(result) => {
-            // we count dir_count seperately as it is just a subset of fields
-            let mut accumulated_dircount: usize = 0;
-            let mut all_entries_written = true;
-
-            // this is a wrapper around a writer that also just counts the number of bytes
-            // written
-            let mut counting_output = crate::write_counter::WriteCounter::new(output);
-
-            make_success_reply(xid).serialize(&mut counting_output)?;
-            nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
-            dir_attr.serialize(&mut counting_output)?;
-            dirversion.serialize(&mut counting_output)?;
-            for entry in result.entries {
-                let entry = entry3 {
-                    fileid: entry.fileid,
-                    name: entry.name,
-                    cookie: entry.fileid,
-                };
-                // write the entry into a buffer first
-                let mut write_buf: Vec<u8> = Vec::new();
-                let mut write_cursor = std::io::Cursor::new(&mut write_buf);
-                // true flag for the entryplus3* to mark that this contains an entry
-                true.serialize(&mut write_cursor)?;
-                entry.serialize(&mut write_cursor)?;
-                write_cursor.flush()?;
-                let added_dircount = std::mem::size_of::<nfs::fileid3>()                   // fileid
-                                    + std::mem::size_of::<u32>() + entry.name.len()  // name
-                                    + std::mem::size_of::<nfs::cookie3>(); // cookie
-                let added_output_bytes = write_buf.len();
-                // check if we can write without hitting the limits
-                if added_output_bytes + counting_output.bytes_written() < max_bytes_allowed {
-                    trace!("  -- dirent {:?}", entry);
-                    // commit the entry
-                    ctr += 1;
-                    counting_output.write_all(&write_buf)?;
-                    accumulated_dircount += added_dircount;
-                    trace!(
-                        "  -- lengths: {:?} / {:?} / {:?}",
-                        accumulated_dircount,
-                        counting_output.bytes_written(),
-                        max_bytes_allowed
-                    );
-                } else {
-                    trace!(" -- insufficient space. truncating");
-                    all_entries_written = false;
-                    break;
-                }
-            }
-            // false flag for the final entryplus* linked list
-            false.serialize(&mut counting_output)?;
-            // eof flag is only valid here if we wrote everything
-            if all_entries_written {
-                debug!("  -- readdir eof {:?}", result.end);
-                result.end.serialize(&mut counting_output)?;
-            } else {
-                debug!("  -- readdir eof {:?}", false);
-                false.serialize(&mut counting_output)?;
-            }
-            debug!(
-                "readir {}, has_version {},  start at {}, flushing {} entries, complete {}",
-                dirid, has_version, args.cookie, ctr, all_entries_written
-            );
+            write_listing(xid, output, &dir_attr, result, byte_limit(args.dircount), usize::MAX, |entry| entry3 {
+                fileid: entry.fileid,
+                name: entry.name,
+                cookie: entry.cookie,
+            })?
         },
         Err(stat) => {
             error!("readdir error {:?} --> {:?} ", xid, stat);
@@ -1261,6 +1136,12 @@ CREATE3res NFSPROC3_CREATE(CREATE3args) = 8;
       };
 */
 
+fn decode_sattr3(input: &mut impl Read) -> std::io::Result<nfs::sattr3> {
+    let mut attributes = nfs::sattr3::default();
+    attributes.deserialize(input)?;
+    Ok(attributes)
+}
+
 pub async fn nfsproc3_create(
     xid: u32,
     input: &mut impl Read,
@@ -1315,58 +1196,18 @@ pub async fn nfsproc3_create(
             return Ok(());
         },
     };
-    let mut target_attributes = nfs::sattr3::default();
-
-    match createhow {
-        createmode3::UNCHECKED => {
-            target_attributes.deserialize(input)?;
-            debug!("create unchecked {:?}", target_attributes);
-        },
-        createmode3::GUARDED => {
-            target_attributes.deserialize(input)?;
-            debug!("create guarded {:?}", target_attributes);
-            if context.vfs.lookup(dirid, &dirops.name).await.is_ok() {
-                // file exists. Fail with NFS3ERR_EXIST.
-                // Re-read dir attributes
-                // for post op attr
-                let post_dir_attr = match context.vfs.getattr(dirid).await {
-                    Ok(v) => nfs::post_op_attr::attributes(v),
-                    Err(_) => nfs::post_op_attr::Void,
-                };
-
-                make_success_reply(xid).serialize(output)?;
-                nfs::nfsstat3::NFS3ERR_EXIST.serialize(output)?;
-                nfs::wcc_data {
-                    before: pre_dir_attr,
-                    after: post_dir_attr,
-                }
-                .serialize(output)?;
-                return Ok(());
-            }
-        },
+    // The file system decides what an existing name means for each mode.
+    let how = match createhow {
+        createmode3::UNCHECKED => CreateHow::Unchecked(decode_sattr3(input)?),
+        createmode3::GUARDED => CreateHow::Guarded(decode_sattr3(input)?),
         createmode3::EXCLUSIVE => {
-            debug!("create exclusive");
+            let mut verifier = nfs::createverf3::default();
+            verifier.deserialize(input)?;
+            CreateHow::Exclusive
         },
-    }
-
-    let fid: Result<nfs::fileid3, nfs::nfsstat3>;
-    let postopattr: nfs::post_op_attr;
-    // fill in the fid and post op attr here
-    if matches!(createhow, createmode3::EXCLUSIVE) {
-        // the API for exclusive is very slightly different
-        // We are not returning a post op attribute
-        fid = context.vfs.create_exclusive(dirid, &dirops.name).await;
-        postopattr = nfs::post_op_attr::Void;
-    } else {
-        // create!
-        let res = context.vfs.create(dirid, &dirops.name, target_attributes).await;
-        fid = res.map(|x| x.0);
-        postopattr = if let Ok((_, fattr)) = res {
-            nfs::post_op_attr::attributes(fattr)
-        } else {
-            nfs::post_op_attr::Void
-        };
-    }
+    };
+    debug!("create {:?}", how);
+    let created = context.vfs.create(dirid, &dirops.name, how).await;
 
     // Re-read dir attributes for post op attr
     let post_dir_attr = match context.vfs.getattr(dirid).await {
@@ -1378,15 +1219,15 @@ pub async fn nfsproc3_create(
         after: post_dir_attr,
     };
 
-    match fid {
-        Ok(fid) => {
-            debug!("create success --> {:?}, {:?}", fid, postopattr);
+    match created {
+        Ok((fid, fattr)) => {
+            debug!("create success --> {:?}, {:?}", fid, fattr);
             make_success_reply(xid).serialize(output)?;
             nfs::nfsstat3::NFS3_OK.serialize(output)?;
             // serialize CREATE3resok
             let fh = context.vfs.id_to_fh(fid);
             nfs::post_op_fh3::handle(fh).serialize(output)?;
-            postopattr.serialize(output)?;
+            nfs::post_op_attr::attributes(fattr).serialize(output)?;
             wcc_res.serialize(output)?;
         },
         Err(e) => {

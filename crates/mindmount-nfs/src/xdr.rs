@@ -103,10 +103,15 @@ impl<const N: usize> XDR for [u8; N] {
     }
 }
 
+/// The length prefix of a variable-length array, which XDR limits to 32 bits.
+fn xdr_length(length: usize) -> std::io::Result<u32> {
+    u32::try_from(length)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "an array too long for XDR"))
+}
+
 impl XDR for Vec<u8> {
     fn serialize<R: Write>(&self, dest: &mut R) -> std::io::Result<()> {
-        assert!(self.len() < u32::MAX as usize);
-        let length = self.len() as u32;
+        let length = xdr_length(self.len())?;
         length.serialize(dest)?;
         dest.write_all(self)?;
         // write padding
@@ -141,8 +146,7 @@ impl XDR for nfsstring {
 
 impl XDR for Vec<u32> {
     fn serialize<R: Write>(&self, dest: &mut R) -> std::io::Result<()> {
-        assert!(self.len() < u32::MAX as usize);
-        let length = self.len() as u32;
+        let length = xdr_length(self.len())?;
         length.serialize(dest)?;
         for i in self {
             i.serialize(dest)?;

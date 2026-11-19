@@ -7,7 +7,6 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use byteorder::{ReadBytesExt, WriteBytesExt};
-use filetime;
 use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::cast::FromPrimitive;
 
@@ -99,7 +98,7 @@ pub type mode3 = u32;
 pub type count3 = u32;
 
 #[allow(non_camel_case_types)]
-#[derive(Copy, Clone, Debug, FromPrimitive, ToPrimitive)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, FromPrimitive, ToPrimitive)]
 #[repr(u32)]
 pub enum nfsstat3 {
     /// Indicates the call completed successfully.
@@ -253,12 +252,6 @@ pub struct nfstime3 {
     pub nseconds: u32,
 }
 xdr_struct!(nfstime3, seconds, nseconds);
-
-impl From<nfstime3> for filetime::FileTime {
-    fn from(time: nfstime3) -> Self {
-        filetime::FileTime::from_unix_time(time.seconds as i64, time.nseconds)
-    }
-}
 
 #[allow(non_camel_case_types)]
 #[derive(Copy, Clone, Debug, Default)]

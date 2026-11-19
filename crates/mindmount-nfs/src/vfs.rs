@@ -1,61 +1,50 @@
 use std::cmp::Ordering;
-use std::sync::Once;
-use std::time::SystemTime;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
 use crate::nfs;
 use crate::nfs::*;
-#[derive(Default, Debug)]
-pub struct DirEntrySimple {
-    pub fileid: fileid3,
-    pub name: filename3,
-}
-#[derive(Default, Debug)]
-pub struct ReadDirSimpleResult {
-    pub entries: Vec<DirEntrySimple>,
-    pub end: bool,
-}
 
+/// One entry of a listing, with the cookie that resumes the listing after it.
 #[derive(Default, Debug)]
 pub struct DirEntry {
     pub fileid: fileid3,
     pub name: filename3,
     pub attr: fattr3,
+    pub cookie: u64,
 }
+
+/// One page of a listing. `verifier` names the listing the cookies belong to; the client sends
+/// it back with the next cookie.
 #[derive(Default, Debug)]
 pub struct ReadDirResult {
     pub entries: Vec<DirEntry>,
     pub end: bool,
+    pub verifier: cookieverf3,
 }
 
-impl ReadDirSimpleResult {
-    fn from_readdir_result(result: &ReadDirResult) -> ReadDirSimpleResult {
-        let entries: Vec<DirEntrySimple> = result
-            .entries
-            .iter()
-            .map(|e| DirEntrySimple {
-                fileid: e.fileid,
-                name: e.name.clone(),
-            })
-            .collect();
-        ReadDirSimpleResult {
-            entries,
-            end: result.end,
-        }
-    }
+/// How a client asked for a file to be created (RFC 1813, `createhow3`). The file system
+/// decides what an existing name means for each mode.
+#[derive(Debug, Clone, Copy)]
+pub enum CreateHow {
+    /// Create, or use the existing file; the attributes apply either way.
+    Unchecked(sattr3),
+    /// Create; an existing name is `NFS3ERR_EXIST`.
+    Guarded(sattr3),
+    /// Create only if the name is free, atomically; the client sets attributes afterwards.
+    Exclusive,
 }
 
-static mut GENERATION_NUMBER: u64 = 0;
-static GENERATION_NUMBER_INIT: Once = Once::new();
-
+/// Milliseconds since 1970 at the first call: file handles from an earlier server run are
+/// stale.
 fn get_generation_number() -> u64 {
-    unsafe {
-        GENERATION_NUMBER_INIT.call_once(|| {
-            GENERATION_NUMBER = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-        });
-        GENERATION_NUMBER
-    }
+    static GENERATION_NUMBER: OnceLock<u64> = OnceLock::new();
+    *GENERATION_NUMBER.get_or_init(|| {
+        let millis = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        u64::try_from(millis).expect("milliseconds since 1970 fit in 64 bits")
+    })
 }
 
 /// What capabilities are supported
@@ -76,15 +65,11 @@ pub enum VFSCapabilities {
 //
 /// readdir pagination
 /// ------------------
-/// We do not use cookie verifier. We just use the start_after.  The
-/// implementation should allow startat to start at any position. That is,
-/// the next query to readdir may be the last entry in the previous readdir
-/// response.
+/// The file system chooses each entry's cookie and the listing's cookie verifier, and checks
+/// the verifier a client sends back; the handlers only pass both through.
 //
-/// There is a wierd annoying thing about readdir that limits the number
-/// of bytes in the response (instead of the number of entries). The caller
-/// will have to truncate the readdir response / issue more calls to readdir
-/// accordingly to fill up the expected number of bytes without exceeding it.
+/// The reply to a client is limited in bytes, not entries: a handler may send only the first
+/// entries of a page, and the client then asks again from the last cookie it got.
 //
 /// Other requirements
 /// ------------------
@@ -127,14 +112,11 @@ pub trait NFSFileSystem: Sync {
     /// this should return Err(nfsstat3::NFS3ERR_ROFS)
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3>;
 
-    /// Creates a file with the following attributes.
+    /// Creates a file the way `how` asks, existing name included.
     /// If not supported due to readonly file system
     /// this should return Err(nfsstat3::NFS3ERR_ROFS)
-    async fn create(&self, dirid: fileid3, filename: &filename3, attr: sattr3) -> Result<(fileid3, fattr3), nfsstat3>;
-
-    /// Creates a file if it does not already exist
-    /// this should return Err(nfsstat3::NFS3ERR_ROFS)
-    async fn create_exclusive(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3>;
+    async fn create(&self, dirid: fileid3, filename: &filename3, how: CreateHow)
+    -> Result<(fileid3, fattr3), nfsstat3>;
 
     /// Makes a directory with the following attributes.
     /// If not supported dur to readonly file system
@@ -157,26 +139,16 @@ pub trait NFSFileSystem: Sync {
         to_filename: &filename3,
     ) -> Result<(), nfsstat3>;
 
-    /// Returns the contents of a directory with pagination.
-    /// Directory listing should be deterministic.
-    /// Up to max_entries may be returned, and start_after is used
-    /// to determine where to start returning entries from.
-    ///
-    /// For instance if the directory has entry with ids [1,6,2,11,8,9]
-    /// and start_after=6, readdir should returning 2,11,8,...
-    //
+    /// Returns up to `max_entries` entries of a directory, starting after the entry whose
+    /// cookie is `cookie` (0 starts the listing). `verifier` is what the client got with that
+    /// cookie (zeros at the start); the result carries the verifier for the next call.
     async fn readdir(
         &self,
         dirid: fileid3,
-        start_after: fileid3,
+        cookie: u64,
+        verifier: cookieverf3,
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3>;
-
-    /// Simple version of readdir.
-    /// Only need to return filename and id
-    async fn readdir_simple(&self, dirid: fileid3, count: usize) -> Result<ReadDirSimpleResult, nfsstat3> {
-        Ok(ReadDirSimpleResult::from_readdir_result(&self.readdir(dirid, 0, count).await?))
-    }
 
     /// Makes a symlink with the following attributes.
     /// If not supported due to readonly file system
@@ -231,10 +203,10 @@ pub trait NFSFileSystem: Sync {
         if id.data.len() != 16 {
             return Err(nfsstat3::NFS3ERR_BADHANDLE);
         }
-        let gen = u64::from_le_bytes(id.data[0..8].try_into().unwrap());
+        let generation = u64::from_le_bytes(id.data[0..8].try_into().unwrap());
         let id = u64::from_le_bytes(id.data[8..16].try_into().unwrap());
         let gennum = get_generation_number();
-        match gen.cmp(&gennum) {
+        match generation.cmp(&gennum) {
             Ordering::Less => Err(nfsstat3::NFS3ERR_STALE),
             Ordering::Greater => Err(nfsstat3::NFS3ERR_BADHANDLE),
             Ordering::Equal => Ok(id),

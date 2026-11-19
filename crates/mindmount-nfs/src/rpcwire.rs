@@ -16,6 +16,8 @@ use crate::{mount, mount_handlers, nfs, nfs_handlers, portmap, portmap_handlers}
 const NFS_ACL_PROGRAM: u32 = 100227;
 const NFS_ID_MAP_PROGRAM: u32 = 100270;
 const NFS_METADATA_PROGRAM: u32 = 200024;
+/// The high bit of a record-marking fragment header: this fragment ends the message.
+const LAST_FRAGMENT_FLAG: u32 = 1 << 31;
 
 async fn handle_rpc(
     input: &mut impl Read,
@@ -95,8 +97,8 @@ async fn read_fragment(socket: &mut DuplexStream, append_to: &mut Vec<u8>) -> Re
     let mut header_buf = [0_u8; 4];
     socket.read_exact(&mut header_buf).await?;
     let fragment_header = u32::from_be_bytes(header_buf);
-    let is_last = (fragment_header & (1 << 31)) > 0;
-    let length = (fragment_header & ((1 << 31) - 1)) as usize;
+    let is_last = (fragment_header & LAST_FRAGMENT_FLAG) > 0;
+    let length = (fragment_header & !LAST_FRAGMENT_FLAG) as usize;
     trace!("Reading fragment length:{}, last:{}", length, is_last);
     let start_offset = append_to.len();
     append_to.resize(append_to.len() + length, 0);
@@ -107,9 +109,11 @@ async fn read_fragment(socket: &mut DuplexStream, append_to: &mut Vec<u8>) -> Re
 
 pub async fn write_fragment(socket: &mut tokio::net::TcpStream, buf: &[u8]) -> Result<(), anyhow::Error> {
     // TODO: split into many fragments
-    assert!(buf.len() < (1 << 31));
-    // set the last flag
-    let fragment_header = buf.len() as u32 + (1 << 31);
+    let length = u32::try_from(buf.len())
+        .ok()
+        .filter(|length| *length < LAST_FRAGMENT_FLAG)
+        .ok_or_else(|| anyhow!("a reply of {} bytes does not fit in one fragment", buf.len()))?;
+    let fragment_header = length | LAST_FRAGMENT_FLAG;
     let header_buf = u32::to_be_bytes(fragment_header);
     socket.write_all(&header_buf).await?;
     trace!("Writing fragment length:{}", buf.len());

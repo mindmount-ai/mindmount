@@ -1,10 +1,8 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow;
-use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -23,10 +21,6 @@ pub struct NFSTcpListener<T: NFSFileSystem + Send + Sync + 'static> {
     mount_signal: Option<mpsc::Sender<bool>>,
     export_name: Arc<String>,
     transaction_tracker: Arc<TransactionTracker>,
-}
-
-pub fn generate_host_ip(hostnum: u16) -> String {
-    format!("127.88.{}.{}", ((hostnum >> 8) & 0xFF) as u8, (hostnum & 0xFF) as u8)
 }
 
 /// processes an established socket
@@ -84,20 +78,16 @@ async fn process_socket(mut socket: tokio::net::TcpStream, context: RPCContext) 
     }
 }
 
-#[async_trait]
 pub trait NFSTcp: Send + Sync {
     /// Gets the true listening port. Useful if the bound port number is 0
     fn get_listen_port(&self) -> u16;
 
-    /// Gets the true listening IP. Useful on windows when the IP may be random
+    /// Gets the true listening IP.
     fn get_listen_ip(&self) -> IpAddr;
 
     /// Sets a mount listener. A "true" signal will be sent on a mount
     /// and a "false" will be sent on an unmount
     fn set_mount_listener(&mut self, signal: mpsc::Sender<bool>);
-
-    /// Loops forever and never returns handling all incoming connections.
-    async fn handle_forever(&self) -> io::Result<()>;
 }
 
 impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
@@ -112,50 +102,13 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
             .parse::<u16>()
             .map_err(|_| io::Error::new(io::ErrorKind::AddrNotAvailable, "Port not in range 0..=65535"))?;
 
-        let arcfs: Arc<T> = Arc::new(fs);
-
-        if ip == "auto" {
-            let mut num_tries_left = 32;
-
-            for try_ip in 1u16.. {
-                let ip = generate_host_ip(try_ip);
-
-                let result = NFSTcpListener::bind_internal(&ip, port, arcfs.clone()).await;
-
-                match &result {
-                    Err(_) => {
-                        if num_tries_left == 0 {
-                            return result;
-                        } else {
-                            num_tries_left -= 1;
-                            continue;
-                        }
-                    },
-                    Ok(_) => {
-                        return result;
-                    },
-                }
-            }
-            unreachable!(); // Does not detect automatically that loop above never terminates.
-        } else {
-            // Otherwise, try this.
-            NFSTcpListener::bind_internal(ip, port, arcfs).await
-        }
-    }
-
-    async fn bind_internal(ip: &str, port: u16, arcfs: Arc<T>) -> io::Result<NFSTcpListener<T>> {
-        let ipstr = format!("{ip}:{port}");
-        let listener = TcpListener::bind(&ipstr).await?;
-        info!("Listening on {:?}", &ipstr);
-
-        let port = match listener.local_addr().unwrap() {
-            SocketAddr::V4(s) => s.port(),
-            SocketAddr::V6(s) => s.port(),
-        };
+        let listener = TcpListener::bind((ip, port)).await?;
+        let port = listener.local_addr()?.port();
+        info!("Listening on {ip}:{port}");
         Ok(NFSTcpListener {
             listener,
             port,
-            arcfs,
+            arcfs: Arc::new(fs),
             mount_signal: None,
             export_name: Arc::from("/".to_string()),
             transaction_tracker: Arc::new(TransactionTracker::new(Duration::from_secs(60))),
@@ -171,34 +124,19 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
     pub fn with_export_name<S: AsRef<str>>(&mut self, export_name: S) {
         self.export_name = Arc::new(format!("/{}", export_name.as_ref().trim_end_matches('/').trim_start_matches('/')))
     }
-}
 
-#[async_trait]
-impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
-    /// Gets the true listening port. Useful if the bound port number is 0
-    fn get_listen_port(&self) -> u16 {
-        let addr = self.listener.local_addr().unwrap();
-        addr.port()
-    }
-
-    fn get_listen_ip(&self) -> IpAddr {
-        let addr = self.listener.local_addr().unwrap();
-        addr.ip()
-    }
-
-    /// Sets a mount listener. A "true" signal will be sent on a mount
-    /// and a "false" will be sent on an unmount
-    fn set_mount_listener(&mut self, signal: mpsc::Sender<bool>) {
-        self.mount_signal = Some(signal);
-    }
-
-    /// Loops forever and never returns handling all incoming connections.
-    async fn handle_forever(&self) -> io::Result<()> {
+    /// Accepts and serves connections until `stop` completes, then returns and closes the
+    /// port. Connections already accepted are served on until their client closes them.
+    pub async fn handle_until(self, stop: impl Future<Output = ()> + Send) -> io::Result<()> {
+        tokio::pin!(stop);
         loop {
-            let (socket, _) = self.listener.accept().await?;
+            let (socket, peer) = tokio::select! {
+                () = &mut stop => return Ok(()),
+                accepted = self.listener.accept() => accepted?,
+            };
             let context = RPCContext {
                 local_port: self.port,
-                client_addr: socket.peer_addr().unwrap().to_string(),
+                client_addr: peer.to_string(),
                 auth: crate::rpc::auth_unix::default(),
                 vfs: self.arcfs.clone(),
                 mount_signal: self.mount_signal.clone(),
@@ -211,5 +149,54 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
                 let _ = process_socket(socket, context).await;
             });
         }
+    }
+}
+
+impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
+    /// Gets the true listening port. Useful if the bound port number is 0
+    fn get_listen_port(&self) -> u16 {
+        self.port
+    }
+
+    fn get_listen_ip(&self) -> IpAddr {
+        let addr = self.listener.local_addr().unwrap();
+        addr.ip()
+    }
+
+    /// Sets a mount listener. A "true" signal will be sent on a mount
+    /// and a "false" will be sent on an unmount
+    fn set_mount_listener(&mut self, signal: mpsc::Sender<bool>) {
+        self.mount_signal = Some(signal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::net::TcpStream;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::nfs_handlers::tests::FakeFs;
+
+    const STOP_WAIT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn listener_stops_when_asked() {
+        let listener = NFSTcpListener::bind("127.0.0.1:0", FakeFs::default()).await.unwrap();
+        let address = format!("127.0.0.1:{}", listener.get_listen_port());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let serving = tokio::spawn(listener.handle_until(async {
+            let _ = stopped.await;
+        }));
+        TcpStream::connect(&address).await.expect("accepts while serving");
+
+        stop.send(()).unwrap();
+        let result = tokio::time::timeout(STOP_WAIT, serving)
+            .await
+            .expect("returns once stop completes");
+        result.unwrap().unwrap();
+        assert!(TcpStream::connect(&address).await.is_err(), "the port is closed after the stop");
     }
 }
