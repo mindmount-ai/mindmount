@@ -29,7 +29,7 @@ pub struct MountArgs {
     /// may share it; only folders created by mindmount mounts are ever removed.
     #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     pub cache_dir: PathBuf,
-    /// TOML tuning file (README "Mount settings").
+    /// TOML tuning file (docs/guide/mount.md, "Mount settings").
     #[arg(long)]
     pub config: Option<PathBuf>,
     /// Hide the mount's start, stop and save-report log lines (also `quiet = true` in --config).

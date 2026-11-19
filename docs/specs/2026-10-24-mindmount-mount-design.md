@@ -1042,7 +1042,7 @@ has no fixed capacity, and tools that check free space before writing then go ah
   was replaced, or changed kind) keep their entry too. Metadata records are the exception:
   they are pruned (see "Metadata"). A long-running mount over a large tree grows slowly.
 - The cold 50 MB read measures 0.36–0.43 s (116–141 MB/s), short of the ≥ 150 MB/s
-  target (README "Mount benchmark" has the runs). Range requests no longer gate the
+  target (docs/guide/performance.md, "Mount benchmark", has the runs). Range requests no longer gate the
   reader (four ranges are read ahead); what remains is the kernel's read path: FUSE
   cannot raise read-ahead above the kernel's offer (128 KiB by default), so a sequential
   read is about 400 FUSE round trips of 128 KiB. A larger backing-device `read_ahead_kb`
@@ -1152,7 +1152,7 @@ The existing CLI commands keep working and gain the timeouts.
   the `mindmount` binary.
 - An example compose with the sidecar layout: a named volume, the mount container
   (`/dev/fuse`, `SYS_ADMIN`), and an unprivileged workload container.
-- README: Kubernetes layout — native sidecar (init container with
+- docs/guide/deploy/kubernetes.md: Kubernetes layout — native sidecar (init container with
   `restartPolicy: Always`), `mountPropagation: Bidirectional` on the sidecar (requires
   `privileged: true`) and `HostToContainer` on the workload, a startup probe reading
   `/.mindmount/status`, and the stale-mount behaviour after a sidecar restart.
