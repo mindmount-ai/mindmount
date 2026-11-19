@@ -96,7 +96,7 @@ sections are referred to below as "spec §Name". The mount spec
 | Vendored server | `crates/mindmount-nfs/` (new: `Cargo.toml`, `LICENSE`, `VENDORED.md`, `src/**`) |
 | Settings | `crates/mindmount-mount/src/config.rs`, `src/names.rs` |
 | Local-only names | `crates/mindmount-mount/src/inodes.rs`, `src/core/local_only.rs` (new), `src/core/{mod,lookup,dir,namespace,read}.rs`, `src/core/write/{open,mod,release}.rs`, where a feed line or listing drops a folder's inodes |
-| Shared runner parts | `src/shutdown_order.rs` (new: `ShutdownCore` and `process_owner`, moved out of the Linux-only `runner.rs`) |
+| Shared runner parts | `src/shutdown_order.rs` (new, `pub(crate)`: `ShutdownCore`, moved out of the Linux-only `runner.rs`); `src/config.rs` (`process_owner`, moved likewise) |
 | NFS backend | `crates/mindmount-mount/src/nfs/{mod,errors,attrs,listings,sessions,adapter,options,mount_table,runner}.rs` (new), `src/lib.rs`, `Cargo.toml` |
 | CLI | `crates/mindmount-cli/{Cargo.toml,src/main.rs,src/mount.rs}` |
 | Core tests | `crates/mindmount-mount/tests/it/{local_only,nfs_read,nfs_write}.rs` (new), `tests/it/main.rs`, `tests/common/mod.rs` |
@@ -364,8 +364,9 @@ to see them pass. Where a test says "no request", it checks `RequestCounts`.
   `open`, `read`, `release`, `attr_ttl`, `shutdown`); Task 2's trait.
 - Produces:
   - `src/shutdown_order.rs` (`pub(crate)`, so the `async fn` trait raises no public-trait
-    lint): `ShutdownCore` (moved from `runner.rs`, unchanged) and
-    `process_owner()` (moved, `cfg(unix)`), so the FUSE and NFS runners share them.
+    lint): `ShutdownCore`, moved from `runner.rs` unchanged; `process_owner()` moves to
+    `src/config.rs` (`cfg(unix)`, still `pub`, the CLI calls it). The FUSE and NFS runners
+    share both.
   - `mindmount_mount::nfs` re-exports `mindmount_nfs` (`pub use mindmount_nfs as server;`) so
     the integration tests reach the trait and types.
   - `#[derive(Clone)] pub struct NfsMount` (every field an `Arc` or cheap clone: the core, the
