@@ -139,7 +139,7 @@ while NFSv3 has no open and no close.
 |---|---|
 | `crates/mindmount-nfs/` | The vendored `nfsserve`, renamed `mindmount-nfs`, a workspace crate (see "Vendoring") |
 | `crates/mindmount-mount/src/nfs/` | The NFS backend: the adapter (`NFSFileSystem` over `MountCore`), its sessions and listings, the mount options and the runner. Built on Linux and macOS (`cfg(unix)`) |
-| `crates/mindmount-mount/src/core/` | Local-only entries (below); nothing else changes in behaviour |
+| `crates/mindmount-mount/src/core/` | Local-only names (below); nothing else changes in behaviour |
 | `crates/mindmount-mount/src/adapter.rs`, `runner.rs` | The FUSE backend, unchanged, Linux only |
 | `crates/mindmount-cli` | `--backend`; depends on `mindmount-mount` on every Unix target, not only Linux |
 
@@ -300,7 +300,8 @@ record (sometimes a request), pins a large file's version and keeps the sequenti
 read-ahead state (`core/read.rs`). So a `READ` uses a read handle kept per file, closed after
 the same idle time, rather than one open per `READ`. A read session is valid only for the
 version it opened: each `READ` compares the session's ETag with the file's current record
-(no request while the record is fresh) and reopens on a change, so the client never gets old
+(the core's cached record: no request unless that record has expired, as on FUSE) and
+  reopens on a change, so the client never gets old
 bytes under new attributes. A file with a write session is read through it. Virtual files
 (`/.mindmount/status`, `errors`) take no session: their text is rendered at `GETATTR` (the
 client asks for attributes at each open) and `READ`s serve that rendering, so the size and
@@ -333,7 +334,7 @@ deleted-but-open file reaches the server, the feed or history, and a crash leave
 behind. A user who names a file `.nfs<something>` with `mv` gets it deleted: NFS clients
 reserve that name, and the Mac page says so.
 
-### Local-only entries
+### Local-only names
 
 In the core, so it is the same for both backends; with the empty default on `fuse` nothing
 changes there.
@@ -341,31 +342,30 @@ changes there.
 - Setting: `local_only_names` (globs per name, like `rejected_names`). Default on `nfs`:
   `.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`,
   `.apdisk`, `.VolumeIcon.icns`. Default on `fuse`: empty.
-- A new entry whose name matches, or that is below a matching folder, is a **local-only
-  entry**: an inode with its own origin (a new `Origin` variant, distinct from the core's
+- A new entry whose name matches, or that is below a matching folder, is kept locally:
+  an inode with its own origin (a new `Origin` variant, distinct from the core's
   existing local folders and pending creates). A file's content is a plain file
   `local/<ino>` in the mount's own work folder; a folder has no content on disk. The inode
   table is the only place its path lives, so a rename of a folder above it (here, or seen
   through the feed) carries it with no file moved.
-- Read, write, truncate, rename within the local-only side and delete work locally. Local-only
-  entries appear in their folder's listings on this mount only. They make no request, never
+- Read, write, truncate, rename within the local-only side and delete work locally. These entries
+  appear in their folder's listings on this mount only. They make no request, never
   enter the queue, and the feed never touches them. A lookup of a local-only name that has no
   local entry still asks the server (a server entry with that name may exist), unless the
   folder is trusted by the feed.
-- Lifetime: the mount's life. The work folder, and so every local-only entry, is removed on
+- Lifetime: the mount's life. The work folder, and so every entry with a local-only name, is removed on
   a clean exit and swept after a crash, as today. Finder tags and other `._*` data are lost
   on unmount; the Mac page says so.
 - A rename across the boundary (`._a` → `a`, `a` → `.Trashes/a`) returns `EXDEV`, so `mv`
   and Finder copy, then delete.
-- `rmdir` of a folder that holds local-only entries is `ENOTEMPTY`, as for any entry
+- `rmdir` of a folder that holds entries with local-only names is `ENOTEMPTY`, as for any entry
   (`rm -r` removes them first). A folder removed elsewhere (seen through the feed or a
-  fresh listing) drops its local-only entries with it.
+  fresh listing) drops those local entries with it.
 - **A server entry with a local-only name** (an API user, or a Linux mount, stored a
   `.DS_Store`) stays visible and readable, and can be deleted (an ordinary server delete).
   It is never written: write, truncate, and a rename into or out of it return `EPERM`. A
-  local-only entry is never created over it. When such a server entry appears where a
-  local-only entry of the same name exists, the server entry wins and the local-only entry
-  is dropped.
+  local entry is never created over it. When such a server entry appears where a local
+  entry of the same name exists, the server entry wins and the local one is dropped.
 - `rejected_names` keeps its meaning; a name matching both lists is rejected. Local-only
   names never bypass the status folder (`/.mindmount` stays read-only) or `--read-only`
   (`EROFS`).
@@ -415,8 +415,8 @@ The same as on Linux, and said so: locks are local to the machine (`locallocks`,
 - The mount spec (`docs/specs/2026-10-24-mindmount-mount-design.md`): "Non-goals" no longer
   says Linux only; a short "NFS backend" section points here.
 - `docs/glossary.md`, new terms: **backend** (how the mount reaches the kernel: `fuse` or
-  `nfs`), **local-only entry** and **local-only name** (an entry kept in the mount's own
-  folder and never sent to the server, and the names that make one), **write session** and
+  `nfs`), **local-only name** (a name whose entries are kept in the mount's own folder
+  and never sent to the server), **write session** and
   **read session** (the NFS backend's made-up open handles). Changed entries: **Mount** (no
   longer Linux only), **Save** and **Dirty file** (on `nfs` a save happens after the idle
   time, not at `close`).
@@ -452,7 +452,7 @@ The same as on Linux, and said so: locks are local to the machine (`locallocks`,
     server, and the file id answers until the `REMOVE`;
   - listings: a folder larger than one page is complete with no duplicates; two listings at
     once; a cookie after its snapshot expired; a cookie after its entry was deleted;
-  - local-only entries: create, read, list, rename within and across the boundary, a folder
+  - local-only names: create, read, list, rename within and across the boundary, a folder
     rename above them, `rmdir`, a server entry with such a name (read, delete, write
     refused), a server entry appearing over a local-only one, `--read-only`, removal at exit;
   - stale file ids; the `Errno` table; the mount options builder; the runner's shutdown
