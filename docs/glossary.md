@@ -1,15 +1,15 @@
 # Glossary
 
 Terms that are specific to mindmount, or that mean something narrower here than in
-general use. Industry terms (ACL, JWT, FUSE, RLS, S3, ETag, tenant, principal, scope, …) keep
+general use. Industry terms (ACL, JWT, FUSE, RLS, S3, ETag, tenant, scope, …) keep
 their usual meaning and are not defined here. Issues, specs and PRs use these terms or plain
 English. A new internal term is added here first.
 
 - **ACL carrier (carrier)**: a file or anchor that has its own ACL. Every other file and
   folder uses the ACL of its nearest carrier above it; a carrier with no entries is open to
   admins only. The root `/` is always a carrier.
-- **Actor**: who made a change, as recorded in the audit log. It is the principal of the
-  request that made it.
+- **Actor**: who did the work of a change: the token's `act.sub` (a signed claim the token
+  issuer sets), else the principal. It never grants or limits anything.
 - **Admin**: a caller whose token has the `fs:admin` scope. Admins manage links, anchors,
   ACLs, history policies, history purges and tenant settings, and are not limited by ACLs,
   but are still limited by the token's paths.
@@ -27,7 +27,7 @@ English. A new internal term is added here first.
   (cloud-like plus 50 ms between the mount and the server). The real-S3 run is the cloud-like
   profile with a real bucket in place of the S3 container and its 20 ms delay.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
-  It comes from the JWT, or from headers in open mode.
+  It comes from the JWT; in open mode it is always root.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
 - **Change feed**: the one websocket a mount keeps to the server (`GET /v1/feed`). The
   server sends a line for each change in the mount's subscribed folders, and a feed cursor
@@ -128,13 +128,16 @@ English. A new internal term is added here first.
   them. It runs only on Linux, through FUSE.
 - **Node**: one stored entry: a file, a link or an anchor. Implicit folders are not nodes.
 - **Open mode**: the server setting `auth.mode = "none"`, for local development only. The
-  caller comes from `x-mindmount-*` headers instead of a JWT; with no headers the request
-  runs as root (an admin that ACLs do not limit).
+  tenant comes from the `x-mindmount-tenant` header; every request runs as root (an admin
+  that ACLs do not limit).
 - **Partial buffer**: the mount's copy of a file open for writing: a temp file as long as
   the file that holds only the bytes written and the bytes read from the version the next
   save replaces (its base). Opening fetches nothing; a read fetches the ranges it needs
   from that version first, and never over written bytes. Every write handle on the file in
   one mount shares it.
+- **Principal**: an identity that permissions are granted to: a user, a group, or everyone
+  in the tenant (ACL entries name one). A request's principal is the token's `sub` (`root` in
+  open mode); the audit log records it on every change.
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
 - **Pending upload**: a new chunk being written, its id registered (the `object_uploads`
@@ -188,8 +191,8 @@ English. A new internal term is added here first.
   inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
   `content_bytes`. A larger body goes to S3 as new 4 MiB chunks (a manifest).
 - **Version**: a stored state of a file in its history, made by each change of the file in a
-  folder whose history is on (a save, create, delete, move or restore; saves by one actor in
-  one minute merge into one version). Each version keeps its own copy of inline content, and
+  folder whose history is on (a save, create, delete, move or restore; saves by one principal and actor
+  in one minute merge into one version). Each version keeps its own copy of inline content, and
   its own copy of the manifest, whose chunks it shares with the live file and other versions;
   a delete version has no content.
 - **Version number**: the counter of a file's changes. It goes up on every write, edit or

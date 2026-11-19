@@ -60,11 +60,12 @@ and ask who changed what (the admin token can read the change log):
 ```bash
 echo "Q3 numbers, revised" > /mnt/finance-agent/finance/q3.md
 sync /mnt/finance-agent/finance/q3.md
-as.sh admin history -r /        # time, actor, operation, path
+as.sh admin history -r /        # time, who, operation, path
 ```
 
-The actor of each change is the `sub` of the token that made it: `admin`, then
-`finance-agent`. Use one token per agent so the log tells them apart.
+The principal of each change is the `sub` of the token that made it: `admin`, then
+`finance-agent`; a token minted with `--act` adds the actor, shown as `<sub> via <agent>`. Use
+one token per agent so the log tells them apart.
 
 To keep old versions of a folder too, turn its history on, and read or restore it as it was
 at any moment ([File history](file-history.md)):

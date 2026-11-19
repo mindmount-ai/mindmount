@@ -9,7 +9,9 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 - structure: `/v1/move`, `/v1/delete-folder`, `/v1/metadata`, `/v1/links`, `/v1/anchors`;
 - permissions and settings: `/v1/acl`, `/v1/acl/readable-ids`, `/v1/tenant/settings`;
 - search: `/v1/glob`, `/v1/grep`, `/v1/tree`;
-- history: `/v1/changes`, `/v1/versions`, `/v1/restore`, `/v1/history/purge`, and `at` on
+- history: `/v1/changes` (filters `since`, `until`, `principal`, `actor`, `op`, `path` with
+  `recursive`; each entry has a `principal` and an `actor`), `/v1/versions` (each version has
+  both too), `/v1/restore`, `/v1/history/purge`, and `at` on
   `/v1/files/{path}`, `/v1/stat` and `/v1/list`; the policy is on `/v1/anchors`.
 
 Conditional and retried requests:

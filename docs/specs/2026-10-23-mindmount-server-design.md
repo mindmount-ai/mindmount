@@ -179,11 +179,8 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 ### Open mode (`MINDMOUNT_AUTH_MODE=none`)
 
 - **Tenant:** taken from the `X-Mindmount-Tenant` header, or `default` when the header is absent.
-- **Caller:**
-  - With no identity header, the request runs as **root**: admin scope, no ACL checks.
-  - The optional headers `X-Mindmount-Principal`, `X-Mindmount-Groups` and
-    `X-Mindmount-Scope` make the request behave exactly like a JWT with those claims.
-    Tests use this to exercise the ACL.
+- **Caller:** every request runs as **root** (principal and actor `root`): admin scope, no ACL
+  checks. No other header is read; tests that need a named user use signed tokens.
 - **Safety:** the server logs a prominent warning at startup, and `/health` reports `auth_mode: none`.
 
 Both modes produce the same `Caller`. Nothing past the auth layer knows which mode is on.
@@ -355,7 +352,7 @@ CREATE INDEX versions_chunk_ids ON versions USING gin (chunk_ids) WITH (fastupda
 Constraints (migration `0008_file_history.sql`, recreated with `chunk_ids` by
 `0011_chunked_storage.sql`): `content` and `chunk_ids` are never both set; a delete version has
 none of `content`, `chunk_ids` and `content_hash`; every other version has one of `content` and
-`chunk_ids`; `superseded_by` and `expires_at` are both set or both null. A version's op, actor, carrier and start time are those of its `changes` row; `changes` is
+`chunk_ids`; `superseded_by` and `expires_at` are both set or both null. A version's op, principal, actor, carrier and start time are those of its `changes` row; `changes` is
 never pruned, so the join always finds it.
 
 `folder_versions` records when a folder existed while its parent's history was on, so a
@@ -416,8 +413,9 @@ CREATE TABLE changes (
     old_acl_node_id UUID,              -- move: carrier of `old_path` before the move; acl: the previous carrier
     content_hash   BYTEA,
     size_bytes     BIGINT,
-    actor          TEXT NOT NULL,
-    context        JSONB,              -- from X-Mindmount-Context
+    principal      TEXT NOT NULL,      -- the token's sub
+    actor          TEXT NOT NULL,      -- the token's act.sub, else the principal
+    context        JSONB,              -- an operation's own fields
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     xid            XID8 NOT NULL DEFAULT pg_current_xact_id(),   -- 0010: the change feed's cursor
     PRIMARY KEY (tenant_id, id)
@@ -535,7 +533,6 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
   - Reads accept `If-None-Match` with one tag, a list, weak tags or `*`, and return `304` when
     any names the current version.
 - **Request headers:**
-  - `X-Mindmount-Context`: base64 of UTF-8 JSON, at most 1 KB. Stored on the request's audit rows.
   - `X-Mindmount-Metadata`: base64 of UTF-8 JSON, at most 4 KB. Stored in `nodes.metadata`.
     Larger metadata goes through `PATCH /v1/metadata`.
   - `X-Mindmount-External-Key`: optional; sets `nodes.external_key`.
@@ -557,7 +554,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
 | `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
 | `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
-| `GET /v1/stat?path=&at=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. Without `at`, a path with no link on it costs one statement (lookup and access together) in one short transaction; a path with a link resolves hop by hop. With `at` (`fs:versions`): the entry as it was (path, size, hash, the version's start change, `updated_at`, actor, op). |
+| `GET /v1/stat?path=&at=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. Without `at`, a path with no link on it costs one statement (lookup and access together) in one short transaction; a path with a link resolves hop by hop. With `at` (`fs:versions`): the entry as it was (path, size, hash, the version's start change, `updated_at`, principal, actor, op). |
 | `GET /v1/list?path=&at=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. With `at` (`fs:versions`): the point-in-time view of the folder, its direct files and folders as they were (see "History access"). |
 | `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Only text carries `content`: binary files and files stored in S3 return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
 | `POST /v1/batch` | `multipart/form-data`: a first part `items`, `{items: [{op: put, path, body, if_match, if_none_match, key, media_type, metadata, external_key} or {op: delete, path, if_match, key}]}`, then one `application/octet-stream` part per put, named as its item's `body`. One transaction for up to 1,000 items and 64 MiB of put bodies. Answers 200 with one result per item, in order, each what the single-file route would answer, and the tenant's `inline_max_bytes`. A put body over the inline limit is that item's `too_large`. Each item makes versions as a single save or delete does. |
@@ -578,8 +575,8 @@ history. A change id or an RFC 3339 timestamp is accepted wherever a moment (`at
 
 | Endpoint | Behaviour |
 |---|---|
-| `GET /v1/changes?path=&recursive=&since=&until=&actor=&op=&cursor=&limit=` | `fs:history`. Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. It is the audit log, not old content: `purge` rows are admin-only like `acl` and `policy`. |
-| `GET /v1/versions?path=` or `?node_id=` | `fs:history`. One file's versions, newest first, following renames: start change, start time, `updated_at`, actor, op, path then, size, hash, whether it has content. `path` is the file now there; `node_id` reaches a deleted file. Versions of a file whose current access the caller lacks are never returned: by `node_id` the answer is the same as for an unknown id (404). Paged: `limit` (default 100, at most 1000) and `cursor` (versions older than that change id); `next_cursor` continues. |
+| `GET /v1/changes?path=&recursive=&since=&until=&principal=&actor=&op=&cursor=&limit=` | `fs:history`. Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. It is the audit log, not old content: `purge` rows are admin-only like `acl` and `policy`. |
+| `GET /v1/versions?path=` or `?node_id=` | `fs:history`. One file's versions, newest first, following renames: start change, start time, `updated_at`, principal, actor, op, path then, size, hash, whether it has content. `path` is the file now there; `node_id` reaches a deleted file. Versions of a file whose current access the caller lacks are never returned: by `node_id` the answer is the same as for an unknown id (404). Paged: `limit` (default 100, at most 1000) and `cursor` (versions older than that change id); `next_cursor` continues. |
 | `GET /v1/files`, `/v1/stat`, `/v1/list` with `at` | `fs:versions`. See "Files" above. |
 | `POST /v1/restore` | `{path, at, to?, overwrite?, if_match? \| if_unchanged_since?}` (`fs:versions` and `fs:write`): writes what was at `path` at `at` back, as new versions (`op = restore`). A file, or a whole folder (see "Restore"). |
 
@@ -1017,7 +1014,7 @@ rewrite the inheriting nodes in the same transaction (invariant 6).
 - **Removing a carrier** (`DELETE /v1/acl` or `DELETE /v1/anchors`): the same update in
   reverse, pointing the nodes that referenced it at the parent carrier, then delete its
   entries (and the anchor row, when it is being removed).
-- **Audit.** One `acl` row on the carrier for each change, recording the actor and the new
+- **Audit.** One `acl` row on the carrier for each change, recording the principal and actor and the new
   entries in `context`.
 
 The root anchor `/` is always a carrier. Its entries can be replaced but it cannot be
@@ -1059,7 +1056,7 @@ gets a new version.
   leaves the file in unversioned folders, while its folder is not versioned now, ends the newest
   version instead and clears the pointer, so a read at a moment never shows an older state as
   current.
-- **Merge.** A save merges into the newest version, when a save started it, by the same actor in
+- **Merge.** A save merges into the newest version, when a save started it, by the same principal and actor in
   the same clock minute and while the folder is versioned now, instead of adding a version. The
   audit log still records every save; a merged-away save has no content to restore.
 - **Folder versions.** While a folder's parent is versioned, `folder_versions` rows record when
