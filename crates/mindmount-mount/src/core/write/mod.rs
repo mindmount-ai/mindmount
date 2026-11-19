@@ -164,43 +164,49 @@ impl MountCore {
     /// local-only name is never written (`EPERM`).
     pub async fn setattr(&self, ino: Ino, fh: Option<Fh>, change: SetAttr) -> Result<Entry, Errno> {
         if let Some(size) = change.size {
-            if VirtualNode::from_ino(ino).is_some() {
-                return Err(Errno::EROFS);
-            }
-            self.check_writable_mount()?;
-            check_file_size(size)?;
-            if self.is_local_only(ino) {
-                self.truncate_local_only(ino, fh, size)?;
-                return self.getattr(ino).await;
-            }
-            self.refuse_server_local_only(ino)?;
-            // Spec "Waiting": a truncate of a closed file sends the queue first, holding no
-            // lock, so a save of this file still queued lands before the cut.
-            if !self.has_open_write(ino).await {
-                let _ = self.send_queue_and_wait().await;
-            }
-            let _pass = self.pass_for(ino).await?;
-            let inode = self.lock_inode(ino).await;
-            match self.write_state(ino) {
-                Some(state) => {
-                    let mut state = state.lock().await;
-                    self.truncate_buffer(&inode, &mut state, size)?;
-                    // Queued again since the wait: no handle is left to flush the cut, and an
-                    // upload now would race the batch carrying it.
-                    let leftover = !state.has_handles()
-                        && !self.queue_save(&inode, &mut state)
-                        && !(state.in_group_commit() && self.hand_to_sender(&inode, &mut state));
-                    if leftover {
-                        self.commit(&inode, &mut state).await?;
-                    }
-                }
-                // An orphan's path names another file or nothing; only a handle whose save
-                // was rejected (its buffer discarded) gets here.
-                None if self.is_orphaned(ino) => return Err(Errno::ESTALE),
-                None => self.truncate_closed_file(&inode, size).await?,
-            }
+            self.set_size(ino, fh, size).await?;
         }
         self.getattr(ino).await
+    }
+
+    /// `setattr`'s size change, without the attributes it answers with (the NFS backend
+    /// answers from what it knows, with no request).
+    pub(crate) async fn set_size(&self, ino: Ino, fh: Option<Fh>, size: u64) -> Result<(), Errno> {
+        if VirtualNode::from_ino(ino).is_some() {
+            return Err(Errno::EROFS);
+        }
+        self.check_writable_mount()?;
+        check_file_size(size)?;
+        if self.is_local_only(ino) {
+            return self.truncate_local_only(ino, fh, size);
+        }
+        self.refuse_server_local_only(ino)?;
+        // Spec "Waiting": a truncate of a closed file sends the queue first, holding no
+        // lock, so a save of this file still queued lands before the cut.
+        if !self.has_open_write(ino).await {
+            let _ = self.send_queue_and_wait().await;
+        }
+        let _pass = self.pass_for(ino).await?;
+        let inode = self.lock_inode(ino).await;
+        match self.write_state(ino) {
+            Some(state) => {
+                let mut state = state.lock().await;
+                self.truncate_buffer(&inode, &mut state, size)?;
+                // Queued again since the wait: no handle is left to flush the cut, and an
+                // upload now would race the batch carrying it.
+                let leftover = !state.has_handles()
+                    && !self.queue_save(&inode, &mut state)
+                    && !(state.in_group_commit() && self.hand_to_sender(&inode, &mut state));
+                if leftover {
+                    self.commit(&inode, &mut state).await?;
+                }
+            }
+            // An orphan's path names another file or nothing; only a handle whose save
+            // was rejected (its buffer discarded) gets here.
+            None if self.is_orphaned(ino) => return Err(Errno::ESTALE),
+            None => self.truncate_closed_file(&inode, size).await?,
+        }
+        Ok(())
     }
 
     /// A write handle has the file open here. A state held only for its queued save

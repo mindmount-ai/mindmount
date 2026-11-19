@@ -518,6 +518,17 @@ impl MountCore {
         attr
     }
 
+    /// Spec "Write sessions": the attributes a change through a write handle answers with,
+    /// with no request, so an NFS `WRITE` never waits on (or fails from) the server once its
+    /// bytes are in the buffer: the last ones reported, with the buffer's size and change
+    /// time. A local-only file answers from its own content, which is no request either.
+    pub(crate) async fn written_attr(&self, ino: Ino) -> Result<Attr, Errno> {
+        if self.is_local_only(ino) {
+            return Ok(self.getattr(ino).await?.attr);
+        }
+        self.orphan_attr(ino)
+    }
+
     /// An unlinked or replaced inode's attributes, from the inode itself (its path names
     /// another file or nothing): the last ones reported, with the size of its buffer.
     pub(crate) fn orphan_attr(&self, ino: Ino) -> Result<Attr, Errno> {

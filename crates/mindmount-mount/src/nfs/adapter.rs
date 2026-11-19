@@ -70,7 +70,7 @@ impl NfsMount {
     /// queue, as on FUSE; then every session is released (nothing is left to save) and the
     /// listings dropped.
     pub async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
-        self.sessions.stop();
+        self.sessions.stop().await;
         let report = self.core.shutdown(deadline).await;
         self.sessions.release_all().await;
         self.listings.clear();
@@ -345,12 +345,14 @@ impl NFSFileSystem for NfsMount {
     /// sessions are released with no save (the core discards an unlinked file's buffer). A
     /// held file's silly-rename name is only released: the file was unlinked at the rename.
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
-        let folder = self.known(dirid)?;
         let name = name_of(filename)?;
-        if let Some(held) = self.sessions.held_at(folder, name) {
+        // Before the folder's check: after `rm -rf` of the folder around an open file, the
+        // folder is gone when the client removes the file's silly-rename name at its close.
+        if let Some(held) = self.sessions.held_at(Ino(dirid), name) {
             self.sessions.release(held).await;
             return Ok(());
         }
+        let folder = self.known(dirid)?;
         let known = self.known_child(folder, name);
         let removed = match self.core.unlink(folder, name).await {
             Err(Errno::EISDIR) => self.core.rmdir(folder, name).await,

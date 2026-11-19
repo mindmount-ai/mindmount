@@ -14,6 +14,8 @@ use mindmount_mount::nfs::server::nfs::{
 };
 use mindmount_mount::nfs::server::vfs::{CreateHow, NFSFileSystem};
 use mindmount_mount::remote::RequestKind;
+use mindmount_proto::DEFAULT_INLINE_MAX_BYTES;
+use mindmount_proto::error::{ApiError, ErrorCode};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::ChangeOp;
 
@@ -151,23 +153,20 @@ async fn nfs_quiet_writer_is_saved_once_through_group_commit() {
 
 #[tokio::test]
 async fn nfs_idle_timer_counts_from_the_last_write_finishing() {
-    let h = Harness::nfs_with(short_freshness).await;
+    let h = Harness::nfs().await;
     h.put("/f.txt", "0123456789").await;
-    // An idle time longer than the freshness: the second WRITE's answer asks for the
-    // file's record again, and the test holds that answer.
-    let idle = Duration::from_millis(1_000);
+    let idle = Duration::from_millis(400);
     let mount = nfs_mount(&h, idle);
     let id = lookup_path(&mount, "/f.txt").await;
     let before = h.counts();
 
     mount.write(id, 0, b"a").await.unwrap();
-    tokio::time::sleep(PAST_FRESHNESS).await;
-    let hold = h.core.hold_answers(RequestKind::Stat);
+    mount.sessions().hold_changes();
     let second = tokio::spawn({
         let mount = mount.clone();
         async move { mount.write(id, 1, b"b").await }
     });
-    hold.entered().await;
+    mount.sessions().change_entered().await;
     tokio::time::sleep(idle * 2).await;
     assert_eq!(
         saves_sent(&h, &before),
@@ -175,7 +174,7 @@ async fn nfs_idle_timer_counts_from_the_last_write_finishing() {
         "a WRITE in flight keeps the file open"
     );
 
-    hold.release();
+    mount.sessions().release_changes();
     second.await.unwrap().unwrap();
     tokio::time::sleep(idle / 2).await;
     assert_eq!(
@@ -425,7 +424,12 @@ async fn nfs_deleted_open_server_entry_with_a_local_only_name_keeps_its_read_ses
         .unwrap();
     h.settle().await;
     assert!(h.server_lacks("/.DS_Store").await);
-    assert_eq!(read(&mount, id).await, b"stored by an API user");
+    tokio::time::sleep(PAST_SAVE_IDLE).await;
+    assert_eq!(
+        read(&mount, id).await,
+        b"stored by an API user",
+        "a held file's read session gets no idle close"
+    );
     assert_eq!(
         mount.write(id, 0, b"x").await.err(),
         Some(nfsstat3::NFS3ERR_PERM)
@@ -433,6 +437,91 @@ async fn nfs_deleted_open_server_entry_with_a_local_only_name_keeps_its_read_ses
 
     mount.remove(root, &name(MACOS_SILLY_NAME)).await.unwrap();
     assert_eq!(mount.getattr(id).await.err(), Some(nfsstat3::NFS3ERR_STALE));
+}
+
+/// `rm -rf dir` around an open file: the client removes the file's silly-rename name at its
+/// close, after the folder is gone.
+#[tokio::test]
+async fn nfs_held_file_in_a_removed_folder_is_released() {
+    let h = Harness::nfs().await;
+    h.put("/dir/log.txt", "log").await;
+    let mount = nfs_mount(&h, SAVE_IDLE);
+    let root = mount.root_dir();
+    let dir = lookup_path(&mount, "/dir").await;
+    let id = lookup_path(&mount, "/dir/log.txt").await;
+    mount.write(id, 3, b" more").await.unwrap();
+
+    mount
+        .rename(dir, &name("log.txt"), dir, &name(LINUX_SILLY_NAME))
+        .await
+        .unwrap();
+    h.settle().await;
+    mount.remove(root, &name("dir")).await.unwrap();
+    h.settle().await;
+    assert_eq!(
+        mount.getattr(dir).await.err(),
+        Some(nfsstat3::NFS3ERR_STALE)
+    );
+
+    mount.remove(dir, &name(LINUX_SILLY_NAME)).await.unwrap();
+    assert!(!mount.sessions().has_write_session(Ino(id)));
+    assert_eq!(mount.getattr(id).await.err(), Some(nfsstat3::NFS3ERR_STALE));
+    assert!(h.server_lacks("/dir").await);
+}
+
+/// A `WRITE` answers from what the mount knows: past the freshness it sends no request.
+#[tokio::test]
+async fn nfs_write_past_freshness_makes_no_request() {
+    let h = Harness::nfs_with(short_freshness).await;
+    h.put("/f.txt", "0123456789").await;
+    let mount = nfs_mount(&h, NO_IDLE_CLOSE);
+    let id = lookup_path(&mount, "/f.txt").await;
+    mount.write(id, 0, b"a").await.unwrap();
+    tokio::time::sleep(PAST_FRESHNESS).await;
+
+    let before = h.counts();
+    let attr = mount.write(id, 10, b"!!").await.unwrap();
+    let set = sattr3 {
+        size: set_size3::size(11),
+        ..sattr3::default()
+    };
+    let cut = mount.setattr(id, set).await.unwrap();
+    let since = h.counts().since(&before);
+    assert_eq!(
+        RequestKind::ALL
+            .iter()
+            .map(|kind| since[*kind])
+            .sum::<u64>(),
+        0,
+        "no request for a WRITE or SETATTR(size) answer"
+    );
+    assert_eq!(attr.size, 12);
+    assert_eq!(cut.size, 11);
+}
+
+/// An answer the core leaves to the program (`EFBIG` here) still reaches the errors file
+/// when the save is an idle close's: no program gets it.
+#[tokio::test]
+async fn nfs_refused_save_at_an_idle_close_names_its_cause() {
+    let h = Harness::nfs().await;
+    let mount = nfs_mount(&h, SAVE_IDLE);
+    // Larger than a batch carries: saved by a direct upload, whose answer `flush` returns.
+    let content = vec![b'x'; DEFAULT_INLINE_MAX_BYTES + 1];
+    h.core.refuse_next(
+        RequestKind::Put,
+        413,
+        ApiError {
+            code: ErrorCode::TooLarge,
+            message: "too large".into(),
+            path: Some("/big.bin".into()),
+            request_id: "test".into(),
+            item_index: None,
+        },
+    );
+    let id = create(&mount, mount.root_dir(), "big.bin", unchecked()).await;
+    mount.write(id, 0, &content).await.unwrap();
+
+    eventually_in_errors(&h, "EFBIG").await;
 }
 
 #[tokio::test]

@@ -15,9 +15,9 @@ use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockReadGuard, RwLock};
 
-use crate::attr::{Attr, Fh, Ino, OpenMode, SetAttr};
-use crate::core::MountCore;
-use crate::errno::Errno;
+use crate::attr::{Attr, Fh, Ino, OpenMode};
+use crate::core::{MountCore, log_failure_records};
+use crate::errno::{Errno, LoggedOp};
 
 /// A file's read session slot. Its lock is held while a `READ` checks or opens the session,
 /// so concurrent `READ`s of one file open one handle.
@@ -48,6 +48,32 @@ struct Inner {
     /// Read handles opened, for tests.
     #[cfg(any(test, feature = "test-seams"))]
     opened: AtomicU64,
+    #[cfg(any(test, feature = "test-seams"))]
+    change_hold: ChangeHold,
+}
+
+/// Test seam: holds the answers of `WRITE`s and `SETATTR(size)`s, after the core's change
+/// and before the idle time restarts, so a test can keep a change in flight.
+#[cfg(any(test, feature = "test-seams"))]
+#[derive(Default)]
+struct ChangeHold {
+    held: AtomicBool,
+    open: tokio::sync::Notify,
+    entered: tokio::sync::Notify,
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+impl ChangeHold {
+    async fn pass(&self) {
+        if !self.held.load(Ordering::SeqCst) {
+            return;
+        }
+        let opened = self.open.notified();
+        self.entered.notify_one();
+        if self.held.load(Ordering::SeqCst) {
+            opened.await;
+        }
+    }
 }
 
 struct ReadSession {
@@ -123,6 +149,8 @@ impl Sessions {
                 stopped: AtomicBool::new(false),
                 #[cfg(any(test, feature = "test-seams"))]
                 opened: AtomicU64::new(0),
+                #[cfg(any(test, feature = "test-seams"))]
+                change_hold: ChangeHold::default(),
             }),
         }
     }
@@ -131,6 +159,25 @@ impl Sessions {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn read_count(&self) -> u64 {
         self.inner.opened.load(Ordering::Relaxed)
+    }
+
+    /// Holds the answers of changes from now on, until `release_changes`.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn hold_changes(&self) {
+        self.inner.change_hold.held.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns once a change waits at the hold.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn change_entered(&self) {
+        self.inner.change_hold.entered.notified().await;
+    }
+
+    /// Lets every held change (and every later one) through.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn release_changes(&self) {
+        self.inner.change_hold.held.store(false, Ordering::SeqCst);
+        self.inner.change_hold.open.notify_waiters();
     }
 
     /// Whether `ino` has a write session, for tests.
@@ -232,6 +279,12 @@ impl Sessions {
                     return;
                 };
                 let sessions_now = Sessions { inner };
+                // Spec "Deleting an open file": a held file's sessions get no idle close; a
+                // file without a write session could not open a new read handle.
+                if sessions_now.is_held(ino) {
+                    wait = idle;
+                    continue;
+                }
                 let mut left = None;
                 let closed = sessions_now
                     .close_if(ino, &handle, |open| {
@@ -314,22 +367,24 @@ impl Sessions {
     }
 
     /// One `WRITE` through the file's write session, opened if it has none. Answers the
-    /// file's attributes after it; the idle time counts from when that answer is ready.
+    /// file's attributes after it with no request: once the bytes are in the buffer, a slow
+    /// server or a delete elsewhere must not fail the `WRITE`.
     pub(crate) async fn write(&self, ino: Ino, offset: u64, data: Bytes) -> Result<Attr, Errno> {
         let core = &self.inner.core;
         self.change(ino, async move |fh| {
             core.write(fh, offset, data).await?;
-            Ok(core.getattr(ino).await?.attr)
+            core.written_attr(ino).await
         })
         .await
     }
 
-    /// `SETATTR(size)` through the file's write session, opened if it has none.
+    /// `SETATTR(size)` through the file's write session, opened if it has none; answered
+    /// as a `WRITE` is.
     pub(crate) async fn set_size(&self, ino: Ino, size: u64) -> Result<Attr, Errno> {
         let core = &self.inner.core;
-        let change = SetAttr { size: Some(size) };
         self.change(ino, async move |fh| {
-            Ok(core.setattr(ino, Some(fh), change).await?.attr)
+            core.set_size(ino, Some(fh), size).await?;
+            core.written_attr(ino).await
         })
         .await
     }
@@ -364,6 +419,8 @@ impl Sessions {
     ) -> Result<T, Errno> {
         let session = self.write_session(ino).await?;
         let result = change(fh_of(&session)?).await;
+        #[cfg(any(test, feature = "test-seams"))]
+        self.inner.change_hold.pass().await;
         if let Some(open) = session.as_ref() {
             open.finished_now();
         }
@@ -452,15 +509,16 @@ impl Sessions {
     /// One check of the idle close: `Some(wait)` to check again after `wait`, `None` once the
     /// session is closed or gone.
     async fn close_write_if_idle(&self, ino: Ino, fh: Fh) -> Option<Duration> {
-        if self.inner.stopped.load(Ordering::Relaxed) {
-            return None;
-        }
         let slot = self.writes().get(&ino).cloned()?;
         // A change in flight restarts the idle time when it finishes; a close in progress
         // ends this session.
         let Ok(mut alone) = slot.try_write_owned() else {
             return Some(self.inner.idle);
         };
+        // Checked under the lock: `stop` takes every slot once after setting it.
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
         let quiet_for = match alone.as_ref() {
             Some(open) if open.fh == fh => open.quiet_for(),
             _ => return None,
@@ -496,8 +554,15 @@ impl Sessions {
             return;
         };
         let core = &self.inner.core;
-        if let Err(errno) = core.flush(open.fh).await {
-            tracing::debug!(?ino, errno = errno.name(), "an idle close was not saved");
+        if let Err(errno) = core.flush(open.fh).await
+            && !log_failure_records(errno)
+        {
+            // An answer a program would act on (`EFBIG`, `ENOENT`, ...) is not logged by
+            // the core; here no program gets it, so it goes in the errors file.
+            let path = core.path_for_log(ino);
+            core.inner
+                .errors
+                .record(LoggedOp::Release, &path, errno, SAVE_REFUSED_AT_CLOSE);
         }
         core.release(open.fh).await;
         // It read the buffer: the next `READ` reads the saved file.
@@ -552,6 +617,10 @@ impl Sessions {
     /// session it has. A file that cannot be opened for writing (a server entry with a
     /// local-only name) is held with its read session only.
     pub(crate) async fn hold(&self, ino: Ino, folder: Ino, name: &str) {
+        // The slot first: a `WRITE` arriving meanwhile finds the file not held yet and
+        // opens its session, which the hold then keeps.
+        let slot = self.write_slot(ino);
+        let mut alone = Arc::clone(&slot).write_owned().await;
         self.held().insert(
             ino,
             Held {
@@ -560,8 +629,6 @@ impl Sessions {
                 written: false,
             },
         );
-        let slot = self.write_slot(ino);
-        let mut alone = Arc::clone(&slot).write_owned().await;
         if alone.is_some() {
             return;
         }
@@ -607,9 +674,15 @@ impl Sessions {
             .is_some_and(|held| !std::mem::replace(&mut held.written, true))
     }
 
-    /// At shutdown: no session closes on its own from now on.
-    pub(crate) fn stop(&self) {
-        self.inner.stopped.store(true, Ordering::Relaxed);
+    /// At shutdown: no session closes on its own from now on. An idle close or a change
+    /// already under way finishes first (each slot is taken once), so the core's shutdown
+    /// then finds its save queued or its buffer to save, never one half done.
+    pub(crate) async fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::SeqCst);
+        let slots: Vec<WriteSlot> = self.writes().values().cloned().collect();
+        for slot in slots {
+            drop(slot.write().await);
+        }
     }
 
     /// Releases every session without a save (after the core's shutdown saved them).
@@ -648,6 +721,9 @@ impl Sessions {
         self.inner.held.lock().unwrap()
     }
 }
+
+/// The errors-file line of a save refused at a session's close.
+const SAVE_REFUSED_AT_CLOSE: &str = "the save at the session's close was refused";
 
 /// The write handle of a shared session guard, which always holds one.
 fn fh_of(session: &OwnedRwLockReadGuard<Option<WriteSession>>) -> Result<Fh, Errno> {
