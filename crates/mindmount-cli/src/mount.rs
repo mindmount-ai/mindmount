@@ -7,10 +7,11 @@ use mindmount_proto::path::FsPath;
 
 use crate::commands::Connection;
 
-/// The cache folder's parent on Linux, and on macOS when `HOME` is not set.
+/// The cache folder's parent on Linux.
 const SYSTEM_CACHE_DIR: &str = "/var/cache/mindmount";
 /// On macOS, under the user's home: a non-root user cannot write `/var/cache`.
 const MACOS_CACHE_DIR_IN_HOME: &str = "Library/Caches/mindmount";
+const NO_HOME: &str = "HOME is not set: pass --cache-dir";
 const FUSE_LINUX_ONLY: &str = "the FUSE backend is Linux only; macOS uses --backend nfs";
 /// Root may mount on any folder; anyone else only on their own (macOS's kernel rule).
 const ROOT_UID: u32 = 0;
@@ -136,11 +137,12 @@ pub fn check_backend(os: Os, backend: Backend) -> Result<(), String> {
 }
 
 /// The `--cache-dir` default: `~/Library/Caches/mindmount` on macOS, `/var/cache/mindmount`
-/// on Linux (and on macOS without a home).
-fn default_cache_dir(os: Os, home: Option<&Path>) -> PathBuf {
+/// on Linux. macOS without a home has no folder a user can write by default.
+fn default_cache_dir(os: Os, home: Option<&Path>) -> Result<PathBuf, String> {
     match (os, home) {
-        (Os::MacOs, Some(home)) => home.join(MACOS_CACHE_DIR_IN_HOME),
-        _ => PathBuf::from(SYSTEM_CACHE_DIR),
+        (Os::Linux, _) => Ok(PathBuf::from(SYSTEM_CACHE_DIR)),
+        (Os::MacOs, Some(home)) => Ok(home.join(MACOS_CACHE_DIR_IN_HOME)),
+        (Os::MacOs, None) => Err(NO_HOME.into()),
     }
 }
 
@@ -177,10 +179,13 @@ fn mount_config(
         uid: args.uid.unwrap_or(process.uid),
         gid: args.gid.unwrap_or(process.gid),
     };
-    let cache_dir = args.cache_dir.clone().unwrap_or_else(|| {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        default_cache_dir(Os::current(), home.as_deref())
-    });
+    let cache_dir = match &args.cache_dir {
+        Some(cache_dir) => cache_dir.clone(),
+        None => {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            default_cache_dir(Os::current(), home.as_deref()).map_err(anyhow::Error::msg)?
+        }
+    };
     let mut config = MountConfig::new(args.root.clone(), cache_dir, owner);
     config.read_only = args.read_only;
     config.server_label = connection.server.clone();
@@ -312,15 +317,19 @@ mod tests {
         let home = Path::new("/Users/agent");
         assert_eq!(
             default_cache_dir(Os::MacOs, Some(home)),
-            Path::new("/Users/agent/Library/Caches/mindmount")
+            Ok("/Users/agent/Library/Caches/mindmount".into())
         );
         assert_eq!(
             default_cache_dir(Os::Linux, Some(home)),
-            Path::new("/var/cache/mindmount")
+            Ok("/var/cache/mindmount".into())
+        );
+        assert_eq!(
+            default_cache_dir(Os::Linux, None),
+            Ok("/var/cache/mindmount".into())
         );
         assert_eq!(
             default_cache_dir(Os::MacOs, None),
-            Path::new("/var/cache/mindmount")
+            Err("HOME is not set: pass --cache-dir".into())
         );
         let flagged = MountArgs {
             cache_dir: Some("/tmp/cache".into()),

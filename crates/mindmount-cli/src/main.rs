@@ -96,9 +96,8 @@ async fn respond(
     }
 }
 
-/// `mount`'s outcome: it does not talk to the file API through `respond`, so errors print as
-/// `Error: ...`.
-#[cfg(unix)]
+/// The outcome of a command that does not talk to the file API through `respond` (`hash`,
+/// `mount`): errors print as `Error: ...`.
 fn local_outcome(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
