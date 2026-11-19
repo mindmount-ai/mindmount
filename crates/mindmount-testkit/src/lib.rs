@@ -398,10 +398,7 @@ pub struct TestServer {
     /// Starts the server's shutdown, as a signal does.
     pub shutdown: CancellationToken,
     /// Signs the tokens this server accepts; `None` in open mode.
-    issuer: Option<Arc<JwtIssuer>>,
-    /// The server reads its public key from this file, so the file lives as long as any
-    /// clone: `spawn_instance` reuses the config and reads it again.
-    public_key: Option<Arc<RemovedOnDrop>>,
+    signing: Option<SigningKey>,
 }
 
 /// `FsPath::parse` for literals in tests.
@@ -410,7 +407,9 @@ pub fn p(raw: &str) -> FsPath {
 }
 
 /// A fresh Ed25519 key: the issuer that signs with it, and the public-key file a JWT-mode
-/// server verifies with.
+/// server verifies with. The server reads that file again in `spawn_instance`, so it lives
+/// as long as any clone.
+#[derive(Clone)]
 struct SigningKey {
     issuer: Arc<JwtIssuer>,
     public_key: Arc<RemovedOnDrop>,
@@ -450,27 +449,35 @@ impl TestServer {
         Self::spawn_with(|_| {}).await
     }
 
-    /// A server in JWT mode whose config `customize` changes before it serves. It must not
-    /// switch `config.auth` back to open: use `spawn_open` for that.
+    /// A server in JWT mode whose config `customize` changes before it serves.
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
-        let key = SigningKey::generate();
-        let mut config = test_config();
-        config.auth = key.auth_config();
-        customize(&mut config);
-        let server = Self::start(config, format!("t-{}", Uuid::new_v4())).await;
-        server.signed_by(key)
+        Self::spawn_signed(customize, |_| {}).await
     }
 
     /// A server whose state `customize` changes before it serves, so a test can wrap a part
     /// of it, such as the blob store.
     pub async fn spawn_with_state(customize: impl FnOnce(&mut AppState)) -> Self {
+        Self::spawn_signed(|_| {}, customize).await
+    }
+
+    /// A server whose config starts in JWT mode with a fresh key. The key signs its tokens
+    /// only while the config, once customized, is still in JWT mode.
+    async fn spawn_signed(
+        customize_config: impl FnOnce(&mut Config),
+        customize_state: impl FnOnce(&mut AppState),
+    ) -> Self {
         let key = SigningKey::generate();
         let mut config = test_config();
         config.auth = key.auth_config();
+        customize_config(&mut config);
         let mut state = build_state(config).await.expect("state");
-        customize(&mut state);
+        customize_state(&mut state);
+        let signed = state.config.auth.mode == AuthMode::Jwt;
         let server = Self::serve_state(state, format!("t-{}", Uuid::new_v4())).await;
-        server.signed_by(key)
+        Self {
+            signing: signed.then_some(key),
+            ..server
+        }
     }
 
     /// A server in open mode: every request without identity is root in its tenant.
@@ -483,17 +490,8 @@ impl TestServer {
     pub async fn spawn_instance(&self) -> Self {
         let instance = Self::start(Config::clone(&self.state.config), self.tenant.clone()).await;
         Self {
-            issuer: self.issuer.clone(),
-            public_key: self.public_key.clone(),
+            signing: self.signing.clone(),
             ..instance
-        }
-    }
-
-    fn signed_by(self, key: SigningKey) -> Self {
-        Self {
-            issuer: Some(key.issuer),
-            public_key: Some(key.public_key),
-            ..self
         }
     }
 
@@ -516,8 +514,7 @@ impl TestServer {
             tenant,
             state,
             shutdown,
-            issuer: None,
-            public_key: None,
+            signing: None,
         }
     }
 
@@ -531,14 +528,16 @@ impl TestServer {
 
     /// The issuer whose tokens this server accepts.
     pub fn issuer(&self) -> &JwtIssuer {
-        self.issuer
-            .as_deref()
+        &self
+            .signing
+            .as_ref()
             .expect("open-mode server has no issuer")
+            .issuer
     }
 
     /// Whether this server runs in JWT mode (every spawn but `spawn_open`).
     pub fn is_signed(&self) -> bool {
-        self.issuer.is_some()
+        self.signing.is_some()
     }
 
     /// Root in this tenant: a token with `fs:admin`, so the ACL does not apply. In open mode,
@@ -550,9 +549,12 @@ impl TestServer {
     /// The credentials `client` uses, for a client built another way (through a proxy, with
     /// its own config).
     pub fn root_auth(&self) -> Auth {
-        match &self.issuer {
-            Some(issuer) => {
-                Auth::Bearer(issuer.token(&self.tenant, ROOT_PRINCIPAL, ADMIN_SCOPES, None))
+        match &self.signing {
+            Some(key) => {
+                Auth::Bearer(
+                    key.issuer
+                        .token(&self.tenant, ROOT_PRINCIPAL, ADMIN_SCOPES, None),
+                )
             }
             None => Auth::open(self.tenant.clone()),
         }
@@ -561,22 +563,16 @@ impl TestServer {
     /// `principal` in `groups`, with `fs:read fs:write`.
     pub fn client_as(&self, principal: &str, groups: &[&str]) -> Client {
         self.client_with(&TokenSpec {
-            subject: principal,
-            scope: READ_WRITE_SCOPES,
             groups,
-            paths: None,
-            act: None,
+            ..TokenSpec::new(principal, READ_WRITE_SCOPES)
         })
     }
 
     /// `principal` with `fs:read fs:write`, acting through `act` (the token's `act` claim).
     pub fn client_acting(&self, principal: &str, act: &str) -> Client {
         self.client_with(&TokenSpec {
-            subject: principal,
-            scope: READ_WRITE_SCOPES,
-            groups: &[],
-            paths: None,
             act: Some(act),
+            ..TokenSpec::new(principal, READ_WRITE_SCOPES)
         })
     }
 
@@ -671,25 +667,23 @@ impl JwtIssuer {
         scope: &str,
         paths: Option<&[&str]>,
     ) -> String {
-        self.token_for(tenant, &TokenSpec::plain(subject, scope, paths))
+        self.token_for(
+            tenant,
+            &TokenSpec {
+                paths,
+                ..TokenSpec::new(subject, scope)
+            },
+        )
     }
 
     /// A token that expired an hour ago, signed like a valid one.
     pub fn expired_token(&self, tenant: &str, subject: &str, scope: &str) -> String {
-        self.token_expiring_at(
-            tenant,
-            &TokenSpec::plain(subject, scope, None),
-            unix_now() - JWT_TTL_SECS,
-        )
+        self.token_expiring_in(tenant, subject, scope, -JWT_TTL_SECS)
     }
 
     /// A token whose `exp` is `secs` from now, for what a server does when it runs out.
     pub fn token_expiring_in(&self, tenant: &str, subject: &str, scope: &str, secs: i64) -> String {
-        self.token_expiring_at(
-            tenant,
-            &TokenSpec::plain(subject, scope, None),
-            unix_now() + secs,
-        )
+        self.token_expiring_at(tenant, &TokenSpec::new(subject, scope), unix_now() + secs)
     }
 
     /// An unrestricted admin token, for setting data up in JWT mode.
@@ -718,13 +712,13 @@ impl JwtIssuer {
 }
 
 impl<'a> TokenSpec<'a> {
-    /// No groups and no actor.
-    fn plain(subject: &'a str, scope: &'a str, paths: Option<&'a [&'a str]>) -> Self {
+    /// No groups, no path restriction and no actor; struct update sets the one that differs.
+    pub fn new(subject: &'a str, scope: &'a str) -> Self {
         Self {
             subject,
             scope,
             groups: &[],
-            paths,
+            paths: None,
             act: None,
         }
     }
