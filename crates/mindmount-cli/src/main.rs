@@ -7,7 +7,7 @@ use output::{Differs, Printer, Reported, StdoutClosed};
 mod commands;
 mod hash;
 mod logging;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod mount;
 mod output;
 
@@ -30,8 +30,8 @@ enum Command {
     /// Print the content hash of local files (`-` is standard input), as the server
     /// computes it: one line per file, `<hash>  <file>`.
     Hash(hash::HashArgs),
-    /// Mount a server folder as a local folder (Linux, FUSE).
-    #[cfg(target_os = "linux")]
+    /// Mount a server folder as a local folder.
+    #[cfg(unix)]
     Mount(mount::MountArgs),
 }
 
@@ -49,7 +49,7 @@ async fn main() -> ExitCode {
             respond(command, &cli.connection, cli.json).await
         }
         Command::Hash(args) => local_outcome(args.run()),
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         Command::Mount(args) => {
             // Settings come first: `--quiet` can also be set in the config file.
             let settings = match mount::read_settings(args.config.as_deref()) {
@@ -98,7 +98,7 @@ async fn respond(
 
 /// `mount`'s outcome: it does not talk to the file API through `respond`, so errors print as
 /// `Error: ...`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn local_outcome(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -114,7 +114,7 @@ mod tests {
     use clap::{CommandFactory, Parser};
 
     use super::Cli;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     use super::Command;
 
     #[test]
@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(cli.connection.server, "http://fs:1");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn mount_takes_the_connection_after_the_mount_point() {
         let cli = Cli::try_parse_from([
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(args.root.as_str(), "/");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn mount_takes_quiet_by_flag() {
         for (flags, expected) in [
@@ -165,7 +165,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn mount_root_must_be_a_valid_fs_path() {
         let invalid = Cli::try_parse_from(["mindmount", "mount", "/mnt/fs", "--root", "relative"])
@@ -175,7 +175,7 @@ mod tests {
         assert_eq!(invalid.exit_code(), 2);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn mount_owner_needs_both_uid_and_gid() {
         for lone in [["--uid", "1000"], ["--gid", "1000"]] {
@@ -196,5 +196,28 @@ mod tests {
             panic!("parsed as another command");
         };
         assert_eq!((args.uid, args.gid), (Some(1), Some(2)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_takes_a_backend() {
+        use super::mount::BackendArg;
+
+        for (flags, expected) in [
+            (&["--backend", "nfs"][..], Some(BackendArg::Nfs)),
+            (&["--backend", "fuse"][..], Some(BackendArg::Fuse)),
+            (&[][..], None),
+        ] {
+            let cli = Cli::try_parse_from([&["mindmount", "mount", "/mnt/fs"][..], flags].concat())
+                .unwrap();
+            let Command::Mount(args) = cli.command else {
+                panic!("parsed as another command");
+            };
+            assert_eq!(args.backend, expected, "{flags:?}");
+        }
+        let refused = Cli::try_parse_from(["mindmount", "mount", "/mnt/fs", "--backend", "smb"])
+            .err()
+            .expect("an unknown backend is refused");
+        assert_eq!(refused.kind(), clap::error::ErrorKind::InvalidValue);
     }
 }

@@ -6,6 +6,9 @@ mod adapter;
 pub mod attrs;
 pub mod errors;
 mod listings;
+pub mod mount_table;
+pub mod options;
+pub mod runner;
 pub mod sessions;
 
 pub use adapter::NfsMount;

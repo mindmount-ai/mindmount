@@ -2,12 +2,36 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use mindmount_client::Client;
-use mindmount_mount::{EntryOwner, MountConfig, MountSettings};
+use mindmount_mount::{Backend, EntryOwner, MountConfig, MountSettings, Os};
 use mindmount_proto::path::FsPath;
 
 use crate::commands::Connection;
 
-const DEFAULT_CACHE_DIR: &str = "/var/cache/mindmount";
+/// The cache folder's parent on Linux, and on macOS when `HOME` is not set.
+const SYSTEM_CACHE_DIR: &str = "/var/cache/mindmount";
+/// On macOS, under the user's home: a non-root user cannot write `/var/cache`.
+const MACOS_CACHE_DIR_IN_HOME: &str = "Library/Caches/mindmount";
+const FUSE_LINUX_ONLY: &str = "the FUSE backend is Linux only; macOS uses --backend nfs";
+/// Root may mount on any folder; anyone else only on their own (macOS's kernel rule).
+const ROOT_UID: u32 = 0;
+
+/// How the mount reaches the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BackendArg {
+    /// The kernel's FUSE (Linux only).
+    Fuse,
+    /// An NFS server inside this process, mounted over loopback with the system's NFS client.
+    Nfs,
+}
+
+impl From<BackendArg> for Backend {
+    fn from(backend: BackendArg) -> Backend {
+        match backend {
+            BackendArg::Fuse => Backend::Fuse,
+            BackendArg::Nfs => Backend::Nfs,
+        }
+    }
+}
 
 #[derive(clap::Args)]
 pub struct MountArgs {
@@ -19,6 +43,9 @@ pub struct MountArgs {
     /// Refuse every write locally.
     #[arg(long)]
     pub read_only: bool,
+    /// How the mount reaches the kernel [default: fuse on Linux, nfs on macOS].
+    #[arg(long, value_enum)]
+    pub backend: Option<BackendArg>,
     /// Owner shown for every entry (the workload's user); defaults to this process's user.
     #[arg(long, requires = "gid")]
     pub uid: Option<u32>,
@@ -26,9 +53,10 @@ pub struct MountArgs {
     #[arg(long, requires = "uid")]
     pub gid: Option<u32>,
     /// Parent of this mount's own work folder (content cache, write buffers). Several mounts
-    /// may share it; only folders created by mindmount mounts are ever removed.
-    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
-    pub cache_dir: PathBuf,
+    /// may share it; only folders created by mindmount mounts are ever removed
+    /// [default: /var/cache/mindmount on Linux, ~/Library/Caches/mindmount on macOS].
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
     /// TOML tuning file (docs/guide/mount.md, "Mount settings").
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -41,6 +69,12 @@ impl MountArgs {
     /// The flag or the settings file's `quiet = true`.
     pub fn is_quiet(&self, settings: &MountSettings) -> bool {
         self.quiet || settings.quiet == Some(true)
+    }
+
+    /// The flag, or this system's default.
+    fn backend(&self) -> Backend {
+        self.backend
+            .map_or(Backend::default_for(Os::current()), Backend::from)
     }
 
     /// The runner builds and blocks on its own tokio runtime. `spawn_blocking` threads carry
@@ -58,9 +92,68 @@ fn run_blocking(
     args: MountArgs,
     settings: MountSettings,
 ) -> anyhow::Result<()> {
-    let config = mount_config(connection, &args, settings)?;
+    let os = Os::current();
+    let backend = args.backend();
+    check_backend(os, backend).map_err(anyhow::Error::msg)?;
+    let config = mount_config(connection, &args, settings, backend)?;
     let client = Client::new(connection.server.clone(), connection.auth())?;
-    mindmount_mount::runner::run(&args.mountpoint, config, client).context("mount")
+    match backend {
+        Backend::Nfs => run_nfs(os, &args.mountpoint, config, client),
+        #[cfg(target_os = "linux")]
+        Backend::Fuse => {
+            mindmount_mount::runner::run(&args.mountpoint, config, client).context("mount")
+        }
+        #[cfg(not(target_os = "linux"))]
+        Backend::Fuse => Err(anyhow::anyhow!(FUSE_LINUX_ONLY)),
+    }
+}
+
+/// The runner checks the mount table and creates the folder before anything touches it (a
+/// dead loopback mount hangs whoever does); then the folder's owner is checked.
+fn run_nfs(os: Os, mountpoint: &Path, config: MountConfig, client: Client) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mountpoint = mindmount_mount::nfs::runner::prepare(mountpoint).context("mount")?;
+    let owner_uid = std::fs::metadata(&mountpoint)
+        .with_context(|| format!("reading {}", mountpoint.display()))?
+        .uid();
+    check_owner(
+        os,
+        owner_uid,
+        mindmount_mount::process_owner().uid,
+        &mountpoint,
+    )
+    .map_err(anyhow::Error::msg)?;
+    mindmount_mount::nfs::runner::run(&mountpoint, config, client).context("mount")
+}
+
+/// FUSE is Linux only; macOS has no FUSE of its own to rely on.
+pub fn check_backend(os: Os, backend: Backend) -> Result<(), String> {
+    if os == Os::MacOs && backend == Backend::Fuse {
+        return Err(FUSE_LINUX_ONLY.into());
+    }
+    Ok(())
+}
+
+/// The `--cache-dir` default: `~/Library/Caches/mindmount` on macOS, `/var/cache/mindmount`
+/// on Linux (and on macOS without a home).
+fn default_cache_dir(os: Os, home: Option<&Path>) -> PathBuf {
+    match (os, home) {
+        (Os::MacOs, Some(home)) => home.join(MACOS_CACHE_DIR_IN_HOME),
+        _ => PathBuf::from(SYSTEM_CACHE_DIR),
+    }
+}
+
+/// macOS's kernel lets a user other than root mount only onto a folder that user owns;
+/// saying so first beats `mount_nfs`'s bare "Operation not permitted".
+fn check_owner(os: Os, owner_uid: u32, uid: u32, path: &Path) -> Result<(), String> {
+    if os == Os::MacOs && uid != ROOT_UID && owner_uid != uid {
+        return Err(format!(
+            "the mount point must be a folder you own: {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Reads the `--config` file; no file means the defaults.
@@ -77,16 +170,23 @@ fn mount_config(
     connection: &Connection,
     args: &MountArgs,
     settings: MountSettings,
+    backend: Backend,
 ) -> anyhow::Result<MountConfig> {
     let process = mindmount_mount::process_owner();
     let owner = EntryOwner {
         uid: args.uid.unwrap_or(process.uid),
         gid: args.gid.unwrap_or(process.gid),
     };
-    let mut config = MountConfig::new(args.root.clone(), args.cache_dir.clone(), owner);
+    let cache_dir = args.cache_dir.clone().unwrap_or_else(|| {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        default_cache_dir(Os::current(), home.as_deref())
+    });
+    let mut config = MountConfig::new(args.root.clone(), cache_dir, owner);
     config.read_only = args.read_only;
     config.server_label = connection.server.clone();
     config.token_file = connection.token_file.clone();
+    // Before `apply`, so a `local_only_names` setting wins over the backend's default.
+    config.use_backend(backend);
     config.apply(settings)?;
     Ok(config)
 }
@@ -112,7 +212,8 @@ mod tests {
             read_only: true,
             uid: Some(1000),
             gid: Some(2000),
-            cache_dir: DEFAULT_CACHE_DIR.into(),
+            backend: None,
+            cache_dir: Some(SYSTEM_CACHE_DIR.into()),
             config: None,
             quiet: false,
         }
@@ -120,7 +221,13 @@ mod tests {
 
     #[test]
     fn flags_build_the_mount_config() {
-        let config = mount_config(&connection(), &args(), MountSettings::default()).unwrap();
+        let config = mount_config(
+            &connection(),
+            &args(),
+            MountSettings::default(),
+            Backend::Fuse,
+        )
+        .unwrap();
         assert_eq!(config.root.as_str(), "/team");
         assert!(config.read_only);
         assert_eq!(
@@ -139,7 +246,7 @@ mod tests {
         let good = folder.path().join("good.toml");
         std::fs::write(&good, "attr_ttl_ms = 500\n").unwrap();
         let settings = read_settings(Some(&good)).unwrap();
-        let config = mount_config(&connection(), &args(), settings).unwrap();
+        let config = mount_config(&connection(), &args(), settings, Backend::Fuse).unwrap();
         assert_eq!(config.attr_ttl, std::time::Duration::from_millis(500));
 
         let bad = folder.path().join("bad.toml");
@@ -183,8 +290,84 @@ mod tests {
             token_file: Some("/run/token".into()),
             ..connection()
         };
-        let config = mount_config(&with_file, &args(), MountSettings::default()).unwrap();
+        let config =
+            mount_config(&with_file, &args(), MountSettings::default(), Backend::Fuse).unwrap();
         assert_eq!(config.token_file, Some("/run/token".into()));
         assert!(matches!(with_file.auth(), Auth::TokenFile(_)));
+    }
+
+    #[test]
+    fn macos_refuses_the_fuse_backend() {
+        assert_eq!(
+            check_backend(Os::MacOs, Backend::Fuse),
+            Err("the FUSE backend is Linux only; macOS uses --backend nfs".into())
+        );
+        assert_eq!(check_backend(Os::MacOs, Backend::Nfs), Ok(()));
+        assert_eq!(check_backend(Os::Linux, Backend::Fuse), Ok(()));
+        assert_eq!(check_backend(Os::Linux, Backend::Nfs), Ok(()));
+    }
+
+    #[test]
+    fn cache_dir_default_per_os() {
+        let home = Path::new("/Users/agent");
+        assert_eq!(
+            default_cache_dir(Os::MacOs, Some(home)),
+            Path::new("/Users/agent/Library/Caches/mindmount")
+        );
+        assert_eq!(
+            default_cache_dir(Os::Linux, Some(home)),
+            Path::new("/var/cache/mindmount")
+        );
+        assert_eq!(
+            default_cache_dir(Os::MacOs, None),
+            Path::new("/var/cache/mindmount")
+        );
+        let flagged = MountArgs {
+            cache_dir: Some("/tmp/cache".into()),
+            ..args()
+        };
+        let config = mount_config(
+            &connection(),
+            &flagged,
+            MountSettings::default(),
+            Backend::Nfs,
+        )
+        .unwrap();
+        assert_eq!(config.cache_dir, Path::new("/tmp/cache"));
+    }
+
+    #[test]
+    fn owner_check_refuses_a_folder_of_another_user() {
+        let path = Path::new("/Users/other/team");
+        assert_eq!(
+            check_owner(Os::MacOs, 502, 501, path),
+            Err("the mount point must be a folder you own: /Users/other/team".into())
+        );
+        assert_eq!(check_owner(Os::MacOs, 501, 501, path), Ok(()));
+        assert_eq!(check_owner(Os::MacOs, 502, ROOT_UID, path), Ok(()));
+        assert_eq!(check_owner(Os::Linux, 502, 501, path), Ok(()));
+    }
+
+    #[test]
+    fn nfs_backend_uses_the_macos_names() {
+        let nfs = mount_config(
+            &connection(),
+            &args(),
+            MountSettings::default(),
+            Backend::Nfs,
+        )
+        .unwrap();
+        assert_eq!(nfs.backend, Backend::Nfs);
+        assert!(nfs.local_only_names.matches(".DS_Store"));
+        assert!(nfs.local_only_names.matches("._notes.md"));
+        let fuse = mount_config(
+            &connection(),
+            &args(),
+            MountSettings::default(),
+            Backend::Fuse,
+        )
+        .unwrap();
+        assert_eq!(fuse.backend, Backend::Fuse);
+        assert!(!fuse.local_only_names.matches(".DS_Store"));
     }
 }
