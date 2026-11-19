@@ -15,7 +15,7 @@ use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed, UnavailableNotStarted,
 };
-use crate::openapi::params::{ContextHeader, IdempotencyHeader};
+use crate::openapi::params::IdempotencyHeader;
 use crate::store::access::check_requested_path;
 use crate::store::edit::{edit_file, set_metadata};
 use crate::store::folders::delete_folder;
@@ -39,7 +39,7 @@ fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
 
 #[utoipa::path(
     post, path = "/v1/move",
-    params(ContextHeader, IdempotencyHeader),
+    params(IdempotencyHeader),
     request_body = mindmount_proto::api::MoveRequest,
     responses((status = 200, body = mindmount_proto::api::MoveResponse), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge),
     tag = "tree"
@@ -69,8 +69,7 @@ pub async fn move_handler(
 
 #[utoipa::path(
     post, path = "/v1/delete-folder",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::DeleteFolderRequest,
+        request_body = mindmount_proto::api::DeleteFolderRequest,
     responses((status = 200, body = mindmount_proto::api::DeleteFolderResponse), BadRequest, NotFound, Conflict, PayloadTooLarge),
     tag = "tree"
 )]
@@ -85,8 +84,7 @@ pub async fn delete_folder_handler(
 
 #[utoipa::path(
     post, path = "/v1/edit",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::EditRequest,
+        request_body = mindmount_proto::api::EditRequest,
     responses((status = 200, body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PayloadTooLarge, UnavailableNotStarted),
     tag = "tree"
 )]
@@ -102,8 +100,7 @@ pub async fn edit_handler(
 
 #[utoipa::path(
     patch, path = "/v1/metadata",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::SetMetadataRequest,
+        request_body = mindmount_proto::api::SetMetadataRequest,
     responses((status = 200, body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict),
     tag = "tree"
 )]

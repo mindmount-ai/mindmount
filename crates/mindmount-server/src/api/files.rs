@@ -35,7 +35,7 @@ use crate::openapi::error_responses::{
     BadRequest, Conflict, Forbidden, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
     UnprocessableContent,
 };
-use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
+use crate::openapi::params::{FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
 use crate::store::at::{self as past, VersionRow};
 use crate::store::copy::{CopyRequest, commit_copy};
@@ -391,7 +391,7 @@ async fn copy_file(
 
 #[utoipa::path(
     put, path = "/v1/files/{path}",
-    params(FilePath, ContextHeader, ("x-mindmount-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-mindmount-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the file must have (lowercase hex); `422 content_mismatch` otherwise"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`): the entry's fields plus `manifest`"), ("x-mindmount-copy-source" = Option<String>, Header, description = "Copy the file at this path (percent-encoded, with its leading `/`) by reference, with no body; `404` when it is missing or not readable"), ("x-mindmount-copy-source-if-match" = Option<String>, Header, description = "With `x-mindmount-copy-source`: the source's ETag; `412` once the source changed")),
+    params(FilePath, ("x-mindmount-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-mindmount-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the file must have (lowercase hex); `422 content_mismatch` otherwise"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`): the entry's fields plus `manifest`"), ("x-mindmount-copy-source" = Option<String>, Header, description = "Copy the file at this path (percent-encoded, with its leading `/`) by reference, with no body; `404` when it is missing or not readable"), ("x-mindmount-copy-source-if-match" = Option<String>, Header, description = "With `x-mindmount-copy-source`: the source's ETag; `412` once the source changed")),
     request_body(content = Vec<u8>, description = "File content; empty for a copy", content_type = "application/octet-stream"),
     responses((status = 200, description = "Replaced: the entry, with `?manifest` a `WrittenWithManifest`", body = crate::openapi::bodies::WrittenBody), (status = 201, description = "Created: the entry, with `?manifest` a `WrittenWithManifest`", body = crate::openapi::bodies::WrittenBody), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
     tag = "files"
@@ -812,7 +812,7 @@ pub async fn head_file(
 
 #[utoipa::path(
     delete, path = "/v1/files/{path}",
-    params(FilePath, ContextHeader, IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`")),
+    params(FilePath, IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`")),
     responses((status = 204, description = "Deleted"), BadRequest, NotFound, PreconditionFailed),
     tag = "files"
 )]

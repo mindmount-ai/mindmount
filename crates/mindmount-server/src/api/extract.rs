@@ -14,12 +14,12 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::wire::routes::FILES_PREFIX;
 use uuid::Uuid;
 
-use super::headers::request_context;
 use super::idempotency::idempotency_key;
 use crate::app::AppState;
 use crate::auth::{Caller, Identity};
 use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;
+use crate::store::audit::RequestContext;
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
@@ -159,7 +159,7 @@ impl Mutation {
         require: fn(&Caller) -> AppResult<()>,
     ) -> AppResult<Self> {
         let Tenant { id, caller, .. } = Tenant::with_scope(parts, state, require).await?;
-        let ctx = request_context(state, &caller, &parts.headers)?;
+        let ctx = RequestContext::new(&caller);
         Ok(Self(Operation {
             tenant: id,
             caller,

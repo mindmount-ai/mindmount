@@ -16,7 +16,7 @@ use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, Forbidden, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
 };
-use crate::openapi::params::{ContextHeader, QueryPath};
+use crate::openapi::params::QueryPath;
 use crate::store::access::check_requested_path;
 use crate::store::history::{
     ChangesFilter, VersionsFilter, VersionsOf, list_changes, list_versions,
@@ -83,8 +83,7 @@ pub async fn versions_handler(
 
 #[utoipa::path(
     post, path = "/v1/restore",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::RestoreRequest,
+        request_body = mindmount_proto::api::RestoreRequest,
     responses((status = 200, body = mindmount_proto::api::RestoreResponse), BadRequest, Forbidden, NotFound, Conflict, PreconditionFailed, Unavailable),
     tag = "history"
 )]
@@ -99,8 +98,7 @@ pub async fn restore_handler(
 /// Removes the past under a path: never a file's present version, never an open folder row.
 #[utoipa::path(
     post, path = "/v1/history/purge",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::PurgeRequest,
+        request_body = mindmount_proto::api::PurgeRequest,
     responses((status = 200, body = mindmount_proto::api::PurgeResponse), BadRequest, Forbidden, NotFound, PayloadTooLarge),
     tag = "history"
 )]

@@ -4,7 +4,7 @@ use std::time::Duration;
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
 pub use mindmount_proto::types::ChangeOp;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -33,11 +33,11 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
-    pub fn new(caller: &Caller, context: Option<serde_json::Value>) -> Self {
+    pub fn new(caller: &Caller) -> Self {
         Self {
             operation_id: OperationId::new_v4(),
             actor: caller.principal.clone(),
-            context,
+            context: None,
             idempotency_key: None,
         }
     }
@@ -47,14 +47,9 @@ impl RequestContext {
         self
     }
 
-    /// This request with `fields` as its audit context, the caller's own context kept under
-    /// `caller_context`.
+    /// This request with `fields` as its audit context.
     pub(crate) fn with_audit_fields(&self, fields: &impl AuditFields) -> AppResult<Self> {
-        let context = AuditContext {
-            fields,
-            caller_context: self.context.clone(),
-        };
-        let context = serde_json::to_value(&context)
+        let context = serde_json::to_value(fields)
             .map_err(|error| AppError::internal_from("serializing an audit context", error))?;
         Ok(Self {
             context: Some(context),
@@ -64,18 +59,8 @@ impl RequestContext {
 }
 
 /// The operation-specific part of an audit row's `context`. Only structs implement it, so
-/// the fields always serialize to a JSON object that `caller_context` can sit beside.
+/// the fields always serialize to a JSON object.
 pub(crate) trait AuditFields: Serialize {}
-
-/// What `changes.context` holds for an operation that records its own fields: those fields,
-/// with the caller's own context under `caller_context`.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct AuditContext<F> {
-    #[serde(flatten)]
-    pub fields: F,
-    #[serde(default)]
-    pub caller_context: Option<serde_json::Value>,
-}
 
 /// One row of the change log, before it is written.
 pub struct ChangeRecord<'a> {
@@ -395,30 +380,22 @@ mod tests {
     impl AuditFields for Deleted {}
 
     #[test]
-    fn audit_fields_keep_the_callers_context_beside_them() {
+    fn audit_fields_are_the_whole_context() {
         let request = RequestContext {
             operation_id: OperationId::new_v4(),
             actor: "alice".to_owned(),
-            context: Some(json!({ "ticket": 7 })),
+            context: None,
             idempotency_key: None,
         };
         let audited = request.with_audit_fields(&Probe { target: "/t" }).unwrap();
-        assert_eq!(
-            audited.context,
-            Some(json!({ "target": "/t", "caller_context": { "ticket": 7 } }))
-        );
+        assert_eq!(audited.context, Some(json!({ "target": "/t" })));
         assert_eq!(audited.operation_id, request.operation_id);
-
-        let without = RequestContext {
-            context: None,
-            ..request
-        };
         assert_eq!(
-            without
+            request
                 .with_audit_fields(&Deleted { deleted: true })
                 .unwrap()
                 .context,
-            Some(json!({ "deleted": true, "caller_context": null }))
+            Some(json!({ "deleted": true }))
         );
     }
 }

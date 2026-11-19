@@ -110,7 +110,7 @@ async fn deleting_a_carrier_anchor_restores_inheritance() {
             &app,
             "SELECT count(*) FROM changes
              WHERE op = 'policy' AND path = '/team'
-               AND context = '{\"deleted\": true, \"caller_context\": null}'::jsonb"
+               AND context = '{\"deleted\": true}'::jsonb"
         )
         .await,
         1
@@ -136,7 +136,7 @@ async fn anchor_changes_write_policy_audit_rows() {
         (
             "SELECT count(*) FROM changes
              WHERE op = 'policy' AND context =
-                 '{\"caller_context\": null, \"history\": null, \"window_days\": null}'::jsonb",
+                 '{\"history\": null, \"window_days\": null}'::jsonb",
             2,
             "set",
         ),

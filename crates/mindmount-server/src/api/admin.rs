@@ -21,7 +21,7 @@ use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, Forbidden, NotFound, PreconditionFailed,
 };
-use crate::openapi::params::{ContextHeader, QueryPath};
+use crate::openapi::params::QueryPath;
 use crate::store::access::check_requested_path;
 use crate::store::acl::{get_acl, get_readable_ids, remove_acl, set_acl};
 use crate::store::anchors::{AnchorsPage, delete_anchor, list_anchors, put_anchor};
@@ -101,8 +101,7 @@ fn settings_response(settings: TenantSettings) -> Response {
 
 #[utoipa::path(
     put, path = "/v1/acl",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::SetAclRequest,
+        request_body = mindmount_proto::api::SetAclRequest,
     responses((status = 200, body = mindmount_proto::api::AclResponse), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
@@ -117,7 +116,7 @@ pub async fn put_acl(
 
 #[utoipa::path(
     delete, path = "/v1/acl",
-    params(QueryPath, ContextHeader),
+    params(QueryPath),
     responses((status = 204, description = "The path inherits its ACL again"), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
@@ -165,8 +164,7 @@ pub async fn list_anchors_handler(
 
 #[utoipa::path(
     put, path = "/v1/anchors",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::PutAnchorRequest,
+        request_body = mindmount_proto::api::PutAnchorRequest,
     responses((status = 200, body = mindmount_proto::types::EntryMeta), BadRequest, Forbidden, Conflict),
     tag = "admin"
 )]
@@ -182,7 +180,7 @@ pub async fn put_anchor_handler(
 
 #[utoipa::path(
     delete, path = "/v1/anchors",
-    params(QueryPath, ContextHeader),
+    params(QueryPath),
     responses((status = 204, description = "Anchor removed; one with a history start or end stays as an inherit anchor, its ACL and policy cleared"), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
@@ -199,8 +197,7 @@ pub async fn delete_anchor_handler(
 
 #[utoipa::path(
     post, path = "/v1/links",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::CreateLinkRequest,
+        request_body = mindmount_proto::api::CreateLinkRequest,
     responses((status = 201, body = mindmount_proto::types::EntryMeta), BadRequest, Forbidden, Conflict),
     tag = "admin"
 )]
@@ -217,7 +214,7 @@ pub async fn create_link_handler(
 
 #[utoipa::path(
     delete, path = "/v1/links",
-    params(QueryPath, ContextHeader),
+    params(QueryPath),
     responses((status = 204, description = "Link removed"), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]

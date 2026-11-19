@@ -15,8 +15,6 @@ pub(crate) mod write;
 
 use crate::common;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use common::{ADMIN_SCOPES, Actor, TestApp, p};
 use mindmount_proto::api::{
     AclEntry, ChangesResponse, CreateLinkRequest, EditRequest, MoveRequest, PrincipalType,
@@ -24,7 +22,6 @@ use mindmount_proto::api::{
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::types::ChangeOp;
-use mindmount_proto::wire::CONTEXT_HEADER;
 use mindmount_server::store::access::OUTSIDE_PATHS;
 use reqwest::Method;
 
@@ -239,10 +236,6 @@ async fn a_hidden_destination_does_not_select_the_move() {
     let moved = app
         .root()
         .request(Method::POST, "/v1/move")
-        .header(
-            CONTEXT_HEADER,
-            STANDARD.encode(r#"{"note":"to /team/y.md"}"#),
-        )
         .json(&body)
         .send()
         .await
@@ -259,16 +252,6 @@ async fn a_hidden_destination_does_not_select_the_move() {
         .find(|c| c.op == ChangeOp::Move)
         .unwrap();
     assert!(row.redacted);
-    assert!(
-        row.context.is_none(),
-        "a writer's context may name the hidden side"
-    );
-    let root_log = changes(app.root(), "/pub", true).await;
-    assert_eq!(
-        root_log.changes[0].context,
-        Some(serde_json::json!({"note": "to /team/y.md"})),
-        "root sees the writer's context"
-    );
 }
 
 #[tokio::test]

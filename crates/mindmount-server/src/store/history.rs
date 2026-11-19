@@ -11,7 +11,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 
 use super::access::{Access, Need, Readable, check_requested_path, paths_allow};
-use super::audit::{AuditContext, ChangeOp};
+use super::audit::ChangeOp;
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use super::links::LinkAuditFields;
 use super::resolver::{FollowFinal, resolve};
@@ -231,16 +231,15 @@ fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResul
     let Some(stored) = context.take() else {
         return Ok(());
     };
-    let mut read: AuditContext<LinkAuditFields> = serde_json::from_value(stored)
+    let mut read: LinkAuditFields = serde_json::from_value(stored)
         .map_err(|error| AppError::internal_from("reading a link row's context", error))?;
     let shown = caller.bypasses_acl()
         && read
-            .fields
             .target
             .as_ref()
             .is_some_and(|target| paths_allow(caller, &[target]));
     if !shown {
-        read.fields.target = None;
+        read.target = None;
     }
     *context = Some(
         serde_json::to_value(read)
@@ -529,20 +528,14 @@ mod tests {
 
     #[test]
     fn a_link_rows_context_round_trips_through_its_type() {
-        let written = AuditContext {
-            fields: LinkAuditFields {
-                target: Some(FsPath::parse("/t").unwrap()),
-                traverse: true,
-            },
-            caller_context: Some(json!({ "note": "n" })),
+        let written = LinkAuditFields {
+            target: Some(FsPath::parse("/t").unwrap()),
+            traverse: true,
         };
         let stored = serde_json::to_value(&written).unwrap();
-        assert_eq!(
-            stored,
-            json!({ "target": "/t", "traverse": true, "caller_context": { "note": "n" } })
-        );
-        let read: AuditContext<LinkAuditFields> = serde_json::from_value(stored).unwrap();
-        assert_eq!(read.fields.target, Some(FsPath::parse("/t").unwrap()));
+        assert_eq!(stored, json!({ "target": "/t", "traverse": true }));
+        let read: LinkAuditFields = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.target, Some(FsPath::parse("/t").unwrap()));
     }
 
     #[test]
