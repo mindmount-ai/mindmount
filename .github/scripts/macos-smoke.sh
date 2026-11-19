@@ -98,15 +98,19 @@ mkdir "$WORK/rustfs-download" "$WORK/rustfs-data"
   [[ -n "$expected" ]] || fail "SHA256SUMS has no line for $RUSTFS_ZIP"
   echo "$expected" | shasum -a 256 -c - || fail "checksum mismatch for $RUSTFS_ZIP"
   unzip -q "$RUSTFS_ZIP"
-  chmod +x rustfs
+  found=$(find . -type f -name rustfs | head -n 1)
+  [[ -n "$found" ]] || fail "$RUSTFS_ZIP holds no rustfs binary"
+  chmod +x "$found"
+  mv "$found" "$WORK/rustfs-bin"
 )
 # RustFS serves every folder under its data directory as a bucket.
 mkdir "$WORK/rustfs-data/$BUCKET"
 RUSTFS_ACCESS_KEY=$S3_ACCESS_KEY RUSTFS_SECRET_KEY=$S3_SECRET_KEY \
   RUSTFS_ADDRESS="127.0.0.1:${S3_PORT}" RUSTFS_VOLUMES="$WORK/rustfs-data" \
-  start rustfs "$WORK/rustfs-download/rustfs"
+  start rustfs "$WORK/rustfs-bin"
 rustfs_pid=$LAST_PID
-wait_for "RustFS" bash -c "exec 3<>/dev/tcp/127.0.0.1/${S3_PORT}"
+# Any HTTP answer (even a 403) shows the S3 listener is serving; curl fails only without one.
+wait_for "RustFS" curl -s -o /dev/null "http://127.0.0.1:${S3_PORT}/"
 kill -0 "$rustfs_pid" || fail "RustFS exited"
 
 step "server"
@@ -173,9 +177,13 @@ echo "git init, add, commit, status: $(elapsed "$t0")s"
 step ".DS_Store stays off the server"
 printf 'finder noise' >"$MNT/.DS_Store"
 [[ -e "$MNT/.DS_Store" ]] || fail ".DS_Store did not read back locally"
-# Only quiet files are saved, so give a wrongly saved file time to arrive before the check.
-sleep 5
-if "$MINDMOUNT" ls / | grep -F '.DS_Store'; then
+# A normal file written after it is the positive control: once the server has that file, a
+# wrongly saved .DS_Store would have arrived too.
+printf 'after\n' >"$MNT/after-ds-store.txt"
+wait_for "after-ds-store.txt on the server" "$MINDMOUNT" cat /after-ds-store.txt
+listing=$("$MINDMOUNT" ls /) || fail "mindmount ls / failed"
+echo "$listing"
+if grep -F '.DS_Store' <<<"$listing"; then
   fail ".DS_Store reached the server"
 fi
 

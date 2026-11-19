@@ -14,6 +14,7 @@ on:
       - crates/mindmount-client/**
       - crates/mindmount-proto/**
       - Cargo.toml
+      - crates/*/Cargo.toml
       - Cargo.lock
       - .github/workflows/macos-smoke.yml
       - .github/scripts/macos-smoke.sh
