@@ -98,7 +98,7 @@ mkdir "$WORK/rustfs-download" "$WORK/rustfs-data"
   [[ -n "$expected" ]] || fail "SHA256SUMS has no line for $RUSTFS_ZIP"
   echo "$expected" | shasum -a 256 -c - || fail "checksum mismatch for $RUSTFS_ZIP"
   unzip -q "$RUSTFS_ZIP"
-  found=$(find . -type f -name rustfs | head -n 1)
+  found=$(find . -type f -name rustfs -print -quit)
   [[ -n "$found" ]] || fail "$RUSTFS_ZIP holds no rustfs binary"
   chmod +x "$found"
   mv "$found" "$WORK/rustfs-bin"
@@ -110,7 +110,7 @@ RUSTFS_ACCESS_KEY=$S3_ACCESS_KEY RUSTFS_SECRET_KEY=$S3_SECRET_KEY \
   start rustfs "$WORK/rustfs-bin"
 rustfs_pid=$LAST_PID
 # Any HTTP answer (even a 403) shows the S3 listener is serving; curl fails only without one.
-wait_for "RustFS" curl -s -o /dev/null "http://127.0.0.1:${S3_PORT}/"
+wait_for "RustFS" curl -s --max-time 5 -o /dev/null "http://127.0.0.1:${S3_PORT}/"
 kill -0 "$rustfs_pid" || fail "RustFS exited"
 
 step "server"
@@ -183,6 +183,7 @@ printf 'after\n' >"$MNT/after-ds-store.txt"
 wait_for "after-ds-store.txt on the server" "$MINDMOUNT" cat /after-ds-store.txt
 listing=$("$MINDMOUNT" ls /) || fail "mindmount ls / failed"
 echo "$listing"
+grep -qF after-ds-store.txt <<<"$listing" || fail "listing lacks the control file"
 if grep -F '.DS_Store' <<<"$listing"; then
   fail ".DS_Store reached the server"
 fi
