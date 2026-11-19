@@ -78,7 +78,7 @@ fn mount_config(
     args: &MountArgs,
     settings: MountSettings,
 ) -> anyhow::Result<MountConfig> {
-    let process = mindmount_mount::runner::process_owner();
+    let process = mindmount_mount::process_owner();
     let owner = EntryOwner {
         uid: args.uid.unwrap_or(process.uid),
         gid: args.gid.unwrap_or(process.gid),

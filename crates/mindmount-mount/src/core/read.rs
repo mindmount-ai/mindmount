@@ -16,7 +16,7 @@ use crate::errno::{Errno, Op, errno_for};
 
 use super::file_table::{FileVersion, ServedVersion};
 use super::{
-    CachedWhole, FetchFailure, Handle, KernelCopy, Layout, MountCore, Piece, RangeFetch,
+    Binding, CachedWhole, FetchFailure, Handle, KernelCopy, Layout, MountCore, Piece, RangeFetch,
     RecordOnFailure, VirtualNode, manifests,
 };
 
@@ -161,6 +161,38 @@ impl MountCore {
             self.inner.files.drop_kept_error(ino);
             self.forget_orphaned_file(ino);
         }
+    }
+
+    /// The server version a read handle serves, for a caller that keeps the handle across
+    /// requests (the NFS backend's read sessions). `None` for a handle with no server version
+    /// to compare: a write buffer, a local-only file or a virtual file.
+    pub(crate) fn served_etag(&self, fh: Fh) -> Result<Option<ETag>, Errno> {
+        Ok(match self.handle(fh)? {
+            Handle::Read {
+                source: ReadSource::Whole { version, .. },
+                ..
+            } => Some(version.etag),
+            Handle::Read {
+                source: ReadSource::Ranged(file),
+                ..
+            } => Some(file.etag.clone()),
+            Handle::Read {
+                source: ReadSource::Buffer(_),
+                ..
+            }
+            | Handle::Write { .. }
+            | Handle::LocalOnly { .. }
+            | Handle::Virtual(_) => None,
+        })
+    }
+
+    /// The ETag in the file's record, the one `getattr` answers from: a fresh record answers
+    /// with no request. A file no longer at its path is `ENOENT`.
+    pub(crate) async fn current_etag(&self, ino: Ino) -> Result<Option<ETag>, Errno> {
+        let Binding::Live { path, .. } = self.binding(ino) else {
+            return Err(Errno::ENOENT);
+        };
+        Ok(self.existing_meta(&path).await?.etag)
     }
 
     fn open_virtual(&self, file: VirtualNode, mode: OpenMode) -> Result<Opened, Errno> {

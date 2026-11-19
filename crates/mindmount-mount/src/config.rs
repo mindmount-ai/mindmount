@@ -106,6 +106,14 @@ pub struct EntryOwner {
     pub gid: u32,
 }
 
+/// The calling process's user and group (the default owner shown for entries).
+#[cfg(unix)]
+pub fn process_owner() -> EntryOwner {
+    // SAFETY: getuid/getgid cannot fail and have no preconditions.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    EntryOwner { uid, gid }
+}
+
 /// Everything `MountCore` needs to know. Built by the CLI from flags and an optional TOML file.
 #[derive(Debug, Clone)]
 pub struct MountConfig {

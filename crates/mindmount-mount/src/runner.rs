@@ -14,8 +14,9 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::adapter::{FuseNotifier, Mindmount};
-use crate::config::{EntryOwner, MountConfig};
+use crate::config::MountConfig;
 use crate::core::{MountCore, ShutdownReport};
+use crate::shutdown_order::ShutdownCore;
 
 const FSNAME: &str = "mindmount";
 /// Requests are dispatched to tokio at once, so one kernel-reading thread is enough.
@@ -31,13 +32,6 @@ const LATE_SAVE_DEADLINE: Duration = Duration::from_secs(2);
 const FIRST_SAVE_PASS: &str = "flushed dirty buffers";
 const LATE_SAVE_PASS: &str = "saved writes made after the first save pass";
 const FORCED_EXIT: &str = "forced exit: a second signal stopped the shutdown";
-
-/// The calling process's user and group (the default owner shown for entries).
-pub fn process_owner() -> EntryOwner {
-    // SAFETY: getuid/getgid cannot fail and have no preconditions.
-    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    EntryOwner { uid, gid }
-}
 
 /// Mounts and blocks until a signal or an external unmount, then flushes dirty buffers.
 /// Must be called outside any tokio runtime (it creates its own).
@@ -160,17 +154,6 @@ impl Deadlines {
     /// deadline started.
     fn late_budget_after(flush: Duration, elapsed: Duration) -> Duration {
         LATE_SAVE_DEADLINE.min((flush + FUSE_LOOP_EXIT_WAIT).saturating_sub(elapsed))
-    }
-}
-
-/// The part of `MountCore` the shutdown uses.
-trait ShutdownCore {
-    async fn shutdown(&self, deadline: Duration) -> ShutdownReport;
-}
-
-impl ShutdownCore for MountCore {
-    async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
-        MountCore::shutdown(self, deadline).await
     }
 }
 

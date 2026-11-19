@@ -17,6 +17,7 @@ mod group_commit;
 mod local_only;
 mod lookup;
 mod namespace;
+mod nfs_read;
 mod partial;
 mod prefetch;
 mod read_large;

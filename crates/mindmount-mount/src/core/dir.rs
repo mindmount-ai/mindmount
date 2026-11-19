@@ -566,7 +566,7 @@ impl MountCore {
 
     /// The `..` entry. The root and the status folder have the root as parent, and so does an
     /// inode whose parent this mount no longer knows.
-    fn parent_ino(&self, ino: Ino) -> Ino {
+    pub(crate) fn parent_ino(&self, ino: Ino) -> Ino {
         if ino == ROOT_INO || VirtualNode::from_ino(ino) == Some(VirtualNode::StatusDir) {
             return ROOT_INO;
         }

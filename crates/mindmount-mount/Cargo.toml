@@ -23,6 +23,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "fs",
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+async-trait.workspace = true
+mindmount-nfs = { path = "../mindmount-nfs" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "=0.18.0"
 

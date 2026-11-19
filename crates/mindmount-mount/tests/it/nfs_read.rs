@@ -1,0 +1,385 @@
+//! Spec "The adapter" (macOS mount): the NFS backend's reading side, driven through the
+//! `NFSFileSystem` trait as the vendored server's handlers call it.
+use crate::common;
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use common::{Harness, PAST_FRESHNESS, p, short_freshness};
+use mindmount_mount::attr::{ROOT_INO, STATUS_FILE_INO};
+use mindmount_mount::nfs::NfsMount;
+use mindmount_mount::nfs::attrs::fattr_of;
+use mindmount_mount::nfs::server::nfs::{cookieverf3, fileid3, ftype3, nfsstat3};
+use mindmount_mount::nfs::server::vfs::{NFSFileSystem, VFSCapabilities};
+use mindmount_mount::{DEFAULT_NFS_SAVE_IDLE, Lookup, MountConfig};
+
+const MIB: usize = 1024 * 1024;
+/// Files in the folder the paging tests list: many pages of `PAGE`.
+const BIG_FOLDER_FILES: usize = 2_500;
+const PAGE: usize = 100;
+/// What a cut reply keeps of each page in `nfs_listing_survives_short_replies`.
+const KEPT_OF_A_CUT_REPLY: usize = 7;
+/// The idle time of the tests that wait for a listing snapshot to expire.
+const SHORT_IDLE: Duration = Duration::from_millis(100);
+const PAST_SHORT_IDLE: Duration = Duration::from_millis(400);
+
+fn nfs_mount(h: &Harness) -> NfsMount {
+    NfsMount::new(h.core.clone(), DEFAULT_NFS_SAVE_IDLE)
+}
+
+async fn lookup_path(mount: &NfsMount, path: &str) -> fileid3 {
+    let mut id = mount.root_dir();
+    for name in p(path).segments() {
+        id = mount.lookup(id, &name.as_bytes().into()).await.unwrap();
+    }
+    id
+}
+
+fn file_names(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("f{index:05}.txt")).collect()
+}
+
+async fn seed_big_folder(h: &Harness) -> Vec<String> {
+    let names = file_names(BIG_FOLDER_FILES);
+    let files = names
+        .iter()
+        .map(|name| (p(&format!("/big/{name}")), "x".to_owned()))
+        .collect();
+    h.put_many(files).await;
+    names
+}
+
+/// One page as the client keeps it: names, the last cookie and the verifier to send back.
+struct Page {
+    names: Vec<String>,
+    last_cookie: u64,
+    verifier: cookieverf3,
+    end: bool,
+}
+
+async fn page(mount: &NfsMount, dir: fileid3, cookie: u64, verifier: cookieverf3) -> Page {
+    let result = mount.readdir(dir, cookie, verifier, PAGE).await.unwrap();
+    Page {
+        names: result
+            .entries
+            .iter()
+            .map(|entry| String::from_utf8(entry.name.0.clone()).unwrap())
+            .collect(),
+        last_cookie: result.entries.last().map_or(cookie, |entry| entry.cookie),
+        verifier: result.verifier,
+        end: result.end,
+    }
+}
+
+/// Pages the whole listing from `cookie` on, each call resuming at the last cookie.
+async fn list_from(
+    mount: &NfsMount,
+    dir: fileid3,
+    mut cookie: u64,
+    mut verifier: cookieverf3,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    loop {
+        let page = page(mount, dir, cookie, verifier).await;
+        names.extend(page.names);
+        if page.end {
+            return names;
+        }
+        cookie = page.last_cookie;
+        verifier = page.verifier;
+    }
+}
+
+fn assert_each_once(listed: &[String], expected: &[String]) {
+    let unique: HashSet<&String> = listed.iter().collect();
+    assert_eq!(unique.len(), listed.len(), "no name is listed twice");
+    let mut sorted = listed.to_vec();
+    sorted.sort();
+    let mut wanted = expected.to_vec();
+    wanted.sort();
+    assert_eq!(sorted, wanted);
+}
+
+fn with_dots(names: &[String]) -> Vec<String> {
+    let mut all = vec![".".to_owned(), "..".to_owned()];
+    all.extend(names.iter().cloned());
+    all
+}
+
+async fn read_all(mount: &NfsMount, id: fileid3, chunk: u32) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut reads = 0;
+    loop {
+        let (bytes, eof) = mount.read(id, out.len() as u64, chunk).await.unwrap();
+        reads += 1;
+        out.extend_from_slice(&bytes);
+        if eof {
+            return (out, reads);
+        }
+    }
+}
+
+#[tokio::test]
+async fn nfs_lookup_and_getattr_match_the_core() {
+    let h = Harness::nfs().await;
+    h.put("/docs/a.md", "hello").await;
+    let mount = nfs_mount(&h);
+    assert_eq!(mount.root_dir(), ROOT_INO.0);
+
+    let id = lookup_path(&mount, "/docs/a.md").await;
+    let ino = h.ino("/docs/a.md").await;
+    assert_eq!(id, ino.0, "the file id is the core's inode number");
+    let attr = mount.getattr(id).await.unwrap();
+    let core_attr = h.core.getattr(ino).await.unwrap().attr;
+    let expected = fattr_of(&core_attr);
+    assert_eq!(attr.fileid, id);
+    assert_eq!(attr.size, 5);
+    assert_eq!(attr.mode, expected.mode);
+    assert_eq!(attr.nlink, 1);
+    assert_eq!((attr.uid, attr.gid), (expected.uid, expected.gid));
+    assert_eq!(attr.mtime.seconds, expected.mtime.seconds);
+    assert!(matches!(attr.ftype, ftype3::NF3REG));
+
+    let docs = lookup_path(&mount, "/docs").await;
+    let folder = mount.getattr(docs).await.unwrap();
+    assert!(matches!(folder.ftype, ftype3::NF3DIR));
+    assert_eq!(folder.nlink, 2);
+    assert_eq!(mount.lookup(docs, &b".".as_slice().into()).await, Ok(docs));
+    assert_eq!(
+        mount.lookup(docs, &b"..".as_slice().into()).await,
+        Ok(ROOT_INO.0)
+    );
+    assert_eq!(
+        mount.lookup(docs, &b"missing".as_slice().into()).await,
+        Err(nfsstat3::NFS3ERR_NOENT)
+    );
+    assert_eq!(
+        mount.lookup(id, &b"x".as_slice().into()).await,
+        Err(nfsstat3::NFS3ERR_NOTDIR)
+    );
+}
+
+#[tokio::test]
+async fn nfs_listing_larger_than_a_page_is_complete() {
+    let h = Harness::nfs().await;
+    let names = seed_big_folder(&h).await;
+    let mount = nfs_mount(&h);
+    let big = lookup_path(&mount, "/big").await;
+
+    let first = page(&mount, big, 0, cookieverf3::default()).await;
+    assert_ne!(
+        first.verifier,
+        cookieverf3::default(),
+        "a listing gets a verifier"
+    );
+    assert_eq!(&first.names[..2], [".", ".."]);
+    let listed = list_from(&mount, big, 0, cookieverf3::default()).await;
+    assert_each_once(&listed, &with_dots(&names));
+}
+
+#[tokio::test]
+async fn nfs_listing_survives_short_replies() {
+    let h = Harness::nfs().await;
+    let names = seed_big_folder(&h).await;
+    let mount = nfs_mount(&h);
+    let big = lookup_path(&mount, "/big").await;
+
+    let mut listed = Vec::new();
+    let (mut cookie, mut verifier) = (0, cookieverf3::default());
+    loop {
+        let result = mount.readdir(big, cookie, verifier, PAGE).await.unwrap();
+        let kept = result.entries.len().min(KEPT_OF_A_CUT_REPLY);
+        let cut = kept < result.entries.len();
+        for entry in &result.entries[..kept] {
+            listed.push(String::from_utf8(entry.name.0.clone()).unwrap());
+        }
+        if result.end && !cut {
+            break;
+        }
+        cookie = result.entries[kept - 1].cookie;
+        verifier = result.verifier;
+    }
+    assert_each_once(&listed, &with_dots(&names));
+}
+
+#[tokio::test]
+async fn nfs_two_listings_of_one_folder_do_not_mix() {
+    let h = Harness::nfs().await;
+    let names = file_names(250);
+    h.put_many(
+        names
+            .iter()
+            .map(|name| (p(&format!("/two/{name}")), "x".to_owned()))
+            .collect(),
+    )
+    .await;
+    let mount = nfs_mount(&h);
+    let two = lookup_path(&mount, "/two").await;
+
+    let first_a = page(&mount, two, 0, cookieverf3::default()).await;
+    h.write_file("/two/a-new.txt", b"new").await.unwrap();
+    let first_b = page(&mount, two, 0, cookieverf3::default()).await;
+    assert_ne!(first_a.verifier, first_b.verifier);
+
+    let mut listing_a = first_a.names;
+    listing_a.extend(list_from(&mount, two, first_a.last_cookie, first_a.verifier).await);
+    let mut listing_b = first_b.names;
+    listing_b.extend(list_from(&mount, two, first_b.last_cookie, first_b.verifier).await);
+
+    assert_each_once(&listing_a, &with_dots(&names));
+    let mut with_new = names.clone();
+    with_new.push("a-new.txt".to_owned());
+    assert_each_once(&listing_b, &with_dots(&with_new));
+}
+
+#[tokio::test]
+async fn nfs_listing_resumes_after_its_snapshot_expired() {
+    let h = Harness::nfs().await;
+    let names = seed_big_folder(&h).await;
+    let mount = NfsMount::new(h.core.clone(), SHORT_IDLE);
+    let big = lookup_path(&mount, "/big").await;
+
+    let first = page(&mount, big, 0, cookieverf3::default()).await;
+    tokio::time::sleep(PAST_SHORT_IDLE).await;
+    let second = page(&mount, big, first.last_cookie, first.verifier).await;
+    assert_ne!(
+        second.verifier, first.verifier,
+        "a fresh snapshot, a new verifier"
+    );
+    let mut listed = first.names;
+    listed.extend(second.names);
+    listed.extend(list_from(&mount, big, second.last_cookie, second.verifier).await);
+    assert_each_once(&listed, &with_dots(&names));
+}
+
+#[tokio::test]
+async fn nfs_listing_resumes_after_its_cookie_entry_was_deleted() {
+    let h = Harness::nfs().await;
+    let names = seed_big_folder(&h).await;
+    let mount = nfs_mount(&h);
+    let big = lookup_path(&mount, "/big").await;
+
+    let first = page(&mount, big, 0, cookieverf3::default()).await;
+    let last_name = first.names.last().unwrap().clone();
+    h.core
+        .unlink(h.ino("/big").await, &last_name)
+        .await
+        .unwrap();
+    let mut listed = first.names;
+    listed.extend(list_from(&mount, big, first.last_cookie, first.verifier).await);
+    assert_each_once(&listed, &with_dots(&names));
+}
+
+#[tokio::test]
+async fn nfs_read_session_returns_new_bytes_after_a_change_elsewhere() {
+    let h = Harness::nfs_with(short_freshness).await;
+    h.put("/notes.txt", "first").await;
+    let mount = nfs_mount(&h);
+    let id = lookup_path(&mount, "/notes.txt").await;
+    assert_eq!(
+        mount.read(id, 0, 4096).await.unwrap(),
+        (b"first".to_vec(), true)
+    );
+
+    h.put("/notes.txt", "second version").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert_eq!(
+        mount.read(id, 0, 4096).await.unwrap(),
+        (b"second version".to_vec(), true)
+    );
+    assert_eq!(
+        mount.sessions().read_count(),
+        2,
+        "reopened once, on the change"
+    );
+}
+
+#[tokio::test]
+async fn nfs_sequential_read_of_a_large_file_keeps_one_session() {
+    let large = |config: &mut MountConfig| config.whole_file_max_bytes = MIB as u64;
+    let h = Harness::nfs_with(large).await;
+    let data = crate::read_large::pattern(4 * MIB, 0);
+    h.put("/big.bin", data.clone()).await;
+    let mount = nfs_mount(&h);
+    let id = lookup_path(&mount, "/big.bin").await;
+
+    let (read, reads) = read_all(&mount, id, 128 * 1024).await;
+    assert_eq!(read, data);
+    assert!(reads > 30, "many READs: {reads}");
+    assert_eq!(mount.sessions().read_count(), 1);
+}
+
+#[tokio::test]
+async fn nfs_status_file_size_matches_its_bytes() {
+    let h = Harness::nfs().await;
+    let mount = nfs_mount(&h);
+    let size = mount.getattr(STATUS_FILE_INO.0).await.unwrap().size;
+    // A request changes the status file's request counts between GETATTR and READ.
+    assert!(matches!(
+        h.core.lookup(ROOT_INO, "missing").await.unwrap(),
+        Lookup::NotFound { .. }
+    ));
+    let (bytes, eof) = mount.read(STATUS_FILE_INO.0, 0, 1 << 20).await.unwrap();
+    assert!(eof);
+    assert_eq!(bytes.len() as u64, size);
+    assert!(String::from_utf8(bytes).unwrap().starts_with("server: "));
+}
+
+#[tokio::test]
+async fn nfs_unknown_file_id_is_stale() {
+    let h = Harness::nfs().await;
+    let mount = nfs_mount(&h);
+    let unknown: fileid3 = 999_999;
+    let stale = Err(nfsstat3::NFS3ERR_STALE);
+    assert_eq!(mount.getattr(unknown).await.map(|_| ()), stale);
+    assert_eq!(mount.read(unknown, 0, 10).await.map(|_| ()), stale);
+    assert_eq!(
+        mount.lookup(unknown, &b"x".as_slice().into()).await,
+        Err(nfsstat3::NFS3ERR_STALE)
+    );
+    assert_eq!(
+        mount
+            .readdir(unknown, 0, cookieverf3::default(), PAGE)
+            .await
+            .map(|_| ()),
+        stale
+    );
+}
+
+#[tokio::test]
+async fn nfs_removed_file_id_is_stale() {
+    let h = Harness::nfs_with(short_freshness).await;
+    h.put("/gone.txt", "bye").await;
+    h.put("/elsewhere.txt", "bye").await;
+    let mount = nfs_mount(&h);
+    let gone = lookup_path(&mount, "/gone.txt").await;
+    let elsewhere = lookup_path(&mount, "/elsewhere.txt").await;
+    assert_eq!(
+        mount.read(gone, 0, 10).await.unwrap(),
+        (b"bye".to_vec(), true)
+    );
+
+    h.core.unlink(ROOT_INO, "gone.txt").await.unwrap();
+    let stale = Err(nfsstat3::NFS3ERR_STALE);
+    assert_eq!(mount.getattr(gone).await.map(|_| ()), stale);
+    assert_eq!(mount.read(gone, 0, 10).await.map(|_| ()), stale);
+
+    h.api().delete(&p("/elsewhere.txt")).await.unwrap();
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert_eq!(mount.getattr(elsewhere).await.map(|_| ()), stale);
+    assert_eq!(mount.read(elsewhere, 0, 10).await.map(|_| ()), stale);
+}
+
+#[tokio::test]
+async fn nfs_read_only_mount_reports_read_only_capabilities() {
+    let read_only = Harness::nfs_with(|config| config.read_only = true).await;
+    assert!(matches!(
+        nfs_mount(&read_only).capabilities(),
+        VFSCapabilities::ReadOnly
+    ));
+    let writable = Harness::nfs().await;
+    assert!(matches!(
+        nfs_mount(&writable).capabilities(),
+        VFSCapabilities::ReadWrite
+    ));
+}
