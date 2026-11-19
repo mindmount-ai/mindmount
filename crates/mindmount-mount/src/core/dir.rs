@@ -127,6 +127,9 @@ impl MountCore {
         };
         // A folder only this mount has lists its local entries alone.
         let only_here = matches!(origin, Origin::LocalFolder | Origin::LocalOnly);
+        // When the server's answer was asked for: this mount's own changes since then are
+        // not in it.
+        let mut answered_from = Instant::now();
         let mut entries = if only_here {
             Vec::new()
         } else {
@@ -143,7 +146,9 @@ impl MountCore {
                 }
                 None => {
                     self.prefetch_for_walk(&path, WalkStep::Listed).await;
-                    self.list_server_folder(&path).await?
+                    let (entries, sent_at) = self.list_server_folder(&path).await?;
+                    answered_from = sent_at;
+                    entries
                 }
             }
         };
@@ -157,7 +162,12 @@ impl MountCore {
         }
         self.keep_emptied_children(&path, &entries);
         if !only_here {
-            self.drop_local_only_in_vanished_folders(&path, &entries, &locals_before);
+            self.drop_local_only_in_vanished_folders(
+                &path,
+                &entries,
+                &locals_before,
+                answered_from,
+            );
         }
         self.adopt_local_folders_on_server(&path, &entries);
         self.merge_local_children(&path, &mut entries, locals_before);
@@ -293,12 +303,14 @@ impl MountCore {
     /// complete listing also answers lookups in the folder for a while (spec "Folder
     /// prefetch"), from when its first page was asked for; so does a `404` on the first page,
     /// as a listing without names. A `404` on a later page says nothing about the pages
-    /// before it, and answers nothing.
-    async fn list_server_folder(&self, path: &FsPath) -> Result<Vec<Listed>, Errno> {
+    /// before it, and answers nothing. Also returns when the answer was asked for: the first
+    /// page's request, or the subtree read's.
+    async fn list_server_folder(&self, path: &FsPath) -> Result<(Vec<Listed>, Instant), Errno> {
         if let Some(snapshot) = self.inner.prefetcher.fresh_snapshot(path)
             && let Some(children) = snapshot.children(path)
         {
-            return self.entries_from_snapshot(path, children, &snapshot);
+            let entries = self.entries_from_snapshot(path, children, &snapshot)?;
+            return Ok((entries, snapshot.taken()));
         }
         self.count_repeat_listing(path);
         // A listing of several pages counts from its first page's request (decision 5).
@@ -323,7 +335,7 @@ impl MountCore {
                         );
                         self.mark_listing_raced(path, first_sent_at, &in_flight);
                     }
-                    return Ok(entries);
+                    return Ok((entries, first_sent_at));
                 }
                 Err(error) => {
                     return Err(self.remote_failure(Op::List, path, &error, RecordOnFailure::Keep));
@@ -345,7 +357,7 @@ impl MountCore {
                         in_flight.raced(),
                     );
                     self.mark_listing_raced(path, first_sent_at, &in_flight);
-                    return Ok(entries);
+                    return Ok((entries, first_sent_at));
                 }
             }
         }
@@ -482,12 +494,14 @@ impl MountCore {
     /// Spec "Local-only names": a server folder inside `folder` that its complete listing
     /// lacks was removed elsewhere, and the local-only entries below it go with it. A folder
     /// that was local when the listing was asked for (`locals_before`) is skipped: its first
-    /// save may have landed after the server answered.
+    /// save may have landed after the server answered. So is one this mount changed (moved
+    /// in, say) after the answer was asked for at `answered_from`: the answer cannot show it.
     fn drop_local_only_in_vanished_folders(
         &self,
         folder: &FsPath,
         entries: &[Listed],
         locals_before: &[Ino],
+        answered_from: Instant,
     ) {
         let holding = self
             .inner
@@ -502,7 +516,13 @@ impl MountCore {
                 .lock()
                 .find(&child)
                 .is_some_and(|ino| locals_before.contains(&ino));
-            if !listed && !was_local {
+            let changed_here = self
+                .inner
+                .meta
+                .lock()
+                .own_changes()
+                .path_changed_since(&child, answered_from);
+            if !listed && !was_local && !changed_here {
                 self.drop_local_only_below(&child);
             }
         }

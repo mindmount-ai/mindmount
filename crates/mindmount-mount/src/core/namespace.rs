@@ -29,7 +29,7 @@ impl MountCore {
         self.check_parent_writable(&parent_path)?;
         let path = parent_path.join(name)?;
         if placement == Placement::LocalOnly {
-            return self.mkdir_local_only(&path);
+            return self.mkdir_local_only(&path).await;
         }
         if self.local_entry(&path).is_some() {
             return Err(Errno::EEXIST);
@@ -303,7 +303,10 @@ impl MountCore {
         if to.is_same_or_descendant_of(&from) {
             return Err(Errno::EINVAL);
         }
-        if let Some(renamed) = self.rename_local_only(&from, &to, placement, no_replace) {
+        if let Some(renamed) = self
+            .rename_local_only(&from, &to, placement, no_replace)
+            .await
+        {
             return renamed;
         }
 

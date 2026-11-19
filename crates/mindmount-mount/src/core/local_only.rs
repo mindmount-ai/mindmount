@@ -69,64 +69,85 @@ impl MountCore {
         Ok(())
     }
 
-    /// The server is known to have `path`: a fresh record, not hidden by a queued delete. A
-    /// local-only entry is never created over a server entry, and none is asked for.
-    fn server_known_to_have(&self, path: &FsPath) -> bool {
-        let fresh = self.inner.meta.lock().fresh(path).is_some();
-        fresh && !self.inner.group_commit.hides(path)
+    /// Whether the server has an entry at `path`, not hidden by a queued delete: a local-only
+    /// entry is never created over one. A fresh record answers yes; a path with neither a
+    /// record nor a server inode answers no; both with no request (Finder's `.DS_Store`
+    /// writes stay free). A server inode without a fresh record is asked about (`stat`): the
+    /// entry may be gone since, and then the name is free.
+    async fn server_has(&self, path: &FsPath) -> Result<bool, Errno> {
+        if self.inner.group_commit.hides(path) {
+            return Ok(false);
+        }
+        if self.inner.meta.lock().fresh(path).is_some() {
+            return Ok(true);
+        }
+        let server_inode = self
+            .inner
+            .inodes
+            .lock()
+            .get_at(path)
+            .is_some_and(|inode| inode.origin != Origin::LocalOnly);
+        if !server_inode {
+            return Ok(false);
+        }
+        Ok(self.fetch_meta(path).await?.is_some())
     }
 
     /// `create` of a local-only name. A server entry with the name is never written (`EPERM`,
     /// or `EEXIST` for an exclusive create); a local-only file already there is opened.
-    pub(super) fn create_local_only(
+    pub(super) async fn create_local_only(
         &self,
         path: &FsPath,
         mode: OpenMode,
     ) -> Result<(Entry, Opened), Errno> {
-        if self.server_known_to_have(path) {
+        if self.server_has(path).await? {
             return Err(if mode.exclusive {
                 Errno::EEXIST
             } else {
                 Errno::EPERM
             });
         }
-        let existing = {
-            let inodes = self.inner.inodes.lock();
-            inodes.find(path).and_then(|ino| {
+        // Found or added under one lock, so two exclusive creates cannot both succeed.
+        let (ino, created) = {
+            let mut inodes = self.inner.inodes.lock();
+            let existing = inodes.find(path).and_then(|ino| {
                 let inode = inodes.get(ino)?;
                 (inode.origin == Origin::LocalOnly).then_some((ino, inode.kind))
-            })
+            });
+            match existing {
+                Some(_) if mode.exclusive => return Err(Errno::EEXIST),
+                Some((_, Kind::Dir)) => return Err(Errno::EISDIR),
+                Some((ino, _)) => (ino, false),
+                None => (inodes.add_local(path, Kind::File, Origin::LocalOnly), true),
+            }
         };
-        let ino = match existing {
-            Some(_) if mode.exclusive => return Err(Errno::EEXIST),
-            Some((_, Kind::Dir)) => return Err(Errno::EISDIR),
-            Some((ino, _)) => ino,
-            None => self
-                .inner
-                .inodes
-                .lock()
-                .add_local(path, Kind::File, Origin::LocalOnly),
-        };
-        let truncate = existing.is_none() || mode.truncate;
+        let truncate = created || mode.truncate;
         let file = self.open_local_content(ino, path, truncate)?;
         let fh = self.insert_handle(Handle::LocalOnly {
             ino,
             file: Arc::new(file),
         });
-        if existing.is_none() {
+        if created {
             self.note_change_above(path);
         }
         let attr = self.local_only_attr(ino, Kind::File);
         Ok((self.entry(attr), Opened::fresh(fh)))
     }
 
-    /// `mkdir` of a local-only name: no `stat`, as for `create`.
-    pub(super) fn mkdir_local_only(&self, path: &FsPath) -> Result<Entry, Errno> {
-        if self.local_entry(path).is_some() || self.server_known_to_have(path) {
+    /// `mkdir` of a local-only name: no `stat` unless a server inode is there, as for
+    /// `create`.
+    pub(super) async fn mkdir_local_only(&self, path: &FsPath) -> Result<Entry, Errno> {
+        if self.server_has(path).await? {
             return Err(Errno::EEXIST);
         }
         let ino = {
             let mut inodes = self.inner.inodes.lock();
+            let taken = inodes
+                .get_at(path)
+                .is_some_and(|inode| inode.origin != Origin::Server);
+            if taken {
+                return Err(Errno::EEXIST);
+            }
             let ino = inodes.add_local(path, Kind::Dir, Origin::LocalOnly);
             inodes.note_change_in(path, SystemTime::now());
             ino
@@ -252,7 +273,7 @@ impl MountCore {
     /// Within the local-only side it moves the inodes. Across the boundary it is `EXDEV`, so
     /// `mv` and Finder copy, then delete. A server entry with a local-only name is never
     /// renamed, nor replaced (`EPERM`).
-    pub(super) fn rename_local_only(
+    pub(super) async fn rename_local_only(
         &self,
         from: &FsPath,
         to: &FsPath,
@@ -266,41 +287,52 @@ impl MountCore {
             .get_at(from)
             .map(|inode| (inode.origin, inode.kind));
         let to_local_only = to_placement == Placement::LocalOnly;
-        match source {
-            Some((Origin::LocalOnly, kind)) if to_local_only => {
-                Some(self.move_local_only(from, to, kind, no_replace))
+        // The kernel looks a source up before it renames it: no inode, no entry.
+        let Some((origin, kind)) = source else {
+            let ours = to_local_only || self.has_local_only_name(from);
+            return ours.then_some(Err(Errno::ENOENT));
+        };
+        match origin {
+            Origin::LocalOnly if to_local_only => {
+                Some(self.move_local_only(from, to, kind, no_replace).await)
             }
-            Some((Origin::LocalOnly, _)) => Some(Err(Errno::EXDEV)),
+            Origin::LocalOnly => Some(Err(Errno::EXDEV)),
             _ if self.has_local_only_name(from) => Some(Err(Errno::EPERM)),
             _ if !to_local_only => None,
-            _ if self.server_entry_at(to) => Some(Err(Errno::EPERM)),
-            _ => Some(Err(Errno::EXDEV)),
+            _ => Some(match self.server_has(to).await {
+                Ok(true) => Err(Errno::EPERM),
+                Ok(false) => Err(Errno::EXDEV),
+                Err(errno) => Err(errno),
+            }),
         }
     }
 
     /// Moves the local-only entry `from` (of `kind`) to `to`, replacing a local-only entry
-    /// there as `rename(2)` does.
-    fn move_local_only(
+    /// there as `rename(2)` does. A server entry at `to` is never replaced (`EPERM`).
+    async fn move_local_only(
         &self,
         from: &FsPath,
         to: &FsPath,
         kind: Kind,
         no_replace: bool,
     ) -> Result<(), Errno> {
-        let server_has_target = self.server_known_to_have(to);
+        if self.server_has(to).await? {
+            return Err(Errno::EPERM);
+        }
         let replaced = {
             let mut inodes = self.inner.inodes.lock();
-            let target = inodes.get_at(to).map(|inode| (inode.origin, inode.kind));
+            let target = inodes
+                .get_at(to)
+                .filter(|inode| inode.origin == Origin::LocalOnly)
+                .map(|inode| inode.kind);
             match target {
-                Some((origin, _)) if origin != Origin::LocalOnly => return Err(Errno::EPERM),
-                None if server_has_target => return Err(Errno::EPERM),
                 None => {}
                 Some(_) if no_replace => return Err(Errno::EEXIST),
-                Some((_, Kind::Dir)) if kind != Kind::Dir => return Err(Errno::EISDIR),
-                Some((_, target_kind)) if target_kind != Kind::Dir && kind == Kind::Dir => {
+                Some(Kind::Dir) if kind != Kind::Dir => return Err(Errno::EISDIR),
+                Some(target_kind) if target_kind != Kind::Dir && kind == Kind::Dir => {
                     return Err(Errno::ENOTDIR);
                 }
-                Some((_, Kind::Dir)) if inodes.has_local_descendants(to) => {
+                Some(Kind::Dir) if inodes.has_local_descendants(to) => {
                     return Err(Errno::ENOTEMPTY);
                 }
                 Some(_) => {}
@@ -311,18 +343,6 @@ impl MountCore {
         self.note_change_above(from);
         self.note_change_above(to);
         Ok(())
-    }
-
-    /// The server has an entry at `path`, as far as this mount knows without asking: an
-    /// inode of another origin, or a fresh record.
-    fn server_entry_at(&self, path: &FsPath) -> bool {
-        let other_origin = self
-            .inner
-            .inodes
-            .lock()
-            .get_at(path)
-            .is_some_and(|inode| inode.origin != Origin::LocalOnly);
-        other_origin || self.server_known_to_have(path)
     }
 
     /// `path`'s name, or a folder above it below the mount root, is a local-only name.

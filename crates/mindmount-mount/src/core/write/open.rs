@@ -43,7 +43,7 @@ impl MountCore {
             self.check_parent_writable(&parent_path)?;
             let path = parent_path.join(name)?;
             if placement == Placement::LocalOnly {
-                return self.create_local_only(&path, mode);
+                return self.create_local_only(&path, mode).await;
             }
             // A claim of a name this mount's queued delete hides would find the old file
             // on the server: the delete goes first (spec "Waiting": holding nothing).

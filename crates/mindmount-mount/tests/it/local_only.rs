@@ -6,6 +6,7 @@ use bytes::Bytes;
 use common::{Harness, PAST_FRESHNESS, SHORT_FRESHNESS, is_missing, p, truncate_mode, write_mode};
 use mindmount_mount::attr::{Ino, ROOT_INO, STATUS_DIR_INO};
 use mindmount_mount::errno::Errno;
+use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{Lookup, MountConfig, OpenMode, SetAttr};
 
 /// Records and "not found" answers expire after `SHORT_FRESHNESS`, so a test can wait past
@@ -428,4 +429,58 @@ async fn fuse_backend_uploads_ds_store_as_before() {
     h.settle().await;
     assert_eq!(h.server_bytes("/.DS_Store").await, b"view");
     assert!(local_content_files(&h).is_empty());
+}
+
+#[tokio::test]
+async fn create_over_a_stale_record_of_a_server_entry_is_refused() {
+    let h = Harness::nfs_with(short_windows).await;
+    h.put("/.DS_Store", "server view").await;
+    h.put("/.Trashes/x", "server trash").await;
+    h.ino("/.DS_Store").await;
+    h.ino("/.Trashes").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert_eq!(
+        h.core
+            .create(ROOT_INO, ".DS_Store", write_mode())
+            .await
+            .err(),
+        Some(Errno::EPERM)
+    );
+    assert_eq!(
+        h.core.mkdir(ROOT_INO, ".Trashes").await.err(),
+        Some(Errno::EEXIST)
+    );
+    assert_eq!(h.read_file("/.DS_Store").await.unwrap(), b"server view");
+    assert_eq!(h.server_bytes("/.DS_Store").await, b"server view");
+
+    // Gone from the server since: the name is free for a local-only entry again.
+    h.api().delete(&p("/.DS_Store")).await.unwrap();
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    create_file(&h, ROOT_INO, ".DS_Store", b"local view").await;
+    assert_eq!(h.read_file("/.DS_Store").await.unwrap(), b"local view");
+    assert!(h.server_lacks("/.DS_Store").await);
+}
+
+#[tokio::test]
+async fn a_folder_renamed_here_during_a_listing_keeps_its_local_only_entries() {
+    let h = Harness::nfs().await;
+    h.put("/p/x", "x").await;
+    h.put("/src/d/a", "a").await;
+    let parent = h.ino("/p").await;
+    let d = h.ino("/src/d").await;
+    create_file(&h, d, ".DS_Store", b"view").await;
+
+    let hold = h.core.hold_answers(RequestKind::List);
+    let listing = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.opendir(parent).await }
+    });
+    hold.entered().await; // the answer, without `d`, is on its way
+    let src = h.ino("/src").await;
+    h.core.rename(src, "d", parent, "d", false).await.unwrap();
+    hold.release();
+    h.core.releasedir(listing.await.unwrap().unwrap());
+
+    assert_eq!(local_content_files(&h).len(), 1, "the content is kept");
+    assert_eq!(h.read_file("/p/d/.DS_Store").await.unwrap(), b"view");
 }
