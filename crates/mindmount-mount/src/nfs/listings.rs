@@ -121,6 +121,11 @@ impl Listings {
         Ok((verifier, items))
     }
 
+    /// Drops every snapshot (the mount stops).
+    pub fn clear(&self) {
+        self.lock().snapshots.clear();
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }

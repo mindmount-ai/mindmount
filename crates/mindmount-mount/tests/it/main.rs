@@ -18,6 +18,7 @@ mod local_only;
 mod lookup;
 mod namespace;
 mod nfs_read;
+mod nfs_write;
 mod partial;
 mod prefetch;
 mod read_large;
