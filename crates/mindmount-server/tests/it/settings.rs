@@ -256,16 +256,9 @@ async fn a_settings_swap_against_replaced_json_is_refused() {
     let (_, read) = settings::get_stored(&app.state.db, tenant).await.unwrap();
     assert_eq!(put_settings(&app, &inline_limit(10)).await.status(), 200);
 
-    let refused = settings::put(
-        &app.state,
-        tenant,
-        "root",
-        "root",
-        &inline_limit(20),
-        Some(&read),
-    )
-    .await
-    .unwrap_err();
+    let refused = settings::put(&app.state, tenant, &inline_limit(20), Some(&read))
+        .await
+        .unwrap_err();
     assert_eq!(refused.code, ErrorCode::VersionConflict);
     assert_eq!(refused.message, SETTINGS_CHANGED);
     assert_eq!(stored_settings(&app).await, inline_limit(10));
