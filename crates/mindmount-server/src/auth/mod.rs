@@ -13,6 +13,11 @@ use crate::error::{AppError, AppResult};
 
 pub const ROOT_PRINCIPAL: &str = "root";
 pub const MAX_TENANT_ID_BYTES: usize = 255;
+/// The longest principal or actor name. ACL entries hold principals in their primary key,
+/// whose btree rows have a size limit.
+pub const MAX_NAME_BYTES: usize = 512;
+const NAME_RULE: &str =
+    "must be 1 to 512 bytes, with no control characters and no whitespace at either end";
 const SCOPE_READ: &str = "fs:read";
 const SCOPE_WRITE: &str = "fs:write";
 const SCOPE_ADMIN: &str = "fs:admin";
@@ -58,13 +63,16 @@ impl Scopes {
 }
 
 /// What authentication establishes: the tenant the token or the tenant header names, by
-/// its external id, and the caller inside it. The extractors resolve the external id to a
-/// `TenantId` once; from then on only that id travels, so the tenant is never carried in two
-/// forms.
+/// its external id, the caller inside it, and the actor. The extractors resolve the external
+/// id to a `TenantId` once; from then on only that id travels, so the tenant is never carried
+/// in two forms.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub tenant_external_id: String,
     pub caller: Caller,
+    /// Who acted for the principal: the token's `act.sub`, else the principal. It is recorded,
+    /// never checked: access is the caller's alone, so it stays out of `Caller`.
+    pub actor: String,
     /// The token's `exp`; `None` in open mode. A request is checked once, but a feed
     /// websocket outlives it and is closed at this time.
     pub expires_at: Option<SystemTime>,
@@ -148,6 +156,17 @@ pub(crate) fn is_valid_tenant_id(tenant: &str) -> bool {
     !tenant.is_empty() && tenant.trim() == tenant && tenant.len() <= MAX_TENANT_ID_BYTES
 }
 
+/// Why `name` cannot be a principal or an actor, as fixed text that never repeats the name;
+/// `None` when it can. Whitespace at either end is refused, never trimmed, so a stored name is
+/// the one the token carried.
+pub(crate) fn name_rule_violation(name: &str) -> Option<&'static str> {
+    let fits = !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && name.trim() == name
+        && !name.chars().any(char::is_control);
+    (!fits).then_some(NAME_RULE)
+}
+
 pub async fn build_authenticator(config: &AuthConfig) -> anyhow::Result<Arc<dyn Authenticate>> {
     match config.mode {
         AuthMode::None => {
@@ -184,5 +203,26 @@ mod tests {
             assert_eq!(caller.require_history().is_ok(), history, "{scope}");
             assert_eq!(caller.require_versions().is_ok(), versions, "{scope}");
         }
+    }
+
+    #[test]
+    fn name_rule_cases() {
+        let longest = "n".repeat(MAX_NAME_BYTES);
+        for name in ["alice", "claude-code", "a b", longest.as_str()] {
+            assert_eq!(name_rule_violation(name), None, "{name:?}");
+        }
+        let too_long = "n".repeat(MAX_NAME_BYTES + 1);
+        for name in [
+            "",
+            " alice",
+            "alice ",
+            "\u{a0}alice",
+            "al\u{7}ice",
+            "al\nice",
+            too_long.as_str(),
+        ] {
+            assert!(name_rule_violation(name).is_some(), "{name:?}");
+        }
+        assert!(NAME_RULE.contains(&format!(" {MAX_NAME_BYTES} bytes")));
     }
 }

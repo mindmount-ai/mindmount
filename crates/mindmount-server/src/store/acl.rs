@@ -22,7 +22,7 @@ use crate::store::operation::Operation;
 
 const TENANT_PRINCIPAL_ID: &str = "*";
 /// Principal ids are part of the entries' primary key, whose btree rows have a size limit.
-const MAX_PRINCIPAL_ID_BYTES: usize = 512;
+const MAX_PRINCIPAL_ID_BYTES: usize = crate::auth::MAX_NAME_BYTES;
 /// Every read of a path under the carrier scans its entries; this keeps that scan small.
 const MAX_ACL_ENTRIES: usize = 1_000;
 

@@ -42,7 +42,9 @@ fn check_whole_tenant(caller: &Caller) -> AppResult<()> {
 )]
 pub async fn get_settings(
     State(state): State<AppState>,
-    AdminScope(Tenant { id: tenant, caller }): AdminScope,
+    AdminScope(Tenant {
+        id: tenant, caller, ..
+    }): AdminScope,
 ) -> AppResult<Response> {
     check_whole_tenant(&caller)?;
     Ok(settings_response(
@@ -59,7 +61,9 @@ pub async fn get_settings(
 )]
 pub async fn put_settings(
     State(state): State<AppState>,
-    AdminScope(Tenant { id: tenant, caller }): AdminScope,
+    AdminScope(Tenant {
+        id: tenant, caller, ..
+    }): AdminScope,
     headers: HeaderMap,
     ApiJson(settings): ApiJson<TenantSettings>,
 ) -> AppResult<Response> {
@@ -139,7 +143,9 @@ const DEFAULT_ANCHORS_LIMIT: usize = 100;
 )]
 pub async fn list_anchors_handler(
     State(state): State<AppState>,
-    AdminScope(Tenant { id: tenant, caller }): AdminScope,
+    AdminScope(Tenant {
+        id: tenant, caller, ..
+    }): AdminScope,
     ApiQuery(query): ApiQuery<AnchorsQuery<String>>,
 ) -> AppResult<Json<AnchorsResponse>> {
     let path = parse_query_path(&query.path)?;
@@ -234,7 +240,9 @@ pub async fn delete_link_handler(
 )]
 pub async fn read_acl(
     State(state): State<AppState>,
-    AdminScope(Tenant { id: tenant, caller }): AdminScope,
+    AdminScope(Tenant {
+        id: tenant, caller, ..
+    }): AdminScope,
     ApiQuery(query): ApiQuery<PathQuery<String>>,
 ) -> AppResult<Json<AclResponse>> {
     let path = parse_query_path(&query.path)?;
@@ -250,7 +258,9 @@ pub async fn read_acl(
 )]
 pub async fn readable_ids(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
 ) -> AppResult<Json<ReadableIdsResponse>> {
     Ok(Json(get_readable_ids(&state, tenant, &caller).await?))
 }

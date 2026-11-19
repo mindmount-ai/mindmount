@@ -69,10 +69,12 @@ fn rejection_error(status: StatusCode, message: String) -> AppError {
     AppError::invalid_request(message)
 }
 
-/// The authenticated caller and the id of their tenant.
+/// The authenticated caller, the id of their tenant, and who acted for the caller.
 pub struct Tenant {
     pub id: TenantId,
     pub caller: Caller,
+    /// Recorded, never checked: see `Identity::actor`.
+    pub actor: String,
 }
 
 impl Tenant {
@@ -85,12 +87,13 @@ impl Tenant {
         let Identity {
             tenant_external_id,
             caller,
+            actor,
             ..
         } = Identity::from_request_parts(parts, state).await?;
         require(&caller)?;
         let id = state.tenant_id(&tenant_external_id).await?;
         tracing::Span::current().record("tenant", tracing::field::display(id));
-        Ok(Self { id, caller })
+        Ok(Self { id, caller, actor })
     }
 }
 
@@ -155,7 +158,7 @@ impl Mutation {
         state: &AppState,
         require: fn(&Caller) -> AppResult<()>,
     ) -> AppResult<Self> {
-        let Tenant { id, caller } = Tenant::with_scope(parts, state, require).await?;
+        let Tenant { id, caller, .. } = Tenant::with_scope(parts, state, require).await?;
         let ctx = request_context(state, &caller, &parts.headers)?;
         Ok(Self(Operation {
             tenant: id,

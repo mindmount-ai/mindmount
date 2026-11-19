@@ -337,7 +337,6 @@ impl Actor<'_> {
     }
 
     /// Acts through `name`: the token's `act` claim.
-    #[allow(dead_code)] // the actor tests arrive with the server reading the claim
     pub fn act(mut self, name: &str) -> Self {
         self.act = Some(name.to_owned());
         self

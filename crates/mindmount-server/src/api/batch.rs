@@ -206,7 +206,9 @@ fn item_result(result: AppResult<ItemDone>) -> BatchItemResult {
 )]
 pub async fn read_batch_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
     ApiJson(body): ApiJson<ReadBatchRequest>,
 ) -> AppResult<Response> {
     ndjson(&read_batch(&state, tenant, &caller, &body).await?)
@@ -220,7 +222,9 @@ pub async fn read_batch_handler(
 )]
 pub async fn lookup_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
     ApiJson(body): ApiJson<LookupRequest>,
 ) -> AppResult<Json<LookupResponse>> {
     let entries = lookup(&state, tenant, &caller, &body).await?;

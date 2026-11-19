@@ -1,7 +1,7 @@
 use axum::http::HeaderMap;
 use mindmount_proto::wire::TENANT_HEADER;
 
-use super::{Authenticate, Caller, Identity, is_valid_tenant_id};
+use super::{Authenticate, Caller, Identity, ROOT_PRINCIPAL, is_valid_tenant_id};
 use crate::config::AuthMode;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
@@ -21,6 +21,7 @@ impl Authenticate for OpenAuthenticator {
         Ok(Identity {
             tenant_external_id: tenant,
             caller: Caller::root(),
+            actor: ROOT_PRINCIPAL.to_owned(),
             expires_at: None,
         })
     }

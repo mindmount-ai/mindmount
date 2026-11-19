@@ -37,7 +37,9 @@ const MAX_VERSIONS_LIMIT: usize = 1_000;
 )]
 pub async fn changes_handler(
     State(state): State<AppState>,
-    HistoryScope(Tenant { id: tenant, caller }): HistoryScope,
+    HistoryScope(Tenant {
+        id: tenant, caller, ..
+    }): HistoryScope,
     ApiQuery(query): ApiQuery<ChangesQuery<String>>,
 ) -> AppResult<Json<ChangesResponse>> {
     let filter = ChangesFilter {
@@ -61,7 +63,9 @@ pub async fn changes_handler(
 )]
 pub async fn versions_handler(
     State(state): State<AppState>,
-    HistoryScope(Tenant { id: tenant, caller }): HistoryScope,
+    HistoryScope(Tenant {
+        id: tenant, caller, ..
+    }): HistoryScope,
     ApiQuery(query): ApiQuery<VersionsQuery<String>>,
 ) -> AppResult<Json<VersionsResponse>> {
     let file = match (query.path, query.node_id) {

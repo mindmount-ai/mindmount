@@ -249,7 +249,7 @@ async fn a_rejected_token_is_verified_once_per_request() {
     );
 }
 
-/// Open mode without identity headers is root and holds every scope.
+/// Open mode is root and holds every scope.
 #[tokio::test]
 async fn open_mode_without_identity_is_root() {
     let app = TestApp::spawn_open().await;
@@ -284,6 +284,34 @@ async fn assert_history_statuses(scope: &str, expected: StatusCode) {
     for (operation, status) in history_statuses(&app, scope).await {
         assert_eq!(status, expected, "{scope}: {operation}");
     }
+}
+
+/// The actor names who acted for the principal; access is the principal's alone.
+#[tokio::test]
+async fn act_never_changes_access() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/r/f.md", "x").await;
+    app.restrict("/r", "alice").await;
+
+    let through_agent = app
+        .user("alice")
+        .act("claude-code")
+        .get_file("/r/f.md")
+        .await;
+    assert_eq!(through_agent.status(), StatusCode::OK);
+
+    common::assert_refused(
+        app.user("bob").act("alice").get_file("/r/f.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        app.user("bob").get_file("/r/f.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 #[tokio::test]

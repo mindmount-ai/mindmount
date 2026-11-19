@@ -12,7 +12,7 @@ use reqwest::Url;
 use serde::Deserialize;
 use tokio::time::MissedTickBehavior;
 
-use super::{Authenticate, Caller, Identity, Scopes, is_valid_tenant_id};
+use super::{Authenticate, Caller, Identity, Scopes, is_valid_tenant_id, name_rule_violation};
 use crate::config::{AuthConfig, AuthMode, IssuerConfig, IssuerKeys};
 use crate::error::{AppError, AppResult};
 
@@ -43,6 +43,27 @@ struct Claims {
     scope: String,
     #[serde(default)]
     paths: Option<Vec<String>>,
+    /// RFC 8693 actor claim. Missing and `null` both read as `None`; any other value is
+    /// kept raw so that `actor_of` refuses it rather than the decoder.
+    #[serde(default)]
+    act: Option<serde_json::Value>,
+}
+
+const ACT_SHAPE_RULE: &str = "act must be an object with a string sub";
+
+/// The actor a token names: its `act.sub`, else `principal`. Other keys in `act`, a nested
+/// `act` included, are ignored. The error is fixed text, never the claim's value.
+fn actor_of(act: Option<serde_json::Value>, principal: &str) -> Result<String, &'static str> {
+    let Some(act) = act else {
+        return Ok(principal.to_owned());
+    };
+    let Some(serde_json::Value::String(actor)) = act.get("sub") else {
+        return Err(ACT_SHAPE_RULE);
+    };
+    match name_rule_violation(actor) {
+        Some(rule) => Err(rule),
+        None => Ok(actor.clone()),
+    }
 }
 
 struct VerifyKey {
@@ -508,6 +529,14 @@ impl Authenticate for JwtAuthenticator {
                 "token has an invalid tenant claim",
             ));
         }
+        if let Some(rule) = name_rule_violation(&claims.sub) {
+            return Err(AppError::unauthenticated(format!(
+                "token has an invalid sub claim: {rule}"
+            )));
+        }
+        let actor = actor_of(claims.act, &claims.sub).map_err(|rule| {
+            AppError::unauthenticated(format!("token has an invalid act claim: {rule}"))
+        })?;
         let paths = claims
             .paths
             .map(|raw| {
@@ -529,6 +558,7 @@ impl Authenticate for JwtAuthenticator {
                 scopes: Scopes::parse(&claims.scope),
                 paths,
             },
+            actor,
             expires_at: Some(expires_at),
         })
     }
@@ -1078,6 +1108,74 @@ mod tests {
                 "token has an invalid tenant claim"
             );
         }
+    }
+
+    /// A valid token for `user_1` with `extra` claims added or replaced.
+    fn token_with(private_pem: &str, extra: serde_json::Value) -> String {
+        let mut claims = serde_json::json!({
+            "iss": ISSUER, "aud": AUDIENCE, "exp": now() + 300,
+            "sub": "user_1", "tenant": "acme", "scope": "fs:read",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            claims[key] = value.clone();
+        }
+        let key = jsonwebtoken::EncodingKey::from_ed_pem(private_pem.as_bytes()).unwrap();
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::EdDSA), &claims, &key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn act_and_sub_claims_are_checked() {
+        const INVALID_SUB: &str = "token has an invalid sub claim: ";
+        const INVALID_ACT: &str = "token has an invalid act claim: ";
+        let keys = generate_keypair();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        for (claims, prefix, value) in [
+            (serde_json::json!({"sub": ""}), INVALID_SUB, ""),
+            (serde_json::json!({"act": {"sub": " x"}}), INVALID_ACT, " x"),
+            (
+                serde_json::json!({"act": "claude-code"}),
+                INVALID_ACT,
+                "claude-code",
+            ),
+        ] {
+            let token = token_with(&keys.private_pem, claims.clone());
+            let message = rejection(&auth, &bearer(&token)).await;
+            assert!(message.starts_with(prefix), "{claims}: {message}");
+            if !value.is_empty() {
+                assert!(!message.contains(value), "{claims}: {message}");
+            }
+        }
+
+        for (claims, actor) in [
+            (serde_json::json!({}), "user_1"),
+            (serde_json::json!({"act": null}), "user_1"),
+            (
+                serde_json::json!({"act": {"sub": "claude-code", "act": {"sub": "x"}, "iss": "y"}}),
+                "claude-code",
+            ),
+            (
+                serde_json::json!({"sub": "alice", "act": {"sub": "alice"}}),
+                "alice",
+            ),
+        ] {
+            let token = token_with(&keys.private_pem, claims.clone());
+            let identity = auth.authenticate(&bearer(&token)).await.unwrap();
+            assert_eq!(identity.actor, actor, "{claims}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_act_is_not_logged() {
+        let keys = generate_keypair();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        let token = token_with(
+            &keys.private_pem,
+            serde_json::json!({"act": {"sub": "secret-name\u{7}"}}),
+        );
+        let headers = bearer(&token);
+        let (result, log) = capture_logs_async(auth.authenticate(&headers)).await;
+        assert!(result.is_err());
+        assert!(!log.contains("secret-name"), "{log}");
     }
 
     const P256_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----

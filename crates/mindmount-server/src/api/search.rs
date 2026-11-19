@@ -22,7 +22,9 @@ use crate::store::tree::tree;
 )]
 pub async fn glob_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
     ApiJson(body): ApiJson<GlobRequest>,
 ) -> AppResult<Json<GlobResponse>> {
     Ok(Json(glob(&state, tenant, &caller, &body).await?))
@@ -37,7 +39,9 @@ pub async fn glob_handler(
 )]
 pub async fn grep_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
     ApiJson(body): ApiJson<GrepRequest>,
 ) -> AppResult<Response> {
     ndjson(&grep(&state, tenant, &caller, &body).await?)
@@ -51,7 +55,9 @@ pub async fn grep_handler(
 )]
 pub async fn tree_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
     ApiQuery(query): ApiQuery<TreeQuery<String>>,
 ) -> AppResult<Json<TreeResponse>> {
     let listing = &state.config.limits.listing;
