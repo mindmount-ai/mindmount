@@ -2,7 +2,7 @@
 
 Back to the [docs index](../README.md). For Kubernetes, see [kubernetes.md](kubernetes.md).
 
-[`docker/mount/docker-compose.example.yaml`](../../docker/mount/docker-compose.example.yaml) runs the server, a
+[`docker/mount/docker-compose.example.yaml`](../../../docker/mount/docker-compose.example.yaml) runs the server, a
 mount container and an unprivileged workload that sees the mounted files:
 
 ```bash

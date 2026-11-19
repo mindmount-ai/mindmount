@@ -68,7 +68,7 @@ whole team of agents one place for those files, with the controls a company need
 - A folder you cannot read, with nothing readable inside, is left out of listings.
 - File history is off until an admin turns it on for a folder, with a time window of 1 to 365 days.
 - S3-compatible storage is tested with RustFS.
-- The Kubernetes layout is an example pod spec in [the docs](docs/deploy/kubernetes.md), not a chart.
+- The Kubernetes layout is an example pod spec in [the docs](docs/guide/deploy/kubernetes.md), not a chart.
 
 ## Quickstart
 
@@ -91,7 +91,7 @@ cargo run -p mindmount-cli -- grep -i workspace /docs
 ```
 
 This stack runs in **open mode**: every request without an identity runs as the tenant's
-root. It is for your own machine only. [Authentication](docs/authentication.md) covers real tokens.
+root. It is for your own machine only. [Authentication](docs/guide/authentication.md) covers real tokens.
 
 ### 2. Two agents, one folder
 
@@ -118,7 +118,7 @@ ls /mnt/research-agent                # no finance/ here
 as.sh admin history -r /              # who changed what
 ```
 
-[Two agents, one folder](docs/tutorial-two-agents.md) goes further: roles, file history, and
+[Two agents, one folder](docs/guide/tutorial-two-agents.md) goes further: roles, file history, and
 the same walkthrough on a Linux host without containers.
 
 ## How it works
@@ -146,7 +146,7 @@ flowchart LR
 - Three ways in: the mount, the `mindmount` CLI and the HTTP API. Give each agent its own token,
   and the log tells them apart.
 
-[Concepts](docs/concepts.md) explains each piece.
+[Concepts](docs/guide/concepts.md) explains each piece.
 
 ## How it compares
 
@@ -173,20 +173,20 @@ playground does.
 - **The mount is not a local disk.** No executable bits (run scripts with their interpreter),
   no hard links, and a save that loses a race with another writer fails rather than making a
   conflict copy. Some cache and editor-swap names, such as `__pycache__` and `*.swp`, are
-  refused. See the [mount limitations](docs/mount.md#limitations).
+  refused. See the [mount limitations](docs/guide/mount.md#limitations).
 - **Open mode is for local use only.** Never expose it.
 
 ## Docs
 
-- [Two agents, one folder](docs/tutorial-two-agents.md): a guided first run
-- [Concepts](docs/concepts.md): folders, permissions, links, history, the change feed
-- [The mount](docs/mount.md), with its [settings](docs/mount.md#mount-settings) and [limitations](docs/mount.md#limitations)
-- [CLI](docs/cli.md) and [HTTP API](docs/api.md)
-- [File history](docs/file-history.md)
-- [Authentication](docs/authentication.md)
-- [Configuration and production setup](docs/production.md)
-- [The mount as a sidecar](docs/deploy/sidecar.md) and [on Kubernetes](docs/deploy/kubernetes.md)
-- [All docs](docs/README.md)
+- [Two agents, one folder](docs/guide/tutorial-two-agents.md): a guided first run
+- [Concepts](docs/guide/concepts.md): folders, permissions, links, history, the change feed
+- [The mount](docs/guide/mount.md), with its [settings](docs/guide/mount.md#mount-settings) and [limitations](docs/guide/mount.md#limitations)
+- [CLI](docs/guide/cli.md) and [HTTP API](docs/guide/api.md)
+- [File history](docs/guide/file-history.md)
+- [Authentication](docs/guide/authentication.md)
+- [Configuration and production setup](docs/guide/production.md)
+- [The mount as a sidecar](docs/guide/deploy/sidecar.md) and [on Kubernetes](docs/guide/deploy/kubernetes.md)
+- [All docs](docs/guide/README.md)
 
 ## Contributing
 

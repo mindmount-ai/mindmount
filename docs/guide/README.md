@@ -1,6 +1,6 @@
 # mindmount docs
 
-Start with the [README](../README.md) for what mindmount is and a first run.
+Start with the [README](../../README.md) for what mindmount is and a first run.
 
 **Learn**
 
@@ -23,6 +23,6 @@ Start with the [README](../README.md) for what mindmount is and a first run.
 
 **Reference**
 
-- [Glossary](glossary.md): the terms these pages use.
-- [Contributing](../CONTRIBUTING.md): building and testing the code.
-- Designs are in [specs/](specs/), implementation plans in [plans/](plans/).
+- [Glossary](../glossary.md): the terms these pages use.
+- [Contributing](../../CONTRIBUTING.md): building and testing the code.
+- Designs are in [specs/](../specs/), implementation plans in [plans/](../plans/).

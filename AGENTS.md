@@ -1,7 +1,7 @@
 # mindmount
 
 A multi-tenant file service for AI agents: an axum HTTP server over Postgres and S3, and a FUSE
-mount (`fuser`) that presents it as a folder. User docs: `README.md` (the front page) and `docs/` (index: `docs/README.md`). Designs: `docs/specs/`.
+mount (`fuser`) that presents it as a folder. User docs: `README.md` (the front page) and `docs/guide/` (index: `docs/guide/README.md`). Designs: `docs/specs/`.
 Implementation plans (historical record; older ones say "run from `apps/mindmount`", which is now
 the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 
@@ -91,7 +91,7 @@ database, and several worktrees can test at the same time.
   and `server/bench`.
 - Mount behaviour changes need: a core test in `crates/mindmount-mount/tests/it/`, an e2e test in
   `docker/mount-e2e/tests/` when the kernel path matters, and the spec
-  (`docs/specs/2026-10-24-mindmount-mount-design.md`) and `docs/mount.md` updated.
+  (`docs/specs/2026-10-24-mindmount-mount-design.md`) and `docs/guide/mount.md` updated.
 - `docker/mount-e2e/known-pjdfstest-failures.txt` is the expected-failures baseline. A change that
   fixes or adds a failure updates it, each line with its reason from the header list. Prefer
   fixing the behaviour over adding a baseline line.

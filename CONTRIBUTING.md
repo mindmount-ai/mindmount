@@ -22,7 +22,7 @@ ports and removes them when it exits.
 
 The mount is Linux only. Never mount on a macOS host: on macOS, `docker/dev/linux-check.sh`
 lints and tests the Linux-only code in a container, and `docker/mount-e2e/run.sh` runs real
-mounts in containers. [Performance](docs/performance.md) describes both benchmarks.
+mounts in containers. [Performance](docs/guide/performance.md) describes both benchmarks.
 
 ## Changes
 
@@ -30,6 +30,6 @@ mounts in containers. [Performance](docs/performance.md) describes both benchmar
   or plain English.
 - A change to mount behaviour comes with a core test in `crates/mindmount-mount/tests/it/`, an
   end-to-end test in `docker/mount-e2e/tests/` when the kernel path matters, and updates to the
-  mount spec (`docs/specs/2026-10-24-mindmount-mount-design.md`) and [docs/mount.md](docs/mount.md).
+  mount spec (`docs/specs/2026-10-24-mindmount-mount-design.md`) and [docs/guide/mount.md](docs/guide/mount.md).
 - A server schema change is a new file in `migrations/`; an applied migration is never edited.
 - Pull requests follow [`.github/pull_request_template.md`](.github/pull_request_template.md).

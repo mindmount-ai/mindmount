@@ -6,7 +6,7 @@ is kept for one of them, and the change log shows who wrote what. Back to the
 
 Two ways to run it:
 
-- **In containers** (any host with Docker, macOS included): the [playground](../docker/playground/README.md)
+- **In containers** (any host with Docker, macOS included): the [playground](../../docker/playground/README.md)
   runs the server, Postgres, S3 and a Linux box that mounts. Nothing is mounted on your machine.
 - **On a Linux host**: build the binaries and mount in your own shell.
 
@@ -75,7 +75,7 @@ as.sh admin anchor set /finance --history on
 
 Stop a mount with `unmount.sh <user>`; it saves pending writes first. Stop the stack from the
 host with `docker compose -f docker/playground/docker-compose.yaml down -v`. The playground
-[README](../docker/playground/README.md) has more: open mode, tokens limited to some paths,
+[README](../../docker/playground/README.md) has more: open mode, tokens limited to some paths,
 and watching the tables from `psql`.
 
 ## On a Linux host
