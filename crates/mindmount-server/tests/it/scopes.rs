@@ -1,12 +1,13 @@
 //! Token scopes: every route answers a token that lacks the scope it needs with `403
 //! forbidden`. The suite fails when a route registered in `api::routes` has no row.
 
+use crate::batch::{BatchForm, item_statuses, items_json, put_json, send_batch};
 use crate::common;
 
 use std::collections::BTreeSet;
 
 use common::{Actor, READ_WRITE_SCOPES, TestApp, routed_operations};
-use mindmount_proto::api::{AclEntry, PrincipalType, SetAclRequest};
+use mindmount_proto::api::{AclEntry, MoveRequest, PrincipalType, SetAclRequest};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, NodeId, Version};
 use mindmount_proto::types::EntryMeta;
@@ -354,6 +355,39 @@ async fn act_tokens_record_the_principal_on_nodes() {
     .await
     .unwrap();
     assert_eq!(granted_by, ["root"]);
+}
+
+/// The statements that write many change rows at once, a move (`record_changes`) and a keyed
+/// batch put (`record_changes_and_keys`), keep the principal and the actor apart.
+#[tokio::test]
+async fn multi_row_changes_keep_principal_and_actor_apart() {
+    let app = TestApp::spawn().await;
+    let agent = || app.user("alice").act("claude-code");
+    agent().seed_text("/m.md", "x").await;
+    let moved = agent()
+        .move_path(&MoveRequest {
+            from: common::p("/m.md"),
+            to: common::p("/moved.md"),
+            overwrite: false,
+            target_if_match: None,
+        })
+        .await;
+    assert_eq!(moved.status(), StatusCode::OK);
+    let mut put = put_json("/batch.md", "b");
+    put["key"] = Uuid::new_v4().to_string().into();
+    let form = BatchForm::new(items_json(vec![put])).part("b", "x");
+    assert_eq!(item_statuses(send_batch(agent(), form).await).await, [201]);
+
+    let recorded: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT op, principal, actor FROM changes
+         WHERE tenant_id = $1 AND path IN ('/moved.md', '/batch.md') ORDER BY id",
+    )
+    .bind(app.tenant_id().await)
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    let expected = |op: &str| (op.to_owned(), "alice".to_owned(), "claude-code".to_owned());
+    assert_eq!(recorded, [expected("move"), expected("create")]);
 }
 
 /// Open mode has no token: root is both the principal and the actor.

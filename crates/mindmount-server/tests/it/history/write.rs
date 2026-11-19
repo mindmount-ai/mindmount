@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use super::invariant;
 use super::policy::{history_off, history_on};
+use crate::batch::{BatchForm, item_statuses, items_json, put_json, send_batch};
 use crate::blobs::{chunk_ids, put_large, queued};
 use crate::common::{self, Actor, TestApp, etag_of, p};
 use crate::object_queue::{PAST_THE_GRACE_MINUTES, delete_pass};
@@ -254,6 +255,36 @@ async fn saves_by_another_actor_of_the_same_principal_do_not_merge() {
         .unwrap();
     let actors: Vec<&str> = listed.versions.iter().map(|v| v.actor.as_str()).collect();
     assert_eq!(actors, ["alice", "claude-code", "alice"], "newest first");
+}
+
+/// Saves by one principal through one agent merge, by a single write and by a batch: the
+/// merge rule compares the principal and the actor each with its own column.
+#[tokio::test]
+async fn saves_by_one_agent_of_a_principal_in_one_minute_merge() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/w", 30).await;
+    same_minute(&app).await;
+    // The saves must share a minute: the invariant is checked after them, not between.
+    let agent = app.user("alice").act("claude-code");
+    agent.seed_text("/w/f.md", "one").await;
+    agent.seed_text("/w/b.md", "one").await;
+    agent.seed_text("/w/f.md", "two").await;
+    agent.seed_text("/w/f.md", "three").await;
+    for body in ["two", "three"] {
+        let form = BatchForm::new(items_json(vec![put_json("/w/b.md", "b")])).part("b", body);
+        let response = send_batch(app.user("alice").act("claude-code"), form).await;
+        assert_eq!(item_statuses(response).await, [200], "{body}");
+    }
+    invariant::check(&app, None).await;
+    for path in ["/w/f.md", "/w/b.md"] {
+        let versions = versions_at(&app, path).await;
+        assert_eq!(kinds(&versions), ["create", "save"], "{path}");
+        assert_eq!(
+            contents(&versions),
+            [Some(&b"one"[..]), Some(&b"three"[..])],
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]
