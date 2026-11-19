@@ -14,8 +14,8 @@ use common::{ADMIN_SCOPES, READ_WRITE_SCOPES, TestApp, p};
 
 use crate::history::invariant;
 use mindmount_client::{
-    Auth, BatchRequest, Client, ClientConfig, ClientError, FeedConnection, Fetched, RetryPolicy,
-    SETTINGS_UPDATE_ATTEMPTS, Uuid, VersionsTarget, WriteCondition, WriteOptions,
+    Auth, BatchRequest, ChangesFilter, Client, ClientConfig, ClientError, FeedConnection, Fetched,
+    RetryPolicy, SETTINGS_UPDATE_ATTEMPTS, Uuid, VersionsTarget, WriteCondition, WriteOptions,
 };
 use mindmount_proto::api::{
     BatchDelete, BatchItem, BatchPut, EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest,
@@ -77,7 +77,9 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
             limit: None,
         })
         .await;
-    let changes = fs.changes(&p("/"), true, None, None, None).await;
+    let changes = fs
+        .changes(&p("/"), true, None, &ChangesFilter::default())
+        .await;
     let batch = fs
         .batch(BatchRequest {
             items: vec![delete_item("/a.md", None)],
@@ -165,7 +167,7 @@ async fn round_trips_every_file_operation() {
     let lines = fs.grep(&grep).await.unwrap();
     assert!(matches!(&lines[0], GrepLine::File { path, .. } if *path == p("/docs/b.md")));
     assert!(
-        fs.changes(&p("/docs"), true, None, None, None)
+        fs.changes(&p("/docs"), true, None, &ChangesFilter::default())
             .await
             .unwrap()
             .changes
