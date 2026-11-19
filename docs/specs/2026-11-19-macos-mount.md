@@ -37,18 +37,21 @@ keeps FUSE as its default.
 3. **The bar:** `ls`, `cat`, `grep`, glob, create, edit, rename and delete, plus
    `git status`, `git clone` and `npm install` in the mount, checked by e2e workloads, not by
    pjdfstest. The mount subscribes to the change feed as on Linux. Freshness (feed plus the
-   NFS client's attribute cache) is measured and stated in the docs, not promised in advance.
+   NFS client's attribute cache, set with `actimeo`) is measured and stated in the docs, not
+   promised in advance.
 4. **Saves:** `nfsserve` has no `COMMIT` and answers every `WRITE` as stable, so the client
-   never sends `COMMIT`. The mount decides when to save. The proof shows whether this feels
-   right.
+   never sends `COMMIT`. "The mount decides when to upload, on an idle time or a size limit,
+   as group commit does on Linux. The proof step shows whether this feels right."
 5. **macOS junk names** (`.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`,
    `.TemporaryItems`, `.apdisk`, `.VolumeIcon.icns`) are accepted, kept local and never
    uploaded. A new setting `local_only_names` holds the globs; its default follows the
-   backend (these names on `nfs`, empty on `fuse`). The server gets no ignore list.
+   backend (these names on `nfs`, empty on `fuse`). The server gets no ignore list: a server
+   that silently drops a name loses data for API users.
 6. **One command:** `mindmount mount <dir> --backend fuse|nfs`. The default is `fuse` on
    Linux and `nfs` on macOS; macOS refuses `fuse` with a clear message. Same settings and
-   flags. It runs in the foreground; Ctrl-C or `umount <dir>` stops it. Mount options follow
-   AgentFS (`locallocks,vers=3,tcp,port=,mountport=,soft`), measured.
+   flags. It runs in the foreground; Ctrl-C or `umount <dir>` stops it. "Mount options
+   follow Turso AgentFS (`locallocks,vers=3,tcp,port=,mountport=,soft` with short
+   timeouts), to be measured."
 7. **Tests:** Linux e2e in Docker with `mount -t nfs` is the merge gate. A hosted macOS
    runner runs a small smoke test (mount, write, read, `git status`) as a flagged extra,
    skipped with a visible warning if it cannot mount NFS. Nothing is mounted on a
@@ -66,37 +69,51 @@ NFS client and XNU, AgentFS and hf-mount source, nfs(5)):
 
 - **`nfsserve`** (now `huggingface/nfsserve`, 0.11.0, about 4,800 lines, last code change
   April 2026, maintenance unanswered in its issue tracker). One TCP port serves NFS, MOUNT
-  and the portmapper, and port 0 works. `WRITE` always answers `FILE_SYNC`. `COMMIT`, `LINK`
-  and `MKNOD` are not implemented. `READDIRPLUS` returns attributes and a handle per entry.
-  A file handle is 16 bytes: the server's start time and the file id, so every handle is
-  stale after a restart.
+  and the portmapper, and port 0 works. Each request runs as its own task, so two `WRITE`s
+  to one file can finish out of order. `WRITE` always answers `FILE_SYNC`. `COMMIT`, `LINK`
+  and `MKNOD` are not implemented (RPC `PROC_UNAVAIL`). `READDIRPLUS` returns attributes and
+  a handle per entry, and uses the file id as the cookie. A file handle is 16 bytes: the
+  server's start time and the file id, so every handle is stale after a restart. `CREATE`
+  passes `UNCHECKED` and `GUARDED` to the same `create` call.
 - **A paging bug:** `READDIR` (not `READDIRPLUS`) ignores the client's cookie, so every page
   starts from the first entry; a large folder lists names twice or loops. Linux uses plain
   `READDIR` for parts of some listings. Fix pull requests upstream are open and unmerged;
-  AgentFS's copy has the same bug. We fix it in our copy.
-- **Retransmits:** a request whose id was seen in the last 60 s gets no reply. Harmless
-  only while the client's timeout is longer than any answer the server takes (see "Mount
-  options").
+  AgentFS's copy has the same bug.
+- **Retransmits:** a request whose id was seen in the last 60 s gets no reply of its own.
+  While the first copy is still running, its late reply carries the same id and answers the
+  client's retransmit, so a slow answer is fine within the client's major timeout.
 - **macOS, non-root:** XNU lets a non-root user mount onto a folder that user owns (and
   adds `nosuid,nodev`), and lets that user unmount it. The client asks for a reserved source
   port only with `resvport`, which is off by default; `nfsserve` checks no source port.
   AgentFS, hf-mount and several projects' hosted macOS CI jobs mount `127.0.0.1` without
-  `sudo`. The proof confirms this from the sources again and writes it down.
+  `sudo`. This is a reading of sources and other projects' CI, not our own run; see
+  "Testing".
 - **macOS trap:** access to a network volume, even on loopback, can wait for a privacy
   approval. A terminal app without it can hang on the first access; a process started by
   launchd fails with `EPERM`. Reported not to fire for a mount point the caller owns (one
-  source, not Apple). The Mac page tells the user to grant the terminal Full Disk Access if
-  the first `ls` hangs.
+  source, not Apple).
 - **macOS `._*` files:** the NFSv3 client has no extended attributes, so macOS writes a
   `._name` file beside each file that gets one (for example `com.apple.provenance`). No mount
   option stops it. Hence decision 5.
+- **macOS creates:** every create that is not `O_EXCL` is sent as `UNCHECKED`, which on an
+  existing name must open that file, not replace it.
+- **Write-back:** the clients send dirty pages before `close()` returns, and also while a
+  file stays open (macOS when a `wsize` buffer fills, Linux on its write-back timer).
+- **Deleting an open file:** neither client sends `REMOVE` for a file that a descriptor on
+  the same client still has open. It renames the file to `.nfs<hex>` in the same folder and
+  removes that name at the last close.
 - **Locks:** `nfsserve` has no lock manager. macOS needs `locallocks` (`nolocks` makes
   `flock` fail with `ENOTSUP`; AgentFS and hf-mount switched for that reason); Linux needs
   `nolock`.
 - **Linux:** `mount -t nfs` needs `CAP_SYS_ADMIN` in the first user namespace (no rootless
   NFS mounts), the `nfs` kernel module and, normally, the `mount.nfs` helper (`nfs-common`).
   `127.0.0.1` is the mounting process's own network namespace, so the server and the mount
-  run in the same container.
+  run in the same container. A `soft` mount backs `timeo` off linearly on TCP: with
+  `timeo=600,retrans=2` a request fails after 60 + 120 + 180 s.
+- **A dead loopback server** does not answer `ENOTCONN`: the port is gone and the client
+  retries, so a `stat` of the mount point hangs until the soft timeout.
+- **RustFS** publishes a macOS build (`rustfs-macos-aarch64-v1.0.4.zip`, with `SHA256SUMS`),
+  the same version the e2e stack uses.
 
 ## Approaches
 
@@ -121,8 +138,8 @@ while NFSv3 has no open and no close.
 | Where | What |
 |---|---|
 | `crates/mindmount-nfs/` | The vendored `nfsserve`, renamed `mindmount-nfs`, a workspace crate (see "Vendoring") |
-| `crates/mindmount-mount/src/nfs/` | The NFS backend: the adapter (`NFSFileSystem` over `MountCore`), its handle sessions, the mount options and the runner. Built on Linux and macOS (`cfg(unix)`) |
-| `crates/mindmount-mount/src/core/` | Local-only names (below); nothing else changes |
+| `crates/mindmount-mount/src/nfs/` | The NFS backend: the adapter (`NFSFileSystem` over `MountCore`), its sessions and listings, the mount options and the runner. Built on Linux and macOS (`cfg(unix)`) |
+| `crates/mindmount-mount/src/core/` | Local-only entries (below); nothing else changes in behaviour |
 | `crates/mindmount-mount/src/adapter.rs`, `runner.rs` | The FUSE backend, unchanged, Linux only |
 | `crates/mindmount-cli` | `--backend`; depends on `mindmount-mount` on every Unix target, not only Linux |
 
@@ -141,10 +158,14 @@ stays as it is; `mindmount-nfs` depends on none of them.
   targeted `#[allow]` with its reason only where a cast is provably safe), its tests run with
   the workspace. Code we do not use is deleted. The `mirrorfs` demo stays only while the
   proof or a test uses it.
-- Our changes: the `READDIR` cookie fix (pass the cookie to `readdir`, as `READDIRPLUS`
-  does); `FSSTAT` answered from the core's `statfs` instead of a hard-coded size; a shutdown
-  for the listener (upstream's `handle_forever` never returns). Others only as the work
-  needs them, each a reviewed change in this repo.
+- Our changes:
+  - **`READDIR` and `READDIRPLUS` paging:** both pass the client's cookie and cookie
+    verifier to the file system, which chooses both (see "Listings"). This also fixes the
+    `READDIR` bug.
+  - **`LINK` and `MKNOD`** answer `NFS3ERR_PERM`, as FUSE answers `EPERM`, instead of RPC
+    `PROC_UNAVAIL` (an `EIO` and log lines on the client).
+  - **A shutdown** for the listener (upstream's `handle_forever` never returns).
+  - Others only as the work needs them, each a reviewed change in this repo.
 
 ### The command
 
@@ -167,34 +188,53 @@ mindmount mount <mountpoint> [--backend fuse|nfs] [all existing flags]
 
 ### The runner
 
-1. Clears a stale mount at the mount point (`umount -f` on macOS, `umount -l` on Linux), as
-   the FUSE runner does: a mount left by a dead process answers every call with a stale
-   handle.
-2. Builds the `MountCore` with a no-op kernel notifier (NFS has no push invalidation: the
-   client's attribute cache expires on its own), starts the change feed, and binds the NFS
-   server to `127.0.0.1:0`.
+**What is at the mount point** is decided from the mount table only, never by touching the
+mount point (a `stat` of a dead loopback mount hangs): `getmntinfo` with `MNT_NOWAIT` on
+macOS, `/proc/self/mountinfo` on Linux. One function answers "is this an NFS mount from
+`127.0.0.1`, and on which port?" (the port is in the mount's options); it serves both the
+start-up check and the "still mounted" check.
+
+1. **Start-up.** Nothing mounted: go on. An NFS mount from `127.0.0.1` whose port does not
+   accept a connection: a stale mount of a dead process; unmount it (`umount -f` on macOS,
+   `umount -l` on Linux) and go on. One whose port answers: refuse, "already mounted". Any
+   other mount (someone's NFS or SMB share, a FUSE mount): refuse and say what is there.
+2. Builds the `MountCore` with the existing no-op kernel notifier (NFS has no push
+   invalidation: the client's attribute cache expires on its own), starts the change feed,
+   and binds the NFS server to `127.0.0.1:0`.
 3. Runs `/sbin/mount_nfs` (macOS) or `mount -t nfs` (Linux) with the options below, once the
    server is listening.
-4. Waits for a signal, or for the mount to disappear: it checks once a second that the mount
-   point is still a mount of its own (an `umount` does not always send the MOUNT protocol's
-   `UMNT`).
-5. On a signal it saves every open write session (below) through the core's existing
-   shutdown (flush deadline 20 s), then unmounts. After an external `umount` it saves the
-   same way: the sessions' data is still in the buffers. A second signal forces exit, as on
-   Linux. Then it stops the feed and the server.
+4. Waits for a signal, or for the mount to leave the mount table (checked once a second; an
+   `umount` does not always send the MOUNT protocol's `UMNT`).
+5. **Shutdown,** in this order, the server serving throughout:
+   1. On a signal, unmount: `umount -l` on Linux (lazy, as the FUSE runner detaches);
+      `umount` on macOS. Unmounting makes the client send its dirty pages, so `WRITE`s may
+      still arrive and are taken. A macOS `umount` of a busy mount fails with `EBUSY`: the
+      runner logs "the mount is in use; close the programs using it, or press Ctrl-C again"
+      and keeps serving; a second signal runs `umount -f` (the client's unsent pages are
+      lost, and the log says so). After an external `umount`, this step is already done.
+   2. Close every write session (a save each) within the existing flush deadline (20 s),
+      through the core's shutdown, as the FUSE runner's save pass.
+   3. A late pass for sessions opened by `WRITE`s that arrived during the save pass, within
+      what is left of the budget, as on FUSE.
+   4. Stop the feed and the server.
+
+   A second signal at any point forces exit with status 1 and logs the unsaved count, as on
+   Linux. The order has runner unit tests with fakes, as `runner.rs` has.
 
 ### Mount options
 
 One function builds them, with unit tests:
 
 - `vers=3,tcp,port=P,mountport=P` with `P` the server's own port;
-- `soft,retrans=2,timeo=T`, where `T` is derived from the core's own worst-case answer time
-  plus a margin (today about 32 s for a metadata request with its retries, so about 60 s).
-  The rule, in the function's doc comment: longer than any answer the core can take, so a
-  program gets the core's error code, never an NFS timeout, while the process lives. A dead
-  mount process makes programs fail with `EIO` after about two minutes;
+- `soft,timeo=600,retrans=2`: 60 s per try. A slow answer (a save inside a `RENAME`, a batch
+  waiting 60 s per try, a large upload) is fine as long as it ends within the client's major
+  timeout: its reply answers the retransmit. Past that the program gets `EIO` while the core
+  finishes the work. A dead mount process makes programs fail after about 6 minutes on
+  Linux; the proof measures macOS. The doc comment states the rule: long enough that
+  ordinary slow answers never become an NFS timeout, short enough that a dead mount ends;
 - `actimeo=` the attribute TTL (`attr_ttl_ms`) rounded up to whole seconds (1 s by default);
 - `rsize=1048576,wsize=1048576`;
+- `ro` (Linux) or `rdonly` (macOS) with `--read-only`;
 - macOS: `locallocks`; Linux: `nolock,noacl`.
 
 No `nobrowse`: the mount shows in Finder like any volume. `rdirplus` is the default on both
@@ -202,52 +242,98 @@ clients and stays.
 
 ### The adapter
 
-`NFSFileSystem` over `MountCore`. NFS file ids are the core's inode numbers: the core never
-reuses or forgets one during a mount, which is what NFS needs. Calls map one to one where
-the core has the same operation (`lookup`, `getattr`, `mkdir`, `remove` → `unlink` or `rmdir`
-by kind, `rename`, `symlink` → `EPERM` as on FUSE, `readlink`, `fsstat` → `statfs`).
-`SETATTR` acts on the size only, as on FUSE; mode, owner and times are accepted and not
-stored, so git's `0444` object files write normally. Errors map from the core's `Errno` to
-the nearest `nfsstat3`.
+`NFSFileSystem` over `MountCore`. NFS file ids are the core's inode numbers, which are never
+reused during a mount. A file id whose inode is gone or orphaned (a removed local folder, a
+path that changed kind, a deleted file) answers `NFS3ERR_STALE`, except the orphan of a
+deleted-but-open file (below). Calls map one to one where the core has the same operation:
+`lookup`, `getattr`, `mkdir`, `remove` → `unlink` or `rmdir` by kind, `rename`, `readlink`,
+`fsstat` (upstream's fixed answer is close to the core's synthetic `statfs`; it stays).
+`SYMLINK`, `LINK` and `MKNOD` answer `NFS3ERR_PERM`, as FUSE answers `EPERM`. `SETATTR` acts
+on the size only, as on FUSE; mode, owner and times are accepted and not stored, so git's
+`0444` object files write normally. The folder `getattr`s that the `CREATE`, `REMOVE` and
+`RENAME` handlers make before and after the change come from the core's records, with no
+request while they are fresh. Errors map from the core's `Errno` to the nearest `nfsstat3`
+through one table, tested.
+
+**`CREATE`.**
+
+- `EXCLUSIVE`: the core's `create` with `O_EXCL` (so the immediate-claim list works as on
+  Linux); an existing name is `NFS3ERR_EXIST`.
+- `UNCHECKED` and `GUARDED`: the adapter looks the name up first. A missing name goes to the
+  core's `create`. An existing file under `GUARDED` is `NFS3ERR_EXIST`; under `UNCHECKED` it
+  opens for writing (the file's write session, below), cut to 0 only when the request's
+  attributes set the size to 0. An existing folder is `NFS3ERR_EXIST`.
 
 **Write sessions.** NFSv3 has no open or close. The backend keeps at most one core write
-handle per file:
+handle per file, opened read-write, as a small state machine under a per-file lock:
 
-- The first `CREATE`, `WRITE` or `SETATTR(size)` of a file opens one (`create`, or `open`
-  for writing). An exclusive `CREATE` keeps its meaning (`O_EXCL`, the immediate-claim list).
-- Each `WRITE` goes to the core's `write` on that handle and resets the file's idle timer.
-- **Idle close:** when no `WRITE` or `SETATTR(size)` has reached the file for
-  `nfs_save_idle_ms` (default 1,000 ms, a new setting), the backend runs the core's `flush`
-  then `release`: one save, through group commit, exactly as a `close` on Linux. Its doc
-  comment states the rule: a file is saved when its writer goes quiet, as on Linux it is
-  saved when its writer closes; the NFS client sends every dirty page before `close()`
-  returns, so after the last `WRITE` nothing more is coming.
-- **Save before a name changes:** before a `RENAME` or `REMOVE` of a file, or of a folder
-  with sessions below it, the backend closes the sessions concerned first (save, then the
-  operation). So `write tmp; rename tmp target` (editor saves, git's `index.lock` →
-  `index`) saves the content and then renames, in the same order as on Linux.
-- **Shutdown** closes every session within the flush deadline (see "The runner").
-- The code keeps one place where a session decides to save, so a size limit (save when the
+- **open:** the first `CREATE`, `WRITE` or `SETATTR(size)` of a file opens one (`create`,
+  or `open` for writing). If the file has a read session, it is closed first, so every read
+  from then on goes through the write session's buffer (read your own writes).
+- Each `WRITE` goes to the core's `write` on that handle. The idle timer counts from the
+  moment the last in-flight `WRITE` or `SETATTR(size)` of the file **finished**, not from
+  when one arrived, since requests run concurrently.
+- **Idle close:** when nothing has reached the file for `nfs_save_idle_ms` (default
+  1,000 ms, a new setting), the session moves to **closing** and runs the core's `flush`
+  then `release`: one save, through group commit, exactly as a `close` on Linux. A `WRITE`
+  that arrives while a session is closing waits for the close to finish, then opens a new
+  session. The rule, in the doc comment: a file is saved when no `WRITE` has reached it for
+  the idle time; a writer slower than the client's write-back (about one 1 MiB buffer per
+  second on macOS) makes one version per gap, which the Mac page states.
+- **`RENAME`:** the source's session is closed first (save, then rename), so
+  `write tmp; rename tmp target` (editor saves, git's `index.lock` → `index`) saves the
+  content and then renames, in the same order as on Linux. A replaced target's session is
+  released without a save, as a replaced open file is on Linux (its inode becomes an
+  orphan). A folder rename closes the sessions below it first.
+- **`REMOVE`:** the core's `unlink` first, then the session is released; the core discards
+  an unlinked file's buffer, as for `rm` of an open file on Linux. No save.
+- **Errors:** a save refused at an idle close has no program to tell; it goes to
+  `/.mindmount/errors` (and the log), as a queued save does on Linux. A file's kept error
+  is not passed to a later session.
+- **Shutdown** closes every session (see "The runner").
+- The code has one place where a session decides to save, so a size limit (save when the
   bytes written since the last save reach a cap) is one setting plus one check if the owner
   wants it (see "Needs the owner's call").
 
-**Read sessions.** A `READ` uses a core read handle kept per file and closed after the same
-idle time, so a sequential read keeps the core's read-ahead and does not reopen per call.
-A file with a write session is read through its buffer (the core already does this: read
-your own writes).
+**Read sessions.** A core read handle holds more than a file id: `open` checks the file's
+record (sometimes a request), pins a large file's version and keeps the sequential and
+read-ahead state (`core/read.rs`). So a `READ` uses a read handle kept per file, closed after
+the same idle time, rather than one open per `READ`. A read session is valid only for the
+version it opened: each `READ` compares the session's ETag with the file's current record
+(no request while the record is fresh) and reopens on a change, so the client never gets old
+bytes under new attributes. A file with a write session is read through it. Virtual files
+(`/.mindmount/status`, `errors`) take no session: their text is rendered at `GETATTR` (the
+client asks for attributes at each open) and `READ`s serve that rendering, so the size and
+the bytes agree.
 
 **Listings.** `READDIR` and `READDIRPLUS` page a snapshot of the folder taken by the core's
-`opendir` at cookie 0 and kept until the last page is sent or the idle time passes; a later
-page finds its place by the cookie (the file id of the last entry sent). The snapshot is the
-same listing the core gives FUSE, with the same 1 s freshness and feed trust.
+`opendir` at cookie 0. The cookie is the entry's offset in the snapshot, as FUSE pages it,
+and the cookie verifier names the snapshot, so two listings of one folder at once (Finder
+and `ls`) do not mix. A snapshot is dropped when its last page is sent or after the idle
+time. A cookie whose snapshot is gone takes a fresh snapshot and continues at that offset,
+as a listing of a changing folder does. The adapter leaves out `.` and `..` (the client
+adds its own), so no two entries share a file id. The snapshot is the core's listing, with
+the same 1 s freshness and feed trust as on FUSE.
 
 **What the client caches.** The NFS client keeps attributes and names for `actimeo` (1 s)
-and checks a file's change time before using its cached pages (close-to-open). The core's
-kernel notifications have nothing to call on NFS; the feed still keeps the core's own caches
-fresh and saves requests. A change made elsewhere shows within the feed's delay plus the
-client's attribute cache time; the e2e measures it and the Mac page states the number.
+and checks a file's change time at open before using its cached pages (close-to-open). The
+core's kernel notifications have nothing to call on NFS; the feed still keeps the core's
+own caches fresh and saves requests. A change made elsewhere shows within the feed's delay
+plus the client's attribute cache time; the e2e measures it and the Mac page states the
+number.
 
-### Local-only names
+### Deleting an open file
+
+A `RENAME` whose target name matches `.nfs*` is the client deleting an open file. The
+backend runs the core's `unlink` of the source: the inode becomes an orphan, a delete is
+queued, exactly as `rm` of an open file on FUSE. The backend keeps one read-write session on
+that inode, with no idle close, and keeps answering its file id, until the client's `REMOVE`
+of the `.nfs` name, which releases the session; the core discards the buffer. Nothing of a
+deleted-but-open file reaches the server, the feed or history, and a crash leaves nothing
+behind. A user who names a file `.nfs<something>` with `mv` gets it deleted: NFS clients
+reserve that name, and the Mac page says so.
+
+### Local-only entries
 
 In the core, so it is the same for both backends; with the empty default on `fuse` nothing
 changes there.
@@ -255,56 +341,62 @@ changes there.
 - Setting: `local_only_names` (globs per name, like `rejected_names`). Default on `nfs`:
   `.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`,
   `.apdisk`, `.VolumeIcon.icns`. Default on `fuse`: empty.
-- A new entry whose name matches, or that is below a matching folder, is a **local entry**:
-  a real file or folder at the same relative path under `local/` in the mount's own work
-  folder. Read, write, rename and delete are ordinary file operations on that tree. Inodes
-  come from the existing inode table. Local entries appear in their folder's listings on
-  this mount only. They make no request, never enter the queue, and the feed never touches
-  them.
-- Lifetime: the mount's life. The work folder, and so every local entry, is removed on a
-  clean exit and swept after a crash, as today. Finder tags and other `._*` data are lost on
-  unmount; the Mac page says so.
+- A new entry whose name matches, or that is below a matching folder, is a **local-only
+  entry**: an inode with its own origin (a new `Origin` variant, distinct from the core's
+  existing local folders and pending creates). A file's content is a plain file
+  `local/<ino>` in the mount's own work folder; a folder has no content on disk. The inode
+  table is the only place its path lives, so a rename of a folder above it (here, or seen
+  through the feed) carries it with no file moved.
+- Read, write, truncate, rename within the local-only side and delete work locally. Local-only
+  entries appear in their folder's listings on this mount only. They make no request, never
+  enter the queue, and the feed never touches them. A lookup of a local-only name that has no
+  local entry still asks the server (a server entry with that name may exist), unless the
+  folder is trusted by the feed.
+- Lifetime: the mount's life. The work folder, and so every local-only entry, is removed on
+  a clean exit and swept after a crash, as today. Finder tags and other `._*` data are lost
+  on unmount; the Mac page says so.
 - A rename across the boundary (`._a` → `a`, `a` → `.Trashes/a`) returns `EXDEV`, so `mv`
   and Finder copy, then delete.
-- A **server entry with a local-only name** (an API user, or a Linux mount, stored a
-  `.DS_Store`) stays visible and readable, and can be deleted (the delete is an ordinary
-  server delete). It is never written: write, truncate, and a rename into or out of it return
-  `EPERM`. A local entry is never created over it.
-- `rejected_names` keeps its meaning; a name matching both lists is rejected.
-- `.nfs*` (below) is not a local-only name.
-
-### Deleting an open file
-
-NFSv3 clients do not send `REMOVE` for a file that a descriptor on the same client still has
-open: they rename it to `.nfs<hex>` in the same folder and remove that name at its last
-close. The backend passes both through as ordinary operations. Other mounts, API users, the
-feed and file history briefly see a `.nfs<hex>` file (one `move`, one `delete`). If the Mac
-mount stops before the client's final `REMOVE`, the `.nfs<hex>` file stays on the server
-and anyone may delete it. Because of "save before a name changes", a dirty file deleted
-while open is saved once before its rename.
+- `rmdir` of a folder that holds local-only entries is `ENOTEMPTY`, as for any entry
+  (`rm -r` removes them first). A folder removed elsewhere (seen through the feed or a
+  fresh listing) drops its local-only entries with it.
+- **A server entry with a local-only name** (an API user, or a Linux mount, stored a
+  `.DS_Store`) stays visible and readable, and can be deleted (an ordinary server delete).
+  It is never written: write, truncate, and a rename into or out of it return `EPERM`. A
+  local-only entry is never created over it. When such a server entry appears where a
+  local-only entry of the same name exists, the server entry wins and the local-only entry
+  is dropped.
+- `rejected_names` keeps its meaning; a name matching both lists is rejected. Local-only
+  names never bypass the status folder (`/.mindmount` stays read-only) or `--read-only`
+  (`EROFS`).
 
 ### What differs on NFS
 
 These go in the Mac page (`docs/guide/macos.md`), with measured numbers where they apply:
 
-- Saves happen when the writer has been quiet for 1 s, not at `close`. `close()` and
+- Saves happen when the file has had no `WRITE` for 1 s, not at `close`. `close()` and
   `fsync()` never report a save error (the client sends no `COMMIT`); a refused save shows
-  only in `/.mindmount/errors`, as a queued save does on Linux. A writer that pauses for
-  more than 1 s (a slow log) makes one version per pause.
+  only in `/.mindmount/errors`. A writer slower than about 1 MiB/s, or one that pauses for
+  more than 1 s, makes one version per gap.
 - Freshness: a change made elsewhere shows within about 1 s plus the attribute cache time
   (measured, stated on the page).
-- No locks shared between machines (`locallocks`: local to the Mac).
 - No extended attributes: macOS keeps them in `._*` files, which stay local and are lost at
   unmount.
-- Deleting an open file shows a `.nfs<hex>` file for a short time (above).
-- A wedged or dead mount process makes programs fail with `EIO` after about two minutes
-  (`soft`); stop it with Ctrl-C or `umount`.
+- A file named `.nfs*` is the client's: renaming a file to such a name deletes it.
+- A wedged or dead mount process makes programs fail with `EIO` after the soft timeout
+  (about 6 minutes on Linux, measured on macOS); stop it with Ctrl-C or `umount`.
+- `negative_ttl_ms` has no NFS counterpart: the client caches "not found" for `actimeo`.
+  `--uid`/`--gid` show as numbers on the Mac when no such local user exists.
 - Strict POSIX conformance (pjdfstest ctime, modes, ownership) does not match FUSE; there is
   no pass list for NFS.
 - File names are passed as the client sends them. macOS may send decomposed Unicode (NFD)
   where Linux tools send composed (NFC), so `café` made on a Mac and on Linux can be two
   names. Not normalised in this work.
-- macOS's network-volume privacy approval (see "Evidence").
+- macOS's network-volume privacy approval: if the first `ls` hangs, give the terminal app
+  Full Disk Access.
+
+The same as on Linux, and said so: locks are local to the machine (`locallocks`, as FUSE's
+`flock` is), symlinks cannot be created, and `npm install` needs `--no-bin-links`.
 
 ### Settings
 
@@ -318,54 +410,82 @@ These go in the Mac page (`docs/guide/macos.md`), with measured numbers where th
 ### Docs
 
 - `docs/guide/macos.md`: one Mac page (build from source, mount, stop, what differs, the
-  privacy approval, `.DS_Store` and `._*`).
+  privacy approval, `.DS_Store` and `._*`, npm's flags).
 - `docs/guide/mount.md`: `--backend`, the two settings, the macOS cache folder default.
 - The mount spec (`docs/specs/2026-10-24-mindmount-mount-design.md`): "Non-goals" no longer
   says Linux only; a short "NFS backend" section points here.
-- `docs/glossary.md`: **backend** (how the mount reaches the kernel: `fuse` or `nfs`),
-  **local-only name** (a name kept in the mount's own folder and never sent to the server),
-  **write session** (the NFS backend's made-up open handle on a file being written), and the
-  **Mount** entry no longer says Linux only.
+- `docs/glossary.md`, new terms: **backend** (how the mount reaches the kernel: `fuse` or
+  `nfs`), **local-only entry** and **local-only name** (an entry kept in the mount's own
+  folder and never sent to the server, and the names that make one), **write session** and
+  **read session** (the NFS backend's made-up open handles). Changed entries: **Mount** (no
+  longer Linux only), **Save** and **Dirty file** (on `nfs` a save happens after the idle
+  time, not at `close`).
 - `README.md` front page: macOS is mentioned where Linux is.
 
 ## Testing
 
 - **Proof (first, decision 8):** the vendored crate's demo serves a fixed folder in a Linux
-  container (`CAP_SYS_ADMIN`, `nfs-common`, the server and the mount in one container),
+  container (`cap_add: SYS_ADMIN`, `nfs-common`, the server and the mount in one container),
   mounted with `mount -t nfs` and the options above. In it: `git clone` of a real repository,
-  `git status`, an editor-style save (write a temp file, `fsync`, rename over the target, read
-  back), `npm install` of a real package set from the registry. Plus a written check, from
-  Apple's and XNU's sources, of non-root `mount_nfs` on macOS, and whether `noresvport` or
-  `sudo` is needed. The results go into this spec's "Evidence". If any part fails, the work
-  stops and the owner re-scopes. Save timing (decision 4) cannot be judged on the demo; the
-  first e2e run on the real backend reports it.
-- **Core tests** (`crates/mindmount-mount/tests/it/`): local-only names (create, read, list,
-  rename across the boundary, a server entry with such a name, cleanup at exit); the NFS
-  adapter driven in-process through its `NFSFileSystem` methods against the test server, with
-  no kernel: idle save (one save per quiet writer, through group commit), save before rename
-  and remove, shutdown saves, exclusive create, read sessions, `READDIR` paging by cookie on a
-  folder larger than one page, the mount options builder.
-- **Vendored crate tests:** the `READDIR` cookie fix (a listing larger than one reply is
-  complete and has no duplicates).
+  `git status`, an editor-style save (write a temp file, `fsync`, rename over the target,
+  read back), `npm install` of a real package set from the registry. It measures the time to
+  `EIO` after the server process is killed. Plus a written check, from Apple's and XNU's
+  sources, of non-root `mount_nfs` on macOS and whether `noresvport` or `sudo` is needed. If
+  the owner allows a proof branch to be pushed, the demo also runs once on a hosted macOS
+  runner (manual dispatch, non-root `mount_nfs`, `ls`, write, read, time to `EIO`);
+  otherwise the source check stands, the first `macos-smoke` run confirms it, and a failure
+  there goes back to the owner. The results go into this spec's "Evidence". If any part
+  fails, the work stops and the owner re-scopes. The demo creates symlinks and takes every
+  name, so the proof cannot show the mount's own limits (npm's `.bin` links, rejected names);
+  the e2e on the real backend does. Save timing (decision 4) cannot be judged on the demo
+  either; the first e2e run reports it.
+- **Core tests** (`crates/mindmount-mount/tests/it/`), the NFS adapter driven in-process
+  through its `NFSFileSystem` methods against the test server, with no kernel:
+  - writes: idle save (one save per quiet writer, through group commit); a `WRITE` during an
+    idle close (no data lost, a second save); save before `RENAME`; `RENAME` over a file with
+    a session (the target's buffer is not uploaded); `REMOVE` with a session (nothing
+    uploaded); shutdown saves; `EXCLUSIVE`, `GUARDED` and `UNCHECKED` creates of new and
+    existing names;
+  - reads: a read session after a change through the API returns the new bytes; read, then
+    write, then read returns the written bytes; the status file's size matches its bytes;
+  - deleting an open file: rename to `.nfs*`, more writes, `REMOVE`: nothing reaches the
+    server, and the file id answers until the `REMOVE`;
+  - listings: a folder larger than one page is complete with no duplicates; two listings at
+    once; a cookie after its snapshot expired; a cookie after its entry was deleted;
+  - local-only entries: create, read, list, rename within and across the boundary, a folder
+    rename above them, `rmdir`, a server entry with such a name (read, delete, write
+    refused), a server entry appearing over a local-only one, `--read-only`, removal at exit;
+  - stale file ids; the `Errno` table; the mount options builder; the runner's shutdown
+    order and mount-table checks, with fakes.
+- **Vendored crate tests:** paging with the cookie and verifier (a listing larger than one
+  reply is complete and has no duplicates); `LINK` and `MKNOD` answer `NFS3ERR_PERM`.
 - **Linux e2e (the merge gate, decision 7):** one more sidecar, `mount-nfs`, in
-  `docker/mount-e2e/` (`--backend nfs`, `cap_add: SYS_ADMIN` like the FUSE sidecars;
-  `privileged` only if `mount -t nfs` is shown to need it, with the reason in the compose
-  file), propagated to the runner as the FUSE mounts are. One new file `test_nfs.py` with the
-  decision-3 workloads only: `ls`, `cat`, `grep -r`, `find -name`, create, edit, rename,
-  delete, an editor-style save, `git clone` from a local bare repository plus `git status`,
-  edit, `git add`, `git commit` checked through the API, `npm install --offline` of a pinned
-  `package.json` and `package-lock.json` whose npm cache is filled when the runner image is
-  built (packages with many small files and a `.bin` link), a change made through the API
-  shown on the mount (the measured delay printed; only a generous ceiling asserted), and the
-  local-only names (`.DS_Store`, `._x`, `.Trashes/x` readable on the mount, absent on the
-  server). The existing FUSE tests stay as they are. Same `run.sh`, same CI job.
+  `docker/mount-e2e/`, from a new `Dockerfile` stage (the `mount` stage plus `nfs-common`;
+  the shipped `mount` image does not change), `--backend nfs`, `cap_add: SYS_ADMIN` like the
+  FUSE sidecars (`privileged` only if `mount -t nfs` is shown to need it, with the reason in
+  the compose file), propagated to the runner as the FUSE mounts are. Its `--config` takes
+  the benchmark's `rejected_names` (`docker/mount-bench/mount.toml`: packages ship folders
+  such as `.cache`). One new file `test_nfs.py` with the decision-3 workloads only: `ls`,
+  `cat`, `grep -r`, `find -name`, create, edit, rename, delete, an editor-style save,
+  `git clone` from a local bare repository plus `git status`, edit, `git add`, `git commit`
+  checked through the API, `npm install` with the benchmark's flags
+  (`--offline --no-bin-links --ignore-scripts`, its pinned lockfile and its npm cache filled
+  when the runner image is built), a change made through the API shown on the mount (the
+  measured delay printed; only a generous ceiling asserted), the local-only names
+  (`.DS_Store`, `._x`, `.Trashes/x` readable on the mount, absent on the server), and a
+  rate-limited writer (`pv -L`) whose versions per file are printed for the owner. The
+  existing FUSE tests stay as they are. Same `run.sh`, same CI job.
 - **macOS smoke (flagged extra, decision 7):** a `macos-smoke` CI job on `macos-latest`, on
-  push to `main` and manual dispatch only. It builds `mindmount` and `mindmount-server`,
-  starts Postgres from Homebrew and a pinned, checksum-checked RustFS macOS binary (or another
-  pinned S3 server if RustFS has none), runs the server in open mode, mounts with
-  `--backend nfs` as the runner user, then: write, read back, `git init/add/commit/status`, a
-  `.DS_Store` stays off the server, Ctrl-C, check unmounted. If `mount_nfs` itself fails the
-  job prints a `::warning::` and passes; any other failure fails the job.
+  push to `main`, on manual dispatch, and on pull requests that touch `crates/mindmount-nfs/`,
+  `crates/mindmount-mount/src/nfs/`, `crates/mindmount-cli/src/mount.rs`, any crate's
+  `Cargo.toml`, `Cargo.lock` or the workflow (so a macOS compile break shows before merge
+  where it is likely; a cross build from Linux cannot check it, because `aws-lc-sys` needs a
+  macOS C toolchain). It builds `mindmount` and `mindmount-server`, starts Postgres from
+  Homebrew and RustFS's pinned macOS binary (checked against `SHA256SUMS`), runs the server
+  in open mode, mounts with `--backend nfs` as the runner user, then: write, read back,
+  `git init/add/commit/status`, a `.DS_Store` stays off the server, Ctrl-C, check unmounted.
+  If `mount_nfs` itself fails the job prints a `::warning::` and passes; any other failure
+  fails the job.
 
 ## Out of scope
 
@@ -378,25 +498,29 @@ These go in the Mac page (`docs/guide/macos.md`), with measured numbers where th
 - A server-side ignore list.
 - Any promise for `--backend nfs` on Linux beyond the e2e workloads.
 - Unicode name normalisation.
-- Turning `.nfs<hex>` renames into real deletes.
+- Giving `fsync` its Linux meaning on NFS (a `FILE_SYNC` `WRITE` saving at once): clients
+  send `FILE_SYNC` for `O_SYNC` writes but usually not for `fsync`.
 
 ## Needs the owner's call
 
-- **No size limit on saves (departs from owner decision 4,** "an idle time or a size limit").
-  A save in the middle of a write publishes a partial file as a real version: other readers
-  and the feed see a cut file, and history keeps it. Linux never does that. Unsaved bytes
-  live on disk in the mount's own folder, not in memory, so a limit protects no memory. The
-  ready alternative: save when 64 MiB were written since the last save, and the Mac page says
-  a large copy shows partial versions while it runs. The code keeps one place for it.
-- **Long NFS timeouts (reads "short timeouts" in decision 6 as AgentFS's lesson).** `timeo`
-  is derived from the core's own bound (about 60 s, `retrans=2`), not set short, so programs
-  get the core's precise errors instead of `EIO` and a macOS "server not responding" dialog.
-  The cost: a wedged mount process blocks programs for about two minutes. The alternative is
-  AgentFS's `timeo=100,retrans=5` (10 s per try).
+- **No size limit on saves (departs from owner decision 4,** "on an idle time or a size
+  limit"). A save in the middle of a write publishes a partial file as a real version: other
+  readers and the feed see a cut file, and history keeps it. Idle saves already do this for
+  writers slower than about 1 MiB/s; a size limit would add it for every large fast write,
+  the common case (a `cp`, an npm tarball). Unsaved bytes live on disk in the mount's own
+  folder, not in memory, so a limit protects no memory. The ready alternative: save when
+  64 MiB were written since the last save, and the Mac page says a large copy shows partial
+  versions while it runs. The code keeps one place for it. The e2e prints versions per file
+  for a slow writer as evidence.
+- **Long NFS timeouts (decision 6 says "short timeouts, to be measured").** `soft,timeo=600,
+  retrans=2`, not AgentFS's `timeo=100,retrans=5`, so a save inside a `RENAME` or a slow
+  batch does not turn into `EIO` and a macOS "server not responding" dialog while the core is
+  still working. The cost: a wedged or dead mount process blocks programs for about 6 minutes
+  on Linux before `EIO`; the proof measures macOS. If the macOS number is also long, the
+  owner picks between the two with real numbers.
 
 ## Open questions for the plan
 
 - Whether the Linux e2e sidecar needs `privileged` or `cap_add: SYS_ADMIN` is enough, and
   whether the CI runner's kernel loads the `nfs` module on demand inside a container. The
   proof shows it on this box; the first CI run shows it there.
-- The exact `nfsstat3` for each `Errno` the core returns (a table in the adapter, tested).
