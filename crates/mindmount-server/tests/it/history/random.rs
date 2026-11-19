@@ -2178,8 +2178,9 @@ impl Driver<'_> {
     /// the change's id.
     async fn delete_out_of_band(&self, racer: &mut Racer, path: &str, folder: &str) -> i64 {
         let ending: i64 = sqlx::query_scalar(
-            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-             SELECT tenant_id, gen_random_uuid(), id, 'delete', path, acl_node_id, 'owner'
+            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                                  principal, actor)
+             SELECT tenant_id, gen_random_uuid(), id, 'delete', path, acl_node_id, 'owner', 'owner'
              FROM nodes WHERE tenant_id = $1 AND path = $2
              RETURNING id",
         )

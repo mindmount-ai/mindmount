@@ -95,8 +95,10 @@ database, and several worktrees can test at the same time.
 - `docker/mount-e2e/known-pjdfstest-failures.txt` is the expected-failures baseline. A change that
   fixes or adds a failure updates it, each line with its reason from the header list. Prefer
   fixing the behaviour over adding a baseline line.
-- Server schema changes are new files in `migrations/` (`000N_description.sql`); never edit an
-  applied migration.
+- Server schema changes: from the first release on, a new file in `migrations/`
+  (`000N_description.sql`), and an applied migration is never edited. Before the first release,
+  a change may edit an applied migration in place; it then states that dev databases must be
+  recreated.
 - Retries use exponential backoff with a cap. No credentials in code or logs.
 - The user prefers small choices made and stated as defaults rather than asked as questions; ask
   only for decisions that are truly theirs.

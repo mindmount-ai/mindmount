@@ -233,7 +233,7 @@ async fn apply_rebase(
     conn: &mut PgConnection,
     tenant: TenantId,
     rebase: &Rebase<'_>,
-    actor: &str,
+    principal: &str,
 ) -> AppResult<HashMap<NodeId, WrittenRow>> {
     let (lower, upper) = rebase.source.descendant_bounds();
     sqlx::query(concat!(
@@ -262,7 +262,7 @@ async fn apply_rebase(
     .bind(&lower)
     .bind(&upper)
     .bind(rebase.destination.as_str())
-    .bind(actor)
+    .bind(principal)
     .fetch_all(&mut *conn)
     .await
     .db("apply_rebase")?;
@@ -434,7 +434,7 @@ async fn move_locked(
         }
         None => None,
     };
-    let written = apply_rebase(conn, op.tenant, &rebase, &op.ctx.actor).await?;
+    let written = apply_rebase(conn, op.tenant, &rebase, &op.ctx.principal).await?;
     reject_link_inside_its_target(conn, op.tenant, destination).await?;
     let changes = record_moves(conn, op.tenant, &op.ctx, &rows, &rebase).await?;
     let history = MoveHistory {

@@ -463,9 +463,10 @@ async fn start_over_carries_a_fresh_cursor_above_the_rows_read_limit() {
     let mut feed = FeedClient::open(&app, Who::Root).await;
     let hello = feed.hello().await;
     app.owner_sql(&format!(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
          SELECT $1, gen_random_uuid(), gen_random_uuid(), 'create', '/bulk/' || g || '.md',
-                gen_random_uuid(), 't'
+                gen_random_uuid(), 't', 't'
          FROM generate_series(1, {}) g",
         CATCH_UP_ROW_LIMIT + 1
     ))
@@ -660,9 +661,11 @@ async fn a_full_send_queue_closes_with_1013() {
             "waited {SLOW_WAIT:?} for the instance to drop the slow feed"
         );
         app.owner_sql(&format!(
-            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                                  principal, actor)
              SELECT $1, gen_random_uuid(), gen_random_uuid(), 'create',
-                    '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(), 't'
+                    '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(),
+                    't', 't'
              FROM generate_series(1, {BIG_ROWS}) g"
         ))
         .await;
@@ -704,9 +707,11 @@ async fn a_cursor_queued_behind_a_slow_write_counts_the_wait_in_its_age() {
 
     // About 3.5 MB of lines: the next check's frame fills the socket while the mount waits.
     app.owner_sql(&format!(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
          SELECT $1, gen_random_uuid(), gen_random_uuid(), 'create',
-                '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(), 't'
+                '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(),
+                't', 't'
          FROM generate_series(1, {BIG_ROWS}) g"
     ))
     .await;

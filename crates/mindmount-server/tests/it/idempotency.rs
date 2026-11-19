@@ -97,6 +97,25 @@ async fn a_retried_unconditional_put_replays_the_first_result() {
     );
 }
 
+/// Keys belong to the principal: another agent of the same principal retrying with the key
+/// gets the first result, as the same agent would.
+#[tokio::test]
+async fn a_retry_by_another_actor_of_the_principal_replays() {
+    let app = TestApp::spawn().await;
+    let key = Uuid::new_v4();
+    let first = put_keyed(&app.user("alice"), "/k.md", "x", key).await;
+    assert_eq!(first.status(), 201);
+    let first_body = first.text().await.unwrap();
+
+    let retry = put_keyed(&app.user("alice").act("claude-code"), "/k.md", "x", key).await;
+    assert_eq!(retry.status(), 201, "a second write would answer 200");
+    assert_eq!(retry.text().await.unwrap(), first_body);
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes WHERE path = '/k.md'").await,
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_retried_overwriting_move_replays_the_move() {
     let app = TestApp::spawn().await;

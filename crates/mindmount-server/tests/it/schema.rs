@@ -574,8 +574,9 @@ async fn the_history_schema_has_chunk_ids_and_no_blobs() {
         .expect("nodes share a chunk");
     }
     sqlx::query(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-         VALUES ($1, gen_random_uuid(), $2, 'purge', '/', $2, 't')",
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
+         VALUES ($1, gen_random_uuid(), $2, 'purge', '/', $2, 't', 't')",
     )
     .bind(tenant)
     .bind(root)

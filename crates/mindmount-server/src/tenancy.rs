@@ -9,7 +9,7 @@ use crate::db::{Db, scope_to_tenant};
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 
-pub const SYSTEM_ACTOR: &str = "system";
+pub const SYSTEM_PRINCIPAL: &str = "system";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveSettings {
@@ -87,7 +87,7 @@ async fn create(db: &Db, external_id: &str) -> AppResult<TenantId> {
     )
     .bind(tenant)
     .bind(root)
-    .bind(SYSTEM_ACTOR)
+    .bind(SYSTEM_PRINCIPAL)
     .execute(&mut *tx)
     .await
     .db("create")?;
@@ -97,7 +97,7 @@ async fn create(db: &Db, external_id: &str) -> AppResult<TenantId> {
     )
     .bind(tenant)
     .bind(root)
-    .bind(SYSTEM_ACTOR)
+    .bind(SYSTEM_PRINCIPAL)
     .execute(&mut *tx)
     .await.db("create")?;
     tx.commit().await?;

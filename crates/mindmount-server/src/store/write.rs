@@ -672,7 +672,7 @@ async fn upsert_node(
             .bind(&write.media_type)
             .bind(&write.metadata)
             .bind(&write.external_key)
-            .bind(&request.actor)
+            .bind(&request.principal)
             .fetch_optional(&mut *conn)
             .await
         }
@@ -695,7 +695,7 @@ async fn upsert_node(
             .bind(content.size)
             .bind(&write.media_type)
             .bind(&write.metadata)
-            .bind(&request.actor)
+            .bind(&request.principal)
             .fetch_optional(&mut *conn)
             .await
         }
@@ -730,7 +730,7 @@ async fn insert_restored(
         .bind(content.size)
         .bind(&write.media_type)
         .bind(&write.metadata)
-        .bind(&request.actor)
+        .bind(&request.principal)
         .bind(write.reinsert_node)
         .fetch_optional(&mut *conn)
         .await
@@ -928,8 +928,15 @@ async fn version_write(
 ) -> AppResult<Vec<Uuid>> {
     if let Some(locked) = written.previous
         && written.kind != WriteKind::Restore
-        && let MergeOutcome::Merged { replaced_ids } =
-            try_merge(conn, op.tenant, written.node_id, locked, &op.ctx.actor).await?
+        && let MergeOutcome::Merged { replaced_ids } = try_merge(
+            conn,
+            op.tenant,
+            written.node_id,
+            locked,
+            &op.ctx.principal,
+            &op.ctx.actor,
+        )
+        .await?
     {
         return Ok(replaced_ids);
     }

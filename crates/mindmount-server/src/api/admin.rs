@@ -62,7 +62,9 @@ pub async fn get_settings(
 pub async fn put_settings(
     State(state): State<AppState>,
     AdminScope(Tenant {
-        id: tenant, caller, ..
+        id: tenant,
+        caller,
+        actor,
     }): AdminScope,
     headers: HeaderMap,
     ApiJson(settings): ApiJson<TenantSettings>,
@@ -81,6 +83,7 @@ pub async fn put_settings(
         &state,
         tenant,
         &caller.principal,
+        &actor,
         &settings,
         swap_from.as_ref(),
     )

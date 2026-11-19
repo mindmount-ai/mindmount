@@ -62,6 +62,7 @@ pub struct VersionRow {
     pub size_bytes: Option<i64>,
     pub updated_at: DateTime<Utc>,
     pub op: ChangeOp,
+    pub principal: String,
     pub actor: String,
 }
 
@@ -87,7 +88,7 @@ impl VersionRow {
 /// kept when its state still held, it is at the path, and it is not a delete.
 pub const FILE_AT_SQL: &str = r#"
 SELECT a.change_id, a.node_id, a.path, a.kind, a.content_hash, a.size_bytes,
-       a.updated_at, c.op, c.actor
+       a.updated_at, c.op, c.principal, c.actor
 FROM (
     SELECT answer.*
     FROM (SELECT DISTINCT node_id FROM versions
@@ -410,11 +411,12 @@ WITH scanned AS (
     LIMIT $5
 )
 SELECT s.path AS scanned, a.change_id, a.node_id, a.path, a.kind,
-       a.content_hash, a.size_bytes, a.updated_at, a.op, a.actor, a.live
+       a.content_hash, a.size_bytes, a.updated_at, a.op, a.principal, a.actor, a.live
 FROM scanned s
 LEFT JOIN LATERAL (
     SELECT answer.change_id, answer.node_id, answer.path, answer.kind,
-           answer.content_hash, answer.size_bytes, answer.updated_at, c.op, c.actor,
+           answer.content_hash, answer.size_bytes, answer.updated_at, c.op, c.principal,
+           c.actor,
            n.id IS NOT NULL AS live
     FROM (SELECT DISTINCT w.node_id FROM versions w
           WHERE w.tenant_id = $1 AND w.path = s.path AND w.change_id <= $3) candidate
@@ -426,7 +428,7 @@ LEFT JOIN LATERAL (
         ORDER BY x.change_id DESC LIMIT 1
     ) answer
     CROSS JOIN LATERAL (
-        SELECT c.op, c.actor FROM changes c
+        SELECT c.op, c.principal, c.actor FROM changes c
         WHERE c.tenant_id = $1 AND c.id = answer.change_id
         OFFSET 0
     ) c
@@ -498,6 +500,7 @@ struct ScannedPath {
     size_bytes: Option<i64>,
     updated_at: Option<DateTime<Utc>>,
     op: Option<ChangeOp>,
+    principal: Option<String>,
     actor: Option<String>,
     live: Option<bool>,
 }
@@ -515,6 +518,7 @@ impl ScannedPath {
                 size_bytes: self.size_bytes,
                 updated_at: self.updated_at?,
                 op: self.op?,
+                principal: self.principal?,
                 actor: self.actor?,
             },
             self.live?,

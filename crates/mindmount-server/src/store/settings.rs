@@ -103,6 +103,7 @@ pub async fn get_stored(
 pub async fn put(
     state: &AppState,
     tenant: TenantId,
+    principal: &str,
     actor: &str,
     settings: &TenantSettings,
     swap_from: Option<&serde_json::Value>,
@@ -122,6 +123,6 @@ pub async fn put(
     if updated == 0 && swap_from.is_some() {
         return Err(AppError::settings_changed_since_read());
     }
-    tracing::info!(%tenant, actor, settings = ?settings, "tenant settings changed");
+    tracing::info!(%tenant, principal, actor, settings = ?settings, "tenant settings changed");
     Ok(())
 }

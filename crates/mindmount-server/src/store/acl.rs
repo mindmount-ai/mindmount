@@ -82,7 +82,7 @@ pub async fn make_carrier_locked(
     conn: &mut PgConnection,
     tenant: TenantId,
     resolved: &Resolved,
-    actor: &str,
+    principal: &str,
 ) -> AppResult<CarrierMade> {
     let (carrier_id, previous, anchor_created) = match &resolved.node {
         Some(node) if node.is_carrier() => {
@@ -108,7 +108,7 @@ pub async fn make_carrier_locked(
             .bind(tenant)
             .bind(NodeId::new_v4())
             .bind(resolved.physical.as_str())
-            .bind(actor)
+            .bind(principal)
             .fetch_one(&mut *conn)
             .await.db("make_carrier_locked")?;
             (anchor.as_carrier(), resolved.carrier_id, true)
@@ -197,7 +197,7 @@ async fn replace_entries(
     tenant: TenantId,
     carrier_id: CarrierId,
     entries: &[AclEntry],
-    actor: &str,
+    principal: &str,
 ) -> AppResult<()> {
     sqlx::query("DELETE FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2")
         .bind(tenant)
@@ -228,7 +228,7 @@ async fn replace_entries(
     .bind(&principal_ids)
     .bind(&can_read)
     .bind(&can_write)
-    .bind(actor)
+    .bind(principal)
     .execute(&mut *conn)
     .await
     .db("replace_entries")?;
@@ -311,7 +311,7 @@ pub async fn set_acl(
                 let CarrierMade {
                     carrier_id,
                     anchor_created,
-                } = make_carrier_locked(tx, op.tenant, resolved, &op.ctx.actor).await?;
+                } = make_carrier_locked(tx, op.tenant, resolved, &op.ctx.principal).await?;
                 if anchor_created {
                     let change_id = audit_policy(
                         tx,
@@ -329,7 +329,7 @@ pub async fn set_acl(
                     let folders = affected_folders(resolved, &[&resolved.physical]);
                     lock_and_update_folders(tx, op.tenant, change_id, &folders).await?;
                 }
-                replace_entries(tx, op.tenant, carrier_id, entries, &op.ctx.actor).await?;
+                replace_entries(tx, op.tenant, carrier_id, entries, &op.ctx.principal).await?;
                 record_change(
                     tx,
                     op.tenant,

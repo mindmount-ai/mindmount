@@ -158,8 +158,8 @@ impl Mutation {
         state: &AppState,
         require: fn(&Caller) -> AppResult<()>,
     ) -> AppResult<Self> {
-        let Tenant { id, caller, .. } = Tenant::with_scope(parts, state, require).await?;
-        let ctx = RequestContext::new(&caller);
+        let Tenant { id, caller, actor } = Tenant::with_scope(parts, state, require).await?;
+        let ctx = RequestContext::new(&caller, &actor);
         Ok(Self(Operation {
             tenant: id,
             caller,

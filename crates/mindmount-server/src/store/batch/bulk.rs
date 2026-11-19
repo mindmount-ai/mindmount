@@ -422,7 +422,7 @@ impl Ledger {
     fn check(
         &self,
         recorded: &RecordedKeys,
-        actor: &str,
+        principal: &str,
         key: Option<(Uuid, KeyedOperation<'_>)>,
         external_key: Option<(&str, &FsPath)>,
     ) -> AppResult<()> {
@@ -436,7 +436,7 @@ impl Ledger {
         }
         if let Some((key, keyed)) = key {
             let taken = self.claimed.contains(&key)
-                || matches!(recorded.state(key, actor, keyed)?, KeyState::Taken);
+                || matches!(recorded.state(key, principal, keyed)?, KeyState::Taken);
             if taken {
                 return Err(AppError::version_conflict("idempotency key already used"));
             }
@@ -538,7 +538,7 @@ impl ItemCheck<'_, '_, '_> {
         let external_key = put.external_key.as_deref();
         self.ledger.check(
             &self.prefetched.recorded,
-            &self.rules.op.ctx.actor,
+            &self.rules.op.ctx.principal,
             put.key.map(|key| (key, keyed)),
             external_key.map(|key| (key, &resolved.physical)),
         )?;
@@ -594,7 +594,7 @@ impl ItemCheck<'_, '_, '_> {
         precondition.check(Some((node.id, locked.version)))?;
         self.ledger.check(
             &self.prefetched.recorded,
-            &self.rules.op.ctx.actor,
+            &self.rules.op.ctx.principal,
             delete.key.map(|key| (key, keyed)),
             None,
         )?;
@@ -622,7 +622,7 @@ impl ItemCheck<'_, '_, '_> {
         match self
             .prefetched
             .recorded
-            .state(key, &self.rules.op.ctx.actor, keyed)?
+            .state(key, &self.rules.op.ctx.principal, keyed)?
         {
             KeyState::Recorded(remembered) => replayed(remembered).map(Some),
             KeyState::Free | KeyState::Taken => Ok(None),
@@ -711,8 +711,8 @@ async fn write_checked(
     delete_files(conn, tenant, &deletes).await?;
     let (updates, inserts): (Vec<&CheckedPut>, Vec<&CheckedPut>) =
         puts.iter().partition(|put| put.existing.is_some());
-    let updated = update_files(conn, tenant, &op.ctx.actor, &updates).await?;
-    let inserted = insert_files(conn, tenant, &op.ctx.actor, &inserts).await?;
+    let updated = update_files(conn, tenant, &op.ctx.principal, &updates).await?;
+    let inserted = insert_files(conn, tenant, &op.ctx.principal, &inserts).await?;
     let written: HashMap<String, NodeRow> = updated
         .into_iter()
         .chain(inserted)
@@ -847,6 +847,7 @@ async fn record_batch_history(
             Some(MergeItem {
                 node: *id,
                 newest: put.newest?,
+                principal: &op.ctx.principal,
                 actor: &op.ctx.actor,
             })
         })
@@ -935,7 +936,7 @@ async fn delete_files(
 async fn update_files(
     conn: &mut PgConnection,
     tenant: TenantId,
-    actor: &str,
+    principal: &str,
     updates: &[&CheckedPut<'_>],
 ) -> AppResult<Vec<NodeRow>> {
     if updates.is_empty() {
@@ -965,7 +966,7 @@ async fn update_files(
         .bind(&media)
         .bind(&metadata)
         .bind(&keys)
-        .bind(actor)
+        .bind(principal)
         .fetch_all(&mut *conn)
         .await
         .db("update_files")
@@ -975,7 +976,7 @@ async fn update_files(
 async fn insert_files(
     conn: &mut PgConnection,
     tenant: TenantId,
-    actor: &str,
+    principal: &str,
     inserts: &[&CheckedPut<'_>],
 ) -> AppResult<Vec<NodeRow>> {
     if inserts.is_empty() {
@@ -1010,7 +1011,7 @@ async fn insert_files(
         .bind(&media)
         .bind(&metadata)
         .bind(&keys)
-        .bind(actor)
+        .bind(principal)
         .fetch_all(&mut *conn)
         .await
         .db("insert_files")

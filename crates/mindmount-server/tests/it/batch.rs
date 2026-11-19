@@ -2567,7 +2567,7 @@ async fn advisory_locks_of_batches(
     let mut holder = app.state.db.tenant_tx(tenant).await.unwrap();
     for key in &keys {
         sqlx::query(
-            "INSERT INTO idempotency_keys (tenant_id, key, actor, operation, paths, status)
+            "INSERT INTO idempotency_keys (tenant_id, key, principal, operation, paths, status)
              VALUES ($1, $2, 'holder', 'put', ARRAY['/holder'], 201)",
         )
         .bind(tenant)

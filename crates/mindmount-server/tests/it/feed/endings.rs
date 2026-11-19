@@ -627,8 +627,9 @@ async fn follow_up(app: &TestApp, top: &str, row: &Row) -> bool {
 /// its node and carrier.
 async fn purge_row(app: &TestApp, path: &str) {
     app.owner_sql(&format!(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-         SELECT $1, gen_random_uuid(), id, 'purge', path, acl_node_id, 'admin'
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
+         SELECT $1, gen_random_uuid(), id, 'purge', path, acl_node_id, 'admin', 'admin'
          FROM nodes WHERE tenant_id = $1 AND path = '{path}'"
     ))
     .await;

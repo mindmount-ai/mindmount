@@ -521,9 +521,10 @@ async fn the_change_log_query_is_bounded_by_the_time_budget() {
     .await;
     app.root().seed_text("/big/seed.md", "x").await;
     app.owner_sql(&format!(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
          SELECT $1, gen_random_uuid(), gen_random_uuid(), 'write', '/big/f' || i,
-                (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/'), 'seed'
+                (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/'), 'seed', 'seed'
          FROM generate_series(1, {LARGE_LOG_ROWS}) i"
     ))
     .await;

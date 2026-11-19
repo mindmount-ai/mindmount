@@ -132,7 +132,7 @@ async fn create_link_locked(
         .bind(target_id)
         .bind(traverse)
         .bind(link.carrier_id)
-        .bind(&op.ctx.actor)
+        .bind(&op.ctx.principal)
         .fetch_one(&mut *conn)
         .await
         .db("create_link_locked")?;
@@ -177,7 +177,7 @@ async fn target_node_id(
         tenant,
         &goal.physical,
         goal.carrier_id,
-        &request.actor,
+        &request.principal,
     )
     .await?;
     audit_policy(

@@ -45,7 +45,7 @@ pub const BATCH_PREFETCH_SQL: &str = concat!(
          WHERE tenant_id = $1 AND id = ANY($6::uuid[]) FOR UPDATE
      ),
      recalled AS (
-         SELECT key, actor, operation, paths, status AS outcome, body FROM idempotency_keys
+         SELECT key, principal, operation, paths, status AS outcome, body FROM idempotency_keys
          WHERE tenant_id = $1 AND key = ANY($7::uuid[])
            AND created_at > (SELECT now() - $8::interval)
      ),

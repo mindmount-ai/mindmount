@@ -6,8 +6,10 @@ use crate::common;
 use std::collections::BTreeSet;
 
 use common::{Actor, READ_WRITE_SCOPES, TestApp, routed_operations};
+use mindmount_proto::api::{AclEntry, PrincipalType, SetAclRequest};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, NodeId, Version};
+use mindmount_proto::types::EntryMeta;
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -312,6 +314,61 @@ async fn act_never_changes_access() {
         ErrorCode::NotFound,
     )
     .await;
+}
+
+/// The node and ACL columns name who is accountable, the principal, never the agent.
+#[tokio::test]
+async fn act_tokens_record_the_principal_on_nodes() {
+    let app = TestApp::spawn().await;
+    app.user("alice")
+        .act("claude-code")
+        .seed_text("/n.md", "x")
+        .await;
+    let meta: EntryMeta = app.root().stat("/n.md").await.json().await.unwrap();
+    assert_eq!(meta.created_by.as_deref(), Some("alice"));
+    assert_eq!(meta.modified_by.as_deref(), Some("alice"));
+
+    let entries = SetAclRequest {
+        path: common::p("/n.md"),
+        entries: vec![AclEntry {
+            principal_type: PrincipalType::User,
+            principal_id: "bob".to_owned(),
+            can_read: true,
+            can_write: false,
+        }],
+    };
+    let response = app
+        .root()
+        .act("claude-code")
+        .request(Method::PUT, "/v1/acl")
+        .json(&entries)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let granted_by: Vec<String> = sqlx::query_scalar(
+        "SELECT granted_by FROM acl_entries WHERE tenant_id = $1 AND principal_id = 'bob'",
+    )
+    .bind(app.tenant_id().await)
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(granted_by, ["root"]);
+}
+
+/// Open mode has no token: root is both the principal and the actor.
+#[tokio::test]
+async fn open_mode_records_root_as_principal_and_actor() {
+    let app = TestApp::spawn_open().await;
+    assert_eq!(app.root().put_text("/o.md", "x").await.status(), 201);
+    let recorded: (String, String) = sqlx::query_as(
+        "SELECT principal, actor FROM changes WHERE tenant_id = $1 AND path = '/o.md'",
+    )
+    .bind(app.tenant_id().await)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(recorded, ("root".to_owned(), "root".to_owned()));
 }
 
 #[tokio::test]

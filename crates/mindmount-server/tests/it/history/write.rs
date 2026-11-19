@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use mindmount_proto::api::{MoveRequest, SetMetadataRequest};
+use mindmount_proto::api::{MoveRequest, SetMetadataRequest, VersionsResponse};
 use mindmount_proto::wire::routes::{ANCHORS, METADATA};
 use mindmount_server::store::object_queue::queue_dropped;
 use reqwest::Method;
@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::invariant;
 use super::policy::{history_off, history_on};
 use crate::blobs::{chunk_ids, put_large, queued};
-use crate::common::{self, TestApp, p};
+use crate::common::{self, Actor, TestApp, etag_of, p};
 use crate::object_queue::{PAST_THE_GRACE_MINUTES, delete_pass};
 
 /// A versions row as the tests read it, as the table owner.
@@ -219,6 +219,41 @@ async fn saves_by_one_actor_in_one_minute_merge() {
     .await
     .unwrap();
     assert_eq!(changes, 3, "the audit log keeps every save");
+}
+
+/// A save merges only into a version started by the same principal and actor: Alice and
+/// Alice through an agent saving one file in one minute leave a version each.
+#[tokio::test]
+async fn saves_by_another_actor_of_the_same_principal_do_not_merge() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/w", 30).await;
+    same_minute(&app).await;
+    let alice = app.user("alice");
+    let agent = app.user("alice").act("claude-code");
+    let mut etag = etag_of(&alice.put_text("/w/f.md", "one").await);
+    for (who, body) in [(&agent, "two"), (&alice, "three")] {
+        let response = who
+            .request(Method::PUT, &Actor::file_url("/w/f.md"))
+            .header("if-match", etag.as_str())
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{body}");
+        etag = etag_of(&response);
+    }
+    let listed: VersionsResponse = app
+        .root()
+        .request(Method::GET, "/v1/versions")
+        .query(&[("path", "/w/f.md")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let actors: Vec<&str> = listed.versions.iter().map(|v| v.actor.as_str()).collect();
+    assert_eq!(actors, ["alice", "claude-code", "alice"], "newest first");
 }
 
 #[tokio::test]

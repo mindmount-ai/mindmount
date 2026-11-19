@@ -374,8 +374,9 @@ async fn purge_rows_are_admin_only() {
     let app = TestApp::spawn().await;
     seed(&app, "/docs/a.md", "x").await;
     app.owner_sql(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-         SELECT $1, gen_random_uuid(), id, 'purge', '/docs', acl_node_id, 'root'
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
+         SELECT $1, gen_random_uuid(), id, 'purge', '/docs', acl_node_id, 'root', 'root'
          FROM nodes WHERE tenant_id = $1 AND path = '/'",
     )
     .await;

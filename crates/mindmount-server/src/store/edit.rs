@@ -237,7 +237,7 @@ pub async fn set_metadata(
                     .bind(op.tenant)
                     .bind(node.id)
                     .bind(&body.metadata)
-                    .bind(&op.ctx.actor)
+                    .bind(&op.ctx.principal)
                     .execute(&mut *tx)
                     .await
                     .db("set_metadata")?;
