@@ -113,7 +113,8 @@ impl TestApp {
         }
     }
 
-    /// The caller `token` names, sent as it is.
+    /// The caller `token` names, sent as it is: the token is the whole identity, so `.act()`
+    /// is refused and `.scope()` has no effect.
     pub fn with_token(&self, token: &str) -> Actor<'_> {
         Actor {
             bearer: Some(token.to_owned()),
@@ -345,6 +346,10 @@ impl Actor<'_> {
     pub fn request(&self, method: Method, url_path: &str) -> reqwest::RequestBuilder {
         let builder = self.app.client.request(method, self.app.url(url_path));
         if let Some(token) = &self.bearer {
+            debug_assert!(
+                self.act.is_none(),
+                "a token actor ignores act: the token is the whole identity"
+            );
             return builder.bearer_auth(token);
         }
         if !self.app.is_signed() {

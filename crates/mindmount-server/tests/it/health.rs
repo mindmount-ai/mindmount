@@ -1,6 +1,7 @@
 use crate::common;
 
 use mindmount_proto::error::ErrorCode;
+use reqwest::{Method, StatusCode};
 
 #[tokio::test]
 async fn health_reports_auth_mode_and_request_id() {
@@ -64,8 +65,14 @@ async fn public_routes_ignore_a_bad_bearer_token_in_jwt_mode() {
 /// keeps off the public network, and never on the API port.
 #[tokio::test]
 async fn metrics_are_served_on_their_own_listener_only() {
+    mindmount_server::telemetry::metrics_handle();
     let app = common::TestApp::spawn().await;
     assert_ne!(app.metrics_base_url, app.base_url);
+    app.root()
+        .request(Method::GET, "/v1/files/nope")
+        .send()
+        .await
+        .unwrap();
     let metrics = app
         .client
         .get(app.metrics_url("/metrics"))
@@ -89,12 +96,13 @@ async fn metrics_are_served_on_their_own_listener_only() {
 async fn errors_carry_the_request_id() {
     let app = common::TestApp::spawn().await;
     let response = app
-        .client
-        .get(app.url("/v1/files/nope"))
+        .root()
+        .request(Method::GET, "/v1/files/nope")
         .header("x-request-id", "req-123")
         .send()
         .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["request_id"], "req-123");
 }
