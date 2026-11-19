@@ -50,7 +50,7 @@ impl Listings {
     /// Up to `max_entries` items after the one whose offset is `cookie`. Cookie 0 takes a new
     /// snapshot. A verifier whose snapshot is gone (sent to the end, unused for the idle
     /// time, or never handed out) takes a fresh one and continues at the cookie's offset, as
-    /// a listing of a changing folder does. The snapshot is dropped with its last page.
+    /// a listing of a changing folder does. A call at or past the end drops the snapshot.
     pub async fn page(
         &self,
         core: &MountCore,
@@ -78,7 +78,10 @@ impl Listings {
             .cloned()
             .collect();
         let end = start + page.len() >= items.len();
-        if end {
+        // The page that reaches the end may still be cut by the reply's byte limit, and the
+        // client then resumes inside it: only a call at or past the end shows the listing
+        // was received. A finished listing's snapshot goes with the idle sweep.
+        if start >= items.len() {
             self.lock().snapshots.remove(&(folder, verifier));
         }
         Ok(ListingPage {

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use common::{Harness, PAST_FRESHNESS, p, short_freshness};
-use mindmount_mount::attr::{ROOT_INO, STATUS_FILE_INO};
+use mindmount_mount::attr::{Ino, ROOT_INO, STATUS_FILE_INO};
 use mindmount_mount::nfs::NfsMount;
 use mindmount_mount::nfs::attrs::fattr_of;
 use mindmount_mount::nfs::server::nfs::{cookieverf3, fileid3, ftype3, nfsstat3};
@@ -232,6 +232,40 @@ async fn nfs_two_listings_of_one_folder_do_not_mix() {
     assert_each_once(&listing_b, &with_dots(&with_new));
 }
 
+/// The handler cuts a page by bytes, so the page that reached the end may arrive cut and the
+/// client resumes inside it: that resume uses the same snapshot, even after a change.
+#[tokio::test]
+async fn nfs_listing_keeps_its_snapshot_through_a_cut_last_page() {
+    let h = Harness::nfs().await;
+    let names = seed_big_folder(&h).await;
+    let mount = nfs_mount(&h);
+    let big = lookup_path(&mount, "/big").await;
+
+    let mut listed = Vec::new();
+    let (mut cookie, mut verifier) = (0, cookieverf3::default());
+    let mut changed = false;
+    loop {
+        let result = mount.readdir(big, cookie, verifier, PAGE).await.unwrap();
+        let kept = result.entries.len().min(KEPT_OF_A_CUT_REPLY);
+        let cut = kept < result.entries.len();
+        for entry in &result.entries[..kept] {
+            listed.push(String::from_utf8(entry.name.0.clone()).unwrap());
+        }
+        if result.end && !cut {
+            break;
+        }
+        if result.end && !changed {
+            // Sorts first: a fresh snapshot would shift every offset by one.
+            h.write_file("/big/a-new.txt", b"new").await.unwrap();
+            changed = true;
+        }
+        cookie = result.entries[kept - 1].cookie;
+        verifier = result.verifier;
+    }
+    assert!(changed, "a page that reached the end arrived cut");
+    assert_each_once(&listed, &with_dots(&names));
+}
+
 #[tokio::test]
 async fn nfs_listing_resumes_after_its_snapshot_expired() {
     let h = Harness::nfs().await;
@@ -325,6 +359,37 @@ async fn nfs_status_file_size_matches_its_bytes() {
     assert!(String::from_utf8(bytes).unwrap().starts_with("server: "));
 }
 
+/// The server asks for attributes before every `READ`: a file read in several `READ`s is one
+/// rendering, whatever changes meanwhile, and the next pass renders anew.
+#[tokio::test]
+async fn nfs_virtual_file_read_in_parts_is_one_rendering() {
+    const PART: u32 = 64;
+    let h = Harness::nfs().await;
+    let mount = nfs_mount(&h);
+    let size = mount.getattr(STATUS_FILE_INO.0).await.unwrap().size;
+    let mut text = Vec::new();
+    loop {
+        // As the vendored READ handler does: attributes, then the bytes.
+        let attr = mount.getattr(STATUS_FILE_INO.0).await.unwrap();
+        assert_eq!(attr.size, size, "one rendering through the pass");
+        let (bytes, eof) = mount
+            .read(STATUS_FILE_INO.0, text.len() as u64, PART)
+            .await
+            .unwrap();
+        text.extend_from_slice(&bytes);
+        // A request between READs changes the status file's request counts.
+        let _ = h.core.lookup(ROOT_INO, "missing").await.unwrap();
+        if eof {
+            break;
+        }
+    }
+    assert_eq!(text.len() as u64, size);
+    let next_pass = mount.getattr(STATUS_FILE_INO.0).await.unwrap().size;
+    let (fresh, _) = mount.read(STATUS_FILE_INO.0, 0, 1 << 20).await.unwrap();
+    assert_eq!(fresh.len() as u64, next_pass);
+    assert_ne!(fresh, text, "a finished pass renders anew");
+}
+
 #[tokio::test]
 async fn nfs_unknown_file_id_is_stale() {
     let h = Harness::nfs().await;
@@ -364,10 +429,18 @@ async fn nfs_removed_file_id_is_stale() {
     assert_eq!(mount.getattr(gone).await.map(|_| ()), stale);
     assert_eq!(mount.read(gone, 0, 10).await.map(|_| ()), stale);
 
+    assert_eq!(
+        mount.read(elsewhere, 0, 10).await.unwrap(),
+        (b"bye".to_vec(), true)
+    );
     h.api().delete(&p("/elsewhere.txt")).await.unwrap();
     tokio::time::sleep(PAST_FRESHNESS).await;
-    assert_eq!(mount.getattr(elsewhere).await.map(|_| ()), stale);
     assert_eq!(mount.read(elsewhere, 0, 10).await.map(|_| ()), stale);
+    assert_eq!(mount.getattr(elsewhere).await.map(|_| ()), stale);
+    assert!(
+        !mount.sessions().has_slot(Ino(elsewhere)),
+        "a failed session leaves no slot"
+    );
 }
 
 #[tokio::test]

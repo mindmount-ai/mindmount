@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -26,9 +26,21 @@ pub struct NfsMount {
     core: MountCore,
     sessions: Sessions,
     listings: Listings,
-    /// Each virtual file's text as rendered at its last `GETATTR`, which `READ`s serve: the
-    /// client asks for attributes at each open, so the size it holds and the bytes agree.
-    renderings: Arc<Mutex<HashMap<Ino, Bytes>>>,
+    renderings: Arc<Mutex<HashMap<Ino, Rendering>>>,
+    /// How long a session, a listing snapshot or a read pass stays without a request.
+    idle: Duration,
+}
+
+/// A virtual file's text, rendered at a `GETATTR` and served by the `READ`s that follow: the
+/// client asks for attributes at each open, so the size it holds and the bytes agree. The
+/// vendored server also asks for attributes before every `READ`, so while a read pass is
+/// under way (a `READ` that did not reach the end, within the idle time) a `GETATTR` keeps
+/// the text: the errors file is a ring buffer, and a new rendering would shift its lines
+/// under the reader.
+struct Rendering {
+    text: Bytes,
+    /// The last `READ` of an unfinished pass.
+    reading_at: Option<Instant>,
 }
 
 impl NfsMount {
@@ -39,6 +51,7 @@ impl NfsMount {
             listings: Listings::new(save_idle),
             core,
             renderings: Arc::default(),
+            idle: save_idle,
         }
     }
 
@@ -58,20 +71,37 @@ impl NfsMount {
         }
     }
 
-    /// Renders a virtual file and keeps the text for the `READ`s that follow.
-    fn render(&self, file: VirtualNode) -> Bytes {
+    /// The text a `GETATTR` of a virtual file answers for: a new rendering, unless a read
+    /// pass is under way.
+    fn rendering_for_getattr(&self, file: VirtualNode) -> Bytes {
+        let mut renderings = self.renderings.lock().unwrap();
+        if let Some(kept) = renderings.get(&file.ino())
+            && kept.reading_at.is_some_and(|at| at.elapsed() < self.idle)
+        {
+            return kept.text.clone();
+        }
         let text = Bytes::from(self.core.render_virtual_file(file));
-        self.renderings
-            .lock()
-            .unwrap()
-            .insert(file.ino(), text.clone());
+        renderings.insert(
+            file.ino(),
+            Rendering {
+                text: text.clone(),
+                reading_at: None,
+            },
+        );
         text
     }
 
-    /// The text a virtual file's last `GETATTR` rendered, or a new rendering.
-    fn rendering(&self, file: VirtualNode) -> Bytes {
-        let kept = self.renderings.lock().unwrap().get(&file.ino()).cloned();
-        kept.unwrap_or_else(|| self.render(file))
+    /// One `READ` of a virtual file from its kept text (a new rendering if none is kept). A
+    /// `READ` short of the end keeps the pass going.
+    fn read_virtual(&self, file: VirtualNode, offset: u64, count: u32) -> (Vec<u8>, bool) {
+        let mut renderings = self.renderings.lock().unwrap();
+        let rendering = renderings.entry(file.ino()).or_insert_with(|| Rendering {
+            text: Bytes::from(self.core.render_virtual_file(file)),
+            reading_at: None,
+        });
+        let (bytes, eof) = slice_of(&rendering.text, offset, count);
+        rendering.reading_at = (!eof).then(Instant::now);
+        (bytes, eof)
     }
 
     /// What answers a change request until the backend writes: the trait asks for `ROFS` on a
@@ -136,7 +166,7 @@ impl NFSFileSystem for NfsMount {
         let ino = self.known(id)?;
         let mut attr = self.core.getattr(ino).await.map_err(nfsstat_of_id)?.attr;
         if let Some(file) = virtual_file(ino) {
-            attr.size = self.render(file).len() as u64;
+            attr.size = self.rendering_for_getattr(file).len() as u64;
         }
         Ok(fattr_of(&attr))
     }
@@ -154,7 +184,7 @@ impl NFSFileSystem for NfsMount {
     ) -> Result<(Vec<u8>, bool), nfsstat3> {
         let ino = self.known(id)?;
         if let Some(file) = virtual_file(ino) {
-            return Ok(slice_of(&self.rendering(file), offset, count));
+            return Ok(self.read_virtual(file, offset, count));
         }
         let bytes = self
             .sessions

@@ -95,6 +95,16 @@ impl Sessions {
     /// again on a change, so the client never gets old bytes under new attributes.
     async fn handle_for(&self, ino: Ino) -> Result<Arc<ReadHandle>, Errno> {
         let slot = self.slot(ino);
+        let result = self.session_handle(ino, &slot).await;
+        if result.is_err() {
+            drop(slot);
+            self.forget_empty_slot(ino);
+        }
+        result
+    }
+
+    /// `handle_for` in `ino`'s slot. A failure leaves no session in it.
+    async fn session_handle(&self, ino: Ino, slot: &Slot) -> Result<Arc<ReadHandle>, Errno> {
         let mut session = slot.lock().await;
         if let Some(open) = session.as_mut() {
             match self.serves_current_version(ino, open).await {
@@ -190,6 +200,12 @@ impl Sessions {
         drop(slot);
         self.forget_empty_slot(ino);
         true
+    }
+
+    /// Whether `ino` has a slot, for tests: a file whose session failed keeps none.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn has_slot(&self, ino: Ino) -> bool {
+        self.slots().contains_key(&ino)
     }
 
     fn slot(&self, ino: Ino) -> Slot {
