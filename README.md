@@ -62,8 +62,8 @@ whole team of agents one place for those files, with the controls a company need
 | HTTP API with OpenAPI document | ✅ Available | `mindmount` CLI | ✅ Available |
 | Safe retries (idempotency keys) | ✅ Available | Several servers behind a load balancer | ✅ Available |
 | Postgres and S3-compatible storage | ✅ Available | Mount as a sidecar, Kubernetes layout | ✅ Available |
-| Who did what (acting agent in the log) | 🗓️ Planned | Source sync (Notion, Google Drive, …) | 🗓️ Planned |
-| Helm chart and safe deploys | 🗓️ Planned | Release packages (binaries, images) | 🗓️ Planned |
+| Who did what (acting agent in the log) | 🗓️ Planned | Helm chart and safe deploys | 🗓️ Planned |
+| Release packages (binaries, images) | 🗓️ Planned | | |
 
 - A folder you cannot read, with nothing readable inside, is left out of listings.
 - File history is off until an admin turns it on for a folder, with a time window of 1 to 365 days.
