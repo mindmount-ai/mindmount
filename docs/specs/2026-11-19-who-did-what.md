@@ -68,7 +68,8 @@ Issuer patterns the guide describes:
   actor make two versions.
 - A unit test in `auth/jwt.rs` refuses, with `401` and a message that names the claim and the
   rule (never its value), one token per claim: a bad `sub`, a bad `act.sub`, and an `act` of
-  the wrong shape (`act: null`). The name rule's own cases are a unit test of its function.
+  the wrong shape (a string); and `act: null` records principal == actor. The name rule's own
+  cases are a unit test of its function.
 - A server test shows open mode recording `root` as principal and actor.
 - A CLI unit test prints `alice via claude-code` and `alice`.
 - No `x-mindmount-principal`, `x-mindmount-groups`, `x-mindmount-scope` or
@@ -154,10 +155,12 @@ from the scope session; the owner can ask for a new migration instead).
     tests of its own. Rejected: switching each test to `spawn_jwt` by hand (touches every
     call site, two harness styles), and a test-only header authenticator (a second auth path
     the product does not have).
-11. **A wrong-shaped `act` is refused.** Any `act` that is present and is not an object
-    with a string `sub` passing the name rule is refused with `401` naming the claim;
-    `act: null` included. A malformed `act` never falls back to the principal: the log
-    would say `alice` for a token whose issuer meant `alice via X`.
+11. **A wrong-shaped `act` is refused.** Any `act` that is present, is not `null`, and is
+    not an object with a string `sub` passing the name rule is refused with `401` naming the
+    claim. A malformed `act` never falls back to the principal: the log would say `alice` for
+    a token whose issuer meant `alice via X`. `act: null` counts as no `act` (revised by the
+    proxy after the review: refusing it needs a custom deserializer, and an issuer writing
+    `null` means "no actor", so the log records exactly that).
 12. **Filters select the change log.** `--principal` and `--actor` on `mindmount history`
     always list the change log (`GET /v1/changes`), also for a file path; `GET /v1/versions`
     gets no filter. `VersionEntry` and `PastEntry` carry `principal` and `actor` too, and
@@ -189,25 +192,24 @@ server.
 
 ### 1. The name rule and the token
 
-One function in `auth` checks a name: not empty, no whitespace at either end (`trim() ==
-self`, as `is_valid_tenant_id` does; `trim` removes any Unicode whitespace), no control
-character (`char::is_control`), at most `MAX_NAME_BYTES` bytes. `MAX_NAME_BYTES` is the one
+One function in `auth` checks a name: not empty, no whitespace (the space included) at either
+end (`trim() == self`, as `is_valid_tenant_id` does; `trim` removes any Unicode
+whitespace), no control character (`char::is_control`), at most `MAX_NAME_BYTES` bytes. `MAX_NAME_BYTES` is the one
 512-byte constant: the ACL entry limit (`store/acl.rs::MAX_PRINCIPAL_ID_BYTES`) becomes a use
 of it, so the two cannot drift. The ACL entry check itself does not change (its other rules
-stay as they are).
+stay as they are). `trim` only detects the whitespace: a name that fails is refused with
+`401`, never trimmed and stored.
 
-`Claims` gains `act: Option<serde_json::Value>` with `#[serde(default, deserialize_with =
-"present")]`, where `present` is `Value::deserialize(d).map(Some)`: a missing key gives
-`None`, and `act: null` gives `Some(Value::Null)`, so the two stay apart (plain
-`Option<Value>` reads `null` as `None`). A wrong type in `act` reaches the check and is not
-swallowed by the decoder. After the decode, in `JwtAuthenticator::authenticate`, next to the
-`tenant` and `paths` checks:
+`Claims` gains `act: Option<serde_json::Value>` with `#[serde(default)]`. A missing key and
+`act: null` both read as `None`: no actor, so the actor is the principal (proxy decision 11,
+revised). Any other value reaches the check below and is not swallowed by the decoder. After
+the decode, in `JwtAuthenticator::authenticate`, next to the `tenant` and `paths` checks:
 
 - `sub` fails the name rule → `401 token has an invalid sub claim: <rule>`.
-- `act` absent → actor = `sub`.
+- `act` absent or `null` → actor = `sub`.
 - `act` present and an object whose `sub` is a string passing the name rule → actor =
   `act.sub`. Every other key in `act` (a nested `act` too) is ignored and stored nowhere.
-- Any other `act` (null, a string, a number, an array, an object without `sub`, a non-string
+- Any other `act` (a string, a number, an array, an object without `sub`, a non-string
   `sub`, a `sub` failing the rule) → `401 token has an invalid act claim: <rule>`.
 
 `<rule>` is fixed text, for example "act must be an object with a string sub" or "sub must
@@ -338,10 +340,10 @@ the server's check is the one that counts.
 
 The playground keys a token file by user name (`mint-token.sh` writes `/tokens/<user>.jwt`
 with `--sub <user>`; `mount.sh <user>` and `as.sh <user>` read it), so a second `alice`
-token would overwrite the first. `mint-token.sh` gains a `TOKEN_NAME` environment variable
-(default: the user) that names the file, so the use case runs by hand:
-`run --rm -e TOKEN_NAME=claude token alice "fs:read fs:write" --act claude-code`, then
-`mount.sh claude`. Its usage comment lists `--act` and `TOKEN_NAME`.
+token would overwrite the first. `mint-token.sh` gains a `PLAYGROUND_TOKEN_NAME` environment
+variable (default: the user, matching `PLAYGROUND_TENANT`) that names the file, so the use case
+runs by hand: `run --rm -e PLAYGROUND_TOKEN_NAME=claude token alice "fs:read fs:write" --act
+claude-code`, then `mount.sh claude`. Its usage comment lists `--act` and `PLAYGROUND_TOKEN_NAME`.
 
 ### 9. Tests
 
@@ -360,14 +362,16 @@ token would overwrite the first. `mint-token.sh` gains a `TOKEN_NAME` environmen
   the open-mode tests, the CLI `it` harness `Fs::open` (it runs the binary with `--tenant`
   and no token, as root), and the server benchmark (`tests/bench.rs`), so its numbers stay
   comparable with earlier runs.
-- **Hand-built requests** that send the removed headers move to tokens or to root:
+- **Hand-built requests** in open-mode style (the removed headers, or only the tenant header,
+  which gets a `401` under the JWT default) move to tokens:
   `server/tests/it/feed/connection.rs` (websocket with `PRINCIPAL_HEADER`), `scopes.rs`,
   `isolation.rs`, `files_patch.rs`, `client_routes.rs` (`Auth::open_as`),
   `server/tests/openapi.rs`, and the mount harness's `behind_proxy_with` (`Auth::open`, which
   becomes a token client like the others).
 - **New:** the mount core use-case test; the `401` unit test in `auth/jwt.rs` (it holds the
-  key pair and signs raw claims with `jsonwebtoken::encode`, so it can make `act: null`;
-  one token per claim, each message names the claim, none contains the value); the open-mode
+  key pair and signs raw claims with `jsonwebtoken::encode`, so it can make wrong shapes;
+  one token per claim, plus `act: null` accepted as no actor; each message names the claim,
+  none contains the value); the open-mode
   test (principal and actor `root`); the merge-rule case (same principal, other actor → two
   versions) beside `saves_by_one_actor_in_one_minute_merge`, with its `same_minute` guard; a
   unit test of the name rule's cases; the CLI formatter test; the token command's `--act`
@@ -415,7 +419,8 @@ token would overwrite the first. `mint-token.sh` gains a `TOKEN_NAME` environmen
 | Case | Answer |
 |---|---|
 | `sub` empty, with whitespace at either end, with a control character, or over 512 bytes | `401 unauthenticated`, "token has an invalid sub claim: …" |
-| `act` present and not an object with a valid string `sub` (null included) | `401 unauthenticated`, "token has an invalid act claim: …" |
+| `act` present, not `null`, and not an object with a valid string `sub` | `401 unauthenticated`, "token has an invalid act claim: …" |
+| `act: null` | accepted as no `act`; principal and actor are equal |
 | `act.sub` equal to `sub` | accepted; principal and actor are equal |
 | Open mode request with the removed headers | served as root; the headers are ignored |
 | `x-mindmount-context` sent | ignored like any unknown header |
