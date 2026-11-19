@@ -194,8 +194,10 @@ mindmount mount <mountpoint> [--backend fuse|nfs] [all existing flags]
 **What is at the mount point** is decided from the mount table only, never by touching the
 mount point (a `stat` of a dead loopback mount hangs): `getmntinfo` with `MNT_NOWAIT` on
 macOS, `/proc/self/mountinfo` on Linux. One function answers "is this an NFS mount from
-`127.0.0.1`, and on which port?" (the port is in the mount's options); it serves both the
-start-up check and the "still mounted" check.
+`127.0.0.1`, and on which port?"; it serves both the start-up check and the "still mounted"
+check. macOS's mount table carries no mount options, so the server exports
+`/mindmount-<port>` (upstream's `with_export_name`) and the mount source
+`127.0.0.1:/mindmount-<port>` names the port on both systems.
 
 1. **Start-up.** Nothing mounted: go on. An NFS mount from `127.0.0.1` whose port does not
    accept a connection: a stale mount of a dead process; unmount it (`umount -f` on macOS,
@@ -204,8 +206,8 @@ start-up check and the "still mounted" check.
 2. Builds the `MountCore` with the existing no-op kernel notifier (NFS has no push
    invalidation: the client's attribute cache expires on its own), starts the change feed,
    and binds the NFS server to `127.0.0.1:0`.
-3. Runs `/sbin/mount_nfs` (macOS) or `mount -t nfs` (Linux) with the options below, once the
-   server is listening.
+3. Runs `/sbin/mount_nfs` (macOS) or `mount -t nfs` (Linux) on `127.0.0.1:/mindmount-<port>`
+   with the options below, once the server is listening.
 4. Waits for a signal, or for the mount to leave the mount table (checked once a second; an
    `umount` does not always send the MOUNT protocol's `UMNT`).
 5. **Shutdown,** in this order, the server serving throughout:
