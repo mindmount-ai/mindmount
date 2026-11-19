@@ -353,7 +353,7 @@ to see them pass. Where a test says "no request", it checks `RequestCounts`.
 
 **Files:**
 - Create: `src/nfs/{mod,errors,attrs,listings,sessions,adapter}.rs`, `src/shutdown_order.rs`
-- Modify: `src/lib.rs` (`#[cfg(unix)] pub mod nfs;`, `pub mod shutdown_order;`), `src/runner.rs`
+- Modify: `src/lib.rs` (`#[cfg(unix)] pub mod nfs;`, `pub(crate) mod shutdown_order;`), `src/runner.rs`
   (uses `shutdown_order`), `crates/mindmount-mount/Cargo.toml`
   (`[target.'cfg(unix)'.dependencies] mindmount-nfs = { path = "../mindmount-nfs" }`,
   `async-trait.workspace = true`), `Cargo.lock`
@@ -363,7 +363,8 @@ to see them pass. Where a test says "no request", it checks `RequestCounts`.
 - Consumes: `MountCore` (`lookup`, `getattr`, `readlink`, `opendir`, `readdir`, `releasedir`,
   `open`, `read`, `release`, `attr_ttl`, `shutdown`); Task 2's trait.
 - Produces:
-  - `src/shutdown_order.rs`: `ShutdownCore` (moved from `runner.rs`, unchanged) and
+  - `src/shutdown_order.rs` (`pub(crate)`, so the `async fn` trait raises no public-trait
+    lint): `ShutdownCore` (moved from `runner.rs`, unchanged) and
     `process_owner()` (moved, `cfg(unix)`), so the FUSE and NFS runners share them.
   - `mindmount_mount::nfs` re-exports `mindmount_nfs` (`pub use mindmount_nfs as server;`) so
     the integration tests reach the trait and types.
@@ -447,9 +448,12 @@ to see them pass. Where a test says "no request", it checks `RequestCounts`.
     read and write sessions without a save (its inode is an orphan, so its id answers `STALE`).
   - Silly rename: make sure the file has a write session (opened write-only, saving nothing);
     then the core's `unlink` of the source; mark the file "held" (no idle close; its id keeps
-    answering); map the `.nfs` name in that folder to it for `LOOKUP`/`GETATTR`. A `READ`
-    after that goes through a read session opened while the write state exists (the buffer); a
-    server-sourced read session the file had is released at the silly rename. The client's
+    answering); map the `.nfs` name in that folder to it for `LOOKUP`/`GETATTR`. A read
+    session the file had stays and serves `READ`s until the file's first `WRITE` after the
+    rename, as a FUSE read handle keeps working after `rm` (the old version may be gone from
+    the server once the queued delete lands). From the first `WRITE` on, `READ`s go through a
+    read session opened while the write state exists (the buffer; its holes are fetched as on
+    FUSE, with FUSE's limit). The client's
     `REMOVE` of the name releases the sessions (the core discards the buffer) and answers
     `NFS3_OK`.
   - `REMOVE`: core `unlink` (or `rmdir` for a folder), then release the file's read and write
@@ -473,6 +477,7 @@ to see them pass. Where a test says "no request", it checks `RequestCounts`.
   `nfs_rename_over_a_read_file_serves_the_new_content`,
   `nfs_remove_with_a_session_uploads_nothing`,
   `nfs_deleted_open_file_never_uploads` (`READ`, rename to `.nfs0000000000000001000000a1`,
+  after `send_queue_and_wait` a `READ` of bytes never written still returns them, then
   `WRITE`s, `READ` returns them, `REMOVE` answers OK; the server has neither name and no new
   version), `nfs_write_over_a_newer_save_is_refused` (`READ` the file, another client saves,
   wait past freshness, partial `WRITE`, idle close: an `ESTALE` line in the errors file, the
@@ -675,6 +680,7 @@ to see them pass. Where a test says "no request", it checks `RequestCounts`.
 - [ ] **Step 4:** `git diff <verbatim commit> -- crates/mindmount-nfs` is our whole change set
   to the vendored code.
 - [ ] **Step 5:** Ask the team lead to push the branch for the PR; the PR's `macos-smoke` run
-  is the first macOS compile. Fix what it finds.
+  is the first macOS compile. A red run for a compile reason is a fix on the branch, not the
+  "cannot mount NFS" warning; say which it was in the report.
 - [ ] **Step 6:** Report the numbers (freshness, versions per file, time to `EIO`) and the
   decisions made during the build to the team lead for the PR.
