@@ -327,7 +327,8 @@ impl TestApp {
 }
 
 /// Why `.scope()` and `.act()` refuse an actor whose token is not minted for it.
-const NOT_MINTED: &str = "scope and act set a minted token's claims: open mode is root only, and a given token is the whole identity";
+const NOT_MINTED: &str = "scope and act set a minted token's claims: \
+    open mode is root only, and a given token is the whole identity";
 
 /// How an `Actor` authenticates.
 enum Credential {

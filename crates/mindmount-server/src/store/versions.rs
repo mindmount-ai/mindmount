@@ -249,9 +249,9 @@ pub enum MergeOutcome {
 
 /// Merges a save into the file's newest version when the merge rule holds (spec 5): the
 /// version is current, a save started it, by the request's principal through its actor, in the
-/// same clock minute (database clock, transaction start). The version's content copy, manifest, hash,
-/// size and `updated_at` are replaced from the node row, which the save holds; run after the
-/// node write, for a save of a file whose folder is versioned now (never a restore).
+/// same clock minute (database clock, transaction start). The version's content copy, manifest,
+/// hash, size and `updated_at` are replaced from the node row, which the save holds; run after
+/// the node write, for a save of a file whose folder is versioned now (never a restore).
 pub async fn try_merge(
     conn: &mut PgConnection,
     tenant: TenantId,
