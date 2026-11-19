@@ -92,34 +92,40 @@ impl TestApp {
         format!("{}{}", self.base_url, path)
     }
 
-    /// Root in this test's tenant: `sub: root` with `fs:admin`, so the ACL does not apply.
+    /// Root in this test's tenant: `sub: root` with `fs:admin`, so the ACL does not apply. In
+    /// open mode, no identity at all, which is root too.
     pub fn root(&self) -> Actor<'_> {
-        self.actor(ROOT_PRINCIPAL, ADMIN_SCOPES)
+        if !self.is_signed() {
+            return self.actor(Credential::Open);
+        }
+        self.claims(ROOT_PRINCIPAL, ADMIN_SCOPES)
     }
 
     /// `principal` with `fs:read fs:write`.
     pub fn user(&self, principal: &str) -> Actor<'_> {
         assert!(self.is_signed(), "open mode is root only");
-        self.actor(principal, READ_WRITE_SCOPES)
+        self.claims(principal, READ_WRITE_SCOPES)
     }
 
-    fn actor(&self, principal: &str, scope: &str) -> Actor<'_> {
-        Actor {
-            app: self,
+    fn claims(&self, principal: &str, scope: &str) -> Actor<'_> {
+        self.actor(Credential::Claims {
             principal: principal.to_owned(),
             scope: scope.to_owned(),
             act: None,
-            bearer: None,
+        })
+    }
+
+    fn actor(&self, credential: Credential) -> Actor<'_> {
+        Actor {
+            app: self,
+            credential,
         }
     }
 
     /// The caller `token` names, sent as it is: the token is the whole identity, so `.act()`
-    /// is refused and `.scope()` has no effect.
+    /// and `.scope()` are refused.
     pub fn with_token(&self, token: &str) -> Actor<'_> {
-        Actor {
-            bearer: Some(token.to_owned()),
-            ..self.actor("", "")
-        }
+        self.actor(Credential::Token(token.to_owned()))
     }
 
     /// A request authenticated with `token`.
@@ -320,57 +326,64 @@ impl TestApp {
     }
 }
 
-/// One caller. Each request carries a bearer token: the one given to `with_token`, or one
-/// minted for `principal`, `scope` and `act`.
+/// Why `.scope()` and `.act()` refuse an actor whose token is not minted for it.
+const NOT_MINTED: &str = "scope and act set a minted token's claims: open mode is root only, and a given token is the whole identity";
+
+/// How an `Actor` authenticates.
+enum Credential {
+    /// Open mode: no identity, only the tenant header (root).
+    Open,
+    /// A token given to `with_token`, sent as it is.
+    Token(String),
+    /// A token minted per request for these claims.
+    Claims {
+        principal: String,
+        scope: String,
+        act: Option<String>,
+    },
+}
+
+/// One caller. Each request carries its `Credential`.
 pub struct Actor<'a> {
     app: &'a TestApp,
-    principal: String,
-    scope: String,
-    act: Option<String>,
-    bearer: Option<String>,
+    credential: Credential,
 }
 
 impl Actor<'_> {
     pub fn scope(mut self, scope: &str) -> Self {
-        self.scope = scope.to_owned();
+        let Credential::Claims { scope: claimed, .. } = &mut self.credential else {
+            panic!("{NOT_MINTED}");
+        };
+        *claimed = scope.to_owned();
         self
     }
 
     /// Acts through `name`: the token's `act` claim.
     pub fn act(mut self, name: &str) -> Self {
-        self.act = Some(name.to_owned());
+        let Credential::Claims { act, .. } = &mut self.credential else {
+            panic!("{NOT_MINTED}");
+        };
+        *act = Some(name.to_owned());
         self
     }
 
     pub fn request(&self, method: Method, url_path: &str) -> reqwest::RequestBuilder {
         let builder = self.app.client.request(method, self.app.url(url_path));
-        if let Some(token) = &self.bearer {
-            debug_assert!(
-                self.act.is_none(),
-                "a token actor ignores act: the token is the whole identity"
-            );
-            return builder.bearer_auth(token);
+        match &self.credential {
+            Credential::Open => builder.header(TENANT_HEADER, &self.app.tenant),
+            Credential::Token(token) => builder.bearer_auth(token),
+            Credential::Claims {
+                principal,
+                scope,
+                act,
+            } => builder.bearer_auth(self.app.issuer().token_for(
+                &self.app.tenant,
+                &TokenSpec {
+                    act: act.as_deref(),
+                    ..TokenSpec::new(principal, scope)
+                },
+            )),
         }
-        if !self.app.is_signed() {
-            assert!(
-                self.principal == ROOT_PRINCIPAL
-                    && self.scope == ADMIN_SCOPES
-                    && self.act.is_none(),
-                "open mode is root only"
-            );
-            return builder.header(TENANT_HEADER, &self.app.tenant);
-        }
-        let token = self.app.issuer().token_for(
-            &self.app.tenant,
-            &TokenSpec {
-                subject: &self.principal,
-                scope: &self.scope,
-                groups: &[],
-                paths: None,
-                act: self.act.as_deref(),
-            },
-        );
-        builder.bearer_auth(token)
     }
 
     pub fn file_url(fs_path: &str) -> String {
