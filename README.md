@@ -62,7 +62,7 @@ whole team of agents one place for those files, with the controls a company need
 | HTTP API with OpenAPI document | ✅ Available | `mindmount` CLI | ✅ Available |
 | Safe retries (idempotency keys) | ✅ Available | Several servers behind a load balancer | ✅ Available |
 | Postgres and S3-compatible storage | ✅ Available | Mount as a sidecar, Kubernetes layout | ✅ Available |
-| Who did what (acting agent in the log) | 🗓️ Planned | Helm charts | 🗓️ Planned |
+| Audit log names the agent and the person it acts for | 🗓️ Planned | Helm charts | 🗓️ Planned |
 | Release packages (binaries, images) | 🗓️ Planned | | |
 
 - A folder you cannot read, with nothing readable inside, is left out of listings.
