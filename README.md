@@ -41,7 +41,7 @@ whole team of agents one place for those files, with the controls a company need
 <table>
   <tr><td><b>🐧 Linux mount</b></td><td>Mount the files as an ordinary folder on Linux, so agents use <code>ls</code>, <code>cat</code>, <code>grep</code> and editors as usual.</td></tr>
   <tr><td><b>🔐 Folder permissions</b></td><td>Read or read-write access per folder or file, for users, groups or the whole team. A folder you cannot read, with nothing readable inside, is left out of listings.</td></tr>
-  <tr><td><b>⏪ File history</b></td><td>Keep every version in the folders you choose. Read, compare or restore a file or a whole folder as it was at any moment in its time window.</td></tr>
+  <tr><td><b>⏪ File history</b></td><td>Versioning for the folders you choose: read, compare or restore a file or a whole folder as it was at any moment in its time window.</td></tr>
   <tr><td><b>📡 Change feed</b></td><td>A mount hears about changes in the folders it uses, so it answers from its cache and still shows other agents' changes within about a second.</td></tr>
   <tr><td><b>🧩 Large files</b></td><td>Big files are stored in pieces. A save sends and stores only the parts that changed, and <code>cp</code> copies a file without moving its bytes.</td></tr>
   <tr><td><b>🏢 Many teams, one server</b></td><td>Each team (tenant) is kept apart by the database itself, with Postgres row-level security.</td></tr>
