@@ -22,5 +22,6 @@ mod read_large;
 mod read_small;
 mod remote;
 mod rewrite;
+mod who_did_what;
 mod workdir;
 mod write;
