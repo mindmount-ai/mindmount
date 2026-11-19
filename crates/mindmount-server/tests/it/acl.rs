@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
+use common::{ADMIN_SCOPES, Actor, TestApp, assert_carrier_invariant, count};
 use mindmount_proto::api::{
     AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest,
 };
@@ -404,7 +404,8 @@ async fn acl_request(actor: &Actor<'_>, method: Method, path: &str) -> reqwest::
 /// path must both be inside them, even when a file obstructs the route.
 #[tokio::test]
 async fn admin_tokens_keep_their_paths_restriction() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     app.with_token(&unrestricted)
@@ -495,7 +496,8 @@ fn sorted(mut ids: Vec<CarrierId>) -> Vec<CarrierId> {
 /// inside it; a carrier elsewhere is left out, and the prefixes are echoed for the rest.
 #[tokio::test]
 async fn readable_ids_respect_the_token_paths() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     for (path, entries) in [
         ("/a", vec![user("reader", false)]),

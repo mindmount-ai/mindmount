@@ -17,7 +17,7 @@ use crate::common;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p};
+use common::{ADMIN_SCOPES, Actor, TestApp, p};
 use mindmount_proto::api::{
     AclEntry, ChangesResponse, CreateLinkRequest, EditRequest, MoveRequest, PrincipalType,
     SetAclRequest,
@@ -386,15 +386,16 @@ async fn changes_as(app: &TestApp, token: &str, query: &[(&str, &str)]) -> reqwe
 }
 
 /// A JWT app with an unrestricted admin token for setting things up.
-async fn jwt_app() -> (TestApp, JwtIssuer, String) {
-    let (app, jwt) = TestApp::spawn_jwt().await;
-    let admin = jwt.admin_token(&app.tenant);
-    (app, jwt, admin)
+async fn jwt_app() -> (TestApp, String) {
+    let app = TestApp::spawn().await;
+    let admin = app.issuer().admin_token(&app.tenant);
+    (app, admin)
 }
 
 #[tokio::test]
 async fn the_token_paths_fence_the_requested_and_the_physical_path() {
-    let (app, jwt, admin) = jwt_app().await;
+    let (app, admin) = jwt_app().await;
+    let jwt = app.issuer();
     put_as(&app, &admin, "/private/plan.md").await;
     put_as(&app, &admin, "/work/notes.md").await;
     let body = CreateLinkRequest {
@@ -434,7 +435,8 @@ async fn the_token_paths_fence_the_requested_and_the_physical_path() {
 
 #[tokio::test]
 async fn moves_from_outside_the_token_paths_redact_or_hide_the_outside_side() {
-    let (app, jwt, admin) = jwt_app().await;
+    let (app, admin) = jwt_app().await;
+    let jwt = app.issuer();
     put_as(&app, &admin, "/out/a.md").await;
     let body = MoveRequest {
         from: p("/out/a.md"),
@@ -465,7 +467,8 @@ async fn moves_from_outside_the_token_paths_redact_or_hide_the_outside_side() {
 
 #[tokio::test]
 async fn a_page_filtered_entirely_still_carries_a_cursor() {
-    let (app, jwt, admin) = jwt_app().await;
+    let (app, admin) = jwt_app().await;
+    let jwt = app.issuer();
     put_as(&app, &admin, "/work/keep.md").await;
     for i in 0..3 {
         let from = format!("/out/f{i}.md");

@@ -5,7 +5,6 @@ mod common;
 
 use mindmount_proto::wire::{
     COPY_SOURCE_HEADER, COPY_SOURCE_IF_MATCH_HEADER, MANIFEST_QUERY, NOT_STARTED_HEADER,
-    TENANT_HEADER,
 };
 use std::sync::{Mutex, OnceLock};
 
@@ -126,8 +125,8 @@ async fn every_documented_operation_is_routed() {
             );
             let method = Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
             let response = app
-                .client
-                .request(method.clone(), app.url(&url_path))
+                .root()
+                .request(method.clone(), &url_path)
                 .send()
                 .await
                 .unwrap();
@@ -177,11 +176,8 @@ async fn every_routed_operation_is_documented() {
                 continue;
             }
             let response = app
-                .client
-                .request(
-                    Method::from_bytes(method.as_bytes()).unwrap(),
-                    app.url(&url_path),
-                )
+                .root()
+                .request(Method::from_bytes(method.as_bytes()).unwrap(), &url_path)
                 .send()
                 .await
                 .unwrap();
@@ -270,8 +266,8 @@ async fn metrics_label_unknown_methods_as_other() {
     let app = common::TestApp::spawn().await;
     let invented = Method::from_bytes(b"ZZZINVENTED").unwrap();
     let response = app
-        .client
-        .request(invented, app.url("/v1/stat?path=/"))
+        .root()
+        .request(invented, "/v1/stat?path=/")
         .send()
         .await
         .unwrap();
@@ -351,8 +347,8 @@ async fn request_spans_carry_the_request_id() {
     let app = common::TestApp::spawn().await;
 
     let given = app
-        .client
-        .get(app.url("/v1/stat"))
+        .root()
+        .request(Method::GET, "/v1/stat")
         .query(&[("path", "/")])
         .header("x-request-id", "span-req-1")
         .send()
@@ -398,10 +394,9 @@ async fn request_spans_record_the_route_template_not_the_path() {
     let app = common::TestApp::spawn().await;
     app.root().put_text("/span-secret/plan.md", "x").await;
     let stat = app
-        .client
-        .get(app.url("/v1/stat"))
+        .root()
+        .request(Method::GET, "/v1/stat")
         .query(&[("path", "/span-secret/plan.md")])
-        .header(TENANT_HEADER, &app.tenant)
         .send()
         .await
         .unwrap();

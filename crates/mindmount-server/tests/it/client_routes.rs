@@ -3,7 +3,7 @@
 use crate::common;
 
 use common::{TestApp, p};
-use mindmount_client::{Auth, Client};
+use mindmount_client::Client;
 use mindmount_proto::api::{
     AclEntry, CreateLinkRequest, LookupRequest, PrincipalType, SetAclRequest, SetMetadataRequest,
     TenantSettings,
@@ -13,16 +13,12 @@ use mindmount_proto::types::NodeKind;
 use mindmount_proto::wire::TreeQuery;
 
 fn root(app: &TestApp) -> Client {
-    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
+    app.server.client()
 }
 
-/// A non-admin user: open mode gives a principal `fs:read fs:write` by default.
+/// A non-admin user: `fs:read fs:write`.
 fn user(app: &TestApp, principal: &str) -> Client {
-    Client::new(
-        app.base_url.clone(),
-        Auth::open_as(app.tenant.clone(), principal, &[]),
-    )
-    .unwrap()
+    app.client_as(principal, &[])
 }
 
 #[tokio::test]

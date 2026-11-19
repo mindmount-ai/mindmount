@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::HeaderMap;
-use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, TestServer};
+use common::{Actor, READ_WRITE_SCOPES, TestApp};
 use mindmount_proto::error::{ApiError, ErrorCode};
 use mindmount_proto::types::{EntryMeta, ListResponse};
 use mindmount_server::app::serve_on;
@@ -133,7 +133,8 @@ async fn assert_hidden(actor: &Actor<'_>, route: Route, hidden_path: &str) {
 
 #[tokio::test]
 async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/a"]));
     app.db_insert_file("/b").await;
 
@@ -155,7 +156,8 @@ async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
 
 #[tokio::test]
 async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_nothing_there() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/me"]));
     app.db_insert_anchor("/shared").await;
     app.db_insert_file("/shared/f.md").await;
@@ -349,13 +351,12 @@ async fn with_counting_authenticator(app: &TestApp) -> (TestApp, Arc<AtomicUsize
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let shutdown = tokio_util::sync::CancellationToken::new();
     tokio::spawn(serve_on(listener, state.clone(), shutdown.clone()));
-    let counted = TestApp::from_server(TestServer {
-        metrics_base_url: base_url.clone(),
-        base_url,
-        tenant: app.tenant.clone(),
-        state,
-        shutdown,
-    });
+    let mut server = app.server.clone();
+    server.metrics_base_url = base_url.clone();
+    server.base_url = base_url;
+    server.state = state;
+    server.shutdown = shutdown;
+    let counted = TestApp::from_server(server);
     (counted, calls)
 }
 

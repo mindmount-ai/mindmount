@@ -4,7 +4,8 @@ use crate::harness::Fs;
 
 #[tokio::test]
 async fn acl_lock_grant_and_clear_as_seen_by_a_user() {
-    let (server, issuer) = Fs::jwt().await;
+    let server = Fs::signed().await;
+    let issuer = server.server.issuer();
     let tenant = server.server.tenant.clone();
     let admin = server.as_token(issuer.token(&tenant, "admin", ADMIN_SCOPES, None));
     let bob = server.as_token(issuer.token(&tenant, "bob", READ_WRITE_SCOPES, None));

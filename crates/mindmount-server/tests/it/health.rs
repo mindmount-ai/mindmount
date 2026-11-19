@@ -4,7 +4,7 @@ use mindmount_proto::error::ErrorCode;
 
 #[tokio::test]
 async fn health_reports_auth_mode_and_request_id() {
-    let app = common::TestApp::spawn().await;
+    let app = common::TestApp::spawn_open().await;
     let response = app.client.get(app.url("/health")).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert!(response.headers().contains_key("x-request-id"));
@@ -17,7 +17,8 @@ async fn health_reports_auth_mode_and_request_id() {
 /// exactly like none.
 #[tokio::test]
 async fn public_routes_ignore_a_bad_bearer_token_in_jwt_mode() {
-    let (app, issuer) = common::TestApp::spawn_jwt().await;
+    let app = common::TestApp::spawn().await;
+    let issuer = app.issuer();
     let expired = issuer.expired_token(&app.tenant, "alice", common::ADMIN_SCOPES);
     let rejected = app
         .bearer(&expired, reqwest::Method::GET, "/v1/tenant/settings")

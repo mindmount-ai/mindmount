@@ -3,7 +3,7 @@
 
 use std::process::Command;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use mindmount_client::{Auth, Client};
@@ -12,6 +12,7 @@ use mindmount_proto::api::{
 };
 use mindmount_proto::path::FsPath;
 use mindmount_server::app::{AppState, build_state, serve_metrics_on, serve_on};
+use mindmount_server::auth::ROOT_PRINCIPAL;
 use mindmount_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use mindmount_server::config::{
     AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, FeedConfig,
@@ -385,7 +386,8 @@ pub fn test_config() -> Config {
     }
 }
 
-/// An in-process server in open auth mode with a fresh tenant.
+/// An in-process server with a fresh tenant: in JWT mode with its own signing key, or in
+/// open mode from `spawn_open`.
 #[derive(Clone)]
 pub struct TestServer {
     pub base_url: String,
@@ -395,6 +397,11 @@ pub struct TestServer {
     pub state: AppState,
     /// Starts the server's shutdown, as a signal does.
     pub shutdown: CancellationToken,
+    /// Signs the tokens this server accepts; `None` in open mode.
+    issuer: Option<Arc<JwtIssuer>>,
+    /// The server reads its public key from this file, so the file lives as long as any
+    /// clone: `spawn_instance` reuses the config and reads it again.
+    public_key: Option<Arc<RemovedOnDrop>>,
 }
 
 /// `FsPath::parse` for literals in tests.
@@ -402,30 +409,90 @@ pub fn p(raw: &str) -> FsPath {
     FsPath::parse(raw).unwrap()
 }
 
+/// A fresh Ed25519 key: the issuer that signs with it, and the public-key file a JWT-mode
+/// server verifies with.
+struct SigningKey {
+    issuer: Arc<JwtIssuer>,
+    public_key: Arc<RemovedOnDrop>,
+}
+
+impl SigningKey {
+    fn generate() -> Self {
+        let keys = generate_keypair();
+        let public_key = RemovedOnDrop(
+            std::env::temp_dir().join(format!("mindmount-test-{}.pem", Uuid::new_v4())),
+        );
+        std::fs::write(&public_key.0, &keys.public_pem).expect("write public key");
+        Self {
+            issuer: Arc::new(JwtIssuer {
+                private_pem: keys.private_pem,
+            }),
+            public_key: Arc::new(public_key),
+        }
+    }
+
+    fn auth_config(&self) -> AuthConfig {
+        AuthConfig {
+            mode: AuthMode::Jwt,
+            issuers: vec![IssuerConfig {
+                issuer: JWT_ISSUER.to_owned(),
+                audience: JWT_AUDIENCE.to_owned(),
+                keys: IssuerKeys::PublicKeyFile(self.public_key.0.clone()),
+            }],
+            allow_hs256: false,
+        }
+    }
+}
+
 impl TestServer {
+    /// A server in JWT mode with a fresh signing key (see `issuer`).
     pub async fn spawn() -> Self {
         Self::spawn_with(|_| {}).await
     }
 
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
+        let key = SigningKey::generate();
         let mut config = test_config();
+        config.auth = key.auth_config();
         customize(&mut config);
-        Self::start(config, format!("t-{}", Uuid::new_v4())).await
+        let server = Self::start(config, format!("t-{}", Uuid::new_v4())).await;
+        server.signed_by(key)
     }
 
     /// A server whose state `customize` changes before it serves, so a test can wrap a part
     /// of it, such as the blob store.
     pub async fn spawn_with_state(customize: impl FnOnce(&mut AppState)) -> Self {
-        let mut state = build_state(test_config()).await.expect("state");
+        let key = SigningKey::generate();
+        let mut config = test_config();
+        config.auth = key.auth_config();
+        let mut state = build_state(config).await.expect("state");
         customize(&mut state);
-        Self::serve_state(state, format!("t-{}", Uuid::new_v4())).await
+        let server = Self::serve_state(state, format!("t-{}", Uuid::new_v4())).await;
+        server.signed_by(key)
+    }
+
+    /// A server in open mode: every request without identity is root in its tenant.
+    pub async fn spawn_open() -> Self {
+        Self::start(test_config(), format!("t-{}", Uuid::new_v4())).await
     }
 
     /// Another instance of this server: its own state, pool and listeners over the same
-    /// database and tenant. Not for a server from `spawn_jwt`: its public-key file is gone
-    /// once `spawn_jwt` returns.
+    /// database and tenant, accepting the same tokens.
     pub async fn spawn_instance(&self) -> Self {
-        Self::start(Config::clone(&self.state.config), self.tenant.clone()).await
+        let instance = Self::start(Config::clone(&self.state.config), self.tenant.clone()).await;
+        Self {
+            issuer: self.issuer.clone(),
+            public_key: self.public_key.clone(),
+            ..instance
+        }
+    }
+
+    fn signed_by(self, key: SigningKey) -> Self {
+        Self {
+            issuer: Some(key.issuer),
+            public_key: Some(key.public_key),
+            ..self
+        }
     }
 
     async fn start(config: Config, tenant: String) -> Self {
@@ -447,6 +514,8 @@ impl TestServer {
             tenant,
             state,
             shutdown,
+            issuer: None,
+            public_key: None,
         }
     }
 
@@ -458,18 +527,60 @@ impl TestServer {
         format!("{}{path}", self.metrics_base_url)
     }
 
-    /// Root in this tenant: no identity headers, so the ACL does not apply.
-    pub fn client(&self) -> Client {
-        Client::new(self.base_url.clone(), Auth::open(self.tenant.clone()))
-            .expect("the HTTP client builds")
+    /// The issuer whose tokens this server accepts.
+    pub fn issuer(&self) -> &JwtIssuer {
+        self.issuer
+            .as_deref()
+            .expect("open-mode server has no issuer")
     }
 
+    /// Whether this server runs in JWT mode (every spawn but `spawn_open`).
+    pub fn is_signed(&self) -> bool {
+        self.issuer.is_some()
+    }
+
+    /// Root in this tenant: a token with `fs:admin`, so the ACL does not apply. In open mode,
+    /// no identity at all, which is root too.
+    pub fn client(&self) -> Client {
+        Client::new(self.base_url.clone(), self.root_auth()).expect("the HTTP client builds")
+    }
+
+    /// The credentials `client` uses, for a client built another way (through a proxy, with
+    /// its own config).
+    pub fn root_auth(&self) -> Auth {
+        match &self.issuer {
+            Some(issuer) => {
+                Auth::Bearer(issuer.token(&self.tenant, ROOT_PRINCIPAL, ADMIN_SCOPES, None))
+            }
+            None => Auth::open(self.tenant.clone()),
+        }
+    }
+
+    /// `principal` in `groups`, with `fs:read fs:write`.
     pub fn client_as(&self, principal: &str, groups: &[&str]) -> Client {
-        Client::new(
-            self.base_url.clone(),
-            Auth::open_as(self.tenant.clone(), principal, groups),
-        )
-        .expect("the HTTP client builds")
+        self.client_with(&TokenSpec {
+            subject: principal,
+            scope: READ_WRITE_SCOPES,
+            groups,
+            paths: None,
+            act: None,
+        })
+    }
+
+    /// `principal` with `fs:read fs:write`, acting through `act` (the token's `act` claim).
+    pub fn client_acting(&self, principal: &str, act: &str) -> Client {
+        self.client_with(&TokenSpec {
+            subject: principal,
+            scope: READ_WRITE_SCOPES,
+            groups: &[],
+            paths: None,
+            act: Some(act),
+        })
+    }
+
+    fn client_with(&self, spec: &TokenSpec<'_>) -> Client {
+        let token = self.issuer().token_for(&self.tenant, spec);
+        Client::new(self.base_url.clone(), Auth::Bearer(token)).expect("the HTTP client builds")
     }
 
     /// `entries`: (principal type, id, can_read, can_write).
@@ -530,12 +641,27 @@ const JWT_AUDIENCE: &str = "mindmount-test";
 const JWT_TTL_SECS: i64 = 3600;
 const JWT_ADMIN_SUBJECT: &str = "setup";
 
-/// Signs tokens that a server spawned with `TestServer::spawn_jwt` accepts.
+/// What a test token says. `token_for` signs it.
+pub struct TokenSpec<'a> {
+    pub subject: &'a str,
+    pub scope: &'a str,
+    pub groups: &'a [&'a str],
+    /// Allowed path prefixes; `None` leaves the claim out (unrestricted).
+    pub paths: Option<&'a [&'a str]>,
+    /// The `act` claim's `sub`; `None` leaves the claim out.
+    pub act: Option<&'a str>,
+}
+
+/// Signs tokens that a JWT-mode `TestServer` accepts (see `TestServer::issuer`).
 pub struct JwtIssuer {
     private_pem: String,
 }
 
 impl JwtIssuer {
+    pub fn token_for(&self, tenant: &str, spec: &TokenSpec<'_>) -> String {
+        self.token_expiring_at(tenant, spec, unix_now() + JWT_TTL_SECS)
+    }
+
     pub fn token(
         &self,
         tenant: &str,
@@ -543,17 +669,25 @@ impl JwtIssuer {
         scope: &str,
         paths: Option<&[&str]>,
     ) -> String {
-        self.token_expiring_at(tenant, subject, scope, paths, unix_now() + JWT_TTL_SECS)
+        self.token_for(tenant, &TokenSpec::plain(subject, scope, paths))
     }
 
     /// A token that expired an hour ago, signed like a valid one.
     pub fn expired_token(&self, tenant: &str, subject: &str, scope: &str) -> String {
-        self.token_expiring_at(tenant, subject, scope, None, unix_now() - JWT_TTL_SECS)
+        self.token_expiring_at(
+            tenant,
+            &TokenSpec::plain(subject, scope, None),
+            unix_now() - JWT_TTL_SECS,
+        )
     }
 
     /// A token whose `exp` is `secs` from now, for what a server does when it runs out.
     pub fn token_expiring_in(&self, tenant: &str, subject: &str, scope: &str, secs: i64) -> String {
-        self.token_expiring_at(tenant, subject, scope, None, unix_now() + secs)
+        self.token_expiring_at(
+            tenant,
+            &TokenSpec::plain(subject, scope, None),
+            unix_now() + secs,
+        )
     }
 
     /// An unrestricted admin token, for setting data up in JWT mode.
@@ -561,29 +695,36 @@ impl JwtIssuer {
         self.token(tenant, JWT_ADMIN_SUBJECT, ADMIN_SCOPES, None)
     }
 
-    fn token_expiring_at(
-        &self,
-        tenant: &str,
-        subject: &str,
-        scope: &str,
-        paths: Option<&[&str]>,
-        expires_at: i64,
-    ) -> String {
+    fn token_expiring_at(&self, tenant: &str, spec: &TokenSpec<'_>, expires_at: i64) -> String {
+        let owned = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
         mint_token(
             &self.private_pem,
             &TokenRequest {
                 issuer: JWT_ISSUER.to_owned(),
                 audience: JWT_AUDIENCE.to_owned(),
                 tenant: tenant.to_owned(),
-                subject: subject.to_owned(),
-                groups: Vec::new(),
-                scope: scope.to_owned(),
-                paths: paths.map(|paths| paths.iter().map(|p| (*p).to_owned()).collect()),
-                act: None,
+                subject: spec.subject.to_owned(),
+                groups: owned(spec.groups),
+                scope: spec.scope.to_owned(),
+                paths: spec.paths.map(owned),
+                act: spec.act.map(str::to_owned),
                 expires_at,
             },
         )
         .expect("mint token")
+    }
+}
+
+impl<'a> TokenSpec<'a> {
+    /// No groups and no actor.
+    fn plain(subject: &'a str, scope: &'a str, paths: Option<&'a [&'a str]>) -> Self {
+        Self {
+            subject,
+            scope,
+            groups: &[],
+            paths,
+            act: None,
+        }
     }
 }
 
@@ -600,35 +741,6 @@ struct RemovedOnDrop(std::path::PathBuf);
 impl Drop for RemovedOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-impl TestServer {
-    /// A server in JWT mode with a fresh signing key, and the issuer whose tokens it accepts.
-    pub async fn spawn_jwt() -> (Self, JwtIssuer) {
-        let keys = generate_keypair();
-        let public_key = RemovedOnDrop(
-            std::env::temp_dir().join(format!("mindmount-test-{}.pem", Uuid::new_v4())),
-        );
-        std::fs::write(&public_key.0, &keys.public_pem).expect("write public key");
-        let server = Self::spawn_with(|config| {
-            config.auth = AuthConfig {
-                mode: AuthMode::Jwt,
-                issuers: vec![IssuerConfig {
-                    issuer: JWT_ISSUER.to_owned(),
-                    audience: JWT_AUDIENCE.to_owned(),
-                    keys: IssuerKeys::PublicKeyFile(public_key.0.clone()),
-                }],
-                allow_hs256: false,
-            };
-        })
-        .await;
-        (
-            server,
-            JwtIssuer {
-                private_pem: keys.private_pem,
-            },
-        )
     }
 }
 

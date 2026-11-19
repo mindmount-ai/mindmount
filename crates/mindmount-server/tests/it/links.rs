@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count};
+use common::{ADMIN_SCOPES, Actor, TestApp, count};
 use mindmount_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse, TreeResponse};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::NodeId;
@@ -254,7 +254,8 @@ async fn link_request(
 
 #[tokio::test]
 async fn admin_tokens_keep_their_paths_restriction_on_links() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     for file in ["/secret/f.md", "/a/t.md", "/b"] {
@@ -367,7 +368,8 @@ async fn stat_on_a_link_follows_the_visibility_rules() {
 
 #[tokio::test]
 async fn stat_hides_links_whose_target_is_outside_the_token_paths() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     for file in ["/secret/f.md", "/a/t.md"] {
         app.with_token(&unrestricted).seed_text(file, "x").await;

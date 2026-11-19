@@ -177,7 +177,8 @@ async fn a_spent_time_budget_returns_a_partial_tree() {
 
 #[tokio::test]
 async fn links_to_targets_outside_the_token_paths_are_not_listed() {
-    let (app, jwt) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let jwt = app.issuer();
     let admin = app.with_token(&jwt.admin_token(&app.tenant));
     for f in ["/private/plan.md", "/work/notes.md"] {
         admin.seed_text(f, "x").await;

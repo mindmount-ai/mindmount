@@ -1,6 +1,5 @@
 //! Token scopes: every route answers a token that lacks the scope it needs with `403
-//! forbidden`, in JWT mode and in open mode with identity headers. The suite fails when a
-//! route registered in `api::routes` has no row.
+//! forbidden`. The suite fails when a route registered in `api::routes` has no row.
 
 use crate::common;
 
@@ -9,7 +8,6 @@ use std::collections::BTreeSet;
 use common::{Actor, READ_WRITE_SCOPES, TestApp, routed_operations};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, NodeId, Version};
-use mindmount_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -196,25 +194,12 @@ fn every_routed_operation_has_a_scope_case() {
 
 #[tokio::test]
 async fn jwt_tokens_lacking_the_scope_are_forbidden() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     for case in all_cases() {
         let token = issuer.token(&app.tenant, SUBJECT, case.lacking_token_scope, None);
         let request = case.apply(app.bearer(&token, case.method.clone(), &case.url));
         assert_forbidden(&case, request).await;
-    }
-}
-
-#[tokio::test]
-async fn open_mode_identities_lacking_the_scope_are_forbidden() {
-    let app = TestApp::spawn().await;
-    for case in all_cases() {
-        let request = app
-            .client
-            .request(case.method.clone(), app.url(&case.url))
-            .header(TENANT_HEADER, &app.tenant)
-            .header(PRINCIPAL_HEADER, SUBJECT)
-            .header(SCOPE_HEADER, case.lacking_token_scope);
-        assert_forbidden(&case, case.apply(request)).await;
     }
 }
 
@@ -227,7 +212,8 @@ async fn error_of(request: RequestBuilder) -> (StatusCode, Value) {
 /// A file write checks the scope before the path; a file read parses the path first.
 #[tokio::test]
 async fn a_bad_file_path_and_a_missing_scope_answer_as_before() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let reader = issuer.token(&app.tenant, SUBJECT, READ_ONLY, None);
     let writer = issuer.token(&app.tenant, SUBJECT, WRITE_ONLY, None);
 
@@ -246,7 +232,8 @@ async fn a_bad_file_path_and_a_missing_scope_answer_as_before() {
 #[tokio::test]
 async fn a_rejected_token_is_verified_once_per_request() {
     let (_guard, logs) = common::logs::capture();
-    let (app, issuer) = common::TestApp::spawn_jwt().await;
+    let app = common::TestApp::spawn().await;
+    let issuer = app.issuer();
     let expired = issuer.expired_token(&app.tenant, "alice", common::ADMIN_SCOPES);
     let response = app
         .bearer(&expired, Method::GET, "/v1/tenant/settings")
@@ -265,7 +252,7 @@ async fn a_rejected_token_is_verified_once_per_request() {
 /// Open mode without identity headers is root and holds every scope.
 #[tokio::test]
 async fn open_mode_without_identity_is_root() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_open().await;
     let response = app
         .root()
         .request(Method::GET, "/v1/tenant/settings")
@@ -276,7 +263,7 @@ async fn open_mode_without_identity_is_root() {
     assert_eq!(app.root().put_text(FILE_PATH, "x").await.status(), 201);
 }
 
-/// The status of each history route for an open-mode caller holding only `scope`, with a
+/// The status of each history route for a caller holding only `scope`, with a
 /// file at `FILE_PATH`.
 async fn history_statuses(app: &TestApp, scope: &str) -> Vec<(String, StatusCode)> {
     let mut statuses = Vec::new();

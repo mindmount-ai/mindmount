@@ -133,8 +133,11 @@ async fn a_closed_stdout_after_a_failed_path_still_exits_1() {
 async fn a_token_file_authenticates() {
     use std::io::Write;
 
-    let (fs, issuer) = Fs::jwt().await;
-    let token = issuer.token(&fs.server.tenant, "ann", "fs:read fs:write", None);
+    let fs = Fs::signed().await;
+    let token = fs
+        .server
+        .issuer()
+        .token(&fs.server.tenant, "ann", "fs:read fs:write", None);
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(token.as_bytes()).unwrap();
     let path = file.path().to_str().unwrap();

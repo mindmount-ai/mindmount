@@ -132,11 +132,14 @@ impl Harness {
         Self::over(server, client, customize)
     }
 
-    /// A second mount over the same server and tenant (two-mount tests).
+    /// A second mount over the same server and tenant, as root (two-mount tests).
     pub fn second_mount(&self) -> Harness {
-        let server = self.server.clone();
-        let client = server.client();
-        Self::over(server, client, |_| {})
+        self.second_mount_with(self.server.client())
+    }
+
+    /// A second mount over the same server and tenant, acting through `client`.
+    pub fn second_mount_with(&self, client: Client) -> Harness {
+        Self::over(self.server.clone(), client, |_| {})
     }
 
     /// A mount whose requests go through a breakable proxy, with 1 s timeouts and no client
@@ -151,12 +154,8 @@ impl Harness {
     ) -> (Harness, proxy::Proxy) {
         let server = TestServer::spawn().await;
         let proxy = proxy::Proxy::start(&server.base_url).await;
-        let client = Client::with_config(
-            proxy.url.clone(),
-            Auth::open(server.tenant.clone()),
-            no_retry_config(),
-        )
-        .unwrap();
+        let client =
+            Client::with_config(proxy.url.clone(), server.root_auth(), no_retry_config()).unwrap();
         (Self::over(server, client, customize), proxy)
     }
 

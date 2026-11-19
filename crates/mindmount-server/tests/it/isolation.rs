@@ -9,7 +9,7 @@ use mindmount_proto::wire::TENANT_HEADER;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
+use common::{ADMIN_SCOPES, Actor, TestApp, p, routed_operations};
 use mindmount_proto::api::{
     AclEntry, AclResponse, AnchorsResponse, BatchResponse, ChangesResponse, CreateLinkRequest,
     DeleteFolderRequest, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
@@ -728,7 +728,8 @@ async fn probe_feed(a: &Probe<'_>, b: &Probe<'_>) {
 
 #[tokio::test]
 async fn another_tenant_reaches_nothing_through_any_endpoint() {
-    let (app, jwt) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let jwt = app.issuer();
     let probe = |tenant: &str, scope: &str| Probe {
         app: &app,
         token: jwt.token(tenant, SUBJECT, scope, None),
@@ -792,7 +793,8 @@ async fn the_route_list_is_read_from_the_router() {
 
 #[tokio::test]
 async fn jwt_tenant_cannot_be_overridden_by_headers() {
-    let (app, jwt): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let jwt = app.issuer();
     let a = jwt.token(&app.tenant, SUBJECT, ADMIN_SCOPES, None);
     let b = jwt.token(
         &format!("other-{}", Uuid::new_v4()),

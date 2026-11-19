@@ -130,7 +130,8 @@ async fn unset_settings_read_back_as_null_and_a_put_replaces_them() {
 
 #[tokio::test]
 async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let limited = issuer.token(&app.tenant, "admin", "fs:admin", Some(&["/a"]));
     let put = |token: &str| {
         app.with_token(token)

@@ -1,8 +1,6 @@
 use crate::common;
 
-use common::{
-    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p,
-};
+use common::{Actor, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p};
 use mindmount_proto::api::{MoveRequest, MoveResponse};
 use mindmount_proto::error::{ApiError, ErrorCode};
 use mindmount_proto::ids::ETag;
@@ -524,7 +522,8 @@ async fn a_read_only_destination_refuses_moves() {
 
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_moves() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/f.md", "/a/g.md", "/b.md", "/outside/t.md"] {

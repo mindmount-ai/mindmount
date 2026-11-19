@@ -334,7 +334,8 @@ async fn changes_keep_the_recorded_and_current_carrier_rule() {
 
 #[tokio::test]
 async fn token_paths_apply_to_versions_for_admins_too() {
-    let (app, jwt) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let jwt = app.issuer();
     let admin = app.with_token(&jwt.admin_token(&app.tenant));
     let policy = admin
         .request(Method::PUT, ANCHORS)

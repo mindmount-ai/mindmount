@@ -21,7 +21,7 @@ use super::policy::{folder_rows, history_on, version_count};
 use super::write::{VersionRow, contents, delete, kinds, large, seed, versions_at};
 use super::{changes, historian};
 use crate::blobs::{chunk_ids, queued};
-use crate::common::{self, Actor, JwtIssuer, TestApp, assert_refused, clock, p};
+use crate::common::{self, Actor, TestApp, assert_refused, clock, p};
 use crate::object_queue::{PAST_THE_GRACE_MINUTES, delete_pass};
 use mindmount_server::store::object_queue::DeletePass;
 use uuid::Uuid;
@@ -548,7 +548,8 @@ async fn a_file_purge_row_names_the_file_and_its_carrier() {
 /// beside them, a purge is refused and removes nothing.
 #[tokio::test]
 async fn admin_tokens_keep_their_paths_restriction_on_purge() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let boss = issuer.token(&app.tenant, "boss", common::ADMIN_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", common::ADMIN_SCOPES, Some(&["/a"]));
     let unrestricted = app.with_token(&boss);

@@ -260,7 +260,7 @@ async fn measure_batch_locks(
 #[tokio::test]
 #[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1"]
 async fn server_side_targets() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_open().await;
     app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
     app.owner_sql(&seed_files_sql(NEIGHBOUR_TENANTS, FILES_PER_NEIGHBOUR))
         .await;
@@ -1476,7 +1476,7 @@ async fn cursor_fan_out(app: &TestApp) -> String {
 #[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1 feed_check_cost"]
 async fn feed_check_cost() {
     mindmount_server::telemetry::metrics_handle();
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_open().await;
     let (tenants, writer_files) = seed_feed_tenants(&app).await;
     warm_feed_connections(&app).await;
 

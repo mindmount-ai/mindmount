@@ -4,7 +4,7 @@ use crate::object_queue::{WrappedApp, pending};
 
 use std::collections::BTreeSet;
 
-use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
+use common::{Actor, READ_WRITE_SCOPES, TestApp, count};
 use mindmount_proto::api::{EditRequest, SetMetadataRequest, TenantSettings};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::Version;
@@ -271,7 +271,8 @@ async fn a_hidden_link_neither_edits_nor_reveals_its_target() {
 
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_edits() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
@@ -448,7 +449,8 @@ async fn a_hidden_link_does_not_patch_or_reveal_its_target() {
 
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md"] {

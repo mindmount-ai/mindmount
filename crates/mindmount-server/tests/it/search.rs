@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p};
+use common::{ADMIN_SCOPES, Actor, TestApp, p};
 use mindmount_proto::api::{
     CreateLinkRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
     TruncatedReason,
@@ -344,7 +344,8 @@ async fn glob_with_token(app: &TestApp, token: &str, path: &str) -> reqwest::Res
 /// The second hop names a link inside `/a`, so it must stay hidden as well.
 #[tokio::test]
 async fn a_paths_token_sees_no_scope_outside_its_paths_nor_reached_through_one() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let admin = issuer.admin_token(&app.tenant);
     for file in ["/me/f.md", "/me/z/h.md", "/a/g.md"] {
         app.with_token(&admin).seed_text(file, "x").await;
@@ -756,7 +757,8 @@ async fn grep_does_not_follow_a_hidden_link_inside_the_searched_folder() {
 /// `/me/out` leads to `/a`, outside the token's paths, and `/a/back` leads back into `/me`.
 #[tokio::test]
 async fn a_paths_token_greps_nothing_outside_its_paths() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let admin = issuer.admin_token(&app.tenant);
     for file in ["/me/f.md", "/me/z/h.md", "/a/g.md"] {
         app.with_token(&admin).seed_text(file, "needle").await;
