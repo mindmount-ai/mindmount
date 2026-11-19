@@ -111,12 +111,56 @@ NFS client and XNU, AgentFS and hf-mount source, nfs(5)):
 - **Linux:** `mount -t nfs` needs `CAP_SYS_ADMIN` in the first user namespace (no rootless
   NFS mounts), the `nfs` kernel module and, normally, the `mount.nfs` helper (`nfs-common`).
   `127.0.0.1` is the mounting process's own network namespace, so the server and the mount
-  run in the same container. A `soft` mount backs `timeo` off linearly on TCP: with
-  `timeo=600,retrans=2` a request fails after 60 + 120 + 180 s.
+  run in the same container. nfs(5) says a `soft` mount backs `timeo` off linearly on TCP,
+  which would read as 60 + 120 + 180 s with `timeo=600,retrans=2`; the proof measured 180 s
+  for a dead server.
 - **A dead loopback server** does not answer `ENOTCONN`: the port is gone and the client
   retries, so a `stat` of the mount point hangs until the soft timeout.
 - **RustFS** publishes a macOS build (`rustfs-macos-aarch64-v1.0.4.zip`, with `SHA256SUMS`),
   the same version the e2e stack uses.
+
+Proof (2026-11-19), Linux, in Docker on a 2-vCPU host (kernel 7.0), with the vendored crate's
+`mirrorfs` example serving a folder on its fixed port 11111:
+
+- **Mount:** `mount -t nfs -o vers=3,tcp,port=11111,mountport=11111,nolock,noacl,soft,timeo=600,retrans=2,actimeo=1,rsize=1048576,wsize=1048576 127.0.0.1:/ /mnt/proof`
+  in a container started with `--cap-add SYS_ADMIN --security-opt apparmor:unconfined`, the
+  FUSE sidecars' set; `--privileged` is not needed. The host's `nfs` module was not loaded;
+  the container's mount loaded it on demand. Exit 0 in 0.2 s.
+- **Listing a folder of 3,000 files:** unpatched, `ls -a` looped (5,493 names on a second
+  try, duplicates) until the kernel killed it for memory after 25.5 s: the `READDIR` paging
+  bug. With the one-line patch (the `READDIR` handler passes the client's cookie to
+  `readdir`, as `READDIRPLUS` does), `ls -a` exits 0 in 0.1 s with 3,000 names and no
+  duplicates. `.` and `..` are not listed: the demo's `readdir` returns only the folder's
+  children, and the Linux client does not add them; the real backend lists them as the core
+  gives them (see "Listings"). The patch is the one change made before the crate's rework.
+- **git:** `git clone https://github.com/git/git-scm.com` (40,367 files, 308 MB of `.git`)
+  exit 0 in 264 s; `git status` clean (17 s); edit, `git add` (0.1 s), `git commit` (13 s),
+  `git status` clean (26 s), `git fsck` exit 0 (14 s).
+- **Editor-style save:** write `notes.md`, write `.notes.md.tmp`, `fsync`, `os.replace` it
+  over `notes.md`, read back: equal, exit 0 in 0.04 s; the served folder holds the new bytes
+  and no temp file.
+- **npm:** `npm init -y && npm install express typescript` from the registry: 67 packages,
+  exit 0 in 6.2 s; `node -e "require('express')"` exit 0; `npx tsc --version` prints
+  `Version 7.0.2`.
+- **Dead server:** `mirrorfs` killed with `SIGKILL` and the mount left in place: `stat
+  /mnt/proof` fails with `Input/output error` (`EIO`) after 180.5 s; `umount -l` then exit 0.
+  A server that keeps its port open but stops answering was not measured.
+- **macOS, from sources** (Apple's `NFS` at
+  [`93733ff`](https://github.com/apple-oss-distributions/NFS/tree/93733ffccece4daee73bf6306b291d1ae69130c0),
+  tag `NFS-343.100.5`; XNU at
+  [`f6217f8`](https://github.com/apple-oss-distributions/xnu/tree/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea)):
+  a non-root user can mount onto a folder that user owns. `bsd/vfs/vfs_syscalls.c`
+  `prepare_coveredvp` refuses with `EPERM` only when the caller is neither root nor the
+  folder's owner; `mount_common` adds `MNT_NOSUID | MNT_NODEV` for non-root callers and
+  records the caller as the mount's owner (`f_owner`); no other root check applies to a
+  network file system. `safedounmount` lets root or that owner unmount. In the NFS client,
+  `kext/nfs_vfsops.c` `mountnfs` checks the reserved-port privilege only when `resvport` is
+  set, and the kernel's defaults set only `rdirplus` and `noacl`; `mount_nfs/mount_nfs.c`
+  sets `resvport` only for `-P` or `-o resvport` and itself needs root only for
+  `configupdate`; `mount_nfs.8` says root is required to mount with `resvport`. So `sudo` is
+  not needed and `noresvport` is not needed either, unless `/etc/nfs.conf` sets `resvport`
+  in `nfs.client.mount.options`: `mount_nfs` reads that file first, so an explicit
+  `noresvport` would override it. Not run on a Mac: the first `macos-smoke` run confirms it.
 
 ## Approaches
 
@@ -236,9 +280,10 @@ One function builds them, with unit tests:
 - `soft,timeo=600,retrans=2`: 60 s per try. A slow answer (a save inside a `RENAME`, a batch
   waiting 60 s per try, a large upload) is fine as long as it ends within the client's major
   timeout: its reply answers the retransmit. Past that the program gets `EIO` while the core
-  finishes the work. A dead mount process makes programs fail after about 6 minutes on
-  Linux; the proof measures macOS. The doc comment states the rule: long enough that
-  ordinary slow answers never become an NFS timeout, short enough that a dead mount ends;
+  finishes the work. A dead mount process makes programs fail after about 3 minutes on
+  Linux (measured, see "Evidence"); the first `macos-smoke` run measures macOS. The doc
+  comment states the rule: long enough that ordinary slow answers never become an NFS
+  timeout, short enough that a dead mount ends;
 - `actimeo=` the attribute TTL (`attr_ttl_ms`) rounded up to whole seconds (1 s by default);
 - `rsize=1048576,wsize=1048576`;
 - `ro` (Linux) or `rdonly` (macOS) with `--read-only`;
@@ -401,7 +446,7 @@ These go in the Mac page (`docs/guide/macos.md`), with measured numbers where th
   unmount.
 - Names of the form `.nfs<hex>` are the client's: renaming a file to one deletes it.
 - A wedged or dead mount process makes programs fail with `EIO` after the soft timeout
-  (about 6 minutes on Linux, measured on macOS); stop it with Ctrl-C or `umount`. The same
+  (about 3 minutes on Linux; the macOS number comes from its smoke run); stop it with Ctrl-C or `umount`. The same
   wait hits programs still inside the mount after it was stopped: on FUSE they get
   `ENOTCONN` at once.
 - `negative_ttl_ms` has no NFS counterpart: the client caches "not found" for `actimeo`.
@@ -537,9 +582,9 @@ install that unpacks a package with a `.cache` (or another default-rejected) fol
 - **Long NFS timeouts (decision 6 says "short timeouts, to be measured").** `soft,timeo=600,
   retrans=2`, not AgentFS's `timeo=100,retrans=5`, so a save inside a `RENAME` or a slow
   batch does not turn into `EIO` and a macOS "server not responding" dialog while the core is
-  still working. The cost: a wedged or dead mount process blocks programs for about 6 minutes
-  on Linux before `EIO`; the proof measures macOS. If the macOS number is also long, the
-  owner picks between the two with real numbers.
+  still working. The cost: a dead mount process blocks programs for about 3 minutes on
+  Linux before `EIO` (measured; a wedged one was not); macOS is not measured yet. If the
+  macOS number is also long, the owner picks between the two with real numbers.
 
 ## Open questions for the plan
 
