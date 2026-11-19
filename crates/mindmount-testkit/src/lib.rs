@@ -450,6 +450,8 @@ impl TestServer {
         Self::spawn_with(|_| {}).await
     }
 
+    /// A server in JWT mode whose config `customize` changes before it serves. It must not
+    /// switch `config.auth` back to open: use `spawn_open` for that.
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
         let key = SigningKey::generate();
         let mut config = test_config();

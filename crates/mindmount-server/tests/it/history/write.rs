@@ -253,8 +253,20 @@ async fn saves_by_another_actor_of_the_same_principal_do_not_merge() {
         .json()
         .await
         .unwrap();
-    let actors: Vec<&str> = listed.versions.iter().map(|v| v.actor.as_str()).collect();
-    assert_eq!(actors, ["alice", "claude-code", "alice"], "newest first");
+    let names: Vec<(&str, &str)> = listed
+        .versions
+        .iter()
+        .map(|v| (v.principal.as_str(), v.actor.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("alice", "alice"),
+            ("alice", "claude-code"),
+            ("alice", "alice")
+        ],
+        "newest first"
+    );
 }
 
 /// Saves by one principal through one agent merge, by a single write and by a batch: the

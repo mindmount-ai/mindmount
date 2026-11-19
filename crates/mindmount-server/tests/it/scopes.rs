@@ -315,6 +315,25 @@ async fn act_never_changes_access() {
         ErrorCode::NotFound,
     )
     .await;
+
+    let write_through_agent = app
+        .user("alice")
+        .act("claude-code")
+        .put_text("/r/f.md", "y")
+        .await;
+    assert!(write_through_agent.status().is_success());
+    common::assert_refused(
+        app.user("bob").put_text("/r/f.md", "z").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        app.user("bob").act("alice").put_text("/r/f.md", "z").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 /// The node and ACL columns name who is accountable, the principal, never the agent.
@@ -360,7 +379,7 @@ async fn act_tokens_record_the_principal_on_nodes() {
 /// The statements that write many change rows at once, a move (`record_changes`) and a keyed
 /// batch put (`record_changes_and_keys`), keep the principal and the actor apart.
 #[tokio::test]
-async fn multi_row_changes_keep_principal_and_actor_apart() {
+async fn bulk_change_statements_keep_principal_and_actor_apart() {
     let app = TestApp::spawn().await;
     let agent = || app.user("alice").act("claude-code");
     agent().seed_text("/m.md", "x").await;
