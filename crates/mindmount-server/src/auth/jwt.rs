@@ -1137,6 +1137,15 @@ mod tests {
                 INVALID_ACT,
                 "claude-code",
             ),
+            (serde_json::json!({"act": 7}), INVALID_ACT, "7"),
+            (serde_json::json!({"act": ["x"]}), INVALID_ACT, "x"),
+            (serde_json::json!({"act": {}}), INVALID_ACT, ""),
+            (serde_json::json!({"act": {"sub": 7}}), INVALID_ACT, "7"),
+            (
+                serde_json::json!({"act": {"sub": "a\u{7}b"}}),
+                INVALID_ACT,
+                "a\u{7}b",
+            ),
         ] {
             let token = token_with(&keys.private_pem, claims.clone());
             let message = rejection(&auth, &bearer(&token)).await;
@@ -1165,17 +1174,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_act_is_not_logged() {
+    async fn refused_sub_and_act_are_not_logged() {
         let keys = generate_keypair();
         let auth = authenticator(&keys.public_pem, AUDIENCE);
-        let token = token_with(
-            &keys.private_pem,
+        for claims in [
             serde_json::json!({"act": {"sub": "secret-name\u{7}"}}),
-        );
-        let headers = bearer(&token);
-        let (result, log) = capture_logs_async(auth.authenticate(&headers)).await;
-        assert!(result.is_err());
-        assert!(!log.contains("secret-name"), "{log}");
+            serde_json::json!({"sub": "secret-name\u{7}"}),
+        ] {
+            let headers = bearer(&token_with(&keys.private_pem, claims.clone()));
+            let (result, log) = capture_logs_async(auth.authenticate(&headers)).await;
+            assert!(result.is_err(), "{claims}");
+            assert!(!log.contains("secret-name"), "{claims}: {log}");
+        }
     }
 
     const P256_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----
