@@ -30,7 +30,8 @@ sections are referred to below as "spec §Name". The mount spec
   `mount -t nfs` on the development box outside a container.
 - Vendored code keeps upstream's `LICENSE` verbatim (BSD-3-Clause, "Copyright (c) 2023,
   XetData", "Copyright (c) 2025, Hugging Face"). `VENDORED.md` names the upstream repository
-  and commit only.
+  and commit, and the one change to the verbatim copy (the `authors` line, which holds email
+  addresses, is left out).
 - Defaults (spec §Settings, §Mount options): `nfs_save_idle_ms = 1000` (above 0);
   `local_only_names` on `nfs` = `[".DS_Store", "._*", ".Spotlight-V100", ".Trashes",
   ".fseventsd", ".TemporaryItems", ".apdisk", ".VolumeIcon.icns"]`, on `fuse` = `[]`; NFS
@@ -121,8 +122,10 @@ sections are referred to below as "spec §Name". The mount spec
 - [ ] **Step 1: Vendor upstream verbatim.** Take `huggingface/nfsserve` at the commit `main`
   points to (`327b4553`, whose code equals the 0.11.0 release). Copy its whole tree except
   `.github/` (`src/`, `examples/` with both `demo.rs` and `mirrorfs.rs`, `Cargo.toml`,
-  `Cargo.lock`, `LICENSE`, `README.md`) into `crates/mindmount-nfs/`. Add `VENDORED.md`: the
-  repository URL and the full commit hash, nothing else. Add `exclude = ["crates/mindmount-nfs"]`
+  `Cargo.lock`, `LICENSE`, `README.md`) into `crates/mindmount-nfs/`, with one exception: the
+  `authors` line of `Cargo.toml` is left out, because it holds email addresses and this repo
+  holds none (`LICENSE` keeps its copyright lines). Add `VENDORED.md`: the repository URL, the
+  full commit hash, and the line "`authors` removed from `Cargo.toml`", nothing else. Add `exclude = ["crates/mindmount-nfs"]`
   to the root `[workspace]`: as a member, upstream's formatting and warnings would fail
   `cargo fmt --all --check` and `clippy -D warnings`; Task 2 removes the line. Check `LICENSE`
   byte for byte against upstream.
@@ -657,8 +660,7 @@ to see them pass. Where a test says "no request", it checks `RequestCounts`.
   folder; they are not this work's):
   `git diff --name-only origin/main.. | xargs git grep -n -e 'docs/product' --` prints nothing;
   `git diff origin/main.. -- . ':!Cargo.lock' | grep -nE '^\+.*[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z.]{2,}'`
-  prints nothing (no email addresses; vendored author lines were deleted with upstream's
-  manifest fields in Task 2); no item codes in the added text.
+  prints nothing (no email addresses); no item codes in the added text.
 - [ ] **Step 7: Commit** `docs: the macOS mount`.
 
 ---

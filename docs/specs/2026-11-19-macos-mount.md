@@ -155,7 +155,8 @@ stays as it is; `mindmount-nfs` depends on none of them.
   with upstream's `LICENSE` file kept verbatim (BSD-3-Clause, "Copyright (c) 2023, XetData"
   and "Copyright (c) 2025, Hugging Face"). A short `VENDORED.md` names the upstream
   repository and commit, nothing more: git history records our changes.
-- It lands in two commits: the verbatim copy, then our changes. `git diff` against the first
+- It lands in two commits: the verbatim copy (less `Cargo.toml`'s `authors` line, which holds
+  email addresses; `VENDORED.md` says so), then our changes. `git diff` against the first
   commit shows everything we changed, which is the base for porting an upstream fix by hand.
 - It is ours from the second commit: workspace lints on, fixed rather than allowed (a
   targeted `#[allow]` with its reason only where a cast is provably safe), its tests run with
