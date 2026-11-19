@@ -53,22 +53,15 @@ whole team of agents one place for those files, with the controls a company need
 
 | Feature | Status | Feature | Status |
 |---|---|---|---|
-| Linux mount (FUSE) | ✅ Available | macOS mount | 🗓️ Planned |
-| Folder and file permissions (ACLs) | ✅ Available | Audit log | ✅ Available |
-| File history and restore | ✅ Available | Point-in-time folder views | ✅ Available |
-| Many tenants (row-level security) | ✅ Available | Change feed for mounts | ✅ Available |
-| Large-file saves that send only changes | ✅ Available | Chunked storage | ✅ Available |
-| Copy by reference (`cp`) | ✅ Available | `grep` and `glob` on the server | ✅ Available |
-| HTTP API with OpenAPI document | ✅ Available | `mindmount` CLI | ✅ Available |
-| Safe retries (idempotency keys) | ✅ Available | Several servers behind a load balancer | ✅ Available |
-| Postgres and S3-compatible storage | ✅ Available | Mount as a sidecar, Kubernetes layout | ✅ Available |
-| Audit log names the agent and the person it acts for | 🗓️ Planned | Helm charts | 🗓️ Planned |
-| Release packages (binaries, images) | 🗓️ Planned | | |
+| Linux mount | ✅ Available | macOS mount | 🗓️ Planned |
+| Permissions | ✅ Available | Audit log | ✅ Available |
+| File history | ✅ Available | Large files | ✅ Available |
+| Many tenants | ✅ Available | Change feed | ✅ Available |
+| HTTP API and CLI | ✅ Available | Helm charts | 🗓️ Planned |
+| Release packages | 🗓️ Planned | | |
 
 - A folder you cannot read, with nothing readable inside, is left out of listings.
 - File history is off until an admin turns it on for a folder, with a time window of 1 to 365 days.
-- S3-compatible storage is tested with RustFS.
-- The Kubernetes layout is an example pod spec in [the docs](docs/guide/deploy/kubernetes.md), not a chart.
 
 ## Quickstart
 
