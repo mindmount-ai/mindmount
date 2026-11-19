@@ -17,9 +17,6 @@ use crate::path::FsPath;
 use crate::types::ChangeOp;
 
 pub const TENANT_HEADER: &str = "x-mindmount-tenant";
-pub const PRINCIPAL_HEADER: &str = "x-mindmount-principal";
-pub const GROUPS_HEADER: &str = "x-mindmount-groups";
-pub const SCOPE_HEADER: &str = "x-mindmount-scope";
 pub const CONTEXT_HEADER: &str = "x-mindmount-context";
 pub const METADATA_HEADER: &str = "x-mindmount-metadata";
 pub const EXTERNAL_KEY_HEADER: &str = "x-mindmount-external-key";

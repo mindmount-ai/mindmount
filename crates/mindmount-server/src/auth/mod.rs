@@ -57,7 +57,7 @@ impl Scopes {
     }
 }
 
-/// What authentication establishes: the tenant the token or the identity headers name, by
+/// What authentication establishes: the tenant the token or the tenant header names, by
 /// its external id, and the caller inside it. The extractors resolve the external id to a
 /// `TenantId` once; from then on only that id travels, so the tenant is never carried in two
 /// forms.
@@ -81,8 +81,7 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// Open mode without identity headers: every scope and no path restriction, so the
-    /// caller bypasses the ACL like any `fs:admin` caller.
+    /// Open mode: every scope and no path restriction
     pub fn root() -> Self {
         Self {
             principal: ROOT_PRINCIPAL.to_owned(),
@@ -152,9 +151,7 @@ pub(crate) fn is_valid_tenant_id(tenant: &str) -> bool {
 pub async fn build_authenticator(config: &AuthConfig) -> anyhow::Result<Arc<dyn Authenticate>> {
     match config.mode {
         AuthMode::None => {
-            tracing::warn!(
-                "AUTH MODE IS NONE: the API is fully open; every request without identity headers runs as root"
-            );
+            tracing::warn!("AUTH MODE IS NONE: the API is fully open; every request runs as root");
             Ok(Arc::new(open::OpenAuthenticator))
         }
         AuthMode::Jwt => Ok(Arc::new(jwt::JwtAuthenticator::from_config(config).await?)),

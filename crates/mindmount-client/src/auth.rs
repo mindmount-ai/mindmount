@@ -15,42 +15,17 @@ pub enum Auth {
     Open(OpenIdentity),
 }
 
-/// Who an open-mode client acts as. Groups belong to a principal: the server refuses the groups
-/// header without the principal header, so this type cannot hold one without the other.
+/// Who an open-mode client acts as: always root, in `tenant`.
 #[derive(Debug, Clone)]
 pub struct OpenIdentity {
     pub tenant: String,
-    /// `None`: root, which the ACL does not apply to.
-    pub principal: Option<OpenPrincipal>,
-}
-
-#[derive(Debug, Clone)]
-pub struct OpenPrincipal {
-    pub name: String,
-    pub groups: Vec<String>,
 }
 
 impl Auth {
-    /// Open mode in `tenant`, as root: no principal and no groups.
+    /// Open mode in `tenant`; the server runs every request as root.
     pub fn open(tenant: impl Into<String>) -> Self {
         Self::Open(OpenIdentity {
             tenant: tenant.into(),
-            principal: None,
-        })
-    }
-
-    /// Open mode in `tenant` as `principal`, in `groups`.
-    pub fn open_as(
-        tenant: impl Into<String>,
-        principal: impl Into<String>,
-        groups: &[&str],
-    ) -> Self {
-        Self::Open(OpenIdentity {
-            tenant: tenant.into(),
-            principal: Some(OpenPrincipal {
-                name: principal.into(),
-                groups: groups.iter().map(|group| (*group).to_owned()).collect(),
-            }),
         })
     }
 }
