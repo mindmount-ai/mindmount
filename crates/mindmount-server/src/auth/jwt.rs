@@ -57,12 +57,15 @@ fn actor_of(act: Option<serde_json::Value>, principal: &str) -> Result<String, &
     let Some(act) = act else {
         return Ok(principal.to_owned());
     };
-    let Some(serde_json::Value::String(actor)) = act.get("sub") else {
+    let serde_json::Value::Object(mut act) = act else {
         return Err(ACT_SHAPE_RULE);
     };
-    match name_rule_violation(actor) {
+    let Some(serde_json::Value::String(actor)) = act.remove("sub") else {
+        return Err(ACT_SHAPE_RULE);
+    };
+    match name_rule_violation(&actor) {
         Some(rule) => Err(rule),
-        None => Ok(actor.clone()),
+        None => Ok(actor),
     }
 }
 

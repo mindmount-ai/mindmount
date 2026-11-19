@@ -15,14 +15,12 @@ use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, fetch_node};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
-use crate::auth::Caller;
+use crate::auth::{Caller, MAX_NAME_BYTES};
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
 const TENANT_PRINCIPAL_ID: &str = "*";
-/// Principal ids are part of the entries' primary key, whose btree rows have a size limit.
-const MAX_PRINCIPAL_ID_BYTES: usize = crate::auth::MAX_NAME_BYTES;
 /// Every read of a path under the carrier scans its entries; this keeps that scan small.
 const MAX_ACL_ENTRIES: usize = 1_000;
 
@@ -37,9 +35,11 @@ pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
         if entry.principal_id.is_empty() {
             return Err(AppError::invalid_request("principal_id must not be empty"));
         }
-        if entry.principal_id.len() > MAX_PRINCIPAL_ID_BYTES {
+        // Principal ids are part of the entries' primary key, whose btree rows have a size
+        // limit.
+        if entry.principal_id.len() > MAX_NAME_BYTES {
             return Err(AppError::invalid_request(format!(
-                "principal_id must be at most {MAX_PRINCIPAL_ID_BYTES} bytes"
+                "principal_id must be at most {MAX_NAME_BYTES} bytes"
             )));
         }
         if entry.principal_id.contains('\0') {
@@ -584,7 +584,7 @@ mod tests {
             ("empty id", vec![reader("")], ErrorCode::InvalidRequest),
             (
                 "id over the limit",
-                vec![reader(&"p".repeat(MAX_PRINCIPAL_ID_BYTES + 1))],
+                vec![reader(&"p".repeat(MAX_NAME_BYTES + 1))],
                 ErrorCode::InvalidRequest,
             ),
             (
@@ -626,7 +626,7 @@ mod tests {
             .map(|i| reader(&i.to_string()))
             .collect();
         assert!(validate_entries(&at_limit).is_ok());
-        let longest_id = reader(&"p".repeat(MAX_PRINCIPAL_ID_BYTES));
+        let longest_id = reader(&"p".repeat(MAX_NAME_BYTES));
         let everyone = entry(PrincipalType::Tenant, TENANT_PRINCIPAL_ID, true, true);
         assert!(validate_entries(&[longest_id, everyone]).is_ok());
     }
