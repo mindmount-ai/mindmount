@@ -61,8 +61,8 @@ Issuer patterns the guide describes:
 - One mount core test follows the use case: history on for `/work`; two in-process mounts
   over one server, mount A with Alice's plain token and mount B with her `act` token; A saves
   `/work/a.md`, B saves `/work/b.md`. The change log shows `alice`/`alice` for `a.md` and
-  `alice`/`claude-code` for `b.md`; the `actor` filter returns only `b.md`'s rows and the
-  `principal` filter returns both.
+  `alice`/`claude-code` for `b.md`; the `actor` filter returns only `b.md`'s rows. The
+  combinations of the `principal` and `actor` filters are a server test.
 - The merge rule's server test (beside the existing same-minute merge tests, with their
   `same_minute` guard): saves of one file in one minute by the same principal with another
   actor make two versions.
@@ -166,7 +166,8 @@ from the scope session; the owner can ask for a new migration instead).
     gets no filter. `VersionEntry` and `PastEntry` carry `principal` and `actor` too, and
     the CLI prints one who-column for versions and changes alike.
 13. **Where the use case is tested.** One home per behaviour: a mount core `it` test follows
-    the use case (two in-process mounts, both names, both filters); the merge rule's server
+    the use case (two in-process mounts, both names, the `actor` filter); the filter
+    combinations are a server test; the merge rule's server
     test sits beside the existing merge tests; the `401`s are a unit test in `auth/jwt.rs`,
     one token per claim; open mode recording `root` is a server test; the who-column is a CLI
     unit test (see "Done when"). The docker e2e stacks stay in open mode: this work changes no
@@ -374,8 +375,8 @@ claude-code`, then `mount.sh claude`. Its usage comment lists `--act` and `PLAYG
   none contains the value); the open-mode
   test (principal and actor `root`); the merge-rule case (same principal, other actor → two
   versions) beside `saves_by_one_actor_in_one_minute_merge`, with its `same_minute` guard; a
-  unit test of the name rule's cases; the CLI formatter test; the token command's `--act`
-  parse test.
+  unit test of the name rule's cases; the CLI formatter test; a unit test that `mint_token`
+  writes `act` only when given.
 - **Changed:** tests asserting `actor` in responses or rows assert both fields; open-mode
   header tests in `auth/open.rs` go; the context-header and `caller_context` tests go or
   change: `store/audit.rs`, `store/history.rs`, `tests/it/audit.rs` (`RequestContext::new`'s

@@ -163,7 +163,8 @@ Task 3 can remove the headers.
   `Harness::second_mount_with(&self, client: Client) -> Harness`; `second_mount()` calls it
   with `self.server.client()`; `behind_proxy_with` builds a root bearer client.
 - Produces (CLI tests): `Fs::open()` uses `TestServer::spawn_open()` (it runs the binary as
-  root with `--tenant`). `Fs::jwt()` becomes `Fs::spawn() -> Fs` over `TestServer::spawn()`;
+  root with `--tenant`). `Fs::jwt()` becomes `Fs::signed() -> Fs` over `TestServer::spawn()`
+  (`Fs::spawn` is taken by the private helper that runs the binary);
   its callers mint with `fs.server.issuer()`.
 
 - [ ] **Step 1: Implement the testkit and harness changes above.**
