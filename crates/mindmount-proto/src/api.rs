@@ -605,6 +605,9 @@ pub struct ChangeEntry {
     pub redacted: bool,
     pub content_hash: Option<String>,
     pub size_bytes: Option<i64>,
+    /// Who is accountable: the token's `sub`.
+    pub principal: String,
+    /// Who did it: the token's `act.sub`, else the principal.
     pub actor: String,
     pub context: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
@@ -622,7 +625,7 @@ pub struct ChangesResponse {
 }
 
 /// One version of a file in `GET /v1/versions`: its start change and the path the file had
-/// then. The op, actor and start time are those of the start change; `updated_at` is its last
+/// then. The op, principal, actor and start time are those of the start change; `updated_at` is its last
 /// merged save. A delete version has no content, size or hash.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -634,6 +637,7 @@ pub struct VersionEntry {
     pub path: FsPath,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub principal: String,
     pub actor: String,
     pub size_bytes: Option<i64>,
     pub content_hash: Option<String>,
@@ -713,7 +717,7 @@ pub struct PurgeResponse {
 }
 
 /// An entry as it was at a moment (`stat` and `list` with `at`): a file through the version
-/// that answers for that moment (its start change, op, actor, size and hash), or a folder,
+/// that answers for that moment (its start change, op, principal, actor, size and hash), or a folder,
 /// whose version fields are `null`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -728,6 +732,7 @@ pub struct PastEntry {
     pub version_kind: Option<VersionKind>,
     /// The version's last merged save.
     pub updated_at: Option<DateTime<Utc>>,
+    pub principal: Option<String>,
     pub actor: Option<String>,
     pub op: Option<ChangeOp>,
     pub size_bytes: Option<i64>,
@@ -744,6 +749,7 @@ impl PastEntry {
             change_id: None,
             version_kind: None,
             updated_at: None,
+            principal: None,
             actor: None,
             op: None,
             size_bytes: None,

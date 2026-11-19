@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 use clap::Subcommand;
@@ -25,6 +26,13 @@ pub enum HistoryCommand {
         recursive: bool,
         #[arg(short = 'n', default_value_t = 50)]
         limit: usize,
+        /// Only changes made under this principal (a filter lists the change log, also for a
+        /// file).
+        #[arg(long)]
+        principal: Option<String>,
+        /// Only changes done by this actor (a filter lists the change log, also for a file).
+        #[arg(long)]
+        actor: Option<String>,
     },
     /// Print a file as it was at a moment, or list a folder as it was.
     Show {
@@ -77,7 +85,15 @@ impl Respond for HistoryCommand {
                 path,
                 recursive,
                 limit,
-            } => history(client, printer, &path, recursive, limit).await,
+                principal,
+                actor,
+            } => {
+                let filters = Filters {
+                    principal: principal.as_deref(),
+                    actor: actor.as_deref(),
+                };
+                history(client, printer, &path, recursive, limit, filters).await
+            }
             Self::Show { path, at } => show(client, printer, &path, at).await,
             Self::Diff { path, at, to } => match diff(client, printer, &path, at, to).await? {
                 DiffOutcome::Same => Ok(()),
@@ -105,6 +121,28 @@ impl Respond for HistoryCommand {
     }
 }
 
+/// The who filters of `history`.
+#[derive(Clone, Copy)]
+struct Filters<'a> {
+    principal: Option<&'a str>,
+    actor: Option<&'a str>,
+}
+
+/// A filter selects change-log rows, which versions cannot be filtered by, so any filter (or
+/// `-r`) lists the change log.
+fn lists_changes(recursive: bool, principal: Option<&str>, actor: Option<&str>) -> bool {
+    recursive || principal.is_some() || actor.is_some()
+}
+
+/// Who did it: the principal, with `via` the actor when they differ.
+fn who<'a>(principal: &'a str, actor: &str) -> Cow<'a, str> {
+    if principal == actor {
+        Cow::Borrowed(principal)
+    } else {
+        Cow::Owned(format!("{principal} via {actor}"))
+    }
+}
+
 /// A file answers with its versions (an empty list says so on stderr: history was never on
 /// for it, or its versions expired); a folder (or a path with none) with its change log.
 async fn history(
@@ -113,8 +151,9 @@ async fn history(
     path: &FsPath,
     recursive: bool,
     limit: usize,
+    filters: Filters<'_>,
 ) -> anyhow::Result<()> {
-    if !recursive {
+    if !lists_changes(recursive, filters.principal, filters.actor) {
         match client
             .versions(&VersionsTarget::Path(path.clone()), None, Some(limit))
             .await
@@ -129,7 +168,15 @@ async fn history(
             Err(error) => return Err(error.into()),
         }
     }
-    let log = client.changes(path, recursive, Some(limit)).await?;
+    let log = client
+        .changes(
+            path,
+            recursive,
+            Some(limit),
+            filters.principal,
+            filters.actor,
+        )
+        .await?;
     if log.changes.is_empty() && log.next_cursor.is_none() {
         eprintln!("no history for {}", Escaped(path.as_str()));
     }
@@ -300,7 +347,7 @@ impl Text for VersionsResponse {
                 "{}\t{}\t{}\t{}\t{size}\t{}",
                 version.change_id,
                 version.created_at.to_rfc3339(),
-                Escaped(version.actor.as_str()),
+                Escaped(&who(&version.principal, &version.actor)),
                 version.kind,
                 shown(&version.path)
             )?;
@@ -330,7 +377,7 @@ impl Text for ChangesResponse {
                 out,
                 "{}\t{}\t{}\t{shown}",
                 change.created_at.to_rfc3339(),
-                Escaped(change.actor.as_str()),
+                Escaped(&who(&change.principal, &change.actor)),
                 change.op
             )?;
         }
@@ -368,7 +415,7 @@ mod tests {
     }
 
     /// A change by `actor`; `path: None` is a change the caller may not see.
-    fn change(actor: &str, op: ChangeOp, path: Option<&str>) -> ChangeEntry {
+    fn change(principal: &str, actor: &str, op: ChangeOp, path: Option<&str>) -> ChangeEntry {
         ChangeEntry {
             id: ChangeId::new(1),
             operation_id: OperationId::new(Uuid::nil()),
@@ -379,6 +426,7 @@ mod tests {
             redacted: path.is_none(),
             content_hash: None,
             size_bytes: None,
+            principal: principal.to_owned(),
             actor: actor.to_owned(),
             context: None,
             created_at: at(),
@@ -389,15 +437,32 @@ mod tests {
     fn history_prints_time_actor_op_and_path_or_redacted() {
         let log = ChangesResponse {
             changes: vec![
-                change("ann", ChangeOp::Write, Some("/w/a.md")),
-                change("bob", ChangeOp::Delete, None),
+                change("ann", "ann", ChangeOp::Write, Some("/w/a.md")),
+                change("bob", "bob", ChangeOp::Delete, None),
+                change("ann", "bot", ChangeOp::Edit, Some("/w/b.md")),
             ],
             next_cursor: None,
         };
         assert_eq!(
             printed(false, &log),
-            format!("{AT_PRINTED}\tann\twrite\t/w/a.md\n{AT_PRINTED}\tbob\tdelete\t<redacted>\n")
+            format!(
+                "{AT_PRINTED}\tann\twrite\t/w/a.md\n{AT_PRINTED}\tbob\tdelete\t<redacted>\n{AT_PRINTED}\tann via bot\tedit\t/w/b.md\n"
+            )
         );
+    }
+
+    #[test]
+    fn who_prints_one_name_or_principal_via_actor() {
+        assert_eq!(who("alice", "alice"), "alice");
+        assert_eq!(who("alice", "claude-code"), "alice via claude-code");
+    }
+
+    #[test]
+    fn a_filter_lists_the_change_log() {
+        assert!(lists_changes(false, None, Some("bot")));
+        assert!(lists_changes(false, Some("ann"), None));
+        assert!(lists_changes(true, None, None));
+        assert!(!lists_changes(false, None, None));
     }
 
     #[test]
@@ -421,7 +486,7 @@ mod tests {
                 "changes": [{
                     "id": 9, "operation_id": ID_1, "node_id": ID_2, "op": "move",
                     "path": "/w/b.md", "old_path": "/w/a.md", "redacted": false,
-                    "content_hash": "ab12", "size_bytes": 5, "actor": "ann",
+                    "content_hash": "ab12", "size_bytes": 5, "principal": "ann", "actor": "ann",
                     "context": {"run": "r1"}, "created_at": AT
                 }],
                 "next_cursor": 8

@@ -77,7 +77,7 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
             limit: None,
         })
         .await;
-    let changes = fs.changes(&p("/"), true, None).await;
+    let changes = fs.changes(&p("/"), true, None, None, None).await;
     let batch = fs
         .batch(BatchRequest {
             items: vec![delete_item("/a.md", None)],
@@ -165,7 +165,7 @@ async fn round_trips_every_file_operation() {
     let lines = fs.grep(&grep).await.unwrap();
     assert!(matches!(&lines[0], GrepLine::File { path, .. } if *path == p("/docs/b.md")));
     assert!(
-        fs.changes(&p("/docs"), true, None)
+        fs.changes(&p("/docs"), true, None, None, None)
             .await
             .unwrap()
             .changes

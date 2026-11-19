@@ -97,6 +97,51 @@ async fn file_and_folder_logs_newest_first_including_moves() {
     assert!(!folder.changes[0].redacted);
 }
 
+/// The change log, as the root, for `/q` and below with these extra filters.
+async fn q_changes_filtered(app: &TestApp, filters: &[(&str, &str)]) -> ChangesResponse {
+    let mut query = vec![("path", "/q"), ("recursive", "true")];
+    query.extend_from_slice(filters);
+    let response = app
+        .root()
+        .request(Method::GET, "/v1/changes")
+        .query(&query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn changes_filter_by_principal_and_actor() {
+    let app = TestApp::spawn().await;
+    app.user("alice").seed_text("/q/a.md", "a").await;
+    app.user("alice")
+        .act("claude-code")
+        .seed_text("/q/b.md", "b")
+        .await;
+    app.user("bob").seed_text("/q/c.md", "c").await;
+
+    let by_principal = q_changes_filtered(&app, &[("principal", "alice")]).await;
+    assert_eq!(by_principal.changes.len(), 2);
+    let by_actor = q_changes_filtered(&app, &[("actor", "claude-code")]).await;
+    assert_eq!(by_actor.changes.len(), 1);
+    let both = q_changes_filtered(&app, &[("principal", "alice"), ("actor", "alice")]).await;
+    assert_eq!(both.changes.len(), 1);
+    assert_eq!(both.changes[0].path.as_ref().unwrap().as_str(), "/q/a.md");
+
+    let all = q_changes_filtered(&app, &[]).await;
+    assert_eq!(all.changes.len(), 3);
+    for change in &all.changes {
+        assert!(!change.principal.is_empty() && !change.actor.is_empty());
+    }
+    let agent = by_actor.changes[0].clone();
+    assert_eq!(
+        (agent.principal.as_str(), agent.actor.as_str()),
+        ("alice", "claude-code")
+    );
+}
+
 async fn changes_with_op_filter(app: &TestApp, op: &str) -> reqwest::Response {
     app.root()
         .request(Method::GET, "/v1/changes")

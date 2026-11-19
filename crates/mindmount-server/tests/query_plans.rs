@@ -728,6 +728,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                         .bind(no_time)
                         .bind(Option::<String>::None)
                         .bind(Option::<String>::None)
+                        .bind(Option::<String>::None)
                         .bind(Option::<i64>::None)
                         .bind(readable.clone())
                         .bind(PAGE)
