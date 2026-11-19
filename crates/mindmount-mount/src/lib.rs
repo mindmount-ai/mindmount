@@ -30,7 +30,9 @@ mod test_support;
 pub mod workdir;
 
 pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr, StatFs};
-pub use config::{ConfigError, EntryOwner, MountConfig, MountSettings};
+pub use config::{
+    Backend, ConfigError, DEFAULT_NFS_SAVE_IDLE, EntryOwner, MountConfig, MountSettings, Os,
+};
 pub use content::{RANGE_BYTES, RANGES_PER_CHUNK};
 pub use core::{MountCore, ShutdownReport};
 pub use errno::Errno;

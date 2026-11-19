@@ -69,8 +69,14 @@ impl MountCore {
 
     pub(crate) fn check_create_name(&self, parent: &FsPath, name: &str) -> Result<(), Errno> {
         let config = &self.inner.config;
-        match check_new_name(&config.rejected_names, &config.root, parent, name) {
-            NameCheck::Allowed => Ok(()),
+        match check_new_name(
+            &config.rejected_names,
+            &config.local_only_names,
+            &config.root,
+            parent,
+            name,
+        ) {
+            NameCheck::Allowed | NameCheck::LocalOnly => Ok(()),
             NameCheck::Rejected | NameCheck::Reserved => Err(Errno::EPERM),
             NameCheck::TooLong => Err(Errno::ENAMETOOLONG),
         }
