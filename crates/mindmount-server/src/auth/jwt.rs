@@ -777,25 +777,16 @@ mod tests {
 
     /// A token signed like `mint_token`'s, with a `nbf` claim (which `mint_token` never sets).
     fn token_not_before(private_pem: &str, not_before: i64) -> String {
-        let claims = serde_json::json!({
-            "iss": ISSUER, "aud": AUDIENCE, "exp": now() + 3600, "nbf": not_before,
-            "sub": "user_1", "tenant": "acme", "scope": "fs:read",
-        });
-        let key = jsonwebtoken::EncodingKey::from_ed_pem(private_pem.as_bytes()).unwrap();
-        jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::EdDSA), &claims, &key).unwrap()
+        token_with(
+            private_pem,
+            serde_json::json!({"exp": now() + 3600, "nbf": not_before}),
+        )
     }
 
     #[tokio::test]
     async fn an_exp_past_the_clock_is_refused_like_an_invalid_token() {
         let keys = generate_keypair();
-        let claims = serde_json::json!({
-            "iss": ISSUER, "aud": AUDIENCE, "exp": u64::MAX,
-            "sub": "user_1", "tenant": "acme", "scope": "fs:read",
-        });
-        let key = jsonwebtoken::EncodingKey::from_ed_pem(keys.private_pem.as_bytes()).unwrap();
-        let token =
-            jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::EdDSA), &claims, &key)
-                .unwrap();
+        let token = token_with(&keys.private_pem, serde_json::json!({"exp": u64::MAX}));
         let auth = authenticator(&keys.public_pem, AUDIENCE);
         assert_eq!(rejection(&auth, &bearer(&token)).await, INVALID_TOKEN);
     }
