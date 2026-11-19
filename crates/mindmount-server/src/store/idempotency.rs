@@ -23,17 +23,17 @@ use crate::store::operation::Operation;
 /// retention: `recall` no longer replays it, so it is free and names this operation. A key
 /// recorded after it updates nothing, and the operation is refused.
 pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
-     (tenant_id, key, actor, operation, paths, status, body)
+     (tenant_id, key, principal, operation, paths, status, body)
  VALUES ($1, $2, $3, $4, $5, $6, $7)
  ON CONFLICT (tenant_id, key) DO UPDATE
-   SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
+   SET principal = EXCLUDED.principal, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
        status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
    WHERE idempotency_keys.created_at <= $8";
 
 /// `$6` is the oldest `created_at` still replayed, computed first and bound (row-level
 /// security index rule).
 pub const RECALL_SQL: &str = "SELECT status AS outcome, body FROM idempotency_keys
- WHERE tenant_id = $1 AND key = $2 AND actor = $3 AND operation = $4 AND paths = $5
+ WHERE tenant_id = $1 AND key = $2 AND principal = $3 AND operation = $4 AND paths = $5
    AND created_at > $6";
 
 /// A row of `RECALL_SQL`: the stored outcome code and the recorded body.
@@ -189,7 +189,7 @@ pub async fn remember(
     let recorded = sqlx::query(REMEMBER_SQL)
         .bind(tenant)
         .bind(key)
-        .bind(&request.actor)
+        .bind(&request.principal)
         .bind(keyed.name())
         .bind(keyed.stored_paths())
         .bind(outcome.stored())
@@ -254,7 +254,7 @@ pub fn check_keys_recorded(recorded: u64, expected: usize) -> AppResult<()> {
 #[derive(Deserialize)]
 pub(crate) struct RecordedRow {
     key: Uuid,
-    actor: String,
+    principal: String,
     operation: String,
     paths: Vec<String>,
     outcome: i16,
@@ -287,12 +287,17 @@ impl RecordedKeys {
         }
     }
 
-    /// What `key` means for `actor`'s `keyed` operation.
-    pub fn state(&self, key: Uuid, actor: &str, keyed: KeyedOperation<'_>) -> AppResult<KeyState> {
+    /// What `key` means for `principal`'s `keyed` operation.
+    pub fn state(
+        &self,
+        key: Uuid,
+        principal: &str,
+        keyed: KeyedOperation<'_>,
+    ) -> AppResult<KeyState> {
         let Some(row) = self.rows.get(&key) else {
             return Ok(KeyState::Free);
         };
-        let same = row.actor == actor
+        let same = row.principal == principal
             && row.operation == keyed.name()
             && row.paths == keyed.stored_paths();
         if !same {
@@ -333,7 +338,7 @@ pub async fn recall(
     let row: Option<RecalledRow> = sqlx::query_as(RECALL_SQL)
         .bind(op.tenant)
         .bind(key)
-        .bind(&op.ctx.actor)
+        .bind(&op.ctx.principal)
         .bind(keyed.name())
         .bind(keyed.stored_paths())
         .bind(cutoff)

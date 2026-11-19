@@ -1,8 +1,7 @@
 use crate::common;
 
 use common::{
-    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, reset_statements_of, spawn_counting,
-    statements_of,
+    Actor, READ_WRITE_SCOPES, TestApp, reset_statements_of, spawn_counting, statements_of,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
@@ -292,7 +291,8 @@ async fn listing_through_an_unreadable_link_is_not_found() {
 
 #[tokio::test]
 async fn links_to_targets_outside_the_token_paths_are_not_listed() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let admin = app.with_token(&issuer.admin_token(&app.tenant));
     admin.seed_text("/me/target/a.md", "x").await;
     admin.seed_text("/projects/p1/t.md", "x").await;
@@ -367,7 +367,8 @@ fn refused(status: u16) -> StatAnswer {
 /// Guards the answers of `stat` for every kind of path, whatever the queries behind them.
 #[tokio::test]
 async fn stat_answers_for_each_kind_of_path() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let admin = app.with_token(&issuer.admin_token(&app.tenant));
     for path in [
         "/docs/a.md",
@@ -571,7 +572,8 @@ async fn a_hidden_link_never_reveals_a_folder_with_readable_content() {
 
 #[tokio::test]
 async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     hidden_and_visible_links_to_a_partly_shared_folder(&app).await;
     let narrow = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/hid"]));
     let wide = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/pub", "/shared"]));

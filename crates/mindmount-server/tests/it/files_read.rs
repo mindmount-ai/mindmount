@@ -246,7 +246,8 @@ async fn a_hidden_link_never_reveals_a_folder_behind_it() {
 
 #[tokio::test]
 async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     share_folder_with_alice(&app).await;
     app.db_make_carrier("/hid", &[("user", "bob", true, true)])
         .await;

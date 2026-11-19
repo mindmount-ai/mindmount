@@ -334,7 +334,8 @@ async fn changes_keep_the_recorded_and_current_carrier_rule() {
 
 #[tokio::test]
 async fn token_paths_apply_to_versions_for_admins_too() {
-    let (app, jwt) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let jwt = app.issuer();
     let admin = app.with_token(&jwt.admin_token(&app.tenant));
     let policy = admin
         .request(Method::PUT, ANCHORS)
@@ -373,8 +374,9 @@ async fn purge_rows_are_admin_only() {
     let app = TestApp::spawn().await;
     seed(&app, "/docs/a.md", "x").await;
     app.owner_sql(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-         SELECT $1, gen_random_uuid(), id, 'purge', '/docs', acl_node_id, 'root'
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
+         SELECT $1, gen_random_uuid(), id, 'purge', '/docs', acl_node_id, 'root', 'root'
          FROM nodes WHERE tenant_id = $1 AND path = '/'",
     )
     .await;

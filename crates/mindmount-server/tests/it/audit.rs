@@ -12,7 +12,7 @@ async fn records_changes() {
     let app = TestApp::spawn().await;
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let request = RequestContext::new(&Caller::root(), Some(serde_json::json!({"k": "v"})));
+    let request = RequestContext::new(&Caller::root(), "claude-code");
     let path = FsPath::parse("/a.md").unwrap();
     let node = NodeId::new_v4();
     let carrier_id = CarrierId::new_v4();
@@ -34,12 +34,15 @@ async fn records_changes() {
     .await
     .unwrap();
 
-    let (op, actor, context): (String, String, serde_json::Value) =
-        sqlx::query_as("SELECT op, actor, context FROM changes WHERE id = $1")
+    let (op, principal, actor, context): (String, String, String, Option<serde_json::Value>) =
+        sqlx::query_as("SELECT op, principal, actor, context FROM changes WHERE id = $1")
             .bind(change_id)
             .fetch_one(&mut *tx)
             .await
             .unwrap();
-    assert_eq!((op.as_str(), actor.as_str()), ("create", "root"));
-    assert_eq!(context["k"], "v");
+    assert_eq!(
+        (op.as_str(), principal.as_str(), actor.as_str()),
+        ("create", "root", "claude-code")
+    );
+    assert_eq!(context, None);
 }

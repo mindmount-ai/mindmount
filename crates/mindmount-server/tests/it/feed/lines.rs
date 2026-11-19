@@ -520,9 +520,10 @@ async fn acl_policy_and_purge_rows_give_no_content_lines() {
     set_acl(&app, "/p/d", &["alice"]).await;
     put_anchor(&app, "/p/anchor").await;
     app.owner_sql(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
          VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'purge', '/p/d/f.md',
-                 gen_random_uuid(), 'test')",
+                 gen_random_uuid(), 'test', 'test')",
     )
     .await;
     let outcome = feed.check().await;
@@ -911,8 +912,8 @@ const SEED_BURST_SQL: &str = "
                'x', sha256('x'::bytea), 1, 's', 's'
         FROM generate_series(1, $2) i CROSS JOIN generate_series(1, $3) j
         RETURNING tenant_id, id, path, acl_node_id)
-    INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-    SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's' FROM files";
+    INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, principal, actor)
+    SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's', 's' FROM files";
 
 /// The burst's statement timeout. Longer than the 1 s of production: on a loaded CI runner,
 /// with the other tests of this binary running, the burst's check took 6 s where it takes

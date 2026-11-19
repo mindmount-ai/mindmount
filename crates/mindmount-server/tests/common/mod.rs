@@ -14,8 +14,9 @@ use mindmount_proto::error::{ApiError, ErrorCode};
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
-use mindmount_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
+use mindmount_proto::wire::TENANT_HEADER;
 use mindmount_server::app::AppState;
+use mindmount_server::auth::ROOT_PRINCIPAL;
 use mindmount_server::config::Config;
 use mindmount_server::store::ids::TenantId;
 use reqwest::Method;
@@ -25,7 +26,9 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 #[allow(unused_imports)] // each test binary uses a different part of the re-exports
-pub use mindmount_testkit::{ADMIN_SCOPES, JwtIssuer, READ_WRITE_SCOPES, TestServer, env, p};
+pub use mindmount_testkit::{
+    ADMIN_SCOPES, JwtIssuer, READ_WRITE_SCOPES, TestServer, TokenSpec, env, p,
+};
 
 /// Owner SQL runs one statement or one transaction at a time.
 pub const OWNER_POOL_MAX_CONNECTIONS: u32 = 1;
@@ -53,6 +56,7 @@ impl Deref for TestApp {
 }
 
 impl TestApp {
+    /// A server in JWT mode with a fresh signing key: the actors send tokens it signs.
     pub async fn spawn() -> Self {
         Self::spawn_with(|_| {}).await
     }
@@ -71,12 +75,9 @@ impl TestApp {
         Self::from_server(self.server.spawn_instance().await)
     }
 
-    /// A TestApp in JWT mode with a fresh signing key. The open-mode `root()` and `user()`
-    /// actors do not authenticate here: set data up through an admin token or the `db_*`
-    /// helpers.
-    pub async fn spawn_jwt() -> (Self, JwtIssuer) {
-        let (server, issuer) = TestServer::spawn_jwt().await;
-        (Self::from_server(server), issuer)
+    /// A server in open mode, where only `root()` acts (no identity, only the tenant header).
+    pub async fn spawn_open() -> Self {
+        Self::from_server(TestServer::spawn_open().await)
     }
 
     pub fn from_server(server: TestServer) -> Self {
@@ -91,36 +92,37 @@ impl TestApp {
         format!("{}{}", self.base_url, path)
     }
 
-    /// Root in this test's tenant (open mode, no identity headers).
+    /// Root in this test's tenant: `sub: root` with `fs:admin`, so the ACL does not apply.
     pub fn root(&self) -> Actor<'_> {
-        Actor {
-            app: self,
-            principal: None,
-            scope: None,
-            bearer: None,
-        }
+        self.actor(ROOT_PRINCIPAL, ADMIN_SCOPES)
     }
 
+    /// `principal` with `fs:read fs:write`.
     pub fn user(&self, principal: &str) -> Actor<'_> {
+        assert!(self.is_signed(), "open mode is root only");
+        self.actor(principal, READ_WRITE_SCOPES)
+    }
+
+    fn actor(&self, principal: &str, scope: &str) -> Actor<'_> {
         Actor {
             app: self,
-            principal: Some(principal.to_owned()),
-            scope: None,
+            principal: principal.to_owned(),
+            scope: scope.to_owned(),
+            act: None,
             bearer: None,
         }
     }
 
-    /// The caller `token` names (JWT mode, see `spawn_jwt`).
+    /// The caller `token` names, sent as it is: the token is the whole identity, so `.act()`
+    /// is refused and `.scope()` has no effect.
     pub fn with_token(&self, token: &str) -> Actor<'_> {
         Actor {
-            app: self,
-            principal: None,
-            scope: None,
             bearer: Some(token.to_owned()),
+            ..self.actor("", "")
         }
     }
 
-    /// A request authenticated with `token` (JWT mode, see `spawn_jwt`).
+    /// A request authenticated with `token`.
     pub fn bearer(&self, token: &str, method: Method, url_path: &str) -> reqwest::RequestBuilder {
         self.with_token(token).request(method, url_path)
     }
@@ -318,34 +320,57 @@ impl TestApp {
     }
 }
 
+/// One caller. Each request carries a bearer token: the one given to `with_token`, or one
+/// minted for `principal`, `scope` and `act`.
 pub struct Actor<'a> {
     app: &'a TestApp,
-    principal: Option<String>,
-    scope: Option<String>,
-    /// A JWT (JWT mode, see `TestApp::spawn_jwt`). It is the whole identity, so no open-mode
-    /// header is sent with it.
+    principal: String,
+    scope: String,
+    act: Option<String>,
     bearer: Option<String>,
 }
 
 impl Actor<'_> {
     pub fn scope(mut self, scope: &str) -> Self {
-        self.scope = Some(scope.to_owned());
+        self.scope = scope.to_owned();
+        self
+    }
+
+    /// Acts through `name`: the token's `act` claim.
+    pub fn act(mut self, name: &str) -> Self {
+        self.act = Some(name.to_owned());
         self
     }
 
     pub fn request(&self, method: Method, url_path: &str) -> reqwest::RequestBuilder {
         let builder = self.app.client.request(method, self.app.url(url_path));
         if let Some(token) = &self.bearer {
+            debug_assert!(
+                self.act.is_none(),
+                "a token actor ignores act: the token is the whole identity"
+            );
             return builder.bearer_auth(token);
         }
-        let mut builder = builder.header(TENANT_HEADER, &self.app.tenant);
-        if let Some(principal) = &self.principal {
-            builder = builder.header(PRINCIPAL_HEADER, principal);
+        if !self.app.is_signed() {
+            assert!(
+                self.principal == ROOT_PRINCIPAL
+                    && self.scope == ADMIN_SCOPES
+                    && self.act.is_none(),
+                "open mode is root only"
+            );
+            return builder.header(TENANT_HEADER, &self.app.tenant);
         }
-        if let Some(scope) = &self.scope {
-            builder = builder.header(SCOPE_HEADER, scope);
-        }
-        builder
+        let token = self.app.issuer().token_for(
+            &self.app.tenant,
+            &TokenSpec {
+                subject: &self.principal,
+                scope: &self.scope,
+                groups: &[],
+                paths: None,
+                act: self.act.as_deref(),
+            },
+        );
+        builder.bearer_auth(token)
     }
 
     pub fn file_url(fs_path: &str) -> String {

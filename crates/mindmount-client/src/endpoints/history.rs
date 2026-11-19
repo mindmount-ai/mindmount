@@ -23,20 +23,24 @@ pub enum VersionsTarget {
 }
 
 impl Client {
-    /// One page of the change log for `path` (its subtree with `recursive`), newest first.
+    /// One page of the change log for `path` (its subtree with `recursive`), newest first, only
+    /// the changes made under `principal` and done by `actor` when given.
     /// Retried on transient failures, within `search_timeout`.
     pub async fn changes(
         &self,
         path: &FsPath,
         recursive: bool,
         limit: Option<usize>,
+        principal: Option<&str>,
+        actor: Option<&str>,
     ) -> Result<ChangesResponse> {
         let query = ChangesQuery {
             path: path.clone(),
             recursive,
             since: None,
             until: None,
-            actor: None,
+            principal: principal.map(str::to_owned),
+            actor: actor.map(str::to_owned),
             op: None,
             cursor: None,
             limit,

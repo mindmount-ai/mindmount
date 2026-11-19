@@ -130,7 +130,8 @@ async fn unset_settings_read_back_as_null_and_a_put_replaces_them() {
 
 #[tokio::test]
 async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let limited = issuer.token(&app.tenant, "admin", "fs:admin", Some(&["/a"]));
     let put = |token: &str| {
         app.with_token(token)
@@ -157,21 +158,30 @@ async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
     assert_eq!(put(&unrestricted).await.unwrap().status(), 200);
 }
 
-/// Who changed which tenant setting is in the log (owner decision B-37: a log line, no
-/// audit row).
+/// Who changed which tenant setting, principal and actor, is in the log (owner decision B-37:
+/// a log line, no audit row).
 #[tokio::test]
 async fn a_settings_change_is_logged() {
     let app = TestApp::spawn().await;
     let change = inline_limit(3);
     let (_guard, logs) = common::logs::capture();
-    assert_eq!(put_settings(&app, &change).await.status(), 200);
+    let response = app
+        .root()
+        .act("claude-code")
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&change)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
     let log = logs.text();
     let line = log
         .lines()
         .find(|line| line.contains("tenant settings changed"));
     let line = line.unwrap_or_else(|| panic!("{log}"));
     assert!(line.contains("inline_max_bytes: Some(3)"), "{line}");
-    assert!(line.contains("actor=\"root\""), "{line}");
+    assert!(line.contains("principal=\"root\""), "{line}");
+    assert!(line.contains("actor=\"claude-code\""), "{line}");
 }
 
 async fn put_settings(app: &TestApp, settings: &TenantSettings) -> reqwest::Response {
@@ -246,9 +256,16 @@ async fn a_settings_swap_against_replaced_json_is_refused() {
     let (_, read) = settings::get_stored(&app.state.db, tenant).await.unwrap();
     assert_eq!(put_settings(&app, &inline_limit(10)).await.status(), 200);
 
-    let refused = settings::put(&app.state, tenant, "root", &inline_limit(20), Some(&read))
-        .await
-        .unwrap_err();
+    let refused = settings::put(
+        &app.state,
+        tenant,
+        "root",
+        "root",
+        &inline_limit(20),
+        Some(&read),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, ErrorCode::VersionConflict);
     assert_eq!(refused.message, SETTINGS_CHANGED);
     assert_eq!(stored_settings(&app).await, inline_limit(10));

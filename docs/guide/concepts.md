@@ -21,4 +21,6 @@ mindmount is a multi-tenant file service for AI agents. Files, folders and links
 - **Audit log**: every change is in the audit log (`/v1/changes`). A `/v1/changes` query
   runs under the search time budget (`limits.search_time_budget_ms`, 10 s): a recursive query
   over a huge tree that runs out answers 503 with `Retry-After`; narrow it with `since`,
-  `until`, `actor`, `op` or a smaller `path`.
+  `until`, `principal`, `actor`, `op` or a smaller `path`. Each change records the principal
+  (the token's `sub`) and the actor (its `act.sub`, else the principal); see
+  [Authentication](authentication.md#who-did-what).

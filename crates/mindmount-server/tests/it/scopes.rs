@@ -1,15 +1,16 @@
 //! Token scopes: every route answers a token that lacks the scope it needs with `403
-//! forbidden`, in JWT mode and in open mode with identity headers. The suite fails when a
-//! route registered in `api::routes` has no row.
+//! forbidden`. The suite fails when a route registered in `api::routes` has no row.
 
+use crate::batch::{BatchForm, item_statuses, items_json, put_json, send_batch};
 use crate::common;
 
 use std::collections::BTreeSet;
 
 use common::{Actor, READ_WRITE_SCOPES, TestApp, routed_operations};
+use mindmount_proto::api::{AclEntry, MoveRequest, PrincipalType, SetAclRequest};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, NodeId, Version};
-use mindmount_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
+use mindmount_proto::types::EntryMeta;
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -196,25 +197,12 @@ fn every_routed_operation_has_a_scope_case() {
 
 #[tokio::test]
 async fn jwt_tokens_lacking_the_scope_are_forbidden() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     for case in all_cases() {
         let token = issuer.token(&app.tenant, SUBJECT, case.lacking_token_scope, None);
         let request = case.apply(app.bearer(&token, case.method.clone(), &case.url));
         assert_forbidden(&case, request).await;
-    }
-}
-
-#[tokio::test]
-async fn open_mode_identities_lacking_the_scope_are_forbidden() {
-    let app = TestApp::spawn().await;
-    for case in all_cases() {
-        let request = app
-            .client
-            .request(case.method.clone(), app.url(&case.url))
-            .header(TENANT_HEADER, &app.tenant)
-            .header(PRINCIPAL_HEADER, SUBJECT)
-            .header(SCOPE_HEADER, case.lacking_token_scope);
-        assert_forbidden(&case, case.apply(request)).await;
     }
 }
 
@@ -227,7 +215,8 @@ async fn error_of(request: RequestBuilder) -> (StatusCode, Value) {
 /// A file write checks the scope before the path; a file read parses the path first.
 #[tokio::test]
 async fn a_bad_file_path_and_a_missing_scope_answer_as_before() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let reader = issuer.token(&app.tenant, SUBJECT, READ_ONLY, None);
     let writer = issuer.token(&app.tenant, SUBJECT, WRITE_ONLY, None);
 
@@ -246,7 +235,8 @@ async fn a_bad_file_path_and_a_missing_scope_answer_as_before() {
 #[tokio::test]
 async fn a_rejected_token_is_verified_once_per_request() {
     let (_guard, logs) = common::logs::capture();
-    let (app, issuer) = common::TestApp::spawn_jwt().await;
+    let app = common::TestApp::spawn().await;
+    let issuer = app.issuer();
     let expired = issuer.expired_token(&app.tenant, "alice", common::ADMIN_SCOPES);
     let response = app
         .bearer(&expired, Method::GET, "/v1/tenant/settings")
@@ -262,10 +252,10 @@ async fn a_rejected_token_is_verified_once_per_request() {
     );
 }
 
-/// Open mode without identity headers is root and holds every scope.
+/// Open mode is root and holds every scope.
 #[tokio::test]
 async fn open_mode_without_identity_is_root() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_open().await;
     let response = app
         .root()
         .request(Method::GET, "/v1/tenant/settings")
@@ -276,7 +266,7 @@ async fn open_mode_without_identity_is_root() {
     assert_eq!(app.root().put_text(FILE_PATH, "x").await.status(), 201);
 }
 
-/// The status of each history route for an open-mode caller holding only `scope`, with a
+/// The status of each history route for a caller holding only `scope`, with a
 /// file at `FILE_PATH`.
 async fn history_statuses(app: &TestApp, scope: &str) -> Vec<(String, StatusCode)> {
     let mut statuses = Vec::new();
@@ -297,6 +287,141 @@ async fn assert_history_statuses(scope: &str, expected: StatusCode) {
     for (operation, status) in history_statuses(&app, scope).await {
         assert_eq!(status, expected, "{scope}: {operation}");
     }
+}
+
+/// The actor names who acted for the principal; access is the principal's alone.
+#[tokio::test]
+async fn act_never_changes_access() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/r/f.md", "x").await;
+    app.restrict("/r", "alice").await;
+
+    let through_agent = app
+        .user("alice")
+        .act("claude-code")
+        .get_file("/r/f.md")
+        .await;
+    assert_eq!(through_agent.status(), StatusCode::OK);
+
+    common::assert_refused(
+        app.user("bob").act("alice").get_file("/r/f.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        app.user("bob").get_file("/r/f.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+
+    let write_through_agent = app
+        .user("alice")
+        .act("claude-code")
+        .put_text("/r/f.md", "y")
+        .await;
+    assert!(write_through_agent.status().is_success());
+    common::assert_refused(
+        app.user("bob").put_text("/r/f.md", "z").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        app.user("bob").act("alice").put_text("/r/f.md", "z").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+}
+
+/// The node and ACL columns name who is accountable, the principal, never the agent.
+#[tokio::test]
+async fn act_tokens_record_the_principal_on_nodes() {
+    let app = TestApp::spawn().await;
+    app.user("alice")
+        .act("claude-code")
+        .seed_text("/n.md", "x")
+        .await;
+    let meta: EntryMeta = app.root().stat("/n.md").await.json().await.unwrap();
+    assert_eq!(meta.created_by.as_deref(), Some("alice"));
+    assert_eq!(meta.modified_by.as_deref(), Some("alice"));
+
+    let entries = SetAclRequest {
+        path: common::p("/n.md"),
+        entries: vec![AclEntry {
+            principal_type: PrincipalType::User,
+            principal_id: "bob".to_owned(),
+            can_read: true,
+            can_write: false,
+        }],
+    };
+    let response = app
+        .root()
+        .act("claude-code")
+        .request(Method::PUT, "/v1/acl")
+        .json(&entries)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let granted_by: Vec<String> = sqlx::query_scalar(
+        "SELECT granted_by FROM acl_entries WHERE tenant_id = $1 AND principal_id = 'bob'",
+    )
+    .bind(app.tenant_id().await)
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(granted_by, ["root"]);
+}
+
+/// The statements that write many change rows at once, a move (`record_changes`) and a keyed
+/// batch put (`record_changes_and_keys`), keep the principal and the actor apart.
+#[tokio::test]
+async fn bulk_change_statements_keep_principal_and_actor_apart() {
+    let app = TestApp::spawn().await;
+    let agent = || app.user("alice").act("claude-code");
+    agent().seed_text("/m.md", "x").await;
+    let moved = agent()
+        .move_path(&MoveRequest {
+            from: common::p("/m.md"),
+            to: common::p("/moved.md"),
+            overwrite: false,
+            target_if_match: None,
+        })
+        .await;
+    assert_eq!(moved.status(), StatusCode::OK);
+    let mut put = put_json("/batch.md", "b");
+    put["key"] = Uuid::new_v4().to_string().into();
+    let form = BatchForm::new(items_json(vec![put])).part("b", "x");
+    assert_eq!(item_statuses(send_batch(agent(), form).await).await, [201]);
+
+    let recorded: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT op, principal, actor FROM changes
+         WHERE tenant_id = $1 AND path IN ('/moved.md', '/batch.md') ORDER BY id",
+    )
+    .bind(app.tenant_id().await)
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    let expected = |op: &str| (op.to_owned(), "alice".to_owned(), "claude-code".to_owned());
+    assert_eq!(recorded, [expected("move"), expected("create")]);
+}
+
+/// Open mode has no token: root is both the principal and the actor.
+#[tokio::test]
+async fn open_mode_records_root_as_principal_and_actor() {
+    let app = TestApp::spawn_open().await;
+    assert_eq!(app.root().put_text("/o.md", "x").await.status(), 201);
+    let recorded: (String, String) = sqlx::query_as(
+        "SELECT principal, actor FROM changes WHERE tenant_id = $1 AND path = '/o.md'",
+    )
+    .bind(app.tenant_id().await)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(recorded, ("root".to_owned(), "root".to_owned()));
 }
 
 #[tokio::test]

@@ -552,14 +552,12 @@ impl LinkLimits {
     }
 }
 
-/// File metadata (the header on upload and the `metadata` endpoint) and the audit context
-/// header.
+/// File metadata (the header on upload and the `metadata` endpoint).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct MetadataLimits {
     pub metadata_header_max_bytes: usize,
     pub metadata_max_bytes: usize,
-    pub context_header_max_bytes: usize,
 }
 
 impl Default for MetadataLimits {
@@ -567,7 +565,6 @@ impl Default for MetadataLimits {
         Self {
             metadata_header_max_bytes: 4 * KIB,
             metadata_max_bytes: 64 * KIB,
-            context_header_max_bytes: KIB,
         }
     }
 }
@@ -964,7 +961,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 34] = [
+        const KEYS: [&str; 33] = [
             "max_file_bytes",
             "inline_max_bytes",
             "edit_blob_max_bytes",
@@ -974,7 +971,6 @@ mod tests {
             "upload_chunks_in_flight",
             "max_link_hops",
             "metadata_header_max_bytes",
-            "context_header_max_bytes",
             "max_inline_setting",
             "metadata_max_bytes",
             "batch_max_paths",
@@ -1017,31 +1013,30 @@ mod tests {
             assert_eq!(limits.upload.upload_chunks_in_flight, 107);
             assert_eq!(limits.links.max_link_hops, 108);
             assert_eq!(limits.metadata.metadata_header_max_bytes, 109);
-            assert_eq!(limits.metadata.context_header_max_bytes, 110);
-            assert_eq!(limits.tenant_defaults.max_inline_setting, 111);
-            assert_eq!(limits.metadata.metadata_max_bytes, 112);
-            assert_eq!(limits.batch.batch_max_paths, 113);
-            assert_eq!(limits.search.search_link_depth, 114);
-            assert_eq!(limits.search.search_max_scopes, 115);
-            assert_eq!(limits.search.glob_max, 116);
-            assert_eq!(limits.search.glob_default, 117);
-            assert_eq!(limits.search.search_time_budget, Duration::from_millis(118));
-            assert_eq!(limits.search.grep_max, 119);
-            assert_eq!(limits.search.grep_default, 120);
-            assert_eq!(limits.search.grep_max_scan_bytes, 121);
-            assert_eq!(limits.search.grep_max_context, 122);
-            assert_eq!(limits.search.regex_size_limit, 123);
-            assert_eq!(limits.listing.tree_default_depth, 124);
-            assert_eq!(limits.listing.tree_max_depth, 125);
-            assert_eq!(limits.listing.tree_per_dir, 126);
-            assert_eq!(limits.listing.tree_max_entries, 127);
-            assert_eq!(limits.database.db_max_connections, 128);
-            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(129));
-            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(130));
-            assert_eq!(limits.batch.buffered_body_concurrency, 131);
-            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(132));
-            assert_eq!(limits.listing.max_subtree_nodes, 133);
-            assert_eq!(limits.history.max_restore_files, 134);
+            assert_eq!(limits.tenant_defaults.max_inline_setting, 110);
+            assert_eq!(limits.metadata.metadata_max_bytes, 111);
+            assert_eq!(limits.batch.batch_max_paths, 112);
+            assert_eq!(limits.search.search_link_depth, 113);
+            assert_eq!(limits.search.search_max_scopes, 114);
+            assert_eq!(limits.search.glob_max, 115);
+            assert_eq!(limits.search.glob_default, 116);
+            assert_eq!(limits.search.search_time_budget, Duration::from_millis(117));
+            assert_eq!(limits.search.grep_max, 118);
+            assert_eq!(limits.search.grep_default, 119);
+            assert_eq!(limits.search.grep_max_scan_bytes, 120);
+            assert_eq!(limits.search.grep_max_context, 121);
+            assert_eq!(limits.search.regex_size_limit, 122);
+            assert_eq!(limits.listing.tree_default_depth, 123);
+            assert_eq!(limits.listing.tree_max_depth, 124);
+            assert_eq!(limits.listing.tree_per_dir, 125);
+            assert_eq!(limits.listing.tree_max_entries, 126);
+            assert_eq!(limits.database.db_max_connections, 127);
+            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(128));
+            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(129));
+            assert_eq!(limits.batch.buffered_body_concurrency, 130);
+            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(131));
+            assert_eq!(limits.listing.max_subtree_nodes, 132);
+            assert_eq!(limits.history.max_restore_files, 133);
             Ok(())
         });
     }

@@ -15,16 +15,13 @@ pub(crate) mod write;
 
 use crate::common;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p};
+use common::{ADMIN_SCOPES, Actor, TestApp, p};
 use mindmount_proto::api::{
     AclEntry, ChangesResponse, CreateLinkRequest, EditRequest, MoveRequest, PrincipalType,
     SetAclRequest,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::types::ChangeOp;
-use mindmount_proto::wire::CONTEXT_HEADER;
 use mindmount_server::store::access::OUTSIDE_PATHS;
 use reqwest::Method;
 
@@ -98,6 +95,51 @@ async fn file_and_folder_logs_newest_first_including_moves() {
     );
     assert_eq!(folder.changes[0].path.as_ref().unwrap().as_str(), "/g/a.md");
     assert!(!folder.changes[0].redacted);
+}
+
+/// The change log, as the root, for `/q` and below with these extra filters.
+async fn q_changes_filtered(app: &TestApp, filters: &[(&str, &str)]) -> ChangesResponse {
+    let mut query = vec![("path", "/q"), ("recursive", "true")];
+    query.extend_from_slice(filters);
+    let response = app
+        .root()
+        .request(Method::GET, "/v1/changes")
+        .query(&query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn changes_filter_by_principal_and_actor() {
+    let app = TestApp::spawn().await;
+    app.user("alice").seed_text("/q/a.md", "a").await;
+    app.user("alice")
+        .act("claude-code")
+        .seed_text("/q/b.md", "b")
+        .await;
+    app.user("bob").seed_text("/q/c.md", "c").await;
+
+    let by_principal = q_changes_filtered(&app, &[("principal", "alice")]).await;
+    assert_eq!(by_principal.changes.len(), 2);
+    let by_actor = q_changes_filtered(&app, &[("actor", "claude-code")]).await;
+    assert_eq!(by_actor.changes.len(), 1);
+    let both = q_changes_filtered(&app, &[("principal", "alice"), ("actor", "alice")]).await;
+    assert_eq!(both.changes.len(), 1);
+    assert_eq!(both.changes[0].path.as_ref().unwrap().as_str(), "/q/a.md");
+
+    let all = q_changes_filtered(&app, &[]).await;
+    assert_eq!(all.changes.len(), 3);
+    for change in &all.changes {
+        assert!(!change.principal.is_empty() && !change.actor.is_empty());
+    }
+    let agent = by_actor.changes[0].clone();
+    assert_eq!(
+        (agent.principal.as_str(), agent.actor.as_str()),
+        ("alice", "claude-code")
+    );
 }
 
 async fn changes_with_op_filter(app: &TestApp, op: &str) -> reqwest::Response {
@@ -239,10 +281,6 @@ async fn a_hidden_destination_does_not_select_the_move() {
     let moved = app
         .root()
         .request(Method::POST, "/v1/move")
-        .header(
-            CONTEXT_HEADER,
-            STANDARD.encode(r#"{"note":"to /team/y.md"}"#),
-        )
         .json(&body)
         .send()
         .await
@@ -259,16 +297,6 @@ async fn a_hidden_destination_does_not_select_the_move() {
         .find(|c| c.op == ChangeOp::Move)
         .unwrap();
     assert!(row.redacted);
-    assert!(
-        row.context.is_none(),
-        "a writer's context may name the hidden side"
-    );
-    let root_log = changes(app.root(), "/pub", true).await;
-    assert_eq!(
-        root_log.changes[0].context,
-        Some(serde_json::json!({"note": "to /team/y.md"})),
-        "root sees the writer's context"
-    );
 }
 
 #[tokio::test]
@@ -386,15 +414,16 @@ async fn changes_as(app: &TestApp, token: &str, query: &[(&str, &str)]) -> reqwe
 }
 
 /// A JWT app with an unrestricted admin token for setting things up.
-async fn jwt_app() -> (TestApp, JwtIssuer, String) {
-    let (app, jwt) = TestApp::spawn_jwt().await;
-    let admin = jwt.admin_token(&app.tenant);
-    (app, jwt, admin)
+async fn jwt_app() -> (TestApp, String) {
+    let app = TestApp::spawn().await;
+    let admin = app.issuer().admin_token(&app.tenant);
+    (app, admin)
 }
 
 #[tokio::test]
 async fn the_token_paths_fence_the_requested_and_the_physical_path() {
-    let (app, jwt, admin) = jwt_app().await;
+    let (app, admin) = jwt_app().await;
+    let jwt = app.issuer();
     put_as(&app, &admin, "/private/plan.md").await;
     put_as(&app, &admin, "/work/notes.md").await;
     let body = CreateLinkRequest {
@@ -434,7 +463,8 @@ async fn the_token_paths_fence_the_requested_and_the_physical_path() {
 
 #[tokio::test]
 async fn moves_from_outside_the_token_paths_redact_or_hide_the_outside_side() {
-    let (app, jwt, admin) = jwt_app().await;
+    let (app, admin) = jwt_app().await;
+    let jwt = app.issuer();
     put_as(&app, &admin, "/out/a.md").await;
     let body = MoveRequest {
         from: p("/out/a.md"),
@@ -465,7 +495,8 @@ async fn moves_from_outside_the_token_paths_redact_or_hide_the_outside_side() {
 
 #[tokio::test]
 async fn a_page_filtered_entirely_still_carries_a_cursor() {
-    let (app, jwt, admin) = jwt_app().await;
+    let (app, admin) = jwt_app().await;
+    let jwt = app.issuer();
     put_as(&app, &admin, "/work/keep.md").await;
     for i in 0..3 {
         let from = format!("/out/f{i}.md");
@@ -535,9 +566,10 @@ async fn the_change_log_query_is_bounded_by_the_time_budget() {
     .await;
     app.root().seed_text("/big/seed.md", "x").await;
     app.owner_sql(&format!(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
          SELECT $1, gen_random_uuid(), gen_random_uuid(), 'write', '/big/f' || i,
-                (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/'), 'seed'
+                (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/'), 'seed', 'seed'
          FROM generate_series(1, {LARGE_LOG_ROWS}) i"
     ))
     .await;

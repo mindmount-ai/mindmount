@@ -9,7 +9,7 @@ mod error;
 mod feed;
 mod transport;
 
-pub use auth::{Auth, OpenIdentity, OpenPrincipal};
+pub use auth::{Auth, OpenIdentity};
 pub use config::{ClientConfig, RetryPolicy};
 pub use endpoints::{
     BatchRequest, Download, Fetched, ReadBatchPage, SETTINGS_UPDATE_ATTEMPTS, VersionsTarget,

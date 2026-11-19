@@ -27,7 +27,7 @@ pub async fn insert_anchor(
     tenant: TenantId,
     physical: &FsPath,
     carrier_id: CarrierId,
-    actor: &str,
+    principal: &str,
 ) -> AppResult<NodeId> {
     sqlx::query_scalar(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
@@ -36,7 +36,7 @@ pub async fn insert_anchor(
     .bind(tenant)
     .bind(physical.as_str())
     .bind(carrier_id)
-    .bind(actor)
+    .bind(principal)
     .fetch_one(&mut *conn)
     .await
     .db("insert_anchor")
@@ -179,7 +179,7 @@ pub async fn put_anchor(
                             op.tenant,
                             &resolved.physical,
                             resolved.carrier_id,
-                            &op.ctx.actor,
+                            &op.ctx.principal,
                         )
                         .await?;
                         (id, true)

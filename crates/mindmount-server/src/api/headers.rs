@@ -6,14 +6,11 @@ use base64::engine::general_purpose::STANDARD;
 use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
-use mindmount_proto::wire::{CONTENT_HASH_HEADER, CONTEXT_HEADER};
+use mindmount_proto::wire::CONTENT_HASH_HEADER;
 
-use crate::app::AppState;
-use crate::auth::Caller;
 use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
-use crate::store::audit::RequestContext;
 use crate::store::ids::Sha256;
 use crate::store::media::guess_media_type;
 use crate::store::preconditions::Precondition;
@@ -23,20 +20,6 @@ const GENERIC_BINARY: &str = "application/octet-stream";
 const SHA256_DIGEST_PREFIX: &str = "sha-256=:";
 const ANY_ETAG: &str = "*";
 const WEAK_PREFIX: &str = "W/";
-
-/// The audit context for a mutating request, from the optional context header.
-pub fn request_context(
-    state: &AppState,
-    caller: &Caller,
-    headers: &HeaderMap,
-) -> AppResult<RequestContext> {
-    let context = json_header(
-        headers,
-        CONTEXT_HEADER,
-        state.config.limits.metadata.context_header_max_bytes,
-    )?;
-    Ok(RequestContext::new(caller, context))
-}
 
 /// RFC 9110 `If-Match`: `*` (a list holding `*` counts as `*`), or a list of entity tags.
 enum IfMatch {

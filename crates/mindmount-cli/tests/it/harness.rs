@@ -1,6 +1,6 @@
 use std::process::Stdio;
 
-use mindmount_testkit::{JwtIssuer, TestServer};
+use mindmount_testkit::TestServer;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
@@ -36,21 +36,20 @@ impl Ran {
 }
 
 impl Fs {
+    /// A server in open mode: the binary runs with `--tenant` and no token, as root.
     pub async fn open() -> Self {
         Self {
-            server: TestServer::spawn().await,
+            server: TestServer::spawn_open().await,
             token: None,
         }
     }
 
-    /// A server in JWT mode, and the issuer whose tokens it accepts (see `as_token`).
-    pub async fn jwt() -> (Self, JwtIssuer) {
-        let (server, issuer) = TestServer::spawn_jwt().await;
-        let fs = Self {
-            server,
+    /// A server in JWT mode; mint tokens with `server.issuer()` and run with `as_token`.
+    pub async fn signed() -> Self {
+        Self {
+            server: TestServer::spawn().await,
             token: None,
-        };
-        (fs, issuer)
+        }
     }
 
     pub fn as_token(&self, token: String) -> Self {

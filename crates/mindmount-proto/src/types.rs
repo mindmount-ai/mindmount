@@ -64,8 +64,8 @@ crate::names::wire_names!(ChangeOp, "change op", {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionKind {
-    /// A `write`, `edit` or append of an existing file; later saves by the same actor in the
-    /// same minute merge into it.
+    /// A `write`, `edit` or append of an existing file; later saves by the same principal and
+    /// actor in the same minute merge into it.
     Save,
     Create,
     Restore,

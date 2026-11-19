@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
+use common::{ADMIN_SCOPES, Actor, TestApp, assert_carrier_invariant, count};
 use mindmount_proto::api::{
     AclEntry, AnchorsResponse, HistorySetting, PrincipalType, PutAnchorRequest, SetAclRequest,
 };
@@ -110,7 +110,7 @@ async fn deleting_a_carrier_anchor_restores_inheritance() {
             &app,
             "SELECT count(*) FROM changes
              WHERE op = 'policy' AND path = '/team'
-               AND context = '{\"deleted\": true, \"caller_context\": null}'::jsonb"
+               AND context = '{\"deleted\": true}'::jsonb"
         )
         .await,
         1
@@ -136,7 +136,7 @@ async fn anchor_changes_write_policy_audit_rows() {
         (
             "SELECT count(*) FROM changes
              WHERE op = 'policy' AND context =
-                 '{\"caller_context\": null, \"history\": null, \"window_days\": null}'::jsonb",
+                 '{\"history\": null, \"window_days\": null}'::jsonb",
             2,
             "set",
         ),
@@ -240,7 +240,8 @@ async fn anchor_request(actor: &Actor<'_>, method: Method, path: &str) -> reqwes
 
 #[tokio::test]
 async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     app.db_insert_anchor("/secret").await;
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
@@ -377,7 +378,8 @@ async fn anchors_lists_policy_and_history_size() {
 
 #[tokio::test]
 async fn anchors_needs_admin() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let writer = issuer.token(&app.tenant, "writer", common::READ_WRITE_SCOPES, None);
     common::assert_refused(
         list_anchors(&app.with_token(&writer), "/", None, None).await,

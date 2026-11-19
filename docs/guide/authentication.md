@@ -34,14 +34,45 @@ How the server decides who a caller is: JWTs from issuers you trust, or open mod
   hs256_secret_env = "MINDMOUNT_ISSUER_SECRET"
   ```
 
-- **`none`** (open mode, development only). The caller is taken from headers:
-  `x-mindmount-tenant` (default `default`), `x-mindmount-principal`, `x-mindmount-groups`
-  (comma-separated) and `x-mindmount-scope`. Without a principal the request runs as root.
+- **`none`** (open mode, development only). The only input is the `x-mindmount-tenant` header
+  (default `default`). Every request runs as root.
 
-The repo's `docker-compose.yaml` runs the server in open mode for local use: requests without
-identity headers run as root in the `default` tenant. It also connects to Postgres as the table
+The repo's `docker-compose.yaml` runs the server in open mode for local use: every request
+runs as root in the `default` tenant. It also connects to Postgres as the table
 owner, so the server logs that row-level security is bypassed; production does not (see
 [Production setup](production.md#production-setup)).
+
+## Who did what
+
+Every change in the audit log names two things: the **principal**, the token's `sub` (whose
+permissions applied), and the **actor**, who did the work. With no delegation the actor is the
+principal. A token can name an actor with a signed `act` claim, in the RFC 8693 shape:
+
+```json
+{"tenant": "demo", "sub": "alice", "scope": "fs:read fs:write", "act": {"sub": "claude-code"}}
+```
+
+History then shows `alice via claude-code`, and `alice` when the two names are the same.
+
+- The server reads only `act.sub`. Other keys inside `act`, and a nested `act`, are ignored and
+  not stored. `act: null` is the same as no `act`. An `act` never grants or limits anything.
+- A name (`sub` or `act.sub`) must be 1 to 512 bytes, with no control characters and no
+  whitespace at either end. A validly signed token that breaks the rule gets `401` with
+  `token has an invalid sub claim: must be 1 to 512 bytes, with no control characters and no
+  whitespace at either end`, or `token has an invalid act claim: ` followed by that rule or by
+  `act must be an object with a string sub`. The message never holds the value.
+- The promise: **The log says whom the token was made for, not which program used it.** The
+  server sees a token, never the calling program. Give each agent its own credential (its own
+  mount, token file or sandbox) so the name means "this agent". Two agents that share a token
+  look the same.
+- There is no label a client can send: it would sit in the log like evidence and prove nothing.
+  Only the token issuer signs the actor.
+
+Two ways an issuer uses it:
+
+- **Platform:** `sub` is the agent, `groups` is its role, and `act` may name the run or the
+  responsible service.
+- **Organisation:** `sub` is the employee, with narrower `paths`, and `act` is the agent.
 
 ## Development tokens
 
@@ -63,6 +94,10 @@ export MINDMOUNT_TOKEN=$(mindmount-server token mint --key ./dev-keys/issuer.key
   --tenant demo --sub alice --scope "fs:read fs:write fs:admin")
 curl -H "Authorization: Bearer $MINDMOUNT_TOKEN" -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
 mindmount ls /docs                      # the CLI reads MINDMOUNT_TOKEN
+
+# a second token for the same user, made for an agent: the actor is claude-code
+mindmount-server token mint --key ./dev-keys/issuer.key --tenant demo --sub alice \
+  --scope "fs:read fs:write" --act claude-code
 ```
 
 A new tenant's root grants `tenant:*` read and write, so every token of the tenant with

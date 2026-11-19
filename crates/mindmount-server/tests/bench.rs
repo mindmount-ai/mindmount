@@ -260,7 +260,7 @@ async fn measure_batch_locks(
 #[tokio::test]
 #[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1"]
 async fn server_side_targets() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_open().await;
     app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
     app.owner_sql(&seed_files_sql(NEIGHBOUR_TENANTS, FILES_PER_NEIGHBOUR))
         .await;
@@ -520,8 +520,8 @@ const SEED_BURST_SQL: &str = "
               SELECT '/nm/pkg' || i || '/lib/r' || $2 || '-' || j || '.js'
               FROM generate_series(1, $3) i CROSS JOIN generate_series(1, $4) j) f
         RETURNING tenant_id, id, path, acl_node_id)
-    INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-    SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's' FROM files";
+    INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, principal, actor)
+    SELECT tenant_id, gen_random_uuid(), id, 'create', path, acl_node_id, 's', 's' FROM files";
 
 const ROWS_READ_METRIC: &str = "mindmount_feed_rows_read_total";
 /// The most rows a floor read asks for: as a check asks, one more than its default limit.
@@ -549,16 +549,16 @@ const SEED_READERS_SQL: &str =
                               can_read, can_write, granted_by)
      SELECT t, t, 'user', 'reader-' || t, true, false, 's' FROM unnest($1::uuid[]) t";
 const SEED_HISTORY_SQL: &str =
-    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-     SELECT t, gen_random_uuid(), t, 'write', '/', t, 's' FROM unnest($1::uuid[]) t";
+    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, principal, actor)
+     SELECT t, gen_random_uuid(), t, 'write', '/', t, 's', 's' FROM unnest($1::uuid[]) t";
 /// One transaction of change rows: (tenant, node, path); the carrier is the tenant's root.
 const INSERT_CHANGES_SQL: &str =
-    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-     SELECT t, gen_random_uuid(), n, 'write', p, t, 'bench'
+    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, principal, actor)
+     SELECT t, gen_random_uuid(), n, 'write', p, t, 'bench', 'bench'
      FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS r(t, n, p)";
 const SEED_LARGE_TENANT_SQL: &str =
-    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-     SELECT $1, gen_random_uuid(), $1, 'write', '/big/' || i, $1, 's'
+    "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, principal, actor)
+     SELECT $1, gen_random_uuid(), $1, 'write', '/big/' || i, $1, 's', 's'
      FROM generate_series(1, $2) i";
 
 /// A change row to write: tenant, node, path.
@@ -1476,7 +1476,7 @@ async fn cursor_fan_out(app: &TestApp) -> String {
 #[ignore = "benchmark: cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1 feed_check_cost"]
 async fn feed_check_cost() {
     mindmount_server::telemetry::metrics_handle();
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_open().await;
     let (tenants, writer_files) = seed_feed_tenants(&app).await;
     warm_feed_connections(&app).await;
 

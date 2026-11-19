@@ -114,17 +114,9 @@ pub mod bodies {
 }
 
 /// Parameters many operations share, defined once. A handler lists them in `params(..)`
-/// next to its own tuples, e.g. `params(FilePath, ContextHeader)`.
+/// next to its own tuples, e.g. `params(FilePath, IdempotencyHeader)`.
 pub mod params {
     use utoipa::IntoParams;
-
-    #[derive(IntoParams)]
-    #[into_params(parameter_in = Header)]
-    pub struct ContextHeader {
-        /// JSON audit context recorded with the change
-        #[param(rename = "x-mindmount-context")]
-        pub context: Option<String>,
-    }
 
     #[derive(IntoParams)]
     #[into_params(parameter_in = Header)]

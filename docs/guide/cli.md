@@ -38,7 +38,7 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 |---|---|---|
 | `grep [-i] [-F] [-l] [-c] [--include <glob>] <pattern> <path>` | `POST /v1/grep` | Search file contents. |
 | `glob <pattern> <path>` | `POST /v1/glob` | Find paths by glob. |
-| `history [-r] [-n <limit>] <path>` | `GET /v1/versions`, or `GET /v1/changes` | The versions of the file now at the path, following renames; for a folder (or with `-r`) the change log, with a notice when it is empty. |
+| `history [-r] [-n <limit>] [--principal <name>] [--actor <name>] <path>` | `GET /v1/versions`, or `GET /v1/changes` | The versions of the file now at the path, following renames; for a folder (or with `-r`) the change log, with a notice when it is empty. `--principal` or `--actor` always lists the change log, also for a file. The who-column prints `alice`, or `alice via claude-code` when the actor differs from the principal; `--json` prints both fields. |
 | `show <path> --at <moment>` | `GET /v1/files/{path}?at=`, or `GET /v1/list?at=` | A file's content as it was (to stdout), or a folder's listing as it was. |
 | `diff <path> --at <moment> [--to <moment>]` | two reads | A unified line diff of a text file between two moments (the second defaults to now); "binary files differ" for binary. Exit 0 same, 1 differ, 2 error. |
 | `restore <path> --at <moment> [--to <path>] [--overwrite] [--if-match <etag> \| --if-unchanged-since <change>]` | `POST /v1/restore` | Write a file or a folder back as it was, as new versions; prints what was written, returned and deleted. `--overwrite` is for a file only. |

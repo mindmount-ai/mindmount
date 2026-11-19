@@ -4,7 +4,7 @@ use std::time::Duration;
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
 pub use mindmount_proto::types::ChangeOp;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -26,6 +26,11 @@ pub struct CarrierChange {
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     pub operation_id: OperationId,
+    /// Who is accountable: the caller's principal. Node and ACL columns and idempotency keys
+    /// hold it.
+    pub principal: String,
+    /// Who acted for the principal: the token's `act.sub`, else the principal. Only change
+    /// rows and the merge rule use it.
     pub actor: String,
     pub context: Option<serde_json::Value>,
     /// The caller's `Idempotency-Key`: the operation records its result under it.
@@ -33,11 +38,12 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
-    pub fn new(caller: &Caller, context: Option<serde_json::Value>) -> Self {
+    pub fn new(caller: &Caller, actor: &str) -> Self {
         Self {
             operation_id: OperationId::new_v4(),
-            actor: caller.principal.clone(),
-            context,
+            principal: caller.principal.clone(),
+            actor: actor.to_owned(),
+            context: None,
             idempotency_key: None,
         }
     }
@@ -47,14 +53,9 @@ impl RequestContext {
         self
     }
 
-    /// This request with `fields` as its audit context, the caller's own context kept under
-    /// `caller_context`.
+    /// This request with `fields` as its audit context.
     pub(crate) fn with_audit_fields(&self, fields: &impl AuditFields) -> AppResult<Self> {
-        let context = AuditContext {
-            fields,
-            caller_context: self.context.clone(),
-        };
-        let context = serde_json::to_value(&context)
+        let context = serde_json::to_value(fields)
             .map_err(|error| AppError::internal_from("serializing an audit context", error))?;
         Ok(Self {
             context: Some(context),
@@ -64,18 +65,8 @@ impl RequestContext {
 }
 
 /// The operation-specific part of an audit row's `context`. Only structs implement it, so
-/// the fields always serialize to a JSON object that `caller_context` can sit beside.
+/// the fields always serialize to a JSON object.
 pub(crate) trait AuditFields: Serialize {}
-
-/// What `changes.context` holds for an operation that records its own fields: those fields,
-/// with the caller's own context under `caller_context`.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct AuditContext<F> {
-    #[serde(flatten)]
-    pub fields: F,
-    #[serde(default)]
-    pub caller_context: Option<serde_json::Value>,
-}
 
 /// One row of the change log, before it is written.
 pub struct ChangeRecord<'a> {
@@ -206,8 +197,9 @@ pub async fn record_change(
 ) -> AppResult<ChangeId> {
     sqlx::query_scalar(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path, acl_node_id,
-                              old_acl_node_id, content_hash, size_bytes, actor, context)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                              old_acl_node_id, content_hash, size_bytes, principal, actor,
+                              context)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          RETURNING id",
     )
     .bind(tenant)
@@ -220,6 +212,7 @@ pub async fn record_change(
     .bind(record.old_carrier_id)
     .bind(record.content_hash)
     .bind(record.size_bytes)
+    .bind(&request.principal)
     .bind(&request.actor)
     .bind(&request.context)
     .fetch_one(&mut *conn)
@@ -257,35 +250,35 @@ impl<'a> ChangeColumns<'a> {
     }
 }
 
-/// `record_changes`' insert: `$1` the tenant, `$2` the operation, `$3` the actor, `$4` the
-/// context, `$5` to `$12` the columns. Rows go in item order (`ORDER BY position`), because
-/// `changes.id` is an identity that readers take as the change order.
+/// `record_changes`' insert: `$1` the tenant, `$2` the operation, `$3` the principal, `$4` the
+/// actor, `$5` the context, `$6` to `$13` the columns. Rows go in item order (`ORDER BY
+/// position`), because `changes.id` is an identity that readers take as the change order.
 const INSERT_CHANGES_SQL: &str = "INSERT INTO changes (tenant_id, operation_id, node_id, op, path,
                               old_path, acl_node_id, old_acl_node_id, content_hash, size_bytes,
-                              actor, context)
+                              principal, actor, context)
      SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
-            r.content_hash, r.size_bytes, $3, $4
-     FROM unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[], $10::uuid[],
-                 $11::bytea[], $12::bigint[])
+            r.content_hash, r.size_bytes, $3, $4, $5
+     FROM unnest($6::uuid[], $7::text[], $8::text[], $9::text[], $10::uuid[], $11::uuid[],
+                 $12::bytea[], $13::bigint[])
           WITH ORDINALITY AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
                                content_hash, size_bytes, position)
      ORDER BY r.position";
 
 /// `REMEMBER_SQL` for many keyed operations of one path each, in one statement, numbered after
-/// `INSERT_CHANGES_SQL`'s parameters and sharing its `$1` tenant and `$3` actor: `$13` the
-/// keys, `$14` the operation names, `$15` the paths, `$16` the outcomes, `$17` the bodies,
-/// `$18` the retention as an interval. A key recorded after the cutoff updates nothing. The
+/// `INSERT_CHANGES_SQL`'s parameters and sharing its `$1` tenant and `$3` principal: `$14` the
+/// keys, `$15` the operation names, `$16` the paths, `$17` the outcomes, `$18` the bodies,
+/// `$19` the retention as an interval. A key recorded after the cutoff updates nothing. The
 /// cutoff is computed here from the database's `now()`, as a scalar sub-select (row-level
 /// security index rule), which saves the round trip of `database_cutoff`.
 const REMEMBER_KEYS_SQL: &str = "INSERT INTO idempotency_keys
-     (tenant_id, key, actor, operation, paths, status, body)
+     (tenant_id, key, principal, operation, paths, status, body)
  SELECT $1, r.key, $3, r.operation, ARRAY[r.path], r.status, r.body
- FROM unnest($13::uuid[], $14::text[], $15::text[], $16::smallint[], $17::jsonb[])
+ FROM unnest($14::uuid[], $15::text[], $16::text[], $17::smallint[], $18::jsonb[])
       AS r(key, operation, path, status, body)
  ON CONFLICT (tenant_id, key) DO UPDATE
-   SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
+   SET principal = EXCLUDED.principal, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
        status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
-   WHERE idempotency_keys.created_at <= (SELECT now() - $18::interval)";
+   WHERE idempotency_keys.created_at <= (SELECT now() - $19::interval)";
 
 /// Writes many audit rows of one request in a single statement. Returns each row's
 /// `(node_id, change id)`.
@@ -301,6 +294,7 @@ pub async fn record_changes(
     )))
     .bind(tenant)
     .bind(request.operation_id)
+    .bind(&request.principal)
     .bind(&request.actor)
     .bind(&request.context)
     .bind(&columns.node_ids)
@@ -316,8 +310,8 @@ pub async fn record_changes(
     .db("record_changes")
 }
 
-/// The statement of `record_changes_and_keys`: the audit rows insert (`$1` to `$12`) and
-/// `REMEMBER_KEYS_SQL` (`$13` to `$18`) as the two parts of one statement, so neither rule is
+/// The statement of `record_changes_and_keys`: the audit rows insert (`$1` to `$13`) and
+/// `REMEMBER_KEYS_SQL` (`$14` to `$19`) as the two parts of one statement, so neither rule is
 /// written twice. Each row returned carries the count of key rows written.
 pub static CHANGES_AND_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -349,6 +343,7 @@ pub async fn record_changes_and_keys(
         sqlx::query_as(sqlx::AssertSqlSafe(CHANGES_AND_KEYS_SQL.as_str()))
             .bind(tenant)
             .bind(request.operation_id)
+            .bind(&request.principal)
             .bind(&request.actor)
             .bind(&request.context)
             .bind(&columns.node_ids)
@@ -395,30 +390,23 @@ mod tests {
     impl AuditFields for Deleted {}
 
     #[test]
-    fn audit_fields_keep_the_callers_context_beside_them() {
+    fn audit_fields_are_the_whole_context() {
         let request = RequestContext {
             operation_id: OperationId::new_v4(),
-            actor: "alice".to_owned(),
-            context: Some(json!({ "ticket": 7 })),
+            principal: "alice".to_owned(),
+            actor: "claude-code".to_owned(),
+            context: None,
             idempotency_key: None,
         };
         let audited = request.with_audit_fields(&Probe { target: "/t" }).unwrap();
-        assert_eq!(
-            audited.context,
-            Some(json!({ "target": "/t", "caller_context": { "ticket": 7 } }))
-        );
+        assert_eq!(audited.context, Some(json!({ "target": "/t" })));
         assert_eq!(audited.operation_id, request.operation_id);
-
-        let without = RequestContext {
-            context: None,
-            ..request
-        };
         assert_eq!(
-            without
+            request
                 .with_audit_fields(&Deleted { deleted: true })
                 .unwrap()
                 .context,
-            Some(json!({ "deleted": true, "caller_context": null }))
+            Some(json!({ "deleted": true }))
         );
     }
 }

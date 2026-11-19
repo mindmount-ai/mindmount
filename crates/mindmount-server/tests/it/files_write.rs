@@ -3,9 +3,7 @@ use crate::common;
 use mindmount_proto::api::{GrepLine, GrepOutput, GrepRequest, TenantSettings};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::Version;
-use mindmount_proto::wire::{
-    CONTEXT_HEADER, EXTERNAL_KEY_HEADER, IDEMPOTENCY_KEY_HEADER, METADATA_HEADER,
-};
+use mindmount_proto::wire::{EXTERNAL_KEY_HEADER, IDEMPOTENCY_KEY_HEADER, METADATA_HEADER};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -320,13 +318,12 @@ async fn the_storage_column_follows_each_write() {
 }
 
 #[tokio::test]
-async fn metadata_context_and_external_key_are_stored() {
+async fn metadata_and_external_key_are_stored() {
     let app = TestApp::spawn().await;
     let response = app
         .root()
         .request(Method::PUT, &Actor::file_url("/m.md"))
         .header(METADATA_HEADER, STANDARD.encode(r#"{"source":"drive"}"#))
-        .header(CONTEXT_HEADER, STANDARD.encode(r#"{"session_id":"s-1"}"#))
         .header(EXTERNAL_KEY_HEADER, "drive:1")
         .body("x")
         .send()
@@ -334,14 +331,6 @@ async fn metadata_context_and_external_key_are_stored() {
         .unwrap();
     let entry: EntryMeta = response.json().await.unwrap();
     assert_eq!(entry.metadata.unwrap()["source"], "drive");
-    assert_eq!(
-        count(
-            &app,
-            "SELECT count(*) FROM changes WHERE context->>'session_id' = 's-1'"
-        )
-        .await,
-        1
-    );
 
     let clash = app
         .root()

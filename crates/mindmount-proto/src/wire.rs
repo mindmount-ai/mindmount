@@ -17,10 +17,6 @@ use crate::path::FsPath;
 use crate::types::ChangeOp;
 
 pub const TENANT_HEADER: &str = "x-mindmount-tenant";
-pub const PRINCIPAL_HEADER: &str = "x-mindmount-principal";
-pub const GROUPS_HEADER: &str = "x-mindmount-groups";
-pub const SCOPE_HEADER: &str = "x-mindmount-scope";
-pub const CONTEXT_HEADER: &str = "x-mindmount-context";
 pub const METADATA_HEADER: &str = "x-mindmount-metadata";
 pub const EXTERNAL_KEY_HEADER: &str = "x-mindmount-external-key";
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
@@ -144,6 +140,7 @@ pub struct ChangesQuery<P = FsPath> {
     pub recursive: bool,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
+    pub principal: Option<String>,
     pub actor: Option<String>,
     pub op: Option<ChangeOp>,
     pub cursor: Option<ChangeId>,
@@ -266,13 +263,14 @@ mod tests {
                     recursive: true,
                     since: Some(at("2026-01-02T03:04:05Z")),
                     until: Some(at("2026-01-02T04:05:06Z")),
-                    actor: Some("ann".into()),
+                    principal: Some("ann".into()),
+                    actor: Some("bot".into()),
                     op: Some(ChangeOp::Write),
                     cursor: Some(ChangeId::new(7)),
                     limit: Some(10),
                 }),
                 "path=%2Fa&recursive=true&since=2026-01-02T03%3A04%3A05Z\
-                 &until=2026-01-02T04%3A05%3A06Z&actor=ann&op=write&cursor=7&limit=10",
+                 &until=2026-01-02T04%3A05%3A06Z&principal=ann&actor=bot&op=write&cursor=7&limit=10",
             ),
             (
                 "versions",
@@ -297,6 +295,7 @@ mod tests {
             recursive: false,
             since: Some(at("2026-01-02T03:04:05Z")),
             until: Some(at("2026-01-02T03:04:06.5Z")),
+            principal: None,
             actor: None,
             op: Some(ChangeOp::Delete),
             cursor: None,

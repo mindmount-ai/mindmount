@@ -180,8 +180,10 @@ pub(super) async fn insert_change(
     path: &str,
 ) -> i64 {
     sqlx::query_scalar(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-         VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'create', $2, gen_random_uuid(), 't')
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
+         VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'create', $2, gen_random_uuid(),
+                 't', 't')
          RETURNING id",
     )
     .bind(tenant)

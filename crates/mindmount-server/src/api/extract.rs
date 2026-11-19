@@ -14,12 +14,12 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::wire::routes::FILES_PREFIX;
 use uuid::Uuid;
 
-use super::headers::request_context;
 use super::idempotency::idempotency_key;
 use crate::app::AppState;
 use crate::auth::{Caller, Identity};
 use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;
+use crate::store::audit::RequestContext;
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
@@ -69,10 +69,12 @@ fn rejection_error(status: StatusCode, message: String) -> AppError {
     AppError::invalid_request(message)
 }
 
-/// The authenticated caller and the id of their tenant.
+/// The authenticated caller, the id of their tenant, and who acted for the caller.
 pub struct Tenant {
     pub id: TenantId,
     pub caller: Caller,
+    /// Recorded, never checked: see `Identity::actor`.
+    pub actor: String,
 }
 
 impl Tenant {
@@ -85,12 +87,13 @@ impl Tenant {
         let Identity {
             tenant_external_id,
             caller,
+            actor,
             ..
         } = Identity::from_request_parts(parts, state).await?;
         require(&caller)?;
         let id = state.tenant_id(&tenant_external_id).await?;
         tracing::Span::current().record("tenant", tracing::field::display(id));
-        Ok(Self { id, caller })
+        Ok(Self { id, caller, actor })
     }
 }
 
@@ -155,8 +158,8 @@ impl Mutation {
         state: &AppState,
         require: fn(&Caller) -> AppResult<()>,
     ) -> AppResult<Self> {
-        let Tenant { id, caller } = Tenant::with_scope(parts, state, require).await?;
-        let ctx = request_context(state, &caller, &parts.headers)?;
+        let Tenant { id, caller, actor } = Tenant::with_scope(parts, state, require).await?;
+        let ctx = RequestContext::new(&caller, &actor);
         Ok(Self(Operation {
             tenant: id,
             caller,

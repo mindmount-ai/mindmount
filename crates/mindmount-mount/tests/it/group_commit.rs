@@ -712,7 +712,11 @@ async fn a_lost_answer_is_resent_with_the_same_keys() {
         assert_eq!(h.server_bytes(path).await, body);
         let record = h.api().stat(&p(path)).await.unwrap();
         assert_eq!(record.version, Some(Version::new(1)), "{path} saved once");
-        let changes = h.api().changes(&p(path), false, None).await.unwrap();
+        let changes = h
+            .api()
+            .changes(&p(path), false, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(changes.changes.len(), 1, "{path}: one audit row");
     }
     assert!(

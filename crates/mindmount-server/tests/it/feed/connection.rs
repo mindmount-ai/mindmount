@@ -11,7 +11,8 @@ use mindmount_proto::error::{ApiError, ErrorCode};
 use mindmount_proto::feed::{
     GoingAwayReason, Line, MountMessage, RefuseReason, Refused, ServerMessage, close_code,
 };
-use mindmount_proto::wire::{PRINCIPAL_HEADER, TENANT_HEADER, routes};
+use mindmount_proto::wire::routes;
+use mindmount_server::auth::ROOT_PRINCIPAL;
 use mindmount_server::db::Db;
 use mindmount_server::feed::check::CATCH_UP_ROW_LIMIT;
 use tokio::net::{TcpSocket, TcpStream};
@@ -21,7 +22,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use super::rows::insert_change;
-use crate::common::{self, READ_WRITE_SCOPES, TestApp, p};
+use crate::common::{self, ADMIN_SCOPES, READ_WRITE_SCOPES, TestApp, p};
 
 /// How long a test waits for one message. Generous: the box running the tests is small and
 /// busy.
@@ -39,7 +40,8 @@ const BIG_BATCH_PAUSE: Duration = Duration::from_secs(2);
 /// A receive buffer small enough that a reader who stops reading fills it at once.
 const SMALL_RECEIVE_BUFFER: u32 = 4096;
 
-/// Who opens the feed.
+/// Who opens the feed: `Root` and `User` send a token minted for them (root with
+/// `fs:admin`, a user with `fs:read fs:write`), `Bearer` the given one.
 pub(crate) enum Who<'a> {
     Root,
     User(&'a str),
@@ -65,20 +67,19 @@ struct Refusal {
 fn request(app: &TestApp, who: &Who<'_>) -> tungstenite::handshake::client::Request {
     let url = format!("{}{}", app.base_url.replacen("http", "ws", 1), routes::FEED);
     let mut request = url.into_client_request().unwrap();
-    let headers = request.headers_mut();
-    let value = |text: &str| HeaderValue::from_str(text).unwrap();
-    match who {
-        Who::Root => {
-            headers.insert(TENANT_HEADER, value(&app.tenant));
-        }
-        Who::User(principal) => {
-            headers.insert(TENANT_HEADER, value(&app.tenant));
-            headers.insert(PRINCIPAL_HEADER, value(principal));
-        }
-        Who::Bearer(token) => {
-            headers.insert("authorization", value(&format!("Bearer {token}")));
-        }
-    }
+    let token = match who {
+        Who::Root => app
+            .issuer()
+            .token(&app.tenant, ROOT_PRINCIPAL, ADMIN_SCOPES, None),
+        Who::User(principal) => app
+            .issuer()
+            .token(&app.tenant, principal, READ_WRITE_SCOPES, None),
+        Who::Bearer(token) => (*token).to_owned(),
+    };
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
     request
 }
 
@@ -462,9 +463,10 @@ async fn start_over_carries_a_fresh_cursor_above_the_rows_read_limit() {
     let mut feed = FeedClient::open(&app, Who::Root).await;
     let hello = feed.hello().await;
     app.owner_sql(&format!(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
          SELECT $1, gen_random_uuid(), gen_random_uuid(), 'create', '/bulk/' || g || '.md',
-                gen_random_uuid(), 't'
+                gen_random_uuid(), 't', 't'
          FROM generate_series(1, {}) g",
         CATCH_UP_ROW_LIMIT + 1
     ))
@@ -659,9 +661,11 @@ async fn a_full_send_queue_closes_with_1013() {
             "waited {SLOW_WAIT:?} for the instance to drop the slow feed"
         );
         app.owner_sql(&format!(
-            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                                  principal, actor)
              SELECT $1, gen_random_uuid(), gen_random_uuid(), 'create',
-                    '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(), 't'
+                    '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(),
+                    't', 't'
              FROM generate_series(1, {BIG_ROWS}) g"
         ))
         .await;
@@ -703,9 +707,11 @@ async fn a_cursor_queued_behind_a_slow_write_counts_the_wait_in_its_age() {
 
     // About 3.5 MB of lines: the next check's frame fills the socket while the mount waits.
     app.owner_sql(&format!(
-        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                              principal, actor)
          SELECT $1, gen_random_uuid(), gen_random_uuid(), 'create',
-                '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(), 't'
+                '{deep}/f' || (g % {BIG_FOLDERS}) || '/x' || g || '.md', gen_random_uuid(),
+                't', 't'
          FROM generate_series(1, {BIG_ROWS}) g"
     ))
     .await;
@@ -728,7 +734,8 @@ async fn a_cursor_queued_behind_a_slow_write_counts_the_wait_in_its_age() {
 
 #[tokio::test]
 async fn the_token_exp_closes_with_1008() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let token = issuer.token_expiring_in(&app.tenant, "alice", READ_WRITE_SCOPES, 2);
     let mut feed = FeedClient::open(&app, Who::Bearer(&token)).await;
     feed.hello().await;
@@ -743,7 +750,8 @@ async fn the_token_exp_closes_with_1008() {
 #[tokio::test]
 async fn a_token_past_its_exp_within_the_clock_skew_leeway_is_refused_with_401() {
     const SECONDS_PAST_EXP: i64 = 5;
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let token =
         issuer.token_expiring_in(&app.tenant, "alice", READ_WRITE_SCOPES, -SECONDS_PAST_EXP);
     let refused =

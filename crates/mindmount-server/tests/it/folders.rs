@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, p};
+use common::{Actor, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, p};
 use mindmount_proto::api::{
     AclEntry, DeleteFolderRequest, DeleteFolderResponse, MoveRequest, PrincipalType, SetAclRequest,
 };
@@ -255,7 +255,8 @@ async fn hidden_targets_answer_not_found() {
 
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/in/f.md", "/b/g.md", "/outside/sub/t.md"] {

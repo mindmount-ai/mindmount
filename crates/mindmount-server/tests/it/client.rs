@@ -31,7 +31,7 @@ use mindmount_proto::wire::At;
 use mindmount_proto::wire::NOT_STARTED_HEADER;
 
 fn client(app: &TestApp) -> Client {
-    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
+    app.server.client()
 }
 
 /// Every deadline ends a call to a server that never answers; `edit` and `batch` use the
@@ -77,7 +77,7 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
             limit: None,
         })
         .await;
-    let changes = fs.changes(&p("/"), true, None).await;
+    let changes = fs.changes(&p("/"), true, None, None, None).await;
     let batch = fs
         .batch(BatchRequest {
             items: vec![delete_item("/a.md", None)],
@@ -165,7 +165,7 @@ async fn round_trips_every_file_operation() {
     let lines = fs.grep(&grep).await.unwrap();
     assert!(matches!(&lines[0], GrepLine::File { path, .. } if *path == p("/docs/b.md")));
     assert!(
-        fs.changes(&p("/docs"), true, None)
+        fs.changes(&p("/docs"), true, None, None, None)
             .await
             .unwrap()
             .changes
@@ -741,7 +741,8 @@ fn write_with_mtime(file: &std::path::Path, content: &str, modified: std::time::
 
 #[tokio::test]
 async fn a_changed_token_file_is_read_again() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let token_file = TokenFile::new();
     let file = token_file.0.clone();
     let valid = issuer.token(&app.tenant, "agent", ADMIN_SCOPES, None);
@@ -1211,12 +1212,7 @@ async fn lossy_proxy(upstream: String, method: Method, loss: Loss) -> (String, A
 }
 
 fn through(proxy: &str, app: &TestApp) -> Client {
-    Client::with_config(
-        proxy.to_owned(),
-        Auth::open(app.tenant.clone()),
-        fast_config(3),
-    )
-    .unwrap()
+    Client::with_config(proxy.to_owned(), app.root_auth(), fast_config(3)).unwrap()
 }
 
 #[tokio::test]
@@ -1614,7 +1610,7 @@ fn assert_hello(message: &ServerMessage) {
 #[tokio::test]
 async fn the_client_opens_a_feed_and_gets_hello_with_each_auth_mode() {
     // Open mode.
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_open().await;
     let mut feed = client(&app).open_feed().await.unwrap();
     assert_hello(&hello_of(&mut feed).await);
     feed.send(MountMessage::Unsubscribe { folders: vec![] })
@@ -1623,7 +1619,8 @@ async fn the_client_opens_a_feed_and_gets_hello_with_each_auth_mode() {
     feed.close(close_code::NORMAL).await;
 
     // A bearer token, and a token file.
-    let (app, issuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, None);
     let fs = Client::new(app.base_url.clone(), Auth::Bearer(token.clone())).unwrap();
     assert_hello(&hello_of(&mut fs.open_feed().await.unwrap()).await);

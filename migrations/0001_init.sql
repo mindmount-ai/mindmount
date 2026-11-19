@@ -100,6 +100,7 @@ CREATE TABLE changes (
     old_acl_node_id  UUID,
     content_sha256   BYTEA,
     size_bytes       BIGINT,
+    principal        TEXT NOT NULL,
     actor            TEXT NOT NULL,
     context          JSONB,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),

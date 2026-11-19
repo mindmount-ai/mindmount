@@ -13,13 +13,14 @@ use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_hea
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::types::EntryMeta;
-use mindmount_proto::wire::{CONTENT_HASH_HEADER, IDEMPOTENCY_KEY_HEADER, TENANT_HEADER};
+use mindmount_proto::wire::{CONTENT_HASH_HEADER, IDEMPOTENCY_KEY_HEADER};
+use mindmount_server::auth::ROOT_PRINCIPAL;
 use mindmount_server::chunks::key::ChunkKey;
 use reqwest::{Method, Response};
 use sha2::Digest;
 
 use crate::blobs::{LARGE_FILE_BYTES, chunk_ids, put_large, queued};
-use crate::common::{self, Actor, TestApp, assert_refused, etag_of, wait_until};
+use crate::common::{self, ADMIN_SCOPES, Actor, TestApp, assert_refused, etag_of, wait_until};
 use crate::history::invariant;
 use crate::history::policy::history_on;
 use crate::history::write::{kinds, same_minute, versions_at};
@@ -547,11 +548,13 @@ async fn strict_patch(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let address = app.base_url.trim_start_matches("http://");
     let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+    let token = app
+        .issuer()
+        .token(&app.tenant, ROOT_PRINCIPAL, ADMIN_SCOPES, None);
     let head = format!(
-        "PATCH {} HTTP/1.1\r\nhost: {address}\r\n{TENANT_HEADER}: {}\r\nif-match: {}\r\n\
+        "PATCH {} HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {token}\r\nif-match: {}\r\n\
          {IDEMPOTENCY_KEY_HEADER}: {key}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         Actor::file_url(path),
-        app.tenant,
         if_match.as_str(),
         body.len()
     );

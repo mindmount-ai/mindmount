@@ -19,7 +19,6 @@ use crate::error::{AppError, AppResult, Obstruction};
 use crate::openapi::error_responses::{
     BadRequest, PayloadTooLarge, Unavailable, UnavailableNotStarted,
 };
-use crate::openapi::params::ContextHeader;
 use crate::store::batch::{
     ItemDone, check_batch_shape, check_item_count, lookup, read_batch, run_batch,
 };
@@ -33,7 +32,6 @@ const ITEMS_PART: &str = "items";
 /// else is the item's own result.
 #[utoipa::path(
     post, path = "/v1/batch",
-    params(ContextHeader),
     request_body(content = BatchRequestForm, content_type = "multipart/form-data", description = "Part `items` first (JSON, `BatchItems`), then one `application/octet-stream` part per put body, named as its item's `body`"),
     responses((status = 200, body = mindmount_proto::api::BatchResponse), BadRequest, PayloadTooLarge, UnavailableNotStarted),
     tag = "batch"
@@ -206,7 +204,9 @@ fn item_result(result: AppResult<ItemDone>) -> BatchItemResult {
 )]
 pub async fn read_batch_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
     ApiJson(body): ApiJson<ReadBatchRequest>,
 ) -> AppResult<Response> {
     ndjson(&read_batch(&state, tenant, &caller, &body).await?)
@@ -220,7 +220,9 @@ pub async fn read_batch_handler(
 )]
 pub async fn lookup_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
     ApiJson(body): ApiJson<LookupRequest>,
 ) -> AppResult<Json<LookupResponse>> {
     let entries = lookup(&state, tenant, &caller, &body).await?;

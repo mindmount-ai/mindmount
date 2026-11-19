@@ -4,9 +4,9 @@ use crate::faults::{DEADLOCK, Fault};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{
-    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count, counted_statements, counting_role,
-    opens_or_commits, plans_of, reset_statements_of, spawn_counting, spawn_counting_on,
-    statements_of, track_planning_of,
+    Actor, READ_WRITE_SCOPES, TestApp, count, counted_statements, counting_role, opens_or_commits,
+    plans_of, reset_statements_of, spawn_counting, spawn_counting_on, statements_of,
+    track_planning_of,
 };
 use mindmount_proto::api::BatchResponse;
 use mindmount_proto::api::{
@@ -645,7 +645,8 @@ async fn folders_with_only_unreadable_content_are_not_found() {
 
 #[tokio::test]
 async fn read_batch_keeps_the_tokens_paths_restriction() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", "fs:read", Some(&["/a", "/private"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md", "/private/own.md"] {
@@ -798,7 +799,8 @@ async fn lookup_hides_links_that_are_or_lead_somewhere_hidden() {
 
 #[tokio::test]
 async fn lookup_keeps_the_tokens_paths_restriction() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", "fs:read", Some(&["/a"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
@@ -878,7 +880,8 @@ async fn lookup_rejects_too_many_ids_and_keys() {
 
 #[tokio::test]
 async fn read_batch_checks_the_token_paths_on_folder_items() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     for file in ["/a/d/f.md", "/b/f.md"] {
         let written = app
@@ -1194,7 +1197,8 @@ async fn a_subtree_read_too_small_for_one_entry_is_413() {
 
 #[tokio::test]
 async fn a_subtree_read_leaves_out_links_whose_target_is_outside_the_token_paths() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let token = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/kb"]));
     let admin = app.with_token(&issuer.admin_token(&app.tenant));
     for path in ["/kb/own.md", "/other/far.md"] {
@@ -1794,7 +1798,8 @@ fn keyed(mut item: serde_json::Value, key: Uuid) -> serde_json::Value {
 
 #[tokio::test]
 async fn a_path_outside_the_token_paths_is_its_own_result() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let app = TestApp::spawn().await;
+    let issuer = app.issuer();
     let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
@@ -2562,7 +2567,7 @@ async fn advisory_locks_of_batches(
     let mut holder = app.state.db.tenant_tx(tenant).await.unwrap();
     for key in &keys {
         sqlx::query(
-            "INSERT INTO idempotency_keys (tenant_id, key, actor, operation, paths, status)
+            "INSERT INTO idempotency_keys (tenant_id, key, principal, operation, paths, status)
              VALUES ($1, $2, 'holder', 'put', ARRAY['/holder'], 201)",
         )
         .bind(tenant)

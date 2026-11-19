@@ -40,6 +40,28 @@ docker compose -f docker/playground/docker-compose.yaml run --rm token admin "fs
 docker compose -f docker/playground/docker-compose.yaml run --rm token bob     # fs:read fs:write
 ```
 
+`PLAYGROUND_TOKEN_NAME` names the token file (default: the user), so one user can have several
+tokens. `--act <agent>` adds the signed `act` claim, the token's actor. A playground made before
+the actor existed needs `docker compose -f docker/playground/docker-compose.yaml down -v` once:
+the schema changed in place, and the old database refuses to migrate.
+
+## Who did what
+
+Alice has two tokens, one plain and one made for Claude Code. Mount each, write a file through
+each, and read the log ([Authentication](../../docs/guide/authentication.md#who-did-what)):
+
+```bash
+docker compose -f docker/playground/docker-compose.yaml run --rm token alice
+docker compose -f docker/playground/docker-compose.yaml run --rm -e PLAYGROUND_TOKEN_NAME=claude token alice "fs:read fs:write" --act claude-code
+docker compose -f docker/playground/docker-compose.yaml exec box mount.sh alice
+docker compose -f docker/playground/docker-compose.yaml exec box mount.sh claude
+docker compose -f docker/playground/docker-compose.yaml exec box as.sh admin history -r / --actor claude-code
+```
+
+Both tokens have Alice's permissions. Write `/mnt/alice/a.md` and `/mnt/claude/b.md` first; the
+last command lists only what `claude-code` did. Without `--actor`, `as.sh admin history -r /`
+shows `alice` and `alice via claude-code` (mint the `admin` token first, as above).
+
 ## In the box (terminal 1)
 
 The box already has `fuse3`, the CA certificates, and `mindmount` (the mount and the CLI).

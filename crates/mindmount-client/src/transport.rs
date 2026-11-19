@@ -3,9 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use mindmount_proto::wire::{
-    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, NOT_STARTED_HEADER, PRINCIPAL_HEADER, TENANT_HEADER,
-};
+use mindmount_proto::wire::{IDEMPOTENCY_KEY_HEADER, NOT_STARTED_HEADER, TENANT_HEADER};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -291,16 +289,7 @@ impl Client {
             Auth::Bearer(token) => builder.bearer_auth(token),
             // `AuthState` sets the header, so that every attempt carries the current token.
             Auth::TokenFile(_) => builder,
-            Auth::Open(identity) => {
-                let mut builder = builder.header(TENANT_HEADER, &identity.tenant);
-                if let Some(principal) = &identity.principal {
-                    builder = builder.header(PRINCIPAL_HEADER, &principal.name);
-                    if !principal.groups.is_empty() {
-                        builder = builder.header(GROUPS_HEADER, principal.groups.join(","));
-                    }
-                }
-                builder
-            }
+            Auth::Open(identity) => builder.header(TENANT_HEADER, &identity.tenant),
         }
     }
 
@@ -760,16 +749,7 @@ mod tests {
     #[test]
     fn each_auth_mode_sends_its_headers() {
         let cases = [
-            ("open as root", Auth::open("t"), vec![(TENANT_HEADER, "t")]),
-            (
-                "open as a principal in groups",
-                Auth::open_as("t", "ann", &["a", "b"]),
-                vec![
-                    (GROUPS_HEADER, "a,b"),
-                    (PRINCIPAL_HEADER, "ann"),
-                    (TENANT_HEADER, "t"),
-                ],
-            ),
+            ("open", Auth::open("t"), vec![(TENANT_HEADER, "t")]),
             (
                 "bearer",
                 Auth::Bearer("tok".into()),

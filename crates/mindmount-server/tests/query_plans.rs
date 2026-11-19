@@ -162,15 +162,16 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
              FROM {tenants} st CROSS JOIN generate_series(0, {FOLDERS} - 1) j"
         ),
         format!(
-            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-             SELECT n.tenant_id, gen_random_uuid(), n.id, 'create', n.path, n.acl_node_id, 's'
+            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                                  principal, actor)
+             SELECT n.tenant_id, gen_random_uuid(), n.id, 'create', n.path, n.acl_node_id, 's', 's'
              FROM nodes n WHERE n.tenant_id {in_set}"
         ),
         format!(
             "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path,
-                                  acl_node_id, old_acl_node_id, actor)
+                                  acl_node_id, old_acl_node_id, principal, actor)
              SELECT n.tenant_id, gen_random_uuid(), n.id, 'move', n.path, '/old' || n.path,
-                    n.acl_node_id, n.acl_node_id, 's'
+                    n.acl_node_id, n.acl_node_id, 's', 's'
              FROM nodes n
              WHERE n.tenant_id {in_set} AND n.kind = 'file' AND n.path LIKE '%0.md'"
         ),
@@ -187,7 +188,7 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
                AND c.id % 4 = 0"
         ),
         format!(
-            "INSERT INTO idempotency_keys (tenant_id, key, actor, operation, paths, status,
+            "INSERT INTO idempotency_keys (tenant_id, key, principal, operation, paths, status,
                                            created_at)
              SELECT st.t, gen_random_uuid(), 's', 'put', ARRAY['/kb/doc' || i || '.md'], 200,
                     now() - (i % 48) * interval '1 hour'
@@ -727,6 +728,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                         .bind(no_time)
                         .bind(Option::<String>::None)
                         .bind(Option::<String>::None)
+                        .bind(Option::<String>::None)
                         .bind(Option::<i64>::None)
                         .bind(readable.clone())
                         .bind(PAGE)
@@ -951,6 +953,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             q.bind(tenant)
                 .bind(Uuid::new_v4())
                 .bind("s")
+                .bind("s")
                 .bind(None::<Value>)
                 .bind(vec![doc])
                 .bind(vec!["write".to_owned()])
@@ -988,6 +991,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             q.bind(tenant)
                 .bind(vec![1_i64])
                 .bind(vec![doc])
+                .bind(vec!["s".to_owned()])
                 .bind(vec!["s".to_owned()])
         })
         .await;
@@ -2018,8 +2022,9 @@ async fn seed_spread_tenants(app: &TestApp) -> Uuid {
     .unwrap();
     for _ in 0..SPREAD_ROUNDS {
         sqlx::query(
-            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
-             SELECT f.tenant_id, gen_random_uuid(), f.id, 'write', f.path, f.id, 's'
+            "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id,
+                                  principal, actor)
+             SELECT f.tenant_id, gen_random_uuid(), f.id, 'write', f.path, f.id, 's', 's'
              FROM nodes f WHERE f.path = $1",
         )
         .bind(SPREAD_FOLDER)

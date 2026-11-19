@@ -31,7 +31,9 @@ use crate::openapi::error_responses::{Forbidden, Unavailable};
 )]
 pub async fn feed_handler(
     State(state): State<AppState>,
-    ReadScope(Tenant { id: tenant, caller }): ReadScope,
+    ReadScope(Tenant {
+        id: tenant, caller, ..
+    }): ReadScope,
     identity: Identity,
     upgrade: WebSocketUpgrade,
 ) -> AppResult<Response> {

@@ -32,6 +32,7 @@ pub struct TokenRequest {
     pub groups: Vec<String>,
     pub scope: String,
     pub paths: Option<Vec<String>>,
+    pub act: Option<String>,
     pub expires_at: i64,
 }
 
@@ -50,9 +51,51 @@ pub fn mint_token(private_pem: &str, request: &TokenRequest) -> anyhow::Result<S
     if let Some(paths) = &request.paths {
         claims["paths"] = json!(paths);
     }
+    if let Some(act) = &request.act {
+        claims["act"] = json!({ "sub": act });
+    }
     Ok(jsonwebtoken::encode(
         &Header::new(Algorithm::EdDSA),
         &claims,
         &key,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn claims_of(act: Option<&str>) -> Value {
+        let pair = generate_keypair();
+        let token = mint_token(
+            &pair.private_pem,
+            &TokenRequest {
+                issuer: "iss".into(),
+                audience: "aud".into(),
+                tenant: "t".into(),
+                subject: "alice".into(),
+                groups: vec![],
+                scope: "fs:read".into(),
+                paths: None,
+                act: act.map(str::to_owned),
+                expires_at: chrono::Utc::now().timestamp() + 60,
+            },
+        )
+        .unwrap();
+        let payload = token.split('.').nth(1).unwrap();
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mint_token_writes_act_only_when_given() {
+        assert_eq!(
+            claims_of(Some("claude-code"))["act"],
+            json!({"sub": "claude-code"})
+        );
+        assert!(claims_of(None).get("act").is_none());
+    }
 }

@@ -11,7 +11,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 
 use super::access::{Access, Need, Readable, check_requested_path, paths_allow};
-use super::audit::{AuditContext, ChangeOp};
+use super::audit::ChangeOp;
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use super::links::LinkAuditFields;
 use super::resolver::{FollowFinal, resolve};
@@ -21,7 +21,7 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use mindmount_proto::content_hash::ContentHash;
 
-/// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
+/// `$12` is the caller's readable carriers (`NULL` = admin). The new side of a row is
 /// visible when its recorded carrier is readable AND the node's current carrier is readable
 /// when the node still exists. The old side of a move is visible when its recorded carrier
 /// is readable. A row is returned when either side is visible; Rust redacts the other side
@@ -29,7 +29,7 @@ use mindmount_proto::content_hash::ContentHash;
 pub const CHANGES_SQL: &str = r#"
 SELECT c.id, c.operation_id, c.node_id, c.op, c.path, c.old_path, c.acl_node_id, c.old_acl_node_id,
        n.acl_node_id AS current_acl,
-       c.content_hash, c.size_bytes, c.actor, c.context, c.created_at
+       c.content_hash, c.size_bytes, c.principal, c.actor, c.context, c.created_at
 FROM changes c
 LEFT JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
 WHERE c.tenant_id = $1
@@ -37,15 +37,16 @@ WHERE c.tenant_id = $1
        OR c.old_path = $2 OR ($3 AND c.old_path > $4 AND c.old_path < $5))
   AND ($6::timestamptz IS NULL OR c.created_at >= $6)
   AND ($7::timestamptz IS NULL OR c.created_at < $7)
-  AND ($8::text IS NULL OR c.actor = $8)
-  AND ($9::text IS NULL OR c.op = $9)
-  AND ($10::bigint IS NULL OR c.id < $10)
-  AND ($11::uuid[] IS NULL OR (
+  AND ($8::text IS NULL OR c.principal = $8)
+  AND ($9::text IS NULL OR c.actor = $9)
+  AND ($10::text IS NULL OR c.op = $10)
+  AND ($11::bigint IS NULL OR c.id < $11)
+  AND ($12::uuid[] IS NULL OR (
         c.op NOT IN ('acl', 'policy', 'purge')
-        AND ((c.acl_node_id = ANY($11) AND (n.id IS NULL OR n.acl_node_id = ANY($11)))
-             OR (c.op = 'move' AND c.old_acl_node_id = ANY($11)))))
+        AND ((c.acl_node_id = ANY($12) AND (n.id IS NULL OR n.acl_node_id = ANY($12)))
+             OR (c.op = 'move' AND c.old_acl_node_id = ANY($12)))))
 ORDER BY c.id DESC
-LIMIT $12
+LIMIT $13
 "#;
 
 pub struct ChangesFilter {
@@ -53,6 +54,7 @@ pub struct ChangesFilter {
     pub recursive: bool,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
+    pub principal: Option<String>,
     pub actor: Option<String>,
     pub op: Option<ChangeOp>,
     pub cursor: Option<ChangeId>,
@@ -74,6 +76,7 @@ struct ChangeRow {
     current_acl: Option<CarrierId>,
     content_hash: Option<ContentHash>,
     size_bytes: Option<i64>,
+    principal: String,
     actor: String,
     context: Option<Value>,
     created_at: DateTime<Utc>,
@@ -117,6 +120,7 @@ pub async fn list_changes(
         .bind(upper)
         .bind(filter.since)
         .bind(filter.until)
+        .bind(&filter.principal)
         .bind(&filter.actor)
         .bind(filter.op)
         .bind(filter.cursor)
@@ -156,10 +160,10 @@ pub async fn list_changes(
 
 /// A recursive query over a huge tree can scan more of the log than the search time budget
 /// allows. Unlike search, a page of the log cannot be partial, so the caller retries with a
-/// narrower query (a time window, an actor, an op, or a smaller subtree).
+/// narrower query (a time window, a principal, an actor, an op, or a smaller subtree).
 fn change_log_out_of_time() -> AppError {
     AppError::unavailable(
-        "the change log query ran out of its time budget; narrow it (since, until, actor, op or path) and retry",
+        "the change log query ran out of its time budget; narrow it (since, until, principal, actor, op or path) and retry",
     )
 }
 
@@ -218,6 +222,7 @@ fn visible_entry(
         op: row.op,
         content_hash: row.content_hash.map(|sha| sha.to_hex()),
         size_bytes: row.size_bytes,
+        principal: row.principal,
         actor: row.actor,
         context,
         created_at: row.created_at,
@@ -231,16 +236,15 @@ fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResul
     let Some(stored) = context.take() else {
         return Ok(());
     };
-    let mut read: AuditContext<LinkAuditFields> = serde_json::from_value(stored)
+    let mut read: LinkAuditFields = serde_json::from_value(stored)
         .map_err(|error| AppError::internal_from("reading a link row's context", error))?;
     let shown = caller.bypasses_acl()
         && read
-            .fields
             .target
             .as_ref()
             .is_some_and(|target| paths_allow(caller, &[target]));
     if !shown {
-        read.fields.target = None;
+        read.target = None;
     }
     *context = Some(
         serde_json::to_value(read)
@@ -271,16 +275,16 @@ pub const VERSION_PATHS_SQL: &str =
     "SELECT DISTINCT path FROM versions WHERE tenant_id = $1 AND node_id = $2";
 
 /// One page of a file's versions, newest first, at the paths in `$3` only (`NULL`: every
-/// path): the filter is in the query, so a page never comes back short. Op, actor and start
-/// time come from the start change, one primary-key probe per version. As a join, a generic
+/// path): the filter is in the query, so a page never comes back short. Op, principal, actor and
+/// start time come from the start change, one primary-key probe per version. As a join, a generic
 /// plan that estimates the tenant at a few rows (partitions shared with many small tenants)
 /// reads all of the tenant's changes; `OFFSET 0` keeps the subquery a probe.
 pub const VERSIONS_SQL: &str = r#"
-SELECT v.change_id, v.kind, c.op, v.path, c.created_at, v.updated_at, c.actor, v.size_bytes,
+SELECT v.change_id, v.kind, c.op, v.path, c.created_at, v.updated_at, c.principal, c.actor, v.size_bytes,
        v.content_hash, (v.content IS NOT NULL OR v.chunk_ids IS NOT NULL) AS has_content
 FROM versions v
 CROSS JOIN LATERAL (
-    SELECT c.op, c.created_at, c.actor FROM changes c
+    SELECT c.op, c.created_at, c.principal, c.actor FROM changes c
     WHERE c.tenant_id = $1 AND c.id = v.change_id
     OFFSET 0
 ) c
@@ -380,6 +384,7 @@ struct VersionListRow {
     path: FsPath,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    principal: String,
     actor: String,
     size_bytes: Option<i64>,
     content_hash: Option<ContentHash>,
@@ -479,6 +484,7 @@ impl From<VersionListRow> for VersionEntry {
             path: row.path,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            principal: row.principal,
             actor: row.actor,
             size_bytes: row.size_bytes,
             content_hash: row.content_hash.map(|sha| sha.to_hex()),
@@ -521,6 +527,7 @@ mod tests {
             current_acl: None,
             content_hash: None,
             size_bytes: None,
+            principal: "w".into(),
             actor: "w".into(),
             context: Some(json!({"note": "from /team"})),
             created_at: Utc::now(),
@@ -529,20 +536,14 @@ mod tests {
 
     #[test]
     fn a_link_rows_context_round_trips_through_its_type() {
-        let written = AuditContext {
-            fields: LinkAuditFields {
-                target: Some(FsPath::parse("/t").unwrap()),
-                traverse: true,
-            },
-            caller_context: Some(json!({ "note": "n" })),
+        let written = LinkAuditFields {
+            target: Some(FsPath::parse("/t").unwrap()),
+            traverse: true,
         };
         let stored = serde_json::to_value(&written).unwrap();
-        assert_eq!(
-            stored,
-            json!({ "target": "/t", "traverse": true, "caller_context": { "note": "n" } })
-        );
-        let read: AuditContext<LinkAuditFields> = serde_json::from_value(stored).unwrap();
-        assert_eq!(read.fields.target, Some(FsPath::parse("/t").unwrap()));
+        assert_eq!(stored, json!({ "target": "/t", "traverse": true }));
+        let read: LinkAuditFields = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.target, Some(FsPath::parse("/t").unwrap()));
     }
 
     #[test]
