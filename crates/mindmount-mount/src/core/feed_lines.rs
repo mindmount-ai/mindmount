@@ -121,6 +121,12 @@ impl MountCore {
         if action == LineAction::Ignore {
             return Vec::new();
         }
+        // Spec "Local-only names": a server entry wins over a local-only one of its name, and
+        // a folder gone from the server takes the local-only entries below it.
+        match meta {
+            Some(_) => self.server_entry_wins(path),
+            None => self.drop_local_only_below(path),
+        }
         let listings = &self.inner.recent_listings;
         match (action, meta) {
             (LineAction::Apply, Some(_)) => {

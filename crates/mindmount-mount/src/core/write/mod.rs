@@ -15,7 +15,7 @@ use crate::locks::InodeGuard;
 use crate::names::{NameCheck, check_new_name};
 
 use super::file_table::ServedVersion;
-use super::{Handle, MountCore, VirtualNode};
+use super::{Handle, MountCore, Placement, VirtualNode};
 
 mod delta;
 mod holes;
@@ -67,7 +67,12 @@ impl MountCore {
         }
     }
 
-    pub(crate) fn check_create_name(&self, parent: &FsPath, name: &str) -> Result<(), Errno> {
+    /// Whether a new entry `name` in `parent` may be made, and where it goes.
+    pub(crate) fn check_create_name(
+        &self,
+        parent: &FsPath,
+        name: &str,
+    ) -> Result<Placement, Errno> {
         let config = &self.inner.config;
         match check_new_name(
             &config.rejected_names,
@@ -76,7 +81,8 @@ impl MountCore {
             parent,
             name,
         ) {
-            NameCheck::Allowed | NameCheck::LocalOnly => Ok(()),
+            NameCheck::Allowed => Ok(Placement::Server),
+            NameCheck::LocalOnly => Ok(Placement::LocalOnly),
             NameCheck::Rejected | NameCheck::Reserved => Err(Errno::EPERM),
             NameCheck::TooLong => Err(Errno::ENAMETOOLONG),
         }
@@ -132,6 +138,10 @@ impl MountCore {
         check_file_size(offset.saturating_add(data.len() as u64))?;
         // The kernel never sends more than its `max_write`, far below `u32::MAX`.
         let written = u32::try_from(data.len()).map_err(|_| Errno::EINVAL)?;
+        if let Ok(Handle::LocalOnly { ino, file }) = self.handle(fh) {
+            self.write_local_only(ino, &file, offset, &data)?;
+            return Ok(written);
+        }
         let (ino, shared) = self.write_handle_state(fh).inspect_err(|_| {
             if let Some(ino) = self.inner.released_writes.take(fh) {
                 let path = self.path_for_log(ino);
@@ -150,19 +160,20 @@ impl MountCore {
 
     /// Only a size change is acted on; mode, owner and times are accepted and not stored. It
     /// cuts the open buffer, or cuts and saves a file nobody here has open. Virtual files are
-    /// read-only (`EROFS`).
-    pub async fn setattr(
-        &self,
-        ino: Ino,
-        _fh: Option<Fh>,
-        change: SetAttr,
-    ) -> Result<Entry, Errno> {
+    /// read-only (`EROFS`). A local-only file is cut in place; a server entry with a
+    /// local-only name is never written (`EPERM`).
+    pub async fn setattr(&self, ino: Ino, fh: Option<Fh>, change: SetAttr) -> Result<Entry, Errno> {
         if let Some(size) = change.size {
             if VirtualNode::from_ino(ino).is_some() {
                 return Err(Errno::EROFS);
             }
             self.check_writable_mount()?;
             check_file_size(size)?;
+            if self.is_local_only(ino) {
+                self.truncate_local_only(ino, fh, size)?;
+                return self.getattr(ino).await;
+            }
+            self.refuse_server_local_only(ino)?;
             // Spec "Waiting": a truncate of a closed file sends the queue first, holding no
             // lock, so a save of this file still queued lands before the cut.
             if !self.has_open_write(ino).await {
@@ -292,7 +303,9 @@ impl MountCore {
     ) -> Result<(Ino, Arc<AsyncMutex<WriteState>>), Errno> {
         match self.handle(fh)? {
             Handle::Write { ino, state, .. } => Ok((ino, state)),
-            Handle::Virtual(_) | Handle::Read { .. } => Err(Errno::EBADF),
+            Handle::Virtual(_) | Handle::Read { .. } | Handle::LocalOnly { .. } => {
+                Err(Errno::EBADF)
+            }
         }
     }
 }

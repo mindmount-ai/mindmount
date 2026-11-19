@@ -14,6 +14,10 @@ pub enum Origin {
     LocalFolder,
     /// A plain create not uploaded yet (spec "Creating").
     PendingCreate,
+    /// An entry with a local-only name, or below a folder with one: it lives in this mount's
+    /// work folder for the mount's life and never reaches the server (spec "Local-only
+    /// names").
+    LocalOnly,
 }
 
 #[derive(Debug, Clone)]
@@ -350,7 +354,8 @@ impl InodeTable {
         self.local.remove(folder);
     }
 
-    /// Local entries (empty folders, pending creates) directly inside `parent`.
+    /// Local entries (empty folders, pending creates, local-only entries) directly inside
+    /// `parent`.
     pub fn local_children(&self, parent: &FsPath) -> Vec<Ino> {
         self.local
             .iter()
@@ -365,6 +370,51 @@ impl InodeTable {
             .iter()
             .chain(&self.emptied_by_this_mount)
             .any(|path| path != folder && path.is_same_or_descendant_of(folder))
+    }
+
+    /// Detaches the local-only entry at `path` and everything below it: a server entry
+    /// with that name appeared, and the server's wins. Returns the detached inodes.
+    pub fn drop_local_only_at(&mut self, path: &FsPath) -> Vec<Ino> {
+        if self.origin_at(path) != Some(Origin::LocalOnly) {
+            return Vec::new();
+        }
+        let below: Vec<FsPath> = self
+            .local
+            .iter()
+            .filter(|local| local.is_same_or_descendant_of(path))
+            .cloned()
+            .collect();
+        below
+            .iter()
+            .filter_map(|local| self.detach(local))
+            .collect()
+    }
+
+    /// Detaches the local-only entries below `folder`, which the server no longer has.
+    /// Returns the detached inodes.
+    pub fn drop_local_only_below(&mut self, folder: &FsPath) -> Vec<Ino> {
+        let below: Vec<FsPath> = self
+            .local
+            .iter()
+            .filter(|path| *path != folder && path.is_same_or_descendant_of(folder))
+            .filter(|path| self.origin_at(path) == Some(Origin::LocalOnly))
+            .cloned()
+            .collect();
+        below.iter().filter_map(|path| self.detach(path)).collect()
+    }
+
+    /// Server folders directly inside `parent` with local-only entries below them.
+    pub fn server_folders_holding_local_only(&self, parent: &FsPath) -> BTreeSet<FsPath> {
+        self.local
+            .iter()
+            .filter(|path| self.origin_at(path) == Some(Origin::LocalOnly))
+            .filter_map(|path| {
+                path.ancestors()
+                    .into_iter()
+                    .find(|ancestor| ancestor.parent().as_ref() == Some(parent))
+            })
+            .filter(|folder| self.origin_at(folder) == Some(Origin::Server))
+            .collect()
     }
 
     /// Moves `from` and everything below it to `to`. Returns the inode that was at `to`,
@@ -688,6 +738,35 @@ mod tests {
         assert!(table.take_emptied(&p("/a/b")));
         assert!(!table.take_emptied(&p("/a/b")));
         assert!(!table.has_local_descendants(&p("/a")));
+    }
+
+    #[test]
+    fn local_only_entries_drop_where_the_server_wins_or_their_folder_went() {
+        let mut table = InodeTable::new(FsPath::root());
+        table.ino_for(&p("/d"), Kind::Dir);
+        let ds_store = table.add_local(&p("/d/.DS_Store"), Kind::File, Origin::LocalOnly);
+        let trashes = table.add_local(&p("/d/.Trashes"), Kind::Dir, Origin::LocalOnly);
+        let trashed = table.add_local(&p("/d/.Trashes/x"), Kind::File, Origin::LocalOnly);
+        table.add_local(&p("/new"), Kind::Dir, Origin::LocalFolder);
+        table.add_local(&p("/new/._a"), Kind::File, Origin::LocalOnly);
+        assert_eq!(
+            table.server_folders_holding_local_only(&FsPath::root()),
+            BTreeSet::from([p("/d")]),
+            "a local folder is not the server's to remove"
+        );
+
+        assert_eq!(
+            table.drop_local_only_at(&p("/d/.Trashes")),
+            [trashes, trashed]
+        );
+        assert!(
+            table.drop_local_only_at(&p("/d")).is_empty(),
+            "a server folder"
+        );
+        assert_eq!(table.drop_local_only_below(&p("/d")), [ds_store]);
+        assert!(table.get(ds_store).unwrap().orphaned);
+        assert!(table.local_children(&p("/d")).is_empty());
+        assert!(table.find(&p("/new/._a")).is_some());
     }
 
     #[test]

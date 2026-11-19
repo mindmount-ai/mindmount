@@ -12,7 +12,7 @@ use mindmount_mount::core::MountCore;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::notify::RecordingNotifier;
 use mindmount_mount::remote::{RequestCounts, RequestKind};
-use mindmount_mount::{EntryOwner, Lookup, MountConfig, OpenMode};
+use mindmount_mount::{Backend, EntryOwner, Lookup, MountConfig, OpenMode};
 use mindmount_proto::BATCH_MAX_ITEMS;
 use mindmount_proto::api::{BatchItem, BatchPut};
 use mindmount_proto::path::FsPath;
@@ -117,6 +117,20 @@ impl Harness {
 
     pub async fn with_short_freshness() -> Self {
         Self::with_config(short_freshness).await
+    }
+
+    /// A mount on the `nfs` backend, with its default local-only names.
+    pub async fn nfs() -> Self {
+        Self::nfs_with(|_| {}).await
+    }
+
+    /// `nfs` with the mount's config adjusted by `customize` after the backend is chosen.
+    pub async fn nfs_with(customize: impl FnOnce(&mut MountConfig)) -> Self {
+        Self::with_config(|config| {
+            config.use_backend(Backend::Nfs);
+            customize(config);
+        })
+        .await
     }
 
     pub async fn as_user(principal: &str) -> Self {

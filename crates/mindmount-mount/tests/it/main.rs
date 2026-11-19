@@ -14,6 +14,7 @@ mod failures;
 mod feed;
 mod folder_prefetch;
 mod group_commit;
+mod local_only;
 mod lookup;
 mod namespace;
 mod partial;

@@ -68,6 +68,9 @@ impl MountCore {
             None => {}
         }
         self.use_folder_of(ino);
+        if self.is_local_only(ino) {
+            return self.open_local_only(ino, mode);
+        }
         if mode.write || mode.truncate {
             return self.open_for_write(ino, mode).await;
         }
@@ -139,6 +142,7 @@ impl MountCore {
             Handle::Write {
                 state, readable, ..
             } => self.read_from_buffer(state, readable, offset, size).await,
+            Handle::LocalOnly { ino, file } => self.read_local_only(ino, &file, offset, size),
         }
     }
 

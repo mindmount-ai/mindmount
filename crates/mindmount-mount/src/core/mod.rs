@@ -5,6 +5,7 @@ mod feed_lines;
 mod file_table;
 mod group_commit;
 mod listings;
+mod local_only;
 mod lookup;
 mod manifests;
 mod namespace;
@@ -25,6 +26,7 @@ pub(crate) use feed_lines::KernelCall;
 pub(crate) use file_table::{CachedWhole, FileTable, HandleEpoch, InstalledWrite, KernelCopy};
 use group_commit::GroupCommit;
 use listings::LastListings;
+pub(crate) use local_only::Placement;
 pub(crate) use manifests::{Layout, Manifests, Piece};
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
@@ -148,6 +150,9 @@ pub(crate) enum Handle {
         readable: bool,
         opened_at: HandleEpoch,
     },
+    /// A local-only file (spec "Local-only names"): its content in this mount's work folder,
+    /// read and written in place, never saved.
+    LocalOnly { ino: Ino, file: Arc<std::fs::File> },
 }
 
 impl Handle {
@@ -155,21 +160,25 @@ impl Handle {
     fn ino(&self) -> Option<Ino> {
         match self {
             Handle::Virtual(_) => None,
-            Handle::Read { ino, .. } | Handle::Write { ino, .. } => Some(*ino),
+            Handle::Read { ino, .. }
+            | Handle::Write { ino, .. }
+            | Handle::LocalOnly { ino, .. } => Some(*ino),
         }
     }
 }
 
 impl MountCore {
-    /// Content and write buffers live in this mount's own folder under `config.cache_dir`
-    /// (created and locked here, removed when the core is dropped). Nothing else under
-    /// `cache_dir` is touched: other mounts may share it (Concurrency model rule 5).
+    /// Content, write buffers and local-only files live in this mount's own folder under
+    /// `config.cache_dir` (created and locked here, removed when the core is dropped).
+    /// Nothing else under `cache_dir` is touched: other mounts may share it (Concurrency
+    /// model rule 5).
     pub fn new(
         config: MountConfig,
         client: Client,
         notifier: Arc<dyn KernelNotifier>,
     ) -> io::Result<Self> {
         let work_dir = MountDir::create(&config.cache_dir)?;
+        std::fs::create_dir(work_dir.path().join(local_only::LOCAL_DIR_NAME))?;
         let content = ContentCache::new(
             work_dir.path().join(CONTENT_DIR_NAME),
             config.cache_capacity_bytes,
@@ -481,8 +490,10 @@ impl MountCore {
 
     /// The attributes of a record (assigning the inode), without storing it. A local entry
     /// of another kind at `path` wins (`InodeTable::ino_for`): its own attributes are returned,
-    /// so the kernel never sees its number with another type.
+    /// so the kernel never sees its number with another type. A local-only entry at `path`
+    /// is the exception: the server's entry wins and it is dropped (spec "Local-only names").
     pub(crate) fn attr_of(&self, path: &FsPath, meta: &EntryMeta) -> Attr {
+        self.server_entry_wins(path);
         let ino = self.inner.inodes.lock().ino_for(path, Kind::of(meta));
         if let Some(local) = self.local_entry(path)
             && local.attr.kind != Kind::of(meta)
@@ -671,17 +682,21 @@ impl MountCore {
         Ok(())
     }
 
-    /// Entries that exist only in this mount (local folders, pending creates).
+    /// Entries that exist only in this mount (local folders, pending creates, local-only
+    /// entries).
     pub(crate) fn local_entry(&self, path: &FsPath) -> Option<Entry> {
-        let (ino, kind) = {
+        let (ino, kind, origin) = {
             let inodes = self.inner.inodes.lock();
             let ino = inodes.find(path)?;
             let inode = inodes.get(ino)?;
             if inode.origin == Origin::Server {
                 return None;
             }
-            (ino, inode.kind)
+            (ino, inode.kind, inode.origin)
         };
+        if origin == Origin::LocalOnly {
+            return Some(self.entry(self.local_only_attr(ino, kind)));
+        }
         let mut attr = self.local_attr(ino, kind, 0);
         self.show_unsaved_write(&mut attr);
         Some(self.entry(attr))

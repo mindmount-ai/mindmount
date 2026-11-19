@@ -12,7 +12,7 @@ use crate::attr::{Entry, Fh, Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::{WriteBuffer, WriteState};
 use crate::core::file_table::ServedVersion;
 use crate::core::virtual_node::refuse_virtual;
-use crate::core::{Handle, MountCore, OwnChange, RecordOnFailure};
+use crate::core::{Handle, MountCore, OwnChange, Placement, RecordOnFailure};
 use crate::errno::{Errno, Op};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
@@ -23,7 +23,8 @@ impl MountCore {
     /// the name; a name created elsewhere meanwhile is found then (`ESTALE`). A name on the
     /// immediate-claim list (lock files) is claimed on the server at once instead, so two
     /// mounts racing for it see `EEXIST` at the create (spec "Exclusive create and the
-    /// immediate-claim list").
+    /// immediate-claim list"). A local-only name stays in this mount (spec "Local-only
+    /// names").
     pub async fn create(
         &self,
         parent: Ino,
@@ -38,9 +39,12 @@ impl MountCore {
         let (_pass, path) = loop {
             let pass = self.pass_for(parent).await?;
             let parent_path = self.path_of(parent)?;
-            self.check_create_name(&parent_path, name)?;
+            let placement = self.check_create_name(&parent_path, name)?;
             self.check_parent_writable(&parent_path)?;
             let path = parent_path.join(name)?;
+            if placement == Placement::LocalOnly {
+                return self.create_local_only(&path, mode);
+            }
             // A claim of a name this mount's queued delete hides would find the old file
             // on the server: the delete goes first (spec "Waiting": holding nothing).
             if claim_at_once && self.inner.group_commit.hides(&path) {
@@ -138,6 +142,7 @@ impl MountCore {
     /// none: the new handle starts from the server.
     pub(crate) async fn open_for_write(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
         self.check_writable_mount()?;
+        self.refuse_server_local_only(ino)?;
         let inode = self.lock_inode(ino).await;
         let state = match self.joinable_write_state(&inode, mode).await? {
             Some(state) => state,

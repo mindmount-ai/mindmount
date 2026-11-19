@@ -14,20 +14,23 @@ use super::listings::ListingChange;
 use super::read::ReadSource;
 use super::rename_plan::{RenameSource, RenameTarget, ReplacePlan, replace_plan};
 use super::virtual_node::refuse_virtual;
-use super::{Handle, MountCore, OwnChange, RecordOnFailure};
+use super::{Handle, MountCore, OwnChange, Placement, RecordOnFailure};
 
 impl MountCore {
     /// Spec "Folders": one `stat` checks the name is free; the folder then exists only in
-    /// this mount until a file is created inside it.
+    /// this mount until a file is created inside it. A local-only name sends nothing.
     pub async fn mkdir(&self, parent: Ino, name: &str) -> Result<Entry, Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
         // Held until the folder is in the table (spec "Lock order").
         let _pass = self.pass_for(parent).await?;
         let parent_path = self.path_of(parent)?;
-        self.check_create_name(&parent_path, name)?;
+        let placement = self.check_create_name(&parent_path, name)?;
         self.check_parent_writable(&parent_path)?;
         let path = parent_path.join(name)?;
+        if placement == Placement::LocalOnly {
+            return self.mkdir_local_only(&path);
+        }
         if self.local_entry(&path).is_some() {
             return Err(Errno::EEXIST);
         }
@@ -55,11 +58,15 @@ impl MountCore {
     /// Spec "Folders": a local empty folder is forgotten; a server folder with files is
     /// `ENOTEMPTY`; an anchor is managed through the API (`EPERM`). Spec "The queue in the
     /// mount's view": a server folder whose last listing this mount emptied (`rm -r`) is
-    /// forgotten at once and nothing is sent; any other sends the queue and waits first.
+    /// forgotten at once and nothing is sent; any other sends the queue and waits first. A
+    /// local-only folder is answered here (spec "Local-only names").
     pub async fn rmdir(&self, parent: Ino, name: &str) -> Result<(), Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
+        if let Some(removed) = self.rmdir_local_only(&path) {
+            return removed;
+        }
         let (known, origin, has_local_entries) = self.folder_facts(&path);
         if has_local_entries {
             return Err(Errno::ENOTEMPTY);
@@ -154,7 +161,8 @@ impl MountCore {
     /// Spec "What enters the queue": the file is checked as before (a fresh record or one
     /// `stat`), then a delete conditional on its base is queued, its name hidden, its inode
     /// orphaned (open handles keep their buffer) and the change applied here at once. A
-    /// file whose first save is queued and not sent yet sends nothing at all.
+    /// file whose first save is queued and not sent yet sends nothing at all. A local-only
+    /// file is removed here; a server entry with a local-only name is an ordinary delete.
     pub async fn unlink(&self, parent: Ino, name: &str) -> Result<(), Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
@@ -203,6 +211,10 @@ impl MountCore {
         let group = &self.inner.group_commit;
         match &known {
             Some((_, Origin::LocalFolder)) => return Err(Errno::EISDIR),
+            Some((inode, Origin::LocalOnly)) => {
+                self.unlink_local_only(path, inode.ino())?;
+                return Ok(Unlinked::Done);
+            }
             Some((inode, Origin::PendingCreate)) => {
                 // Only a queued save of it (or of the server file it replaced) is on its way.
                 let ino = Some(inode.ino());
@@ -268,7 +280,8 @@ impl MountCore {
     }
 
     /// Spec "Rename": a server move; replacing a file is conditional on the target's base
-    /// ETag; a destination that appeared since the mount looked fails with `ESTALE`.
+    /// ETag; a destination that appeared since the mount looked fails with `ESTALE`. A rename
+    /// with a local-only side is answered here (spec "Local-only names").
     pub async fn rename(
         &self,
         parent: Ino,
@@ -282,13 +295,16 @@ impl MountCore {
         refuse_virtual(new_parent, new_name)?;
         let from = self.child_path(parent, name)?;
         let to_parent = self.path_of(new_parent)?;
-        self.check_create_name(&to_parent, new_name)?;
+        let placement = self.check_create_name(&to_parent, new_name)?;
         let to = to_parent.join(new_name)?;
         if from == to {
             return Ok(());
         }
         if to.is_same_or_descendant_of(&from) {
             return Err(Errno::EINVAL);
+        }
+        if let Some(renamed) = self.rename_local_only(&from, &to, placement, no_replace) {
+            return renamed;
         }
 
         // Spec "Lock order": held until the inode table names the new paths, so a save or
@@ -375,6 +391,8 @@ impl MountCore {
         match known {
             Some((_, Origin::LocalFolder)) => Ok(RenameSource::LocalFolder),
             Some((ino, Origin::PendingCreate)) => Ok(RenameSource::PendingCreate(ino)),
+            // `rename` moves a local-only entry before it gets here.
+            Some((_, Origin::LocalOnly)) => Err(Errno::EXDEV),
             Some((_, Origin::Server)) | None => match self.fetch_meta(from).await? {
                 Some(source) => Ok(RenameSource::Server(Kind::of(&source))),
                 None => {
@@ -434,7 +452,7 @@ impl MountCore {
                 source: ReadSource::Buffer(_),
                 ..
             } => *of == ino,
-            Handle::Read { .. } | Handle::Virtual(_) => false,
+            Handle::Read { .. } | Handle::Virtual(_) | Handle::LocalOnly { .. } => false,
         })
     }
 

@@ -30,7 +30,8 @@ enum LookupMeta {
 }
 
 impl MountCore {
-    /// The status folder's names first, then this mount's local entries, then the server. A
+    /// The status folder's names first, then this mount's local entries, then the server; in
+    /// a local-only folder a name without a local entry is absent with no request. A
     /// name nobody has is a negative entry the kernel caches for `negative_ttl` (or, when a
     /// recent listing answered, for the time that listing has left); a folder this mount
     /// emptied answers as a local folder.
@@ -48,6 +49,9 @@ impl MountCore {
         self.inner.feed.use_parent(&path);
         if let Some(entry) = self.local_entry(&path) {
             return Ok(Lookup::Found(entry));
+        }
+        if let Some(absent) = self.lookup_in_local_only_folder(&path) {
+            return Ok(absent);
         }
         if let Some(left) = self.absent_in_new_folder(&path) {
             return Ok(Lookup::NotFound { cache_for: left });
