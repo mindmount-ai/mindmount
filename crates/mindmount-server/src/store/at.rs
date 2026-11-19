@@ -51,7 +51,8 @@ pub async fn resolve(conn: &mut PgConnection, tenant: TenantId, at: At) -> AppRe
     }
 }
 
-/// The version that answers for a file at a moment, with its start change's op, principal and actor.
+/// The version that answers for a file at a moment, with its start change's op, principal and
+/// actor.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct VersionRow {
     pub change_id: ChangeId,

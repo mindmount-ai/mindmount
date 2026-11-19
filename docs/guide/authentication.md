@@ -58,9 +58,9 @@ History then shows `alice via claude-code`, and `alice` when the two names are t
   not stored. `act: null` is the same as no `act`. An `act` never grants or limits anything.
 - A name (`sub` or `act.sub`) must be 1 to 512 bytes, with no control characters and no
   whitespace at either end. A validly signed token that breaks the rule gets `401` with
-  `token has an invalid sub claim: must be 1 to 512 bytes, with no control characters and no whitespace at either end`,
-  or `token has an invalid act claim: ` followed by that rule or by `act must be an object
-  with a string sub`. The message never holds the value.
+  `token has an invalid sub claim: must be 1 to 512 bytes, with no control characters and no
+  whitespace at either end`, or `token has an invalid act claim: ` followed by that rule or by
+  `act must be an object with a string sub`. The message never holds the value.
 - The promise: **The log says whom the token was made for, not which program used it.** The
   server sees a token, never the calling program. Give each agent its own credential (its own
   mount, token file or sandbox) so the name means "this agent". Two agents that share a token

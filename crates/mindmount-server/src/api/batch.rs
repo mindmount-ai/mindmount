@@ -32,7 +32,7 @@ const ITEMS_PART: &str = "items";
 /// else is the item's own result.
 #[utoipa::path(
     post, path = "/v1/batch",
-        request_body(content = BatchRequestForm, content_type = "multipart/form-data", description = "Part `items` first (JSON, `BatchItems`), then one `application/octet-stream` part per put body, named as its item's `body`"),
+    request_body(content = BatchRequestForm, content_type = "multipart/form-data", description = "Part `items` first (JSON, `BatchItems`), then one `application/octet-stream` part per put body, named as its item's `body`"),
     responses((status = 200, body = mindmount_proto::api::BatchResponse), BadRequest, PayloadTooLarge, UnavailableNotStarted),
     tag = "batch"
 )]

@@ -104,7 +104,7 @@ fn settings_response(settings: TenantSettings) -> Response {
 
 #[utoipa::path(
     put, path = "/v1/acl",
-        request_body = mindmount_proto::api::SetAclRequest,
+    request_body = mindmount_proto::api::SetAclRequest,
     responses((status = 200, body = mindmount_proto::api::AclResponse), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
@@ -167,7 +167,7 @@ pub async fn list_anchors_handler(
 
 #[utoipa::path(
     put, path = "/v1/anchors",
-        request_body = mindmount_proto::api::PutAnchorRequest,
+    request_body = mindmount_proto::api::PutAnchorRequest,
     responses((status = 200, body = mindmount_proto::types::EntryMeta), BadRequest, Forbidden, Conflict),
     tag = "admin"
 )]
@@ -200,7 +200,7 @@ pub async fn delete_anchor_handler(
 
 #[utoipa::path(
     post, path = "/v1/links",
-        request_body = mindmount_proto::api::CreateLinkRequest,
+    request_body = mindmount_proto::api::CreateLinkRequest,
     responses((status = 201, body = mindmount_proto::types::EntryMeta), BadRequest, Forbidden, Conflict),
     tag = "admin"
 )]

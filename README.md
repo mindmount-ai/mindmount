@@ -83,7 +83,8 @@ cargo run -p mindmount-cli -- ls /docs
 cargo run -p mindmount-cli -- grep -i workspace /docs
 ```
 
-This stack runs in **open mode**: every request runs as the tenant's root. It is for your own machine only. [Authentication](docs/guide/authentication.md) covers real tokens.
+This stack runs in **open mode**: every request runs as the tenant's root. It is for your
+own machine only. [Authentication](docs/guide/authentication.md) covers real tokens.
 
 ### 2. Two agents, one folder
 

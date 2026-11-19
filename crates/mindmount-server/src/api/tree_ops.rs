@@ -69,7 +69,7 @@ pub async fn move_handler(
 
 #[utoipa::path(
     post, path = "/v1/delete-folder",
-        request_body = mindmount_proto::api::DeleteFolderRequest,
+    request_body = mindmount_proto::api::DeleteFolderRequest,
     responses((status = 200, body = mindmount_proto::api::DeleteFolderResponse), BadRequest, NotFound, Conflict, PayloadTooLarge),
     tag = "tree"
 )]
@@ -84,7 +84,7 @@ pub async fn delete_folder_handler(
 
 #[utoipa::path(
     post, path = "/v1/edit",
-        request_body = mindmount_proto::api::EditRequest,
+    request_body = mindmount_proto::api::EditRequest,
     responses((status = 200, body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PayloadTooLarge, UnavailableNotStarted),
     tag = "tree"
 )]
@@ -100,7 +100,7 @@ pub async fn edit_handler(
 
 #[utoipa::path(
     patch, path = "/v1/metadata",
-        request_body = mindmount_proto::api::SetMetadataRequest,
+    request_body = mindmount_proto::api::SetMetadataRequest,
     responses((status = 200, body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict),
     tag = "tree"
 )]

@@ -84,7 +84,7 @@ pub async fn versions_handler(
 
 #[utoipa::path(
     post, path = "/v1/restore",
-        request_body = mindmount_proto::api::RestoreRequest,
+    request_body = mindmount_proto::api::RestoreRequest,
     responses((status = 200, body = mindmount_proto::api::RestoreResponse), BadRequest, Forbidden, NotFound, Conflict, PreconditionFailed, Unavailable),
     tag = "history"
 )]
@@ -99,7 +99,7 @@ pub async fn restore_handler(
 /// Removes the past under a path: never a file's present version, never an open folder row.
 #[utoipa::path(
     post, path = "/v1/history/purge",
-        request_body = mindmount_proto::api::PurgeRequest,
+    request_body = mindmount_proto::api::PurgeRequest,
     responses((status = 200, body = mindmount_proto::api::PurgeResponse), BadRequest, Forbidden, NotFound, PayloadTooLarge),
     tag = "history"
 )]

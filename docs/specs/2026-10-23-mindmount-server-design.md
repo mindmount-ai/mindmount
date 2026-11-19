@@ -1014,8 +1014,8 @@ rewrite the inheriting nodes in the same transaction (invariant 6).
 - **Removing a carrier** (`DELETE /v1/acl` or `DELETE /v1/anchors`): the same update in
   reverse, pointing the nodes that referenced it at the parent carrier, then delete its
   entries (and the anchor row, when it is being removed).
-- **Audit.** One `acl` row on the carrier for each change, recording the principal and actor and the new
-  entries in `context`.
+- **Audit.** One `acl` row on the carrier for each change, recording the principal and actor
+  and the new entries in `context`.
 
 The root anchor `/` is always a carrier. Its entries can be replaced but it cannot be
 removed.
@@ -1056,9 +1056,10 @@ gets a new version.
   leaves the file in unversioned folders, while its folder is not versioned now, ends the newest
   version instead and clears the pointer, so a read at a moment never shows an older state as
   current.
-- **Merge.** A save merges into the newest version, when a save started it, by the same principal and actor in
-  the same clock minute and while the folder is versioned now, instead of adding a version. The
-  audit log still records every save; a merged-away save has no content to restore.
+- **Merge.** A save merges into the newest version, when a save started it, by the same
+  principal and actor in the same clock minute and while the folder is versioned now, instead
+  of adding a version. The audit log still records every save; a merged-away save has no
+  content to restore.
 - **Folder versions.** While a folder's parent is versioned, `folder_versions` rows record when
   the folder started (its first entry) and ended (its last entry left), under per-folder advisory
   locks, so a point-in-time view reads only direct children.

@@ -23,8 +23,8 @@ pub enum VersionsTarget {
 }
 
 impl Client {
-    /// One page of the change log for `path` (its subtree with `recursive`), newest first, only the changes made under `principal`
-    /// and done by `actor` when given.
+    /// One page of the change log for `path` (its subtree with `recursive`), newest first, only
+    /// the changes made under `principal` and done by `actor` when given.
     /// Retried on transient failures, within `search_timeout`.
     pub async fn changes(
         &self,

@@ -625,8 +625,8 @@ pub struct ChangesResponse {
 }
 
 /// One version of a file in `GET /v1/versions`: its start change and the path the file had
-/// then. The op, principal, actor and start time are those of the start change; `updated_at` is its last
-/// merged save. A delete version has no content, size or hash.
+/// then. The op, principal, actor and start time are those of the start change; `updated_at` is
+/// its last merged save. A delete version has no content, size or hash.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionEntry {
@@ -717,8 +717,8 @@ pub struct PurgeResponse {
 }
 
 /// An entry as it was at a moment (`stat` and `list` with `at`): a file through the version
-/// that answers for that moment (its start change, op, principal, actor, size and hash), or a folder,
-/// whose version fields are `null`.
+/// that answers for that moment (its start change, op, principal, actor, size and hash), or a
+/// folder, whose version fields are `null`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PastEntry {

@@ -135,9 +135,6 @@ English. A new internal term is added here first.
   save replaces (its base). Opening fetches nothing; a read fetches the ranges it needs
   from that version first, and never over written bytes. Every write handle on the file in
   one mount shares it.
-- **Principal**: an identity that permissions are granted to: a user, a group, or everyone
-  in the tenant (ACL entries name one). A request's principal is the token's `sub` (`root` in
-  open mode); the audit log records it on every change.
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
 - **Pending upload**: a new chunk being written, its id registered (the `object_uploads`
@@ -148,6 +145,9 @@ English. A new internal term is added here first.
   the files and folders directly in it then. It is refused where history did not cover that
   moment (before a history start under it, after history was turned off there, or where
   history was never on).
+- **Principal**: an identity that permissions are granted to: a user, a group, or everyone
+  in the tenant (ACL entries name one). A request's principal is the token's `sub` (`root` in
+  open mode); the audit log records it on every change.
 - **Range delta**: the delta write the mount sends for appends, writes at offsets and cuts
   of a large file: a copy of the base for every range not changed since it, a literal for
   each changed range. Built from the partial buffer's ranges alone (no diff, no download),
@@ -191,10 +191,10 @@ English. A new internal term is added here first.
   inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
   `content_bytes`. A larger body goes to S3 as new 4 MiB chunks (a manifest).
 - **Version**: a stored state of a file in its history, made by each change of the file in a
-  folder whose history is on (a save, create, delete, move or restore; saves by one principal and actor
-  in one minute merge into one version). Each version keeps its own copy of inline content, and
-  its own copy of the manifest, whose chunks it shares with the live file and other versions;
-  a delete version has no content.
+  folder whose history is on (a save, create, delete, move or restore; saves by one principal
+  and actor in one minute merge into one version). Each version keeps its own copy of inline
+  content, and its own copy of the manifest, whose chunks it shares with the live file and
+  other versions; a delete version has no content.
 - **Version number**: the counter of a file's changes. It goes up on every write, edit or
   metadata change of the file, and the ETag names it. Example: a conditional save with
   `If-Match` on version number 3 fails if someone already wrote version number 4.
