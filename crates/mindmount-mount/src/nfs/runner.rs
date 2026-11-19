@@ -28,6 +28,8 @@ use crate::shutdown_order::ShutdownCore;
 /// How often the runner looks for its mount in the mount table: an `umount` does not
 /// always send the MOUNT protocol's `UMNT`, so the table is the only sure sign.
 const MOUNT_TABLE_POLL: Duration = Duration::from_secs(1);
+/// How many times, a poll apart, the runner looks for its new mount in the table.
+const LISTED_CHECKS: usize = 3;
 /// How often a signalled runner tries again to unmount a busy macOS mount.
 const BUSY_RETRY: Duration = Duration::from_secs(1);
 /// `umount -f` of a dead or busy NFS mount can hang.
@@ -53,8 +55,8 @@ const LATE_SAVE_PASS: &str = "saved writes made during the first save pass";
 const FORCED_EXIT: &str = "forced exit: a second signal stopped the shutdown";
 
 /// Checks the mount table at `mountpoint` (spec "The runner", start-up), clears a stale
-/// mount of a dead process, and creates the folder. Returns the mount point as the mount
-/// table lists it. The CLI calls it before its own checks of the folder: touching a dead
+/// mount of a dead process, and creates the folder. Returns the mount point as the kernel
+/// will list it. The CLI calls it before its own checks of the folder: touching a dead
 /// loopback mount hangs until the soft timeout.
 pub fn prepare(mountpoint: &Path) -> io::Result<PathBuf> {
     let os = Os::current();
@@ -79,7 +81,10 @@ pub fn prepare(mountpoint: &Path) -> io::Result<PathBuf> {
         Start::Refuse(message) => return Err(io::Error::other(message)),
     }
     std::fs::create_dir_all(&mountpoint)?;
-    Ok(mountpoint)
+    // Nothing is mounted there now, so the folder can be touched. The mount command
+    // resolves the whole path (a symlink as the last name, `..`, another case on APFS), and
+    // the table lists that spelling.
+    mountpoint.canonicalize()
 }
 
 /// Mounts and blocks until a signal or an external unmount, then saves the open files.
@@ -103,6 +108,9 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     let nfs = NfsMount::new(core.clone(), save_idle);
 
     let outcome = runtime.block_on(async {
+        // Before the mount exists: a signal from then on goes through the shutdown order
+        // rather than killing the process under a live mount.
+        let mut signals = TerminationSignals::new();
         let feed = core.start_feed();
         let mut listener = NFSTcpListener::bind(&format!("{LOOPBACK}:0"), nfs.clone()).await?;
         let port = listener.get_listen_port();
@@ -115,23 +123,19 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
             os,
             mountpoint: mountpoint.clone(),
             port,
+            options: mount_options(os, port, attr_ttl, read_only),
             feed: Some(feed),
             server_stop: Some(server_stop),
             server: Some(server),
         };
-        if let Err(error) = mount
-            .mount(&mount_options(os, port, attr_ttl, read_only))
-            .await
-        {
-            mount.stop_serving().await;
-            return Err(error);
-        }
-        tracing::info!(mountpoint = %mountpoint.display(), port, "mounted");
-        let mut signals = TerminationSignals::new();
-        Ok(serve_until_stopped(&nfs, &mut mount, &mut signals, flush_deadline).await)
+        mount_and_serve(&nfs, &mut mount, &mut signals, flush_deadline).await
     });
     match outcome? {
         Outcome::Completed => Ok(()),
+        Outcome::NotListed => Err(io::Error::other(format!(
+            "mounted, but the mount table does not list it at {}",
+            mountpoint.display()
+        ))),
         Outcome::Forced => {
             tracing::warn!(unsaved = core.dirty_buffer_count(), "{FORCED_EXIT}");
             runtime.shutdown_background();
@@ -147,6 +151,10 @@ enum Outcome {
     Completed,
     /// A second signal cut the shutdown short.
     Forced,
+    /// The mount command succeeded but the table never listed the mount where the runner
+    /// looks: it was unmounted again rather than left without a server once the runner,
+    /// taking it for unmounted, stopped.
+    NotListed,
 }
 
 /// What a signalled unmount found.
@@ -161,8 +169,12 @@ enum Unmount {
 /// A second signal came while the runner waited.
 struct SecondSignal;
 
-/// The mounted file system and its server, as the shutdown sees them.
+/// The mounted file system and its server, as the runner sees them.
 trait Mounted {
+    /// Runs the mount command, once the server listens.
+    async fn mount(&mut self) -> io::Result<()>;
+    /// Whether the mount table lists this mount at the mount point.
+    fn listed(&self) -> bool;
     /// Unmounts at a signal: lazily on Linux (as the FUSE runner detaches), plainly on
     /// macOS, which refuses while programs use the mount. The client sends its dirty pages
     /// meanwhile, and the server takes them.
@@ -181,20 +193,100 @@ trait Signals {
     async fn next(&mut self);
 }
 
-/// Serves until a signal or an external unmount, then shuts down in order: unmount (after
-/// a signal), save every open file within `flush`, save what came in meanwhile within what
-/// is left of it, stop the feed and the server. A second signal at any point forces exit.
+/// Mounts, confirms the table lists the mount, then serves until stopped. Signals that
+/// come while the mount command runs are counted, not lost: one leads to the normal
+/// shutdown once the mount is up, two force exit.
+async fn mount_and_serve(
+    core: &impl ShutdownCore,
+    mount: &mut impl Mounted,
+    signals: &mut impl Signals,
+    flush: Duration,
+) -> io::Result<Outcome> {
+    let signalled = match mount_counting_signals(mount, signals).await {
+        Ok(count) => count,
+        Err(error) => {
+            mount.stop_serving().await;
+            return Err(error);
+        }
+    };
+    if !confirm_listed(mount).await {
+        let _ = mount.unmount().await;
+        mount.stop_serving().await;
+        return Ok(Outcome::NotListed);
+    }
+    Ok(match signalled {
+        0 => serve_until_stopped(core, mount, signals, flush).await,
+        1 => shut_down(core, mount, signals, flush, Ending::Signalled).await,
+        _ => {
+            mount.force_unmount().await;
+            Outcome::Forced
+        }
+    })
+}
+
+/// The mount command's result, and how many signals came while it ran. The command is
+/// never cut short: it may already have mounted.
+async fn mount_counting_signals(
+    mount: &mut impl Mounted,
+    signals: &mut impl Signals,
+) -> io::Result<usize> {
+    let mut count = 0;
+    let mounting = mount.mount();
+    tokio::pin!(mounting);
+    loop {
+        tokio::select! {
+            result = &mut mounting => return result.map(|()| count),
+            () = signals.next() => count += 1,
+        }
+    }
+}
+
+/// Whether the table lists the mount within a few looks.
+async fn confirm_listed(mount: &impl Mounted) -> bool {
+    for _ in 1..LISTED_CHECKS {
+        if mount.listed() {
+            return true;
+        }
+        tokio::time::sleep(MOUNT_TABLE_POLL).await;
+    }
+    mount.listed()
+}
+
+/// What ended the mount's normal life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// SIGTERM or SIGINT.
+    Signalled,
+    /// Someone unmounted it.
+    Unmounted,
+}
+
+/// Serves until a signal or an external unmount, then shuts down.
 async fn serve_until_stopped(
     core: &impl ShutdownCore,
     mount: &mut impl Mounted,
     signals: &mut impl Signals,
     flush: Duration,
 ) -> Outcome {
-    let signalled = tokio::select! {
-        () = signals.next() => true,
-        () = mount.left_the_table() => false,
+    let ending = tokio::select! {
+        () = signals.next() => Ending::Signalled,
+        () = mount.left_the_table() => Ending::Unmounted,
     };
-    if signalled && unmount_unless_forced(mount, signals).await.is_err() {
+    shut_down(core, mount, signals, flush, ending).await
+}
+
+/// The shutdown order: unmount (after a signal), save every open file within `flush`, save
+/// what came in meanwhile within what is left of it, stop the feed and the server. A second
+/// signal at any step forces exit; by the last step the mount is gone, so nothing is left
+/// to force.
+async fn shut_down(
+    core: &impl ShutdownCore,
+    mount: &mut impl Mounted,
+    signals: &mut impl Signals,
+    flush: Duration,
+    ending: Ending,
+) -> Outcome {
+    if ending == Ending::Signalled && unmount_unless_forced(mount, signals).await.is_err() {
         mount.force_unmount().await;
         return Outcome::Forced;
     }
@@ -205,18 +297,28 @@ async fn serve_until_stopped(
             return Outcome::Forced;
         }
     }
-    mount.stop_serving().await;
-    Outcome::Completed
+    tokio::select! {
+        () = mount.stop_serving() => Outcome::Completed,
+        () = signals.next() => Outcome::Forced,
+    }
 }
 
 /// Unmounts; a busy mount keeps being served and is tried again until it unmounts, someone
-/// unmounts it, or a second signal comes.
+/// unmounts it, or a second signal comes. The unmount command itself is not waited out
+/// either: a macOS `umount` pushing dirty pages to a slow server can take long.
 async fn unmount_unless_forced(
     mount: &mut impl Mounted,
     signals: &mut impl Signals,
 ) -> Result<(), SecondSignal> {
     let mut told = false;
-    while mount.unmount().await == Unmount::Busy {
+    loop {
+        let answer = tokio::select! {
+            answer = mount.unmount() => answer,
+            () = signals.next() => return Err(SecondSignal),
+        };
+        if answer == Unmount::Done {
+            return Ok(());
+        }
         if !told {
             tracing::warn!("{MOUNT_IN_USE}");
             told = true;
@@ -227,7 +329,6 @@ async fn unmount_unless_forced(
             () = tokio::time::sleep(BUSY_RETRY) => {}
         }
     }
-    Ok(())
 }
 
 /// The core's shutdown, as on FUSE: every write session saved within `flush`, then a late
@@ -401,18 +502,22 @@ struct LoopbackMount {
     os: Os,
     mountpoint: PathBuf,
     port: u16,
+    options: String,
     feed: Option<FeedTask>,
     server_stop: Option<oneshot::Sender<()>>,
     server: Option<JoinHandle<io::Result<()>>>,
 }
 
-impl LoopbackMount {
-    /// `mount_nfs` (macOS) or `mount -t nfs` (Linux), once the server listens.
-    async fn mount(&self, options: &str) -> io::Result<()> {
+impl Mounted for LoopbackMount {
+    /// `mount_nfs` (macOS) or `mount -t nfs` (Linux).
+    async fn mount(&mut self) -> io::Result<()> {
         let source = mount_source(self.port);
-        let command = mount_command(self.os, options, &source, &self.mountpoint);
+        let command = mount_command(self.os, &self.options, &source, &self.mountpoint);
         let stderr = match output_off_the_runtime(command).await {
-            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) if output.status.success() => {
+                tracing::info!(mountpoint = %self.mountpoint.display(), port = self.port, "mounted");
+                return Ok(());
+            }
             Ok(output) => String::from_utf8_lossy(&output.stderr).into_owned(),
             Err(error) => error.to_string(),
         };
@@ -423,9 +528,9 @@ impl LoopbackMount {
         )))
     }
 
-    /// Whether this server's mount is still the one at the mount point. An unreadable table
-    /// counts as mounted: the runner keeps serving rather than stop under a live mount.
-    fn still_mounted(&self) -> bool {
+    /// Whether this server's mount is the one at the mount point. An unreadable table
+    /// counts as listed: the runner keeps serving rather than stop under a live mount.
+    fn listed(&self) -> bool {
         match mount_table::read() {
             Ok(entries) => {
                 mount_table::at_mount_point(&entries, &self.mountpoint)
@@ -437,9 +542,7 @@ impl LoopbackMount {
             }
         }
     }
-}
 
-impl Mounted for LoopbackMount {
     async fn unmount(&mut self) -> Unmount {
         let command = unmount_command(self.os, UnmountKind::Signalled, &self.mountpoint);
         let result = output_off_the_runtime(command).await;
@@ -471,7 +574,7 @@ impl Mounted for LoopbackMount {
     async fn left_the_table(&mut self) {
         loop {
             tokio::time::sleep(MOUNT_TABLE_POLL).await;
-            if !self.still_mounted() {
+            if !self.listed() {
                 return;
             }
         }
@@ -538,6 +641,7 @@ mod tests {
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Event {
+        Mount,
         Unmount,
         ForceUnmount,
         Save(Duration),
@@ -570,6 +674,15 @@ mod tests {
         unmounts: VecDeque<Unmount>,
         /// Whether someone unmounted it (it is not in the mount table).
         left: bool,
+        /// Whether the table lists it once mounted.
+        listed: bool,
+        /// Whether the mount command fails.
+        mount_fails: bool,
+        /// How long the mount and each unmount command take.
+        mount_takes: Duration,
+        unmount_takes: Duration,
+        /// Whether stopping the feed and the server never finishes.
+        stop_hangs: bool,
     }
 
     impl FakeMount {
@@ -578,13 +691,32 @@ mod tests {
                 events: events.clone(),
                 unmounts: VecDeque::new(),
                 left: false,
+                listed: true,
+                mount_fails: false,
+                mount_takes: Duration::ZERO,
+                unmount_takes: Duration::ZERO,
+                stop_hangs: false,
             }
         }
     }
 
     impl Mounted for FakeMount {
+        async fn mount(&mut self) -> io::Result<()> {
+            self.events.borrow_mut().push(Event::Mount);
+            tokio::time::sleep(self.mount_takes).await;
+            if self.mount_fails {
+                return Err(io::Error::other("mount -t nfs failed: refused"));
+            }
+            Ok(())
+        }
+
+        fn listed(&self) -> bool {
+            self.listed
+        }
+
         async fn unmount(&mut self) -> Unmount {
             self.events.borrow_mut().push(Event::Unmount);
+            tokio::time::sleep(self.unmount_takes).await;
             self.unmounts.pop_front().unwrap_or(Unmount::Done)
         }
 
@@ -600,6 +732,9 @@ mod tests {
 
         async fn stop_serving(&mut self) {
             self.events.borrow_mut().push(Event::Stop);
+            if self.stop_hangs {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
@@ -622,7 +757,6 @@ mod tests {
         (send, FakeSignals(receive))
     }
 
-    /// A runtime whose clock moves only when every task waits, so no real time passes.
     /// The program and arguments of a command.
     fn command_line(command: &Command) -> Vec<&OsStr> {
         std::iter::once(command.get_program())
@@ -630,6 +764,7 @@ mod tests {
             .collect()
     }
 
+    /// A runtime whose clock moves only when every task waits, so no real time passes.
     fn paused_clock() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -748,34 +883,195 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_second_signal_forces_exit() {
-        // While a busy mount waits.
-        let events = Events::default();
-        let core = FakeCore(events.clone());
-        let mut mount = FakeMount {
-            unmounts: VecDeque::from([Unmount::Busy; 100]),
-            ..FakeMount::new(&events)
-        };
-        let (_sender, mut signals) = queued_signals(2);
-        let outcome =
-            paused_clock().block_on(serve_until_stopped(&core, &mut mount, &mut signals, FLUSH));
-        assert_eq!(outcome, Outcome::Forced);
-        assert_eq!(*events.borrow(), [Event::Unmount, Event::ForceUnmount]);
-
-        // While a save hangs.
-        let events = Events::default();
-        let mut mount = FakeMount::new(&events);
+    /// Runs `serve_until_stopped` with one signal at once and a second one 1 s later.
+    fn serve_with_a_second_signal(core: &impl ShutdownCore, mount: &mut FakeMount) -> Outcome {
         let (sender, mut signals) = queued_signals(1);
-        let outcome = paused_clock().block_on(async {
+        paused_clock().block_on(async {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 sender.send(()).unwrap();
             });
-            serve_until_stopped(&HangingCore, &mut mount, &mut signals, FLUSH).await
-        });
+            serve_until_stopped(core, mount, &mut signals, FLUSH).await
+        })
+    }
+
+    #[test]
+    fn a_second_signal_forces_exit() {
+        // While a busy mount waits.
+        let events = Events::default();
+        let mut mount = FakeMount {
+            unmounts: VecDeque::from([Unmount::Busy; 100]),
+            ..FakeMount::new(&events)
+        };
+        let outcome = serve_with_a_second_signal(&FakeCore(events.clone()), &mut mount);
+        assert_eq!(outcome, Outcome::Forced);
+        let calls = events.borrow();
+        assert_eq!(calls.first(), Some(&Event::Unmount), "{calls:?}");
+        assert_eq!(calls.last(), Some(&Event::ForceUnmount), "{calls:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, Event::Save(_) | Event::Stop))
+        );
+        drop(calls);
+
+        // While a save hangs.
+        let events = Events::default();
+        let mut mount = FakeMount::new(&events);
+        let outcome = serve_with_a_second_signal(&HangingCore, &mut mount);
         assert_eq!(outcome, Outcome::Forced);
         assert_eq!(*events.borrow(), [Event::Unmount, Event::ForceUnmount]);
+    }
+
+    /// Runs `mount_and_serve` against fakes with `signals` sent first.
+    fn mount_and_serve_with_fakes(
+        mount: &mut FakeMount,
+        events: &Events,
+        signals: usize,
+    ) -> io::Result<Outcome> {
+        let core = FakeCore(events.clone());
+        let (_sender, mut signals) = queued_signals(signals);
+        paused_clock().block_on(mount_and_serve(&core, mount, &mut signals, FLUSH))
+    }
+
+    #[test]
+    fn a_mount_serves_until_unmounted() {
+        let events = Events::default();
+        let mut mount = FakeMount {
+            left: true,
+            ..FakeMount::new(&events)
+        };
+        let outcome = mount_and_serve_with_fakes(&mut mount, &events, 0).unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::Mount,
+                Event::Save(FLUSH),
+                Event::Save(FLUSH),
+                Event::Stop
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_mount_stops_serving() {
+        let events = Events::default();
+        let mut mount = FakeMount {
+            mount_fails: true,
+            ..FakeMount::new(&events)
+        };
+        let error = mount_and_serve_with_fakes(&mut mount, &events, 0).unwrap_err();
+        assert_eq!(error.to_string(), "mount -t nfs failed: refused");
+        assert_eq!(*events.borrow(), [Event::Mount, Event::Stop]);
+    }
+
+    #[test]
+    fn a_mount_the_table_does_not_list_is_unmounted_and_refused() {
+        let events = Events::default();
+        let mut mount = FakeMount {
+            listed: false,
+            ..FakeMount::new(&events)
+        };
+        let outcome = mount_and_serve_with_fakes(&mut mount, &events, 0).unwrap();
+        assert_eq!(outcome, Outcome::NotListed);
+        assert_eq!(
+            *events.borrow(),
+            [Event::Mount, Event::Unmount, Event::Stop]
+        );
+    }
+
+    #[test]
+    fn a_signal_while_mounting_shuts_down_in_order() {
+        let events = Events::default();
+        let mut mount = FakeMount {
+            mount_takes: Duration::from_secs(1),
+            ..FakeMount::new(&events)
+        };
+        let outcome = mount_and_serve_with_fakes(&mut mount, &events, 1).unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::Mount,
+                Event::Unmount,
+                Event::Save(FLUSH),
+                Event::Save(FLUSH),
+                Event::Stop
+            ]
+        );
+    }
+
+    #[test]
+    fn two_signals_while_mounting_force_exit() {
+        let events = Events::default();
+        let mut mount = FakeMount {
+            mount_takes: Duration::from_secs(1),
+            ..FakeMount::new(&events)
+        };
+        let outcome = mount_and_serve_with_fakes(&mut mount, &events, 2).unwrap();
+        assert_eq!(outcome, Outcome::Forced);
+        assert_eq!(*events.borrow(), [Event::Mount, Event::ForceUnmount]);
+    }
+
+    #[test]
+    fn a_second_signal_during_the_unmount_command_forces_exit() {
+        let events = Events::default();
+        let core = FakeCore(events.clone());
+        let unmount_takes = Duration::from_secs(60);
+        let mut mount = FakeMount {
+            unmount_takes,
+            ..FakeMount::new(&events)
+        };
+        let (sender, mut signals) = queued_signals(1);
+        let (outcome, took) = paused_clock().block_on(async {
+            let started = Instant::now();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                sender.send(()).unwrap();
+            });
+            let outcome = serve_until_stopped(&core, &mut mount, &mut signals, FLUSH).await;
+            (outcome, started.elapsed())
+        });
+        assert_eq!(outcome, Outcome::Forced);
+        assert!(took < unmount_takes, "waited out the unmount: {took:?}");
+        assert_eq!(*events.borrow(), [Event::Unmount, Event::ForceUnmount]);
+    }
+
+    #[test]
+    fn a_second_signal_while_stopping_forces_exit() {
+        let events = Events::default();
+        let mut mount = FakeMount {
+            stop_hangs: true,
+            ..FakeMount::new(&events)
+        };
+        let outcome = serve_with_a_second_signal(&FakeCore(events.clone()), &mut mount);
+        assert_eq!(outcome, Outcome::Forced);
+        // The mount is gone by then: nothing to force.
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::Unmount,
+                Event::Save(FLUSH),
+                Event::Save(FLUSH),
+                Event::Stop
+            ]
+        );
+    }
+
+    #[test]
+    fn the_prepared_mount_point_is_spelled_as_the_kernel_lists_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = folder.path().canonicalize().unwrap();
+        let target = real.join("team");
+        std::fs::create_dir(&target).unwrap();
+        let link = real.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(prepare(&link).unwrap(), target);
+        assert_eq!(prepare(&target.join("sub/..")).unwrap(), target);
+        let created = real.join("new");
+        assert_eq!(prepare(&created).unwrap(), created);
+        assert!(created.is_dir());
     }
 
     #[test]
