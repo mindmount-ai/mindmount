@@ -79,15 +79,14 @@ pub async fn put_settings(
     } else {
         None
     };
-    tenant_settings::put(
-        &state,
-        tenant,
-        &caller.principal,
-        &actor,
-        &settings,
-        swap_from.as_ref(),
-    )
-    .await?;
+    tenant_settings::put(&state, tenant, &settings, swap_from.as_ref()).await?;
+    tracing::info!(
+        %tenant,
+        principal = caller.principal,
+        actor,
+        settings = ?settings,
+        "tenant settings changed"
+    );
     Ok(settings_response(settings))
 }
 

@@ -928,15 +928,8 @@ async fn version_write(
 ) -> AppResult<Vec<Uuid>> {
     if let Some(locked) = written.previous
         && written.kind != WriteKind::Restore
-        && let MergeOutcome::Merged { replaced_ids } = try_merge(
-            conn,
-            op.tenant,
-            written.node_id,
-            locked,
-            &op.ctx.principal,
-            &op.ctx.actor,
-        )
-        .await?
+        && let MergeOutcome::Merged { replaced_ids } =
+            try_merge(conn, op.tenant, written.node_id, locked, &op.ctx).await?
     {
         return Ok(replaced_ids);
     }

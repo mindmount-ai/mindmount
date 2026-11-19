@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 
 use clap::Subcommand;
-use mindmount_client::{Client, VersionsTarget};
+use mindmount_client::{ChangesFilter, Client, VersionsTarget};
 use mindmount_proto::api::{
     ChangesResponse, PastEntry, PastListResponse, RestoreRequest, RestoreResponse, VersionsResponse,
 };
@@ -88,11 +88,11 @@ impl Respond for HistoryCommand {
                 principal,
                 actor,
             } => {
-                let filters = Filters {
+                let filter = ChangesFilter {
                     principal: principal.as_deref(),
                     actor: actor.as_deref(),
                 };
-                history(client, printer, &path, recursive, limit, filters).await
+                history(client, printer, &path, recursive, limit, &filter).await
             }
             Self::Show { path, at } => show(client, printer, &path, at).await,
             Self::Diff { path, at, to } => match diff(client, printer, &path, at, to).await? {
@@ -121,17 +121,10 @@ impl Respond for HistoryCommand {
     }
 }
 
-/// The who filters of `history`.
-#[derive(Clone, Copy)]
-struct Filters<'a> {
-    principal: Option<&'a str>,
-    actor: Option<&'a str>,
-}
-
 /// A filter selects change-log rows, which versions cannot be filtered by, so any filter (or
 /// `-r`) lists the change log.
-fn lists_changes(recursive: bool, principal: Option<&str>, actor: Option<&str>) -> bool {
-    recursive || principal.is_some() || actor.is_some()
+fn lists_changes(recursive: bool, filter: &ChangesFilter<'_>) -> bool {
+    recursive || filter.is_set()
 }
 
 /// Who did it: the principal, with `via` the actor when they differ.
@@ -151,9 +144,9 @@ async fn history(
     path: &FsPath,
     recursive: bool,
     limit: usize,
-    filters: Filters<'_>,
+    filter: &ChangesFilter<'_>,
 ) -> anyhow::Result<()> {
-    if !lists_changes(recursive, filters.principal, filters.actor) {
+    if !lists_changes(recursive, filter) {
         match client
             .versions(&VersionsTarget::Path(path.clone()), None, Some(limit))
             .await
@@ -168,15 +161,7 @@ async fn history(
             Err(error) => return Err(error.into()),
         }
     }
-    let log = client
-        .changes(
-            path,
-            recursive,
-            Some(limit),
-            filters.principal,
-            filters.actor,
-        )
-        .await?;
+    let log = client.changes(path, recursive, Some(limit), filter).await?;
     if log.changes.is_empty() && log.next_cursor.is_none() {
         eprintln!("no history for {}", Escaped(path.as_str()));
     }
@@ -459,10 +444,18 @@ mod tests {
 
     #[test]
     fn a_filter_lists_the_change_log() {
-        assert!(lists_changes(false, None, Some("bot")));
-        assert!(lists_changes(false, Some("ann"), None));
-        assert!(lists_changes(true, None, None));
-        assert!(!lists_changes(false, None, None));
+        let by_actor = ChangesFilter {
+            actor: Some("bot"),
+            ..Default::default()
+        };
+        let by_principal = ChangesFilter {
+            principal: Some("ann"),
+            ..Default::default()
+        };
+        assert!(lists_changes(false, &by_actor));
+        assert!(lists_changes(false, &by_principal));
+        assert!(lists_changes(true, &ChangesFilter::default()));
+        assert!(!lists_changes(false, &ChangesFilter::default()));
     }
 
     #[test]

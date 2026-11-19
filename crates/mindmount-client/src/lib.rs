@@ -12,8 +12,8 @@ mod transport;
 pub use auth::{Auth, OpenIdentity};
 pub use config::{ClientConfig, RetryPolicy};
 pub use endpoints::{
-    BatchRequest, Download, Fetched, ReadBatchPage, SETTINGS_UPDATE_ATTEMPTS, VersionsTarget,
-    WriteCondition, WriteOptions,
+    BatchRequest, ChangesFilter, Download, Fetched, ReadBatchPage, SETTINGS_UPDATE_ATTEMPTS,
+    VersionsTarget, WriteCondition, WriteOptions,
 };
 pub use error::{ClientError, Result, UnrecognizedError};
 pub use feed::FeedConnection;

@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::proxy::Mode;
 use common::{Harness, append_mode, exclusive_mode, p, truncate_mode, write_mode};
+use mindmount_client::ChangesFilter;
 use mindmount_client::reqwest::StatusCode;
 use mindmount_mount::attr::Kind;
 use mindmount_mount::errno::Errno;
@@ -714,7 +715,7 @@ async fn a_lost_answer_is_resent_with_the_same_keys() {
         assert_eq!(record.version, Some(Version::new(1)), "{path} saved once");
         let changes = h
             .api()
-            .changes(&p(path), false, None, None, None)
+            .changes(&p(path), false, None, &ChangesFilter::default())
             .await
             .unwrap();
         assert_eq!(changes.changes.len(), 1, "{path}: one audit row");

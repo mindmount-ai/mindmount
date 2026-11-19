@@ -3,6 +3,7 @@
 //! actor tells the saves apart.
 
 use crate::common::{Harness, p};
+use mindmount_client::ChangesFilter;
 use mindmount_proto::api::{ChangeEntry, HistorySetting};
 
 const WORK: &str = "/work";
@@ -32,7 +33,7 @@ async fn two_tokens_of_one_principal_show_both_names() {
 
     let root = alice.server.client();
     let all = root
-        .changes(&p(WORK), true, None, None, None)
+        .changes(&p(WORK), true, None, &ChangesFilter::default())
         .await
         .unwrap();
     let plain_rows = rows_of(&all.changes, "/work/a.md");
@@ -53,7 +54,15 @@ async fn two_tokens_of_one_principal_show_both_names() {
     }
 
     let by_agent = root
-        .changes(&p(WORK), true, None, None, Some("claude-code"))
+        .changes(
+            &p(WORK),
+            true,
+            None,
+            &ChangesFilter {
+                actor: Some("claude-code"),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert!(!by_agent.changes.is_empty());
