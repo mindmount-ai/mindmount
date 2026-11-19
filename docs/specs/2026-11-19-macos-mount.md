@@ -412,8 +412,9 @@ These go in the Mac page (`docs/guide/macos.md`), with measured numbers where th
   Full Disk Access.
 
 The same as on Linux, and said so: locks are local to the machine (`locallocks`, as FUSE's
-`flock` is), symlinks cannot be created, and `npm install` needs `--no-bin-links` (and,
-for packages that ship folders such as `.cache`, the benchmark's `rejected_names`).
+`flock` is), symlinks cannot be created, and `npm install` needs `--no-bin-links`. An npm
+install that unpacks a package with a `.cache` (or another default-rejected) folder needs the
+`rejected_names` the benchmark uses (`docker/mount-bench/mount.toml`).
 
 ### Settings
 
