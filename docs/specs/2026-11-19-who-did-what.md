@@ -58,73 +58,56 @@ Issuer patterns the guide describes:
 
 ## Done when
 
-- One mount core test follows the use case: two in-process mounts over one server, one per
-  token, save `/work/a.md` and `/work/b.md`; then one more save of the same file from each
-  mount in the same minute. The change log shows `alice`/`alice` and `alice`/`claude-code`,
-  the `actor` filter returns only the agent's rows, and the two same-minute saves are two
-  versions.
-- A server test refuses, with `401` and a message that names the claim and the rule (never
-  its value): an `act` of the wrong shape, a bad `act.sub`, and a bad `sub`.
+- One mount core test follows the use case: history on for `/work`; two in-process mounts
+  over one server, mount A with Alice's plain token and mount B with her `act` token; A saves
+  `/work/a.md`, B saves `/work/b.md`. The change log shows `alice`/`alice` for `a.md` and
+  `alice`/`claude-code` for `b.md`; the `actor` filter returns only `b.md`'s rows and the
+  `principal` filter returns both.
+- The merge rule's server test (beside the existing same-minute merge tests, with their
+  `same_minute` guard): saves of one file in one minute by the same principal with another
+  actor make two versions.
+- A unit test in `auth/jwt.rs` refuses, with `401` and a message that names the claim and the
+  rule (never its value), one token per claim: a bad `sub`, a bad `act.sub`, and an `act` of
+  the wrong shape (`act: null`). The name rule's own cases are a unit test of its function.
 - A server test shows open mode recording `root` as principal and actor.
 - A CLI unit test prints `alice via claude-code` and `alice`.
 - No `x-mindmount-principal`, `x-mindmount-groups`, `x-mindmount-scope` or
-  `x-mindmount-context` is left in code, tests, OpenAPI or docs (exact names checked).
+  `x-mindmount-context` (nor `PRINCIPAL_HEADER`, `GROUPS_HEADER`, `SCOPE_HEADER`,
+  `CONTEXT_HEADER`, `caller_context`, `context_header_max_bytes`) is left in `crates/`,
+  `docker/`, `README.md`, `docs/guide/`, `docs/glossary.md` or the two living design specs
+  (`2026-10-23-mindmount-server-design.md`, `2026-10-24-mindmount-mount-design.md`). Dated
+  plans and review specs are a record and stay as they are.
 
 ## Context (main, 5c1cbdf)
 
-- **Authentication.** `auth/jwt.rs` decodes a serde `Claims` struct (`sub`, `exp`, `tenant`,
-  `groups`, `scope`, `paths`); a type mismatch in any claim fails the decode and answers the
-  generic `401 invalid or expired token`. `tenant` and `paths` are checked after the decode
-  and refused with `token has an invalid tenant claim` / `… paths claim`. `sub` has no check.
-  `auth/open.rs` (open mode, `auth.mode = "none"`) takes the tenant from
-  `x-mindmount-tenant` and, optionally, a principal, groups and scope from
-  `x-mindmount-principal`, `x-mindmount-groups` and `x-mindmount-scope`; with no principal
-  the request runs as root (`Caller::root()`).
-- **The caller.** `auth::Identity { tenant_external_id, caller, expires_at }`;
-  `auth::Caller { principal, groups, scopes, paths }`. `Caller` derives `Hash`/`Eq`: the
-  change feed groups subscriptions by equal callers and builds lines once per group
-  (`feed/hub.rs`, `feed/lines.rs`). The `Tenant` extractor (`api/extract.rs`) hands
-  handlers `{ id, caller }`; `Mutation` builds a `store::operation::Operation { tenant,
-  caller, ctx }`, where `ctx` is `store::audit::RequestContext { operation_id, actor,
-  context, idempotency_key }` and `actor` is `caller.principal`.
-- **The context header.** `api/headers.rs::request_context` reads `x-mindmount-context`
-  (base64 JSON, `limits.metadata.context_header_max_bytes`, 1 KiB) into
-  `RequestContext.context`. `with_audit_fields` nests it as `caller_context` beside an
-  operation's own fields in `changes.context`. The OpenAPI document lists it as the shared
-  `ContextHeader` parameter (`openapi.rs`). No client of ours sends it, and the guide never
-  described it.
-- **Storage.** `0001_init.sql`: `changes.actor TEXT NOT NULL`, `changes.context JSONB`;
-  `nodes.created_by`, `nodes.modified_by`, `acl_entries.granted_by` hold the principal.
-  `0004_idempotency_keys.sql`: `idempotency_keys.actor TEXT NOT NULL`; a stored result
-  answers a retry only when key, actor, operation and paths all match
-  (`store/idempotency.rs`, `store/batch/bulk.rs`). Migrations `0005`–`0011` never name
-  `changes.actor` or `idempotency_keys.actor` (the feed's definer function in `0010`/`0011`
-  reads only routing columns of `changes`).
-- **Writers of `actor`.** `store/audit.rs` (`record_change`, `INSERT_CHANGES_SQL`,
-  `REMEMBER_KEYS_SQL`), `store/idempotency.rs`, `store/batch/{bulk,prefetch}.rs`. Server-made
-  rows (`tenancy.rs`) use `SYSTEM_ACTOR = "system"`.
-- **The merge rule.** `store/versions.rs`: `MERGE_SQL` and `MERGE_MANY_SQL` merge a save into
+The facts the design depends on; section "Design" names every file it changes.
+
+- **Authentication.** `auth/jwt.rs` decodes a serde `Claims` struct; a type mismatch in any
+  claim answers the generic `401 invalid or expired token`. `tenant` and `paths` are checked
+  after the decode and refused with "token has an invalid tenant claim" / "… paths claim".
+  `sub` has no check. Open mode (`auth/open.rs`) takes the tenant from `x-mindmount-tenant`
+  and, optionally, a principal, groups and scope from `x-mindmount-principal`,
+  `x-mindmount-groups` and `x-mindmount-scope`; with no principal it is root.
+- **The caller and the feed.** `auth::Caller { principal, groups, scopes, paths }` derives
+  `Hash`/`Eq`: the change feed groups subscriptions by equal callers and builds lines once per
+  group (`feed/hub.rs`, `feed/lines.rs`). Today the audit actor is `caller.principal`
+  (`store::audit::RequestContext::new`).
+- **The context header** (`x-mindmount-context`, base64 JSON, 1 KiB) is stored as
+  `caller_context` beside an operation's own fields in `changes.context`. No client of ours
+  sends it, and the guide never described it.
+- **Storage.** `changes.actor` (`0001_init.sql`) and `idempotency_keys.actor`
+  (`0004_idempotency_keys.sql`) hold the principal; migrations `0005`–`0011` never name
+  either column. `nodes.created_by`, `nodes.modified_by` and `acl_entries.granted_by` hold the
+  principal too.
+- **The merge rule.** `store/versions.rs` (`MERGE_SQL`, `MERGE_MANY_SQL`) merges a save into
   the newest version when a save started it, by the same `c.actor`, in the same minute.
-- **Readers.** `store/history.rs` (`CHANGES_SQL` with `($8::text IS NULL OR c.actor = $8)`,
-  `VERSIONS_SQL`), `store/at.rs` (`FILE_AT_SQL` and the folder view). No index covers
-  `changes.actor`; the change-log query runs under the search time budget, and its error
-  text tells the caller to narrow by "since, until, actor, op or path".
-- **Wire.** `proto/api.rs`: `ChangeEntry.actor`, `VersionEntry.actor`,
-  `PastEntry.actor: Option<String>`. `proto/wire.rs`: `ChangesQuery.actor`, and the
-  `PRINCIPAL_HEADER`, `GROUPS_HEADER`, `SCOPE_HEADER`, `CONTEXT_HEADER` constants.
-- **Clients.** `mindmount-client`: `Auth::open_as` / `OpenIdentity.principal` /
-  `OpenPrincipal` send the principal and groups headers; `Client::changes` sends no `actor`.
-  The CLI's `history` lists a file's versions or a folder's change log, printing one
-  who-column (`version.actor`, `change.actor`), with no filter flags.
-- **Token command.** `mindmount-server token mint` (`bin/mindmount-server/token.rs`,
-  `auth/dev.rs::TokenRequest`) takes `--sub`, `--groups`, `--scope`, `--paths`, `--ttl`.
-- **Tests.** About 155 server `it` call sites act as a named user through `app.user(p)` and
-  `.scope(s)` (open-mode headers in `tests/common/mod.rs::Actor`); mount core tests use
-  `Harness::as_user` → `TestServer::client_as` → `Auth::open_as`. `TestServer::spawn_jwt`
-  and `JwtIssuer` exist and some tests use them. The docker mount-e2e and mount-bench stacks
-  run in open mode and send only the tenant header.
-- **ACL entry names** are limited to 512 bytes (`store/acl.rs::MAX_PRINCIPAL_ID_BYTES`,
-  part of the entries' primary key).
+- **The filter.** No index covers `changes.actor`; the change-log query runs under the search
+  time budget, and its error text says to narrow by "since, until, actor, op or path".
+- **ACL entry names** are limited to 512 bytes (`store/acl.rs::MAX_PRINCIPAL_ID_BYTES`).
+- **Tests.** About 160 server `it` call sites act as a named user through `app.user(p)` and
+  `.scope(s)` (open-mode headers); mount core tests use `Harness::as_user` →
+  `TestServer::client_as` → `Auth::open_as`. `TestServer::spawn_jwt` and `JwtIssuer` exist.
+  The docker mount-e2e and mount-bench stacks run in open mode.
 
 ## Decisions
 
@@ -179,9 +162,12 @@ from the scope session; the owner can ask for a new migration instead).
     always list the change log (`GET /v1/changes`), also for a file path; `GET /v1/versions`
     gets no filter. `VersionEntry` and `PastEntry` carry `principal` and `actor` too, and
     the CLI prints one who-column for versions and changes alike.
-13. **Where the use case is tested.** A mount core `it` test (two in-process mounts), two
-    short server `it` tests and a CLI unit test (see "Done when"). The docker e2e stacks
-    stay in open mode: this work changes no kernel path, the mount only sends its token.
+13. **Where the use case is tested.** One home per behaviour: a mount core `it` test follows
+    the use case (two in-process mounts, both names, both filters); the merge rule's server
+    test sits beside the existing merge tests; the `401`s are a unit test in `auth/jwt.rs`,
+    one token per claim; open mode recording `root` is a server test; the who-column is a CLI
+    unit test (see "Done when"). The docker e2e stacks stay in open mode: this work changes no
+    kernel path, the mount only sends its token.
 14. **The actor travels beside the caller, not in it** (tech lead's call, approved by the
     proxy). `Caller` stays what permissions and the feed's grouping use, so "`act` never
     grants or limits anything" holds by construction, and feed groups do not split per
@@ -203,15 +189,19 @@ server.
 
 ### 1. The name rule and the token
 
-One function in `auth` checks a name: not empty, no leading or trailing space (`trim() ==
-self`, as `is_valid_tenant_id` does), no control character (`char::is_control`), at most
-`MAX_NAME_BYTES` bytes. `MAX_NAME_BYTES` is the one 512-byte constant: the ACL entry limit
-(`store/acl.rs::MAX_PRINCIPAL_ID_BYTES`) becomes a use of it, so the two cannot drift. The
-ACL entry check itself does not change (its other rules stay as they are).
+One function in `auth` checks a name: not empty, no whitespace at either end (`trim() ==
+self`, as `is_valid_tenant_id` does; `trim` removes any Unicode whitespace), no control
+character (`char::is_control`), at most `MAX_NAME_BYTES` bytes. `MAX_NAME_BYTES` is the one
+512-byte constant: the ACL entry limit (`store/acl.rs::MAX_PRINCIPAL_ID_BYTES`) becomes a use
+of it, so the two cannot drift. The ACL entry check itself does not change (its other rules
+stay as they are).
 
-`Claims` gains `act: Option<serde_json::Value>` (`#[serde(default)]`), so a wrong type in
-`act` reaches the check and is not swallowed by the decoder. After the decode, in
-`JwtAuthenticator::authenticate`, next to the `tenant` and `paths` checks:
+`Claims` gains `act: Option<serde_json::Value>` with `#[serde(default, deserialize_with =
+"present")]`, where `present` is `Value::deserialize(d).map(Some)`: a missing key gives
+`None`, and `act: null` gives `Some(Value::Null)`, so the two stay apart (plain
+`Option<Value>` reads `null` as `None`). A wrong type in `act` reaches the check and is not
+swallowed by the decoder. After the decode, in `JwtAuthenticator::authenticate`, next to the
+`tenant` and `paths` checks:
 
 - `sub` fails the name rule → `401 token has an invalid sub claim: <rule>`.
 - `act` absent → actor = `sub`.
@@ -221,10 +211,11 @@ ACL entry check itself does not change (its other rules stay as they are).
   `sub`, a `sub` failing the rule) → `401 token has an invalid act claim: <rule>`.
 
 `<rule>` is fixed text, for example "act must be an object with a string sub" or "sub must
-be 1 to 512 bytes, with no control characters and no space at either end". The message never
-contains the claim's value; the debug log line for a refusal does not either.
+be 1 to 512 bytes, with no control characters and no whitespace at either end". The message
+never contains the claim's value; the debug log line for a refusal does not either.
 
-`Identity` gains `actor: String`. `Caller` does not change. Groups are not touched.
+`Identity` gains `actor: String`; its doc comment drops "the identity headers". `Caller`
+does not change. Groups are not touched.
 
 ### 2. Open mode
 
@@ -232,7 +223,8 @@ contains the claim's value; the debug log line for a refusal does not either.
 today). Every request is `Caller::root()` with actor `root`. The `PRINCIPAL_HEADER`,
 `GROUPS_HEADER` and `SCOPE_HEADER` constants and their tests go. A request that still sends
 one of those headers is served as root: unknown headers are ignored like any other. The
-start-up warning keeps saying the API is fully open and every request runs as root.
+start-up warning drops "without identity headers": the API is fully open and every request
+runs as root.
 
 `mindmount-client` loses `Auth::open_as`, `OpenIdentity.principal` and `OpenPrincipal`;
 `Auth::open(tenant)` is the only open-mode constructor, and the transport sends only the
@@ -242,23 +234,30 @@ tenant header.
 
 `CONTEXT_HEADER`, `api/headers.rs::request_context`'s header read,
 `limits.metadata.context_header_max_bytes` (field, default, env key, the config test's key
-list), the OpenAPI `ContextHeader` parameter and every `params(…, ContextHeader)` use, and
-`AuditContext.caller_context` all go. `RequestContext` loses its caller context: an
-operation's `changes.context` holds its own audit fields (`with_audit_fields`) or `NULL`.
-`json_header` stays (the metadata header uses it).
+list), the OpenAPI `ContextHeader` parameter and every `params(…, ContextHeader)` use
+(`admin.rs`, `tree_ops.rs`, `files.rs`, `batch.rs`, `history.rs`, `patch.rs`), and
+`AuditContext.caller_context` all go. `RequestContext.context` stays: `new` sets it to
+`None`, and only `with_audit_fields` sets it, to the operation's own fields. `AuditContext`
+is left with only its fields, so it goes, and `conceal_link_target`
+(`store/history.rs`) reads `LinkAuditFields` directly. `json_header` stays (the metadata
+header uses it).
 
 ### 4. Carrying the actor
 
 - `auth::Identity { tenant_external_id, caller, actor, expires_at }`.
 - The `Tenant` extractor's result gains `actor`; `Mutation` passes it into
   `RequestContext::new(caller, actor)`.
-- `RequestContext { operation_id, principal, actor, idempotency_key }`: `principal` from
-  `caller.principal`, `actor` from the identity. Every `op.ctx.actor` that today means "the
-  principal" (merge items, idempotency checks, `created_by`/`modified_by`/`granted_by`
-  binds) is renamed to what it is: `principal` for nodes, ACL entries and idempotency keys;
-  both for change rows and the merge rule.
-- Server-made rows (`tenancy.rs`) write `system` as principal and actor; `SYSTEM_ACTOR` is
-  renamed `SYSTEM_PRINCIPAL` and used for both.
+- `RequestContext { operation_id, principal, actor, context, idempotency_key }`:
+  `principal` from `caller.principal`, `actor` from the identity. Every `op.ctx.actor` or
+  `request.actor` that today means "the principal" is renamed to what it is: `principal` for
+  `nodes.created_by`/`modified_by` and `acl_entries.granted_by` (`store/write.rs`, `edit.rs`,
+  `anchors.rs`, `acl.rs`, `moves.rs`, `links.rs`, `batch/bulk.rs`) and for idempotency keys
+  (`store/idempotency.rs`, `store/batch/{bulk,prefetch}.rs`); both for change rows and the
+  merge rule.
+- `tenancy.rs`'s `SYSTEM_ACTOR` (it fills `created_by`, `modified_by` and `granted_by` of
+  the rows a new tenant gets; it writes no change row) is renamed `SYSTEM_PRINCIPAL`.
+- The tenant settings log line (`store/settings.rs`, `api/admin.rs`) logs `principal` and
+  `actor`.
 - The feed websocket authenticates like any request; it needs no actor (it writes nothing).
 
 ### 5. Storage (in place)
@@ -275,11 +274,15 @@ replacing `actor TEXT NOT NULL`. `0004_idempotency_keys.sql`: `actor` → `princ
 its comment. No index is added: no index covers `changes.actor` today, and the change-log
 query stays under its time budget.
 
-Every statement that names the columns follows: `record_change`, `INSERT_CHANGES_SQL`,
-`REMEMBER_KEYS_SQL`, the idempotency upsert and lookup in `store/idempotency.rs`,
-`store/batch/prefetch.rs`, `CHANGES_SQL`, `VERSIONS_SQL`, `FILE_AT_SQL` and the folder view
-in `store/at.rs`, the bench seeding SQL in `tests/bench.rs`, and the playground's
-`queries.sql` (`\set changes` shows both columns).
+Every SQL statement in `crates/` and `docker/` that names `changes.actor` or
+`idempotency_keys.actor` follows, product and test code alike. The product statements:
+`record_change`, `INSERT_CHANGES_SQL`, `REMEMBER_KEYS_SQL`, the idempotency upsert and lookup
+in `store/idempotency.rs`, `store/batch/prefetch.rs`, `CHANGES_SQL`, `VERSIONS_SQL`,
+`FILE_AT_SQL` and the folder view in `store/at.rs`. The test statements that insert rows by
+hand: `tests/bench.rs`, `tests/query_plans.rs`, and the `it` modules `feed/{endings,lines,
+rows,connection}.rs`, `history/{access,random,mod}.rs`, `schema.rs` and `batch.rs`. The
+playground's `queries.sql` (`\set changes`) shows both columns. The plan finds the full list
+with a search for `actor` in `.rs` and `.sql` files.
 
 **The merge rule** (`MERGE_SQL`, `MERGE_MANY_SQL`, `try_merge`, `MergeItem`): a save merges
 only when the version's start change has the same principal **and** the same actor, in the
@@ -295,9 +298,10 @@ databases (`docker compose down -v` for the main stack and the playground). No c
 check is added. The PR and the playground README (where it gives start-up steps) say so once.
 
 `AGENTS.md` "Server schema changes are new files in `migrations/`; never edit an applied
-migration" becomes: from the first release on, schema changes are new files in
-`migrations/` and applied migrations are never edited; before it, a change may edit them in
-place.
+migration" becomes: "from the first release on, schema changes are new files in
+`migrations/` and an applied migration is never edited. Before the first release, a change
+may edit an applied migration in place; it then states that dev databases must be
+recreated."
 
 ### 6. API
 
@@ -317,7 +321,8 @@ place.
 
 - One helper formats who did it: `alice` when principal == actor, else
   `alice via claude-code`. `history` uses it in the who-column for versions and changes
-  (both still one tab-separated column). `--json` output prints the API fields as they are.
+  (both still one tab-separated column). A name that itself contains " via " reads
+  ambiguously there; that is accepted, and `--json` prints the two API fields exactly.
 - `mindmount history <path> [--principal NAME] [--actor NAME]`: either flag lists the change
   log (`GET /v1/changes`) for the path, also a file path; `-r` still makes it recursive. The
   help text says that a filter shows the change log, not versions. `Client::changes` takes
@@ -329,26 +334,53 @@ place.
 
 `mindmount-server token mint --act NAME` adds `"act": {"sub": NAME}` (`TokenRequest.act:
 Option<String>`); without it, no `act` key is written. The name is not checked when minting:
-the server's check is the one that counts, and a test may want a bad one. The playground's
-`mint-token.sh` already passes extra flags through; its usage comment lists `--act`.
+the server's check is the one that counts.
+
+The playground keys a token file by user name (`mint-token.sh` writes `/tokens/<user>.jwt`
+with `--sub <user>`; `mount.sh <user>` and `as.sh <user>` read it), so a second `alice`
+token would overwrite the first. `mint-token.sh` gains a `TOKEN_NAME` environment variable
+(default: the user) that names the file, so the use case runs by hand:
+`run --rm -e TOKEN_NAME=claude token alice "fs:read fs:write" --act claude-code`, then
+`mount.sh claude`. Its usage comment lists `--act` and `TOKEN_NAME`.
 
 ### 9. Tests
 
 - **Harness** (`mindmount-testkit`, `mindmount-server/tests/common`, mount
   `tests/common`): JWT mode by default with one signing key per `TestServer` (decision 10).
   `TestApp::root()`, `user(p)`, `.scope(s)`, `.act(name)`, `TestServer::client()` and
-  `client_as(p, groups)` mint tokens and send them as bearer tokens; `Actor` has one path, a
-  bearer token. Tests that called `spawn_jwt` use the default spawn. A spawn helper for open
-  mode stays for the open-mode tests.
-- **New:** the mount core use-case test; the server `401` table test (wrong-shaped `act`,
-  bad `act.sub`, bad `sub`; each message names the claim, none contains the value); the open
-  mode test (principal and actor `root`); the
-  merge-rule test (same principal, other actor → two versions) beside the existing merge
-  tests; the `principal`/`actor` filter test on `/v1/changes`; unit tests for the name rule
-  and the CLI formatter; the token command's `--act` parse test.
+  `client_as(p, groups)` mint tokens and send them as bearer tokens; `TestServer` gets one
+  more call that makes a client for a principal with an `act` (for the use-case test), and
+  the mount `Harness` gets a second mount over the same server with a given client.
+  `Actor` has one path, a bearer token. Tests that called `spawn_jwt` use the default spawn.
+- **The public key outlives the spawn.** `spawn_jwt` deletes its public-key file when it
+  returns, which `spawn_instance` (it reuses the config) cannot survive. The key file lives
+  as long as the `TestServer` (or its shared state), so `spawn_instance` works
+  (`server/tests/it/instances.rs`, `mount/tests/it/feed.rs`).
+- **Open-mode spawn** stays for what must run in open mode or measures storage, not auth:
+  the open-mode tests, the CLI `it` harness `Fs::open` (it runs the binary with `--tenant`
+  and no token, as root), and the server benchmark (`tests/bench.rs`), so its numbers stay
+  comparable with earlier runs.
+- **Hand-built requests** that send the removed headers move to tokens or to root:
+  `server/tests/it/feed/connection.rs` (websocket with `PRINCIPAL_HEADER`), `scopes.rs`,
+  `isolation.rs`, `files_patch.rs`, `client_routes.rs` (`Auth::open_as`),
+  `server/tests/openapi.rs`, and the mount harness's `behind_proxy_with` (`Auth::open`, which
+  becomes a token client like the others).
+- **New:** the mount core use-case test; the `401` unit test in `auth/jwt.rs` (it holds the
+  key pair and signs raw claims with `jsonwebtoken::encode`, so it can make `act: null`;
+  one token per claim, each message names the claim, none contains the value); the open-mode
+  test (principal and actor `root`); the merge-rule case (same principal, other actor → two
+  versions) beside `saves_by_one_actor_in_one_minute_merge`, with its `same_minute` guard; a
+  unit test of the name rule's cases; the CLI formatter test; the token command's `--act`
+  parse test.
 - **Changed:** tests asserting `actor` in responses or rows assert both fields; open-mode
-  header tests in `auth/open.rs` go; the `caller_context` tests in `store/audit.rs` and
-  `store/history.rs` go; the config key-list test drops `context_header_max_bytes`.
+  header tests in `auth/open.rs` go; the context-header and `caller_context` tests go or
+  change: `store/audit.rs`, `store/history.rs`, `tests/it/audit.rs` (`RequestContext::new`'s
+  signature), `tests/it/anchors.rs` (stored JSON with `"caller_context": null`),
+  `tests/it/files_write.rs` and `tests/it/history/mod.rs` (send the header); the SQL-text
+  tests `the_merge_rule_names_every_condition` and `the_batch_merge_rule_names_every_condition`
+  (`store/versions.rs`) gain the principal condition; the `ChangesQuery` query-string test in
+  `proto/wire.rs` covers both filters; the config key-list test drops
+  `context_header_max_bytes`.
 - `query_plans` runs because SQL changes.
 
 ### 10. Docs
@@ -363,21 +395,26 @@ the server's check is the one that counts, and a test may want a bad one. The pl
 - **CLI guide:** `--principal`, `--actor`, and the who-column.
 - **Tutorial "two agents":** "The actor of each change is the `sub` …" becomes principal and
   actor, with one line on `--act`.
+- **`README.md`:** the open-mode line ("every request without an identity runs as the
+  tenant's root") says every request runs as root.
 - **Glossary:** **Principal** (the token's `sub`, whose permissions applied) and **Actor**
   (who did the work: `act.sub`, else the principal) are added or rewritten; **Caller** ("from
-  the JWT; in open mode always root") and **Open mode** (always root, only the tenant
-  header) change because their meaning changes. The glossary's opening list of industry terms
-  drops "principal", since it is now defined.
+  the JWT; in open mode always root"), **Open mode** (always root, only the tenant header)
+  and **Version** (saves merge when principal, actor and minute match) change because their
+  meaning changes. The glossary's opening list of industry terms drops "principal", since it
+  is now defined.
 - **Server design spec** (`docs/specs/2026-10-23-mindmount-server-design.md`): the open-mode
-  headers, the `changes` table, `X-Mindmount-Context`, the `/v1/changes` filters and the
-  merge rule follow this design.
+  headers, the `changes` table, `X-Mindmount-Context`, the `/v1/changes` filters, the stat
+  `at` and versions fields, and the merge rule follow this design.
+- **Doc comments:** `proto/types.rs` (the merge rule on `ChangeOp::Write`) and every doc
+  comment that says "actor" for the principal.
 - **AGENTS.md:** the migrations rule (section 5).
 
 ## Error handling
 
 | Case | Answer |
 |---|---|
-| `sub` empty, padded, with a control character, or over 512 bytes | `401 unauthenticated`, "token has an invalid sub claim: …" |
+| `sub` empty, with whitespace at either end, with a control character, or over 512 bytes | `401 unauthenticated`, "token has an invalid sub claim: …" |
 | `act` present and not an object with a valid string `sub` (null included) | `401 unauthenticated`, "token has an invalid act claim: …" |
 | `act.sub` equal to `sub` | accepted; principal and actor are equal |
 | Open mode request with the removed headers | served as root; the headers are ignored |
@@ -405,5 +442,5 @@ middleware like any refused token.
   depend on the removals), then the name rule and `act`, the storage and API rename, the
   removals, the CLI, the docs.
 - How `TestServer` holds its signing key (generated per spawn, or one fixed test key in the
-  testkit if generating costs anything visible).
+  testkit if generating costs anything visible), within the lifetime rule above.
 - Exact `<rule>` texts.
