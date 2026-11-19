@@ -39,6 +39,9 @@ pub struct MintArgs {
     scope: String,
     #[arg(long, value_delimiter = ',')]
     paths: Option<Vec<FsPath>>,
+    /// The agent doing the work, written as `act.sub`; history shows `<sub> via <act>`.
+    #[arg(long)]
+    act: Option<String>,
     #[arg(long, default_value_t = DEV_TOKEN_TTL_SECONDS)]
     ttl: u32,
 }
@@ -58,6 +61,7 @@ impl TokenCommand {
             paths: args
                 .paths
                 .map(|paths| paths.iter().map(|path| path.as_str().to_owned()).collect()),
+            act: args.act,
             expires_at: chrono::Utc::now().timestamp() + i64::from(args.ttl),
         };
         println!("{}", mint_token(&key, &request)?);

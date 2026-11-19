@@ -579,6 +579,7 @@ impl JwtIssuer {
                 groups: Vec::new(),
                 scope: scope.to_owned(),
                 paths: paths.map(|paths| paths.iter().map(|p| (*p).to_owned()).collect()),
+                act: None,
                 expires_at,
             },
         )

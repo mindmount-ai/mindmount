@@ -568,6 +568,7 @@ mod tests {
             groups: vec!["team_a".into()],
             scope: "fs:read fs:write".into(),
             paths: Some(vec!["/projects/p-1".into()]),
+            act: None,
             expires_at,
         }
     }
