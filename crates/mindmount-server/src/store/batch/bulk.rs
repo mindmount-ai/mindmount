@@ -839,7 +839,7 @@ async fn record_batch_history(
     let folders = folders.into_vec();
     lock_folders(conn, tenant, &folders).await?;
 
-    let merges: Vec<MergeItem<'_>> = puts
+    let merges: Vec<MergeItem> = puts
         .iter()
         .zip(put_ids)
         .filter(|(put, _)| put.versioned().is_some())
@@ -847,12 +847,10 @@ async fn record_batch_history(
             Some(MergeItem {
                 node: *id,
                 newest: put.newest?,
-                principal: &op.ctx.principal,
-                actor: &op.ctx.actor,
             })
         })
         .collect();
-    let merged = try_merge_many(conn, tenant, &merges).await?;
+    let merged = try_merge_many(conn, tenant, &op.ctx, &merges).await?;
 
     let mut history = HistoryWrites::default();
     for (put, id) in puts.iter().zip(put_ids) {

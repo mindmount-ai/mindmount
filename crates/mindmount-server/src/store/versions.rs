@@ -15,6 +15,7 @@ use super::history_policy::{HistoryPolicy, parent_path};
 use super::node::LockedFile;
 use super::object_queue::queue_dropped;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::audit::RequestContext;
 use crate::store::ids::TenantId;
 use mindmount_proto::content_hash::ContentHash;
 use uuid::Uuid;
@@ -247,8 +248,8 @@ pub enum MergeOutcome {
 }
 
 /// Merges a save into the file's newest version when the merge rule holds (spec 5): the
-/// version is current, a save started it, by `principal` through `actor`, in the same clock
-/// minute (database clock, transaction start). The version's content copy, manifest, hash,
+/// version is current, a save started it, by the request's principal through its actor, in the
+/// same clock minute (database clock, transaction start). The version's content copy, manifest, hash,
 /// size and `updated_at` are replaced from the node row, which the save holds; run after the
 /// node write, for a save of a file whose folder is versioned now (never a restore).
 pub async fn try_merge(
@@ -256,8 +257,7 @@ pub async fn try_merge(
     tenant: TenantId,
     node_id: NodeId,
     locked: &LockedFile,
-    principal: &str,
-    actor: &str,
+    ctx: &RequestContext,
 ) -> AppResult<MergeOutcome> {
     let Some(newest) = locked.history_change_id else {
         return Ok(MergeOutcome::NotMerged);
@@ -265,9 +265,9 @@ pub async fn try_merge(
     let merged: Option<Option<Vec<Uuid>>> = sqlx::query_scalar(MERGE_SQL)
         .bind(tenant)
         .bind(newest)
-        .bind(principal)
+        .bind(&ctx.principal)
         .bind(node_id)
-        .bind(actor)
+        .bind(&ctx.actor)
         .fetch_optional(&mut *conn)
         .await
         .db("try_merge")?;
@@ -305,17 +305,15 @@ pub const MERGE_SQL: &str = concat!(
 
 /// A save that may merge into its file's newest version, for `try_merge_many`.
 #[derive(Debug, Clone, Copy)]
-pub struct MergeItem<'a> {
+pub struct MergeItem {
     pub node: NodeId,
     /// The file's newest version, as its row lock read it.
     pub newest: ChangeId,
-    pub principal: &'a str,
-    pub actor: &'a str,
 }
 
 /// Merges each save into its file's newest version when the merge rule holds (spec 5), in one
-/// statement: the version is current, a save started it, by the item's principal through its
-/// actor, in the same clock minute (database clock, transaction start). The version's content
+/// statement: the version is current, a save started it, by the request's principal through
+/// its actor, in the same clock minute (database clock, transaction start). The version's content
 /// copy, manifest, hash, size and `updated_at` are replaced from the node row, which the caller
 /// holds; run after the node writes, for saves of files whose folder is versioned now (never a
 /// restore).
@@ -324,21 +322,20 @@ pub struct MergeItem<'a> {
 pub async fn try_merge_many(
     conn: &mut PgConnection,
     tenant: TenantId,
-    items: &[MergeItem<'_>],
+    ctx: &RequestContext,
+    items: &[MergeItem],
 ) -> AppResult<HashMap<NodeId, Vec<Uuid>>> {
     if items.is_empty() {
         return Ok(HashMap::new());
     }
     let newest: Vec<ChangeId> = items.iter().map(|item| item.newest).collect();
     let nodes: Vec<NodeId> = items.iter().map(|item| item.node).collect();
-    let principals: Vec<&str> = items.iter().map(|item| item.principal).collect();
-    let actors: Vec<&str> = items.iter().map(|item| item.actor).collect();
     let merged: Vec<(NodeId, Option<Vec<Uuid>>)> = sqlx::query_as(MERGE_MANY_SQL)
         .bind(tenant)
         .bind(&newest)
         .bind(&nodes)
-        .bind(&principals)
-        .bind(&actors)
+        .bind(&ctx.principal)
+        .bind(&ctx.actor)
         .fetch_all(&mut *conn)
         .await
         .db("try_merge_many")?;
@@ -352,14 +349,13 @@ pub async fn try_merge_many(
 /// the statement that replaces them, under the version's row lock.
 pub const MERGE_MANY_SQL: &str = concat!(
     "WITH m AS (
-         SELECT * FROM unnest($2::bigint[], $3::uuid[], $4::text[], $5::text[])
-                       AS m(newest, node_id, principal, actor)
+         SELECT * FROM unnest($2::bigint[], $3::uuid[]) AS m(newest, node_id)
      ), target AS (
          SELECT v.change_id, v.node_id, v.chunk_ids AS old_ids FROM m
          JOIN versions v ON v.tenant_id = $1 AND v.change_id = m.newest AND v.node_id = m.node_id
          JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
          WHERE v.superseded_by IS NULL AND v.kind = 'save'
-           AND c.principal = m.principal AND c.actor = m.actor
+           AND c.principal = $4 AND c.actor = $5
            AND date_trunc('minute', v.updated_at) = date_trunc('minute', now())
          FOR UPDATE OF v
      )
@@ -663,15 +659,15 @@ mod tests {
         }
     }
 
-    /// The batch merge states the same rule, per item.
+    /// The batch merge states the same rule, per item, for the request's names.
     #[test]
     fn the_batch_merge_rule_names_every_condition() {
         for condition in [
             "v.change_id = m.newest",
             "v.superseded_by IS NULL",
             "v.kind = 'save'",
-            "c.principal = m.principal",
-            "c.actor = m.actor",
+            "c.principal = $4",
+            "c.actor = $5",
             "date_trunc('minute', v.updated_at) = date_trunc('minute', now())",
         ] {
             assert!(MERGE_MANY_SQL.contains(condition), "{condition}");

@@ -991,8 +991,8 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             q.bind(tenant)
                 .bind(vec![1_i64])
                 .bind(vec![doc])
-                .bind(vec!["s".to_owned()])
-                .bind(vec!["s".to_owned()])
+                .bind("s")
+                .bind("s")
         })
         .await;
     for plan in &plans {
