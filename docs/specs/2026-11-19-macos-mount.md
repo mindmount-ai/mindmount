@@ -81,7 +81,10 @@ NFS client and XNU, AgentFS and hf-mount source, nfs(5)):
   AgentFS's copy has the same bug.
 - **Retransmits:** a request whose id was seen in the last 60 s gets no reply of its own.
   While the first copy is still running, its late reply carries the same id and answers the
-  client's retransmit, so a slow answer is fine within the client's major timeout.
+  client's retransmit, so a slow answer is fine within the client's major timeout. This
+  holds on one TCP connection only: after a reconnect, a retransmitted `RENAME`, `REMOVE` or
+  `CREATE` runs a second time and fails (`ENOENT`, `EEXIST`). On loopback a reconnect is
+  rare; it is a stated limitation.
 - **macOS, non-root:** XNU lets a non-root user mount onto a folder that user owns (and
   adds `nosuid,nodev`), and lets that user unmount it. The client asks for a reserved source
   port only with `resvport`, which is off by default; `nfsserve` checks no source port.
@@ -210,8 +213,7 @@ start-up check and the "still mounted" check.
       `umount` on macOS. Unmounting makes the client send its dirty pages, so `WRITE`s may
       still arrive and are taken. A macOS `umount` of a busy mount fails with `EBUSY`: the
       runner logs "the mount is in use; close the programs using it, or press Ctrl-C again"
-      and keeps serving; a second signal runs `umount -f` (the client's unsent pages are
-      lost, and the log says so). After an external `umount`, this step is already done.
+      and keeps serving. After an external `umount`, this step is already done.
    2. Close every write session (a save each) within the existing flush deadline (20 s),
       through the core's shutdown, as the FUSE runner's save pass.
    3. A late pass for sessions opened by `WRITE`s that arrived during the save pass, within
@@ -219,7 +221,9 @@ start-up check and the "still mounted" check.
    4. Stop the feed and the server.
 
    A second signal at any point forces exit with status 1 and logs the unsaved count, as on
-   Linux. The order has runner unit tests with fakes, as `runner.rs` has.
+   Linux. On macOS it first runs `umount -f` with a 5 s limit (it can hang), so no dead
+   mount is left behind; the client's unsent pages are lost, and the log says so. The order
+   has runner unit tests with fakes, as `runner.rs` has.
 
 ### Mount options
 
@@ -265,11 +269,16 @@ through one table, tested.
   attributes set the size to 0. An existing folder is `NFS3ERR_EXIST`.
 
 **Write sessions.** NFSv3 has no open or close. The backend keeps at most one core write
-handle per file, opened read-write, as a small state machine under a per-file lock:
+handle per file, opened write-only, as a small state machine under a per-file lock. Write-only
+matters: the core makes a readable open take the current server version as the base of the
+next save, while a write-only open keeps the version this mount last served
+(`core/write/open.rs`), so a partial write over another mount's newer save is refused
+(`ESTALE`) rather than overwriting it.
 
 - **open:** the first `CREATE`, `WRITE` or `SETATTR(size)` of a file opens one (`create`,
-  or `open` for writing). If the file has a read session, it is closed first, so every read
-  from then on goes through the write session's buffer (read your own writes).
+  or `open` for writing). If the file has a read session, it is closed first; the next
+  `READ` opens a read session while the write state exists, which the core serves from the
+  buffer (read your own writes).
 - Each `WRITE` goes to the core's `write` on that handle. The idle timer counts from the
   moment the last in-flight `WRITE` or `SETATTR(size)` of the file **finished**, not from
   when one arrived, since requests run concurrently.
@@ -301,8 +310,9 @@ read-ahead state (`core/read.rs`). So a `READ` uses a read handle kept per file,
 the same idle time, rather than one open per `READ`. A read session is valid only for the
 version it opened: each `READ` compares the session's ETag with the file's current record
 (the core's cached record: no request unless that record has expired, as on FUSE) and
-  reopens on a change, so the client never gets old
-bytes under new attributes. A file with a write session is read through it. Virtual files
+reopens on a change, so the client never gets old bytes under new attributes. A session
+that reads a write buffer (a file being written, a new file whose save is still queued, the
+orphan of a deleted-but-open file) has no server version to compare and is not checked. Virtual files
 (`/.mindmount/status`, `errors`) take no session: their text is rendered at `GETATTR` (the
 client asks for attributes at each open) and `READ`s serve that rendering, so the size and
 the bytes agree.
@@ -312,8 +322,8 @@ the bytes agree.
 and the cookie verifier names the snapshot, so two listings of one folder at once (Finder
 and `ls`) do not mix. A snapshot is dropped when its last page is sent or after the idle
 time. A cookie whose snapshot is gone takes a fresh snapshot and continues at that offset,
-as a listing of a changing folder does. The adapter leaves out `.` and `..` (the client
-adds its own), so no two entries share a file id. The snapshot is the core's listing, with
+as a listing of a changing folder does. `.` and `..` stay in the listing as the core gives
+them (offsets as cookies make a shared file id harmless). The snapshot is the core's listing, with
 the same 1 s freshness and feed trust as on FUSE.
 
 **What the client caches.** The NFS client keeps attributes and names for `actimeo` (1 s)
@@ -325,14 +335,18 @@ number.
 
 ### Deleting an open file
 
-A `RENAME` whose target name matches `.nfs*` is the client deleting an open file. The
-backend runs the core's `unlink` of the source: the inode becomes an orphan, a delete is
-queued, exactly as `rm` of an open file on FUSE. The backend keeps one read-write session on
-that inode, with no idle close, and keeps answering its file id, until the client's `REMOVE`
-of the `.nfs` name, which releases the session; the core discards the buffer. Nothing of a
+A `RENAME` whose target name has the clients' silly-rename form is the client deleting an
+open file: Linux `.nfs` followed by hex digits, macOS `.nfs.` followed by hex groups (the
+exact patterns in one tested function). The core cannot open an orphan, so the backend first
+makes sure the file has a write session (opened write-only on the existing file, saving
+nothing) and keeps any read session it has; then it runs the core's `unlink` of the source:
+the inode becomes an orphan, a delete is queued, exactly as `rm` of an open file on FUSE.
+Those sessions get no idle close, and the backend keeps answering the file id, until the
+client's `REMOVE` of the `.nfs` name, which releases them (the core discards the buffer) and
+answers OK. Nothing of a
 deleted-but-open file reaches the server, the feed or history, and a crash leaves nothing
-behind. A user who names a file `.nfs<something>` with `mv` gets it deleted: NFS clients
-reserve that name, and the Mac page says so.
+behind. A user who renames a file to such a name with `mv` gets it deleted: NFS clients
+reserve those names, and the Mac page says so.
 
 ### Local-only names
 
@@ -382,9 +396,11 @@ These go in the Mac page (`docs/guide/macos.md`), with measured numbers where th
   (measured, stated on the page).
 - No extended attributes: macOS keeps them in `._*` files, which stay local and are lost at
   unmount.
-- A file named `.nfs*` is the client's: renaming a file to such a name deletes it.
+- Names of the form `.nfs<hex>` are the client's: renaming a file to one deletes it.
 - A wedged or dead mount process makes programs fail with `EIO` after the soft timeout
-  (about 6 minutes on Linux, measured on macOS); stop it with Ctrl-C or `umount`.
+  (about 6 minutes on Linux, measured on macOS); stop it with Ctrl-C or `umount`. The same
+  wait hits programs still inside the mount after it was stopped: on FUSE they get
+  `ENOTCONN` at once.
 - `negative_ttl_ms` has no NFS counterpart: the client caches "not found" for `actimeo`.
   `--uid`/`--gid` show as numbers on the Mac when no such local user exists.
 - Strict POSIX conformance (pjdfstest ctime, modes, ownership) does not match FUSE; there is
@@ -396,7 +412,8 @@ These go in the Mac page (`docs/guide/macos.md`), with measured numbers where th
   Full Disk Access.
 
 The same as on Linux, and said so: locks are local to the machine (`locallocks`, as FUSE's
-`flock` is), symlinks cannot be created, and `npm install` needs `--no-bin-links`.
+`flock` is), symlinks cannot be created, and `npm install` needs `--no-bin-links` (and,
+for packages that ship folders such as `.cache`, the benchmark's `rejected_names`).
 
 ### Settings
 
@@ -444,8 +461,8 @@ The same as on Linux, and said so: locks are local to the machine (`locallocks`,
   - writes: idle save (one save per quiet writer, through group commit); a `WRITE` during an
     idle close (no data lost, a second save); save before `RENAME`; `RENAME` over a file with
     a session (the target's buffer is not uploaded); `REMOVE` with a session (nothing
-    uploaded); shutdown saves; `EXCLUSIVE`, `GUARDED` and `UNCHECKED` creates of new and
-    existing names;
+    uploaded); shutdown saves; a partial write over another mount's newer save is refused
+    (`ESTALE`); `EXCLUSIVE`, `GUARDED` and `UNCHECKED` creates of new and existing names;
   - reads: a read session after a change through the API returns the new bytes; read, then
     write, then read returns the written bytes; the status file's size matches its bytes;
   - deleting an open file: rename to `.nfs*`, more writes, `REMOVE`: nothing reaches the
@@ -476,9 +493,10 @@ The same as on Linux, and said so: locks are local to the machine (`locallocks`,
   rate-limited writer (`pv -L`) whose versions per file are printed for the owner. The
   existing FUSE tests stay as they are. Same `run.sh`, same CI job.
 - **macOS smoke (flagged extra, decision 7):** a `macos-smoke` CI job on `macos-latest`, on
-  push to `main`, on manual dispatch, and on pull requests that touch `crates/mindmount-nfs/`,
-  `crates/mindmount-mount/src/nfs/`, `crates/mindmount-cli/src/mount.rs`, any crate's
-  `Cargo.toml`, `Cargo.lock` or the workflow (so a macOS compile break shows before merge
+  push to `main`, on manual dispatch, and on pull requests that touch the source of the
+  crates the macOS binary builds from (`crates/mindmount-nfs/`, `crates/mindmount-mount/`,
+  `crates/mindmount-cli/`, `crates/mindmount-client/`, `crates/mindmount-proto/`), any
+  crate's `Cargo.toml`, `Cargo.lock` or the workflow (so a macOS compile break shows before merge
   where it is likely; a cross build from Linux cannot check it, because `aws-lc-sys` needs a
   macOS C toolchain). It builds `mindmount` and `mindmount-server`, starts Postgres from
   Homebrew and RustFS's pinned macOS binary (checked against `SHA256SUMS`), runs the server
