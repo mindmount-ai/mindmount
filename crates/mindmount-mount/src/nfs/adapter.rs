@@ -15,8 +15,9 @@ use mindmount_nfs::nfs::{
 };
 use mindmount_nfs::vfs::{CreateHow, DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 
-use super::attrs::{fattr_of, whole_second};
+use super::attrs::fattr_of;
 use super::errors::{nfsstat_of, nfsstat_of_id};
+use super::folder_times::FolderTimes;
 use super::listings::Listings;
 use super::sessions::Sessions;
 use crate::attr::{Attr, Ino, Kind, Lookup, OpenMode, ROOT_INO};
@@ -32,6 +33,7 @@ pub struct NfsMount {
     sessions: Sessions,
     listings: Listings,
     renderings: Arc<Mutex<HashMap<Ino, Rendering>>>,
+    folder_times: Arc<FolderTimes>,
     /// How long a session, a listing snapshot or a read pass stays without a request.
     idle: Duration,
 }
@@ -56,6 +58,7 @@ impl NfsMount {
             listings: Listings::new(save_idle),
             core,
             renderings: Arc::default(),
+            folder_times: Arc::default(),
             idle: save_idle,
         }
     }
@@ -146,25 +149,18 @@ impl NfsMount {
         fattr_of(&attr)
     }
 
-    /// Spec "What the client caches": the NFS client keeps a folder's names, its "not
-    /// found" answers and its listing until the folder's modification time changes, not for
-    /// `actimeo`. While the feed vouches for the folder, every change to its names reaches
-    /// this mount, so the folder answers with the later of its own time (which this mount's
-    /// changes move) and the last change of its names the mount saw: a time that stays put
-    /// while nothing changes, so tools that compare folder times see none. Otherwise the
-    /// mount would not learn of a name the client stopped asking for, so the folder answers
-    /// with the current whole second and the client asks again after each `actimeo`. The
-    /// status folder never changes.
+    /// Spec "What the client caches" (`folder_times::next`). The status folder never
+    /// changes.
     fn folder_time(&self, ino: Ino, mtime: SystemTime) -> SystemTime {
         if VirtualNode::from_ino(ino).is_some() {
             return mtime;
         }
-        if !self.core.feed_vouches_for_folder(ino) {
-            return whole_second(SystemTime::now());
-        }
-        self.core
+        let vouch = self.core.feed_vouch_for_folder(ino);
+        let changed = self
+            .core
             .names_changed_at(ino)
-            .map_or(mtime, |changed| changed.max(mtime))
+            .map_or(mtime, |changed| changed.max(mtime));
+        self.folder_times.answer(ino, vouch, changed)
     }
 
     /// The text a `GETATTR` of a virtual file answers for: a new rendering, unless a read

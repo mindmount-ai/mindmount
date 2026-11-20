@@ -80,6 +80,10 @@ pub struct FolderFeed {
     pub trust_cursor_at: Instant,
     pub status: FolderStatus,
     pub last_use: Instant,
+    /// Names this run of the folder's trust: a new number whenever its trust starts again
+    /// from a new cursor (a new subscription, a `start_over`, a use after `not_visible`), so a
+    /// reader can tell that changes in between may have reached it as no line.
+    pub trust_run: u64,
 }
 
 /// One websocket connection's feed.
@@ -464,6 +468,8 @@ impl FeedState {
             }
             folder.feed.trust_cursor = cursor.clone();
             folder.feed.trust_cursor_at = now;
+            self.next_number += 1;
+            folder.feed.trust_run = self.next_number;
             folder.feed.status = FolderStatus::Requested;
             folder.sent = false;
             folder.unanswered = 0;
@@ -554,11 +560,13 @@ impl FeedState {
     fn start(&mut self, path: FsPath, cursor: &HeldCursor, now: Instant) {
         let number = self.next_number();
         self.oldest_first.insert(number, path.clone());
+        let trust_run = self.next_number();
         let feed = FolderFeed {
             trust_cursor: cursor.cursor.clone(),
             trust_cursor_at: cursor.received_at,
             status: FolderStatus::Requested,
             last_use: now,
+            trust_run,
         };
         self.folders.insert(
             path,
@@ -590,6 +598,8 @@ impl FeedState {
         folder.feed.status = FolderStatus::Requested;
         folder.sent = false;
         folder.unanswered = 0;
+        self.next_number += 1;
+        folder.feed.trust_run = self.next_number;
         true
     }
 

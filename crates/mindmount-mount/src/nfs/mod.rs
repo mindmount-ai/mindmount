@@ -5,6 +5,7 @@
 mod adapter;
 pub mod attrs;
 pub mod errors;
+pub mod folder_times;
 mod listings;
 pub mod mount_table;
 pub mod options;

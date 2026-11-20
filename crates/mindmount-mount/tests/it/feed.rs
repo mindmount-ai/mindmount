@@ -1040,6 +1040,58 @@ async fn start_over_lists_nothing_by_itself_and_resubscribes_within_a_second() {
     );
 }
 
+/// Spec "What the client caches" (NFS): after a `start_over`, changes since the old cursor
+/// reach the mount as no line. A client idle through the gap holds the folder's old time, so
+/// once the feed vouches for the folder again it must answer a new one, or the client keeps a
+/// missed name's "not found" for good.
+#[tokio::test]
+async fn nfs_folder_time_moves_after_a_start_over_and_the_missed_name_shows() {
+    use mindmount_mount::DEFAULT_NFS_SAVE_IDLE;
+    use mindmount_mount::nfs::NfsMount;
+    use mindmount_mount::nfs::server::nfs::nfsstat3;
+    use mindmount_mount::nfs::server::vfs::NFSFileSystem;
+
+    let h = Harness::nfs().await;
+    h.put("/p/a", "x").await;
+    let mut fake = fake::FakeFeed::start(fake::Script::Auto).await;
+    let _feed = h.core.start_feed_with(fake.opener());
+    let mut connection = fake.next_connection().await;
+    let mount = NfsMount::new(h.core.clone(), DEFAULT_NFS_SAVE_IDLE);
+    let folder = h.ino("/p").await;
+    let missed = b"made-in-the-gap.txt".as_slice().into();
+    assert_eq!(
+        mount.lookup(folder.0, &missed).await,
+        Err(nfsstat3::NFS3ERR_NOENT)
+    );
+    wait_for("the feed to vouch for /p", async || {
+        h.core.feed_vouches_for_folder(folder)
+    })
+    .await;
+    let before = mount.getattr(folder.0).await.unwrap().mtime;
+
+    connection.send(ServerMessage::StartOver {
+        cursor: "after-the-gap".to_owned(),
+    });
+    // Made during the gap: the fake feed sends no line for it.
+    h.put("/p/made-in-the-gap.txt", "y").await;
+    wait_for("the feed to stop vouching", async || {
+        !h.core.feed_vouches_for_folder(folder)
+    })
+    .await;
+    wait_for("the feed to vouch for /p again", async || {
+        h.core.feed_vouches_for_folder(folder)
+    })
+    .await;
+
+    let after = mount.getattr(folder.0).await.unwrap().mtime;
+    assert_ne!(
+        (after.seconds, after.nseconds),
+        (before.seconds, before.nseconds),
+        "the client must look at the folder again"
+    );
+    assert!(mount.lookup(folder.0, &missed).await.is_ok());
+}
+
 #[tokio::test]
 async fn going_away_age_reconnects_at_once_and_drain_after_a_random_delay() {
     /// Reconnecting "at once" still takes a connection: generous for a loaded box.

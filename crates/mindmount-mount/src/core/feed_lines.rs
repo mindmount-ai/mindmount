@@ -177,10 +177,16 @@ impl MountCore {
     }
 
     /// Spec "What the client caches" (NFS): whether every change to the names of folder
-    /// `ino` reaches this mount as a feed line now (`Feed::vouches_for`).
+    /// `ino` reaches this mount as a feed line now, and under which run of the folder's trust
+    /// (`Feed::vouches_for`).
+    pub fn feed_vouch_for_folder(&self, ino: Ino) -> Option<u64> {
+        let folder = self.path_of(ino).ok()?;
+        self.inner.feed.vouches_for(&folder, Instant::now())
+    }
+
+    /// `feed_vouch_for_folder` as a yes or no.
     pub fn feed_vouches_for_folder(&self, ino: Ino) -> bool {
-        self.path_of(ino)
-            .is_ok_and(|folder| self.inner.feed.vouches_for(&folder, Instant::now()))
+        self.feed_vouch_for_folder(ino).is_some()
     }
 
     /// Spec "What the client caches" (NFS): when this mount last saw the names of folder

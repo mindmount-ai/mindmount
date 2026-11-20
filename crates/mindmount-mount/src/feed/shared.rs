@@ -120,20 +120,20 @@ impl Feed {
     /// the folder's trust cursor, so no answer from before it (which no line would correct)
     /// is still valid. The NFS backend's folder time rests on it (spec "What the client
     /// caches").
-    pub fn vouches_for(&self, folder: &FsPath, now: Instant) -> bool {
+    /// Returns the folder's trust run (`FolderFeed::trust_run`) when it does.
+    pub fn vouches_for(&self, folder: &FsPath, now: Instant) -> Option<u64> {
         let state = self.state();
-        let Some(feed_folder) = state.folder(folder) else {
-            return false;
-        };
+        let feed_folder = state.folder(folder)?;
         if now.saturating_duration_since(feed_folder.trust_cursor_at) < state.freshness() {
-            return false;
+            return None;
         }
         let asked_now = RecordFacts {
             sent_at: now,
             is_link: false,
             raced: false,
         };
-        trust::feed_trust_left(&asked_now, Some(feed_folder), &state, now).is_some()
+        trust::feed_trust_left(&asked_now, Some(feed_folder), &state, now)?;
+        Some(feed_folder.trust_run)
     }
 
     /// The mount used `folder` now: its subscription starts or stays (spec "Subscribing").

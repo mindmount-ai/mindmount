@@ -603,3 +603,41 @@ async fn nfs_folder_time_moves_when_a_fresh_listing_differs() {
     let changed = h.core.names_changed_at(Ino(folder));
     assert!(changed > listed, "a new name: {changed:?} after {listed:?}");
 }
+
+/// A folder renamed here keeps answering a time no earlier than before: its noted changes
+/// stay with the old path, and its time is kept by file id.
+#[tokio::test]
+async fn nfs_folder_time_never_goes_back_after_a_rename() {
+    let (h, _feed, mount, folder) = vouched_folder().await;
+    h.put("/p/sub/f", "x").await;
+    let sub = lookup_path(&mount, "/p/sub").await;
+    list_from(&mount, sub, 0, cookieverf3::default()).await;
+    wait_for("the feed to vouch for /p/sub", async || {
+        h.core.feed_vouches_for_folder(Ino(sub))
+    })
+    .await;
+    let before = folder_time(&mount, sub).await;
+
+    mount
+        .rename(
+            folder,
+            &b"sub".as_slice().into(),
+            folder,
+            &b"moved".as_slice().into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        folder_time(&mount, sub).await >= before,
+        "right after the rename"
+    );
+    lookup_path(&mount, "/p/moved/f").await;
+    wait_for("the feed to vouch for /p/moved", async || {
+        h.core.feed_vouches_for_folder(Ino(sub))
+    })
+    .await;
+    assert!(
+        folder_time(&mount, sub).await >= before,
+        "once vouched at its new path"
+    );
+}
