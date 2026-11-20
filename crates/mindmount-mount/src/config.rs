@@ -139,7 +139,9 @@ pub struct MountConfig {
     pub recursive_min_opendirs: usize,
     pub subtree_max_pages: usize,
     pub rejected_names: NamePatterns,
-    pub backend: Backend,
+    /// Whether the mount notes when a folder's names change (`MetaCache::names_changed_at`).
+    /// Only the NFS backend reads the notes, for its folder times; set by `use_backend`.
+    pub note_folder_changes: bool,
     /// New entries with these names, or below a folder with one, stay on this mount only.
     pub local_only_names: NamePatterns,
     /// How long a file has had no write before the NFS backend saves it.
@@ -176,7 +178,7 @@ impl MountConfig {
             recursive_min_opendirs: DEFAULT_RECURSIVE_MIN_OPENDIRS,
             subtree_max_pages: DEFAULT_SUBTREE_MAX_PAGES,
             rejected_names: NamePatterns::default_rejected(),
-            backend: Backend::Fuse,
+            note_folder_changes: false,
             local_only_names: NamePatterns::default(),
             nfs_save_idle: DEFAULT_NFS_SAVE_IDLE,
             group_commit_window: DEFAULT_GROUP_COMMIT_WINDOW,
@@ -186,10 +188,10 @@ impl MountConfig {
         }
     }
 
-    /// Chooses the backend and resets `local_only_names` to its default. Called before
-    /// `apply`, so a `local_only_names` setting still wins.
+    /// Sets the backend's defaults: its `local_only_names`, and whether folder changes are
+    /// noted. Called before `apply`, so a `local_only_names` setting still wins.
     pub fn use_backend(&mut self, backend: Backend) {
-        self.backend = backend;
+        self.note_folder_changes = backend == Backend::Nfs;
         self.local_only_names = match backend {
             Backend::Fuse => NamePatterns::default(),
             Backend::Nfs => NamePatterns::default_local_only_nfs(),
@@ -368,7 +370,7 @@ mod tests {
     fn use_backend_nfs_sets_the_macos_names() {
         let mut c = config();
         c.use_backend(Backend::Nfs);
-        assert_eq!(c.backend, Backend::Nfs);
+        assert!(c.note_folder_changes);
         assert_eq!(c.local_only_names.patterns(), DEFAULT_LOCAL_ONLY_NAMES_NFS);
         assert!(c.local_only_names.matches("._report.md"));
         assert!(!c.local_only_names.matches("report.md"));
@@ -379,7 +381,7 @@ mod tests {
         let mut c = config();
         c.use_backend(Backend::Nfs);
         c.use_backend(Backend::Fuse);
-        assert_eq!(c.backend, Backend::Fuse);
+        assert!(!c.note_folder_changes);
         assert!(c.local_only_names.patterns().is_empty());
         assert!(!c.local_only_names.matches(".DS_Store"));
     }

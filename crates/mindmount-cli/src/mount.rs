@@ -366,7 +366,7 @@ mod tests {
             Backend::Nfs,
         )
         .unwrap();
-        assert_eq!(nfs.backend, Backend::Nfs);
+        assert!(nfs.note_folder_changes);
         assert!(nfs.local_only_names.matches(".DS_Store"));
         assert!(nfs.local_only_names.matches("._notes.md"));
         let fuse = mount_config(
@@ -376,7 +376,7 @@ mod tests {
             Backend::Fuse,
         )
         .unwrap();
-        assert_eq!(fuse.backend, Backend::Fuse);
+        assert!(!fuse.note_folder_changes);
         assert!(!fuse.local_only_names.matches(".DS_Store"));
     }
 }

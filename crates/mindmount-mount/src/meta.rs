@@ -47,8 +47,9 @@ pub struct MetaCache {
     feed: Arc<Feed>,
     /// When this mount last saw a folder's names change: an entry appeared, vanished or
     /// became another entry (`insert_record`). The NFS backend's folder time (spec "What the
-    /// client caches"). Never pruned: one time per folder that changed.
-    names_changed: HashMap<FsPath, SystemTime>,
+    /// client caches"). Never pruned: one time per folder that changed. `None` when nothing
+    /// reads it (the FUSE backend).
+    names_changed: Option<HashMap<FsPath, SystemTime>>,
 }
 
 /// A server answer and when its request was *sent*: the time an answer is compared by.
@@ -131,10 +132,11 @@ impl MetaCache {
     /// A cache with a feed of its own that never connects: records follow `freshness` only.
     #[cfg(test)]
     pub fn new(freshness: Duration, root: FsPath) -> Self {
-        Self::with_feed(root, Arc::new(Feed::new(freshness)))
+        Self::with_feed(root, Arc::new(Feed::new(freshness)), true)
     }
 
-    pub fn with_feed(root: FsPath, feed: Arc<Feed>) -> Self {
+    /// `note_names_changes`: whether `names_changed_at` is kept (`MountConfig::note_folder_changes`).
+    pub fn with_feed(root: FsPath, feed: Arc<Feed>, note_names_changes: bool) -> Self {
         let freshness = feed.freshness();
         Self {
             records: HashMap::new(),
@@ -145,7 +147,7 @@ impl MetaCache {
             root,
             prune_schedule: PruneSchedule::new(),
             feed,
-            names_changed: HashMap::new(),
+            names_changed: note_names_changes.then(HashMap::new),
         }
     }
 
@@ -399,8 +401,8 @@ impl MetaCache {
     /// differs from the one held (or appears where none was held) changes its folder's names;
     /// an absence where nothing was held changes nothing anyone was told.
     fn insert_record(&mut self, path: FsPath, record: Record) {
-        let held = self.records.get(&path).and_then(Record::identity);
-        if held != record.identity()
+        if self.names_changed.is_some()
+            && self.records.get(&path).and_then(Record::identity) != record.identity()
             && let Some(folder) = path.parent()
         {
             self.note_names_changed(folder);
@@ -420,12 +422,14 @@ impl MetaCache {
     /// `folder`'s names may have changed now, in a way no record shows (a feed line whose
     /// change the mount could not apply, or a relist).
     pub fn note_names_changed(&mut self, folder: FsPath) {
-        self.names_changed.insert(folder, SystemTime::now());
+        if let Some(names_changed) = &mut self.names_changed {
+            names_changed.insert(folder, SystemTime::now());
+        }
     }
 
     /// When this mount last saw `folder`'s names change (`insert_record`).
     pub fn names_changed_at(&self, folder: &FsPath) -> Option<SystemTime> {
-        self.names_changed.get(folder).copied()
+        self.names_changed.as_ref()?.get(folder).copied()
     }
 
     pub(crate) fn own_changes(&self) -> &OwnChangeLog {
