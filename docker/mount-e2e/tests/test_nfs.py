@@ -18,6 +18,9 @@ MIB = 1024 * 1024
 # A save happens 1 s after the last WRITE; the kernel's write-back may hold pages a little
 # longer, and the save itself takes a request.
 SAVE_WAIT_SECONDS = 15
+# A check that something never reaches the server waits this long after a later save showed:
+# past the 1 s idle time of anything written before it.
+PAST_IDLE_SAVE_SECONDS = 2
 # The kernel trusts attributes for `actimeo=1` and the mount its records for 1 s.
 VISIBLE_WAIT_SECONDS = 5
 # `test_change_through_the_api_shows` fails only past this; it prints what it measured.
@@ -170,6 +173,9 @@ def test_git_clone_status_commit(folder):
     assert run(["git", "-C", repo, "status", "--porcelain"]) == ""
     assert run(["git", "-C", repo, "log", "--format=%s"]).split() == ["sub", "first"]
 
+    # The commit reached the server: the branch names it, and the committed files hold it.
+    head = run(["git", "-C", repo, "rev-parse", "HEAD"])
+    wait_for_save(f"{folder}/repo/.git/refs/heads/main", head.encode())
     for name in run(["git", "-C", repo, "ls-files"]).split():
         committed = run(["git", "-C", repo, "show", f"HEAD:{name}"]).encode()
         wait_for_save(f"{folder}/repo/{name}", committed)
@@ -216,9 +222,10 @@ def test_local_only_names_stay_off_the_server(folder):
         assert open(f"{local}/{name}", "rb").read() == content
     # The regular file's save shows the local-only ones had their chance to reach the server.
     wait_for_save(f"{folder}/regular.txt", b"saved")
-    time.sleep(2)
+    time.sleep(PAST_IDLE_SAVE_SECONDS)
     for name in local_only:
         assert not server_has(f"{folder}/{name}"), name
+    assert listed_names(folder) == ["regular.txt"]
 
 
 def test_deleted_open_file_never_reaches_the_server(folder):
@@ -237,7 +244,7 @@ def test_deleted_open_file_never_reaches_the_server(folder):
         marker.write(b"done")
 
     wait_for_save(f"{folder}/marker.txt", b"done")
-    time.sleep(2)
+    time.sleep(PAST_IDLE_SAVE_SECONDS)
     names = listed_names(folder)
     assert names == ["marker.txt"], names
     assert not any(name.startswith(".nfs") for name in os.listdir(local))
