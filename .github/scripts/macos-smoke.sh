@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Smoke test of `mindmount mount --backend nfs` on a hosted Mac (see docs/specs/2026-11-19-macos-mount.md,
 # "Testing"). Builds the binaries, starts Postgres and RustFS, runs the server in open mode, mounts
-# as the runner user and checks a few workloads. If macOS itself refuses `mount_nfs`, it prints a
-# warning and exits 0; every other failure exits 1.
+# as the runner user and checks a few workloads. Last, it kills a second mount's process and
+# prints how long macOS takes to fail a `stat` of that dead mount. If macOS itself refuses
+# `mount_nfs`, it prints a warning and exits 0; every other failure exits 1.
 set -euo pipefail
 
 RUSTFS_VERSION=1.0.4
@@ -16,11 +17,19 @@ POSTGRES_PORT=5433
 S3_PORT=9000
 SERVER_PORT=7070
 WAIT_SECONDS=120
+# How long the mount may take to stop after SIGINT before the step fails.
+STOP_SECONDS=60
+# How long a `stat` of a dead mount may keep answering or hanging before the step fails:
+# well above the 3 minutes the mount options give on Linux.
+DEAD_MOUNT_SECONDS=900
+# `umount -f` of a dead NFS mount can hang.
+FORCED_UNMOUNT_SECONDS=30
 MOUNT_FAILED_MARKER='mount_nfs failed:'
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 WORK=$(mktemp -d)
 MNT="$HOME/mnt"
+DEAD_MNT="$HOME/mnt-dead"
 SERVER_URL="http://127.0.0.1:${SERVER_PORT}"
 export MINDMOUNT_SERVER="$SERVER_URL"
 MINDMOUNT="$ROOT/target/debug/mindmount"
@@ -44,6 +53,21 @@ start() {
   PIDS+=("$LAST_PID")
 }
 
+# Runs a command, killed after a number of seconds (SIGALRM survives the exec).
+bounded() {
+  local seconds=$1
+  shift
+  perl -e 'alarm shift; exec @ARGV or die "exec: $!"' -- "$seconds" "$@"
+}
+
+# `umount -f`, as the runner user first, then with sudo (passwordless on hosted runners).
+force_unmount() {
+  bounded "$FORCED_UNMOUNT_SECONDS" umount -f "$1" 2>/dev/null ||
+    bounded "$FORCED_UNMOUNT_SECONDS" sudo -n umount -f "$1"
+}
+
+is_mounted() { mount | grep -F " on $1 " >/dev/null; }
+
 # Polls a command until it succeeds or WAIT_SECONDS pass.
 wait_for() {
   local what=$1
@@ -65,7 +89,9 @@ cleanup() {
       echo "::endgroup::"
     done
   fi
-  mount | grep -F " on $MNT " >/dev/null && umount -f "$MNT" 2>/dev/null
+  for mounted in "$MNT" "$DEAD_MNT"; do
+    is_mounted "$mounted" && force_unmount "$mounted"
+  done
   for pid in "${PIDS[@]:-}"; do
     [[ -n "$pid" ]] && kill "$pid" 2>/dev/null
   done
@@ -191,11 +217,54 @@ fi
 step "stop"
 t0=$(now)
 kill -INT "$mount_pid"
+deadline=$((SECONDS + STOP_SECONDS))
+while kill -0 "$mount_pid" 2>/dev/null; do
+  if ((SECONDS >= deadline)); then
+    # A second signal forces the mount to exit; the logs then show what held it.
+    kill -INT "$mount_pid" 2>/dev/null
+    fail "the mount did not stop within ${STOP_SECONDS}s after SIGINT"
+  fi
+  sleep 0.5
+done
 mount_status=0
 wait "$mount_pid" || mount_status=$?
 echo "kill -INT to exit: $(elapsed "$t0")s (exit $mount_status)"
 ((mount_status == 0)) || fail "the mount exited with $mount_status after SIGINT"
-if mount | grep -F " on $MNT "; then
+if is_mounted "$MNT"; then
   fail "$MNT is still mounted"
 fi
+
+# The number the mount options' timeouts were chosen by: how long programs wait on a mount
+# whose process died before they get an error. Only a mount that never fails fails the step.
+step "time to EIO after the mount process died"
+mkdir -p "$DEAD_MNT"
+start dead-mount "$MINDMOUNT" mount "$DEAD_MNT" --backend nfs
+dead_pid=$LAST_PID
+wait_for "the second mount" test -e "$DEAD_MNT/.mindmount/status"
+kill -9 "$dead_pid"
+t0=$(now)
+deadline=$((SECONDS + DEAD_MOUNT_SECONDS))
+stat_failed=false
+# The client may answer from its attribute cache for a moment: `stat` again until one fails.
+while ((SECONDS < deadline)); do
+  stat "$DEAD_MNT/" >/dev/null 2>"$WORK/dead-stat.err" &
+  stat_pid=$!
+  while kill -0 "$stat_pid" 2>/dev/null && ((SECONDS < deadline)); do
+    sleep 1
+  done
+  if kill -0 "$stat_pid" 2>/dev/null; then
+    kill -9 "$stat_pid" 2>/dev/null
+    break
+  fi
+  if ! wait "$stat_pid"; then
+    stat_failed=true
+    break
+  fi
+  sleep 1
+done
+if ! $stat_failed; then
+  fail "a stat of the dead mount did not fail within ${DEAD_MOUNT_SECONDS}s"
+fi
+echo "time to EIO after the mount process died: $(elapsed "$t0") s ($(tr -d '\n' <"$WORK/dead-stat.err"))"
+force_unmount "$DEAD_MNT" || fail "could not unmount the dead mount at $DEAD_MNT"
 echo "macOS smoke test passed"

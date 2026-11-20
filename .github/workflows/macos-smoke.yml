@@ -26,8 +26,9 @@ concurrency:
 jobs:
   macos-smoke:
     runs-on: macos-latest
-    # A macOS network-volume privacy approval can wait forever; the job must not.
-    timeout-minutes: 40
+    # A macOS network-volume privacy approval can wait forever; the job must not. The
+    # dead-mount step alone may wait up to 15 minutes.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
 
@@ -35,5 +36,5 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Mount, write, git, unmount
+      - name: Mount, write, git, unmount, time a dead mount
         run: .github/scripts/macos-smoke.sh
