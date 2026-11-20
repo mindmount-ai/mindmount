@@ -70,8 +70,8 @@ English. A new internal term is added here first.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
   yet. Example: after `write()` and before `close()`. On the `nfs` backend a file is dirty
   from its first write until its save, which comes after the idle time (`nfs_save_idle_ms`),
-  not at `close`. After `close()` a new file's save, a save left to the last
-  release, or a save whose close wait failed may still wait in the group commit queue.
+  not at `close`. After `close()` a new file's save, a save left to the last release, or a
+  save whose close wait failed may still wait in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
 - **Feed cursor**: the position of a mount in the change feed: a Postgres snapshot, opaque to
@@ -178,9 +178,10 @@ English. A new internal term is added here first.
   signature of the base, computed from the content cache only. Sent with the expected content
   hash; a base not wholly cached, or a diff of half the file or more, is a full upload.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
-  and `fsync` (on the `nfs` backend, when the file has had no write for `nfs_save_idle_ms`); a file only created or truncated is saved when its last descriptor is
-  released. `close` of an edited file waits for its save; a new file's save may wait in the group commit
-  queue for a few milliseconds after `close` returns.
+  and `fsync` (on the `nfs` backend, when the file has had no write for
+  `nfs_save_idle_ms`); a file only created or truncated is saved when its last descriptor
+  is released. `close` of an edited file waits for its save; a new file's save may wait in
+  the group commit queue for a few milliseconds after `close` returns.
   A save succeeds only if the file is still the version the mount last saw. A save of a
   file over the inline limit is a delta write (a range delta or a rewrite delta) when the
   delta is less than half the file; otherwise it is a full upload.

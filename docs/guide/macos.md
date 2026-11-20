@@ -32,6 +32,12 @@ mindmount mount ~/work/fs --server http://localhost:7070 --token-file ~/.mindmou
   press Ctrl-C again. A second Ctrl-C forces the unmount and exits with status 1; pages the
   system had not sent yet are lost, and the log says so.
 - A mount left behind by a dead `mindmount` process is unmounted on the next start.
+- At start the mount raises its own open-files limit (macOS gives a Terminal process 256)
+  as far as macOS allows, and logs the new limit: it keeps each file it serves open for
+  1 s after the last request, and `git clone` or `npm install` touches more than 256 files
+  a second. If you still see "too many open files" in the log, programs got `EIO`.
+- If the mount's NFS server stops on its own, the mount logs it, unmounts and saves as at
+  Ctrl-C, and exits with status 1.
 
 If the first `ls` of the mount hangs, macOS is waiting for its network-volume privacy
 approval: give the terminal app Full Disk Access in System Settings, under Privacy and
@@ -54,7 +60,7 @@ a file when it has had no `WRITE` for 1 s (the `nfs_save_idle_ms` setting). Cons
 **Freshness.** A change made through the API or another mount shows within about 1 s plus
 the change feed's delay: the feed keeps the mount's own caches current, and the NFS client
 keeps attributes and names for 1 s (`attr_ttl_ms`, rounded up to whole seconds). Measured in
-the Linux end-to-end run: 0.31 s. The kernel cannot be told to drop a name early; it looks
+the Linux end-to-end runs: 0.16 to 0.31 s. The kernel cannot be told to drop a name early; it looks
 at a folder again when the folder's time changes. While the change feed vouches for a
 folder, its time changes only when its names change (here or elsewhere). When it does not
 (the first use of a folder, a folder not used for about 20 s, or the feed is down), the
@@ -67,8 +73,9 @@ the same.
 
 **A dead mount shows as `EIO`.** The mount waits 60 s per try, twice, before NFS gives up.
 When the mount process dies, programs using the mount fail with `EIO` after that wait:
-180.5 s (about 3 minutes), measured on Linux in Docker with the same options. The macOS
-number is measured by the `macos-smoke` workflow and is not in yet. A mount process that is
+180.5 s (about 3 minutes), measured on Linux in Docker with the same options. The
+`macos-smoke` workflow measures the macOS number (it prints "time to EIO after the mount
+process died"); it is not in yet. A mount process that is
 stuck but keeps its port open was not measured. The same wait applies to a program still
 inside the mount after you stopped it (on Linux with FUSE it gets `ENOTCONN` at once).
 Stop the mount with Ctrl-C or `umount`, not by killing it.

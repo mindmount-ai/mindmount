@@ -248,13 +248,20 @@ check. macOS's mount table carries no mount options, so the server exports
    accept a connection: a stale mount of a dead process; unmount it (`umount -f` on macOS,
    `umount -l` on Linux) and go on. One whose port answers: refuse, "already mounted". Any
    other mount (someone's NFS or SMB share, a FUSE mount): refuse and say what is there.
-2. Builds the `MountCore` with the existing no-op kernel notifier (NFS has no push
-   invalidation: the client's attribute cache expires on its own), starts the change feed,
-   and binds the NFS server to `127.0.0.1:0`.
+2. Raises the soft open-files limit to the hard one (on macOS capped at
+   `kern.maxfilesperproc`, or `OPEN_MAX` when that cannot be read) and logs it: every
+   session keeps a file open for the idle time, and macOS starts a process with 256, which
+   `git clone` or a parallel `grep` passes within a second. Builds the `MountCore` with the
+   existing no-op kernel notifier (NFS has no push invalidation: the client's attribute
+   cache expires on its own), starts the change feed, and binds the NFS server to
+   `127.0.0.1:0`. A failed `accept` is logged and tried again with a doubling wait (capped
+   at 1 s); it never stops the listener.
 3. Runs `/sbin/mount_nfs` (macOS) or `mount -t nfs` (Linux) on `127.0.0.1:/mindmount-<port>`
    with the options below, once the server is listening.
 4. Waits for a signal, or for the mount to leave the mount table (checked once a second; an
-   `umount` does not always send the MOUNT protocol's `UMNT`).
+   `umount` does not always send the MOUNT protocol's `UMNT`), or for the server to end on
+   its own. The last is logged as an error and shuts down as a signal does; the process then
+   exits with status 1.
 5. **Shutdown,** in this order, the server serving throughout:
    1. On a signal, unmount: `umount -l` on Linux (lazy, as the FUSE runner detaches);
       `umount` on macOS. Unmounting makes the client send its dirty pages, so `WRITE`s may
@@ -262,14 +269,15 @@ check. macOS's mount table carries no mount options, so the server exports
       runner logs "the mount is in use; close the programs using it, or press Ctrl-C again"
       and keeps serving. After an external `umount`, this step is already done.
    2. Close every write session (a save each) within the existing flush deadline (20 s),
-      through the core's shutdown, as the FUSE runner's save pass.
+      through the core's shutdown, as the FUSE runner's save pass. Waiting for an idle
+      close already under way counts against that deadline.
    3. A late pass for sessions opened by `WRITE`s that arrived during the save pass, within
       what is left of the budget, as on FUSE.
    4. Stop the feed and the server.
 
    A second signal at any point forces exit with status 1 and logs the unsaved count, as on
    Linux. On macOS it first runs `umount -f` with a 5 s limit (it can hang), so no dead
-   mount is left behind; the client's unsent pages are lost, and the log says so. The order
+   mount is left behind (on Linux `umount -l`, if no unmount ran yet); the client's unsent pages are lost, and the log says so. The order
    has runner unit tests with fakes, as `runner.rs` has.
 
 ### Mount options
@@ -368,8 +376,8 @@ the bytes agree.
 **Listings.** `READDIR` and `READDIRPLUS` page a snapshot of the folder taken by the core's
 `opendir` at cookie 0. The cookie is the entry's offset in the snapshot, as FUSE pages it,
 and the cookie verifier names the snapshot, so two listings of one folder at once (Finder
-and `ls`) do not mix. A snapshot is dropped when its last page is sent or after the idle
-time. A cookie whose snapshot is gone takes a fresh snapshot and continues at that offset,
+and `ls`) do not mix. A snapshot is dropped at a call at or past its end (the last page
+may be cut short, so the call that sent it cannot know) or after the idle time. A cookie whose snapshot is gone takes a fresh snapshot and continues at that offset,
 as a listing of a changing folder does. `.` and `..` stay in the listing as the core gives
 them (offsets as cookies make a shared file id harmless). The snapshot is the core's listing, with
 the same 1 s freshness and feed trust as on FUSE.
@@ -575,8 +583,10 @@ install that unpacks a package with a `.cache` (or another default-rejected) fol
   macOS C toolchain). It builds `mindmount` and `mindmount-server`, starts Postgres from
   Homebrew and RustFS's pinned macOS binary (checked against `SHA256SUMS`), runs the server
   in open mode, mounts with `--backend nfs` as the runner user, then: write, read back,
-  `git init/add/commit/status`, a `.DS_Store` stays off the server, Ctrl-C, check unmounted.
-  If `mount_nfs` itself fails the job prints a `::warning::` and passes; any other failure
+  `git init/add/commit/status`, a `.DS_Store` stays off the server, Ctrl-C (bounded at
+  60 s), check unmounted. Last, it mounts a second folder, kills that mount process with
+  `kill -9` and prints the seconds until a `stat` of the mount point fails (up to 900 s;
+  the job fails only if it never does), then `umount -f`. If `mount_nfs` itself fails the job prints a `::warning::` and passes; any other failure
   fails the job.
 
 ## Out of scope
