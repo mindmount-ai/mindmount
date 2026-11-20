@@ -67,7 +67,9 @@ pub fn next(
         Vouched { run, since }
     });
     let candidate = match vouched {
-        Some(vouched) => changed.max(vouched.since),
+        // A server clock ahead of this machine would pin the answer in the future, and no
+        // later change here or new run could move it until that time passed.
+        Some(vouched) => changed.min(now).max(vouched.since),
         None => whole_second(now),
     };
     let answered = kept.map_or(candidate, |kept| kept.answered.max(candidate));
@@ -109,6 +111,17 @@ mod tests {
         assert!(restarted.answered > first.answered);
         let again = next(Some(restarted), Some(RUN + 1), changed, at(25, 0));
         assert_eq!(again.answered, restarted.answered);
+    }
+
+    #[test]
+    fn a_time_from_a_server_clock_ahead_is_cut_to_now() {
+        let ahead = at(100, 0);
+        let first = next(None, Some(RUN), ahead, at(10, 100));
+        assert_eq!(first.answered, at(10, 100));
+        let lapsed = next(Some(first), None, ahead, at(12, 500));
+        assert_eq!(lapsed.answered, at(12, 0), "the current second moves it");
+        let restarted = next(Some(lapsed), Some(RUN + 1), ahead, at(13, 0));
+        assert!(restarted.answered > lapsed.answered, "a new run moves it");
     }
 
     #[test]
