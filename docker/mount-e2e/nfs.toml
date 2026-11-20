@@ -1,0 +1,4 @@
+# The NFS sidecar's mount settings: the benchmark's (docker/mount-bench/mount.toml), since npm
+# writes node_modules and git writes .git, and packages ship folders such as `target` and
+# `.cache`. Only editor scratch names stay rejected.
+rejected_names = ["*.swp", "*.swo", "*~", ".#*", "4913"]

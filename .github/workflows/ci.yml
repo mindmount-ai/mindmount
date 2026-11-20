@@ -73,6 +73,10 @@ jobs:
           name: mindmount-linux-arm64
           path: ${{ runner.temp }}/mindmount-bin
 
+      # The NFS sidecar mounts with `mount -t nfs`, which needs the host's nfs module.
+      - name: Load the nfs module
+        run: sudo modprobe nfs
+
       # The benchmark adds minutes, so it runs only on main.
       - name: Real-mount e2e (Docker)
         env:
