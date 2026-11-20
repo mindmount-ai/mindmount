@@ -119,6 +119,11 @@ NFS client and XNU, AgentFS and hf-mount source, nfs(5)):
 - **RustFS** publishes a macOS build (`rustfs-macos-aarch64-v1.0.4.zip`, with `SHA256SUMS`),
   the same version the e2e stack uses.
 
+macOS smoke (2026-11-20), the first hosted run on `macos-latest` (arm64): the binaries build;
+`mindmount mount ~/mnt --backend nfs` mounts as the runner user with no `sudo`; write, read
+back, `git init/add/commit/status`, a `.DS_Store` kept off the server and Ctrl-C all pass. A
+killed mount process makes a `stat` of its mount point fail after 10.6 s with `ETIMEDOUT`.
+
 Proof (2026-11-19), Linux, in Docker on a 2-vCPU host (kernel 7.0), with the vendored crate's
 `mirrorfs` example serving a folder on its fixed port 11111:
 
@@ -289,7 +294,7 @@ One function builds them, with unit tests:
   waiting 60 s per try, a large upload) is fine as long as it ends within the client's major
   timeout: its reply answers the retransmit. Past that the program gets `EIO` while the core
   finishes the work. A dead mount process makes programs fail after about 3 minutes on
-  Linux (measured, see "Evidence"); the first `macos-smoke` run measures macOS. The doc
+  Linux and after 10.6 s on macOS (`ETIMEDOUT`; both measured, see "Evidence"). The doc
   comment states the rule: long enough that ordinary slow answers never become an NFS
   timeout, short enough that a dead mount ends;
 - `actimeo=` the attribute TTL (`attr_ttl_ms`) rounded up to whole seconds (1 s by default);
@@ -618,8 +623,9 @@ install that unpacks a package with a `.cache` (or another default-rejected) fol
   retrans=2`, not AgentFS's `timeo=100,retrans=5`, so a save inside a `RENAME` or a slow
   batch does not turn into `EIO` and a macOS "server not responding" dialog while the core is
   still working. The cost: a dead mount process blocks programs for about 3 minutes on
-  Linux before `EIO` (measured; a wedged one was not); macOS is not measured yet. If the
-  macOS number is also long, the owner picks between the two with real numbers.
+  Linux before `EIO` (measured; a wedged one was not). macOS fails much sooner: 10.6 s, with
+  `ETIMEDOUT`, in the first `macos-smoke` run. The owner picks between the two with these
+  numbers.
 
 ## Open questions for the plan
 

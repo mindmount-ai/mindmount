@@ -73,10 +73,9 @@ the same.
 
 **A dead mount shows as `EIO`.** The mount waits 60 s per try, twice, before NFS gives up.
 When the mount process dies, programs using the mount fail with `EIO` after that wait:
-180.5 s (about 3 minutes), measured on Linux in Docker with the same options. The
-`macos-smoke` workflow measures the macOS number (it prints "time to EIO after the mount
-process died"); it is not in yet. A mount process that is
-stuck but keeps its port open was not measured. The same wait applies to a program still
+180.5 s (about 3 minutes), measured on Linux in Docker with the same options. On macOS
+the first `macos-smoke` run measured 10.6 s, with `ETIMEDOUT` ("Operation timed out")
+rather than `EIO`. A mount process that is stuck but keeps its port open was not measured. The same wait applies to a program still
 inside the mount after you stopped it (on Linux with FUSE it gets `ENOTCONN` at once).
 Stop the mount with Ctrl-C or `umount`, not by killing it.
 
