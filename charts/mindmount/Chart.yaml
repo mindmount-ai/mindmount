@@ -1,0 +1,13 @@
+apiVersion: v2
+name: mindmount
+description: The mindmount server, a shared file system for AI agents, on Postgres and an S3-compatible store.
+type: application
+# The chart version changes only with the chart. A change to it publishes the chart.
+version: 0.1.0
+# The server version. `image.tag` defaults to it.
+appVersion: "0.1.0"
+# The `-0` lets managed-cloud versions such as 1.29.3-gke.1 match.
+kubeVersion: ">=1.29.0-0"
+keywords: [files, agents, s3, postgres]
+sources:
+  - https://github.com/ventos-ai/mindmount

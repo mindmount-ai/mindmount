@@ -1,0 +1,118 @@
+suite: optional resources
+set:
+  image.repository: mindmount-server
+tests:
+  - it: renders none of them by default
+    templates:
+      - templates/ingress.yaml
+      - templates/httproute.yaml
+      - templates/hpa.yaml
+      - templates/pdb.yaml
+      - templates/servicemonitor.yaml
+      - templates/networkpolicy.yaml
+      - templates/extra-objects.yaml
+      - templates/configmap.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders an ingress to the http port
+    template: templates/ingress.yaml
+    set:
+      ingress.enabled: true
+      ingress.className: nginx
+    asserts:
+      - equal:
+          path: spec.rules[0].http.paths[0].backend.service.port.name
+          value: http
+      - equal:
+          path: spec.ingressClassName
+          value: nginx
+  - it: renders an http route with a default rule to the service
+    template: templates/httproute.yaml
+    set:
+      httpRoute.enabled: true
+      httpRoute.parentRefs:
+        - name: gateway
+    asserts:
+      - equal:
+          path: spec.rules[0].backendRefs[0].port
+          value: 7070
+      - equal:
+          path: spec.parentRefs[0].name
+          value: gateway
+  - it: renders a disruption budget with maxUnavailable by default
+    template: templates/pdb.yaml
+    set:
+      podDisruptionBudget.enabled: true
+    asserts:
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+      - notExists:
+          path: spec.minAvailable
+  - it: renders a minAvailable budget
+    template: templates/pdb.yaml
+    set:
+      podDisruptionBudget.enabled: true
+      podDisruptionBudget.minAvailable: 1
+    asserts:
+      - equal:
+          path: spec.minAvailable
+          value: 1
+      - notExists:
+          path: spec.maxUnavailable
+  - it: renders a metrics service and a service monitor for it
+    templates:
+      - templates/service.yaml
+      - templates/servicemonitor.yaml
+    set:
+      serviceMonitor.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 2
+        template: templates/service.yaml
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-mindmount-metrics
+        template: templates/service.yaml
+        documentIndex: 1
+      - equal:
+          path: spec.endpoints[0].port
+          value: metrics
+        template: templates/servicemonitor.yaml
+  - it: has one service by default
+    template: templates/service.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: renders a network policy for both ports
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports[0].port
+          value: http
+      - equal:
+          path: spec.ingress[1].ports[0].port
+          value: metrics
+  - it: renders extra objects given as maps and as strings, through tpl
+    template: templates/extra-objects.yaml
+    set:
+      extraObjects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ .Release.Name }}-a"
+        - "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-b\n"
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-a
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-b
+        documentIndex: 1

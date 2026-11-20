@@ -1,0 +1,111 @@
+# {{ template "chart.name" . }}
+
+{{ template "chart.versionBadge" . }}{{ template "chart.typeBadge" . }}{{ template "chart.appVersionBadge" . }}
+
+{{ template "chart.description" . }} Back to the [docs index](../../docs/guide/README.md).
+
+The chart installs the **server only**. Postgres 17+ and an S3-compatible bucket are yours:
+you point the chart at them. The mount stays a sidecar in the pod that needs files, see
+[the mount on Kubernetes](../../docs/guide/deploy/kubernetes.md).
+
+## Requirements
+
+- Kubernetes {{ template "chart.kubeVersionLine" . }}, Helm 3.8 or later.
+- A Postgres database with two login roles: an owner role for the migrations, and a separate
+  non-owner role for the server (see [production setup](../../docs/guide/production.md#production-setup)).
+- An S3-compatible bucket and credentials for it.
+- A server image. No public image is published yet, so build it from the repo root
+  (`docker build -t <registry>/mindmount-server .`) and set `image.repository`.
+
+## Install
+
+Make the Secrets first. The chart creates none, because the migrate Job runs before the chart's
+own resources exist and a Secret made from values would sit in Helm's release history.
+
+```bash
+kubectl create secret generic mindmount-migrate \
+  --from-literal=MINDMOUNT_MIGRATE_DATABASE_URL='postgres://owner:…@db:5432/mindmount'
+kubectl create secret generic mindmount-server \
+  --from-literal=MINDMOUNT_DATABASE_URL='postgres://mindmount_server:…@db:5432/mindmount' \
+  --from-literal=AWS_ACCESS_KEY_ID=… --from-literal=AWS_SECRET_ACCESS_KEY=…
+```
+
+```bash
+helm install mindmount ./charts/mindmount \
+  --set image.repository=<registry>/mindmount-server \
+  --set existingSecret.secretName=mindmount-server \
+  --set migrations.existingSecret.secretName=mindmount-migrate \
+  --set-file config=mindmount.toml
+```
+
+## Settings
+
+The server reads a TOML file and every key as a `MINDMOUNT_*` variable, the variable first
+(see [configuration](../../docs/guide/production.md#configuration)). The chart passes them any
+of these ways, together or apart:
+
+- **`config`:** the TOML as one string, run through `tpl`, kept in a ConfigMap and mounted at
+  `/etc/mindmount/mindmount.toml`. It is a string, not a map: Helm's `toToml` turns the integer
+  `4` into `4.0`. Empty means no file. Change it and the pods roll.
+- **`env`:** one entry per variable, with a `value` or a `valueFrom` (`secretKeyRef`,
+  `configMapKeyRef`). Each value can come from a different Secret.
+- **`envFrom`** and **`existingSecret.secretName`:** load every key of a ConfigMap or a Secret.
+- **Your own file:** mount it with `extraVolumes` and `extraVolumeMounts` and set
+  `MINDMOUNT_CONFIG` in `env`.
+
+Never put a password in `config`. Settings that are not secret (the bucket, the issuers, the
+limits) go in `config` or in env. A token issuer's public key is not a secret: use `jwks_url`,
+or mount the key file. `containerPorts` must match `listen_addr` and `metrics_listen_addr`.
+
+## Deploying
+
+1. **Migrate once, then roll the server.** The migrate Job is a Helm hook
+   (`pre-install,pre-upgrade`): `helm install` and `helm upgrade` run it to the end, then roll
+   the server. A first install needs the install hook (the database is empty), and Helm runs
+   only that one on a first install, also with `helm upgrade --install`. A failed Job fails
+   the upgrade and the old pods keep running. Two runs at once are safe.
+2. **Roll the server.** `/ready` is the readiness probe and `/health` the liveness probe. On
+   SIGTERM `/ready` turns 503 and the pod keeps serving for `shutdown_drain_secs` (5), so
+   `terminationGracePeriodSeconds` (30) must exceed it plus your longest request.
+3. **Check.** `/ready` answers 200, `/metrics` answers on the metrics port (it is not
+   authenticated; keep it inside the cluster), and the `job_runs` table shows the background
+   jobs running. The server does not check the schema when it starts: a server started before
+   the migrations ran fails on the first query that needs them.
+
+Several copies share one database and one bucket: set `replicaCount` or `autoscaling`, the same
+`config` on every copy. Connections per copy, the lock table and PgBouncer are explained under
+[several instances](../../docs/guide/production.md#production-setup).
+
+### Argo CD and Flux
+
+- **Flux** runs Helm hooks as Helm does.
+- **Argo CD** maps both hooks to `PreSync` and runs the Job on every sync. A Secret that
+  External Secrets makes in the same application appears only after `PreSync` unless you order
+  it with sync waves.
+- **`migrations.useHelmHooks: false`** renders the Job as a plain resource named with the
+  release revision. Nothing then orders it before the rollout: your pipeline must wait for the
+  Job to finish before it rolls the server. Without that the server starts on an old schema.
+
+## Optional resources
+
+Off by default: `ingress`, `httpRoute` (Gateway API), `autoscaling`, `podDisruptionBudget`,
+`serviceMonitor` (Prometheus Operator, scrapes a second Service for `/metrics`), `networkPolicy`.
+`extraObjects` installs any other object with the release.
+
+## Extending
+
+`extraContainers`, `extraInitContainers`, `extraVolumes` and `extraVolumeMounts` take plain
+lists, run through `tpl`. A native sidecar (an init container with `restartPolicy: Always`)
+goes in `extraInitContainers`. The migrate Job has its own four under `migrations`: a sidecar
+meant for the server must not keep the Job from finishing.
+
+## Tests
+
+```bash
+helm lint --strict -f charts/mindmount/ci/default-values.yaml charts/mindmount
+helm unittest charts/mindmount
+```
+
+CI also checks every `ci/*-values.yaml` with `kubeconform` and installs the chart on kind.
+
+{{ template "chart.valuesSection" . }}

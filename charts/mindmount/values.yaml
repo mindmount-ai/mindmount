@@ -1,0 +1,262 @@
+# Default values for the mindmount chart. Every key is documented with `# --`; the README's
+# values table is generated from these comments by helm-docs.
+
+# -- Number of server pods. Ignored when `autoscaling.enabled`. The server supports several
+# copies on one database and one bucket.
+replicaCount: 1
+
+image:
+  # -- Server image repository. Required: no public image is published yet.
+  repository: ""
+  # -- Image tag. Defaults to the chart's `appVersion`.
+  tag: ""
+  # -- Image digest (`sha256:...`). Wins over `tag` when set.
+  digest: ""
+  # -- Image pull policy.
+  pullPolicy: IfNotPresent
+
+# -- Secrets that hold registry credentials, for example `[{name: regcred}]`.
+imagePullSecrets: []
+# -- Replaces the chart name in resource names.
+nameOverride: ""
+# -- Replaces the whole resource name prefix.
+fullnameOverride: ""
+# -- Labels added to every resource.
+commonLabels: {}
+
+serviceAccount:
+  # -- Create a service account for the server pods.
+  create: true
+  # -- Name of the service account. Generated when empty and `create` is true.
+  name: ""
+  # -- Annotations on the service account, for example an IRSA role ARN.
+  annotations: {}
+  # -- Mount the service account token. The server does not call the Kubernetes API.
+  automountServiceAccountToken: false
+
+# -- The server settings as a TOML file (see mindmount.example.toml), run through `tpl` and
+# mounted at `/etc/mindmount/mindmount.toml`. Empty: no file, and the server runs on its
+# defaults plus the environment. Secrets do not belong here: pass them with `env`, `envFrom`
+# or `existingSecret`. An environment variable overrides the file.
+config: ""
+# -- Where the rendered `config` file is mounted. `MINDMOUNT_CONFIG` points at it.
+configMountPath: /etc/mindmount
+
+existingSecret:
+  # -- Name of a Secret you made; all its keys become environment variables of the server
+  # (for example `MINDMOUNT_DATABASE_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`).
+  # The chart creates no Secret.
+  secretName: ""
+
+# -- Environment variables of the server: a list of `name` with `value` or `valueFrom`
+# (`secretKeyRef`, `configMapKeyRef`). Run through `tpl`.
+env: []
+# -- Sources of environment variables of the server: a list of `secretRef` or `configMapRef`.
+# Run through `tpl`.
+envFrom: []
+
+# -- Extra containers (sidecars) in the server pod. Run through `tpl`.
+extraContainers: []
+# -- Extra init containers in the server pod. A native sidecar (`restartPolicy: Always`)
+# works here too. Run through `tpl`.
+extraInitContainers: []
+# -- Extra pod volumes. Run through `tpl`.
+extraVolumes: []
+# -- Extra mounts of the server container. Run through `tpl`.
+extraVolumeMounts: []
+
+# -- Annotations on the server pods.
+podAnnotations: {}
+# -- Labels on the server pods.
+podLabels: {}
+# -- Pod security context: non-root, as the image's user.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+# -- Container security context. The server writes no files while it runs.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# -- Ports inside the container. They must match `listen_addr` and `metrics_listen_addr` in
+# the settings (the defaults are 7070 and 9464).
+containerPorts:
+  http: 7070
+  metrics: 9464
+
+service:
+  # -- Service type.
+  type: ClusterIP
+  # -- Service port of the API.
+  port: 7070
+  # -- Annotations on the Service.
+  annotations: {}
+  # -- Labels on the Service.
+  labels: {}
+
+metrics:
+  service:
+    # -- Create a second Service for `/metrics`. It is also created when
+    # `serviceMonitor.enabled`. `/metrics` is unauthenticated: keep it inside the cluster.
+    enabled: false
+    # -- Port of the metrics Service.
+    port: 9464
+
+# -- Probes. Full objects, so you can replace any field. `/health` says the process is up;
+# `/ready` turns 503 on SIGTERM, so a pod that is shutting down leaves the load balancer.
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: http
+  periodSeconds: 5
+  timeoutSeconds: 2
+  failureThreshold: 3
+startupProbe:
+  httpGet:
+    path: /ready
+    port: http
+  periodSeconds: 2
+  failureThreshold: 30
+
+# -- Time Kubernetes waits before it kills a pod. It must exceed `shutdown_drain_secs`
+# (default 5) plus the longest request in flight.
+terminationGracePeriodSeconds: 30
+# -- Deployment update strategy.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 25%
+    maxUnavailable: 0
+# -- Old ReplicaSets kept.
+revisionHistoryLimit: 3
+
+# -- Resources of the server container. Empty: none set.
+resources: {}
+# -- Node selector.
+nodeSelector: {}
+# -- Tolerations.
+tolerations: []
+# -- Affinity.
+affinity: {}
+# -- Topology spread constraints. `labelSelector` defaults to the chart's selector labels.
+topologySpreadConstraints: []
+# -- Priority class name.
+priorityClassName: ""
+
+autoscaling:
+  # -- Add a HorizontalPodAutoscaler.
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 80
+  # -- Extra metrics, in autoscaling/v2 form. Replaces the CPU target when set.
+  metrics: []
+  # -- Scaling behavior, in autoscaling/v2 form.
+  behavior: {}
+
+podDisruptionBudget:
+  # -- Add a PodDisruptionBudget.
+  enabled: false
+  # -- Pods that must stay up. Set one of `minAvailable` and `maxUnavailable`.
+  minAvailable: ""
+  # -- Pods that may be down at once.
+  maxUnavailable: 1
+  # -- `IfHealthyBudget` or `AlwaysAllow`.
+  unhealthyPodEvictionPolicy: ""
+
+ingress:
+  # -- Add an Ingress.
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: mindmount.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  # -- TLS blocks, as in the Kubernetes Ingress.
+  tls: []
+
+httpRoute:
+  # -- Add a Gateway API HTTPRoute (the Gateway API CRDs must be installed).
+  enabled: false
+  annotations: {}
+  # -- Gateways the route attaches to.
+  parentRefs: []
+  hostnames: []
+  # -- Rules. Empty: one rule that sends every path to the Service.
+  rules: []
+
+serviceMonitor:
+  # -- Add a Prometheus Operator ServiceMonitor for `/metrics`.
+  enabled: false
+  namespace: ""
+  interval: 30s
+  scrapeTimeout: ""
+  labels: {}
+  relabelings: []
+  metricRelabelings: []
+
+networkPolicy:
+  # -- Add a NetworkPolicy for the server pods.
+  enabled: false
+  # -- Allowed sources for the API port, as `from` entries. Empty: from anywhere.
+  ingressFrom: []
+  # -- Allowed sources for the metrics port, as `from` entries. Empty: from anywhere.
+  metricsFrom: []
+  # -- Extra ingress rules, as in the Kubernetes NetworkPolicy.
+  extraIngress: []
+
+# -- Extra objects to install with the release: a list of objects, or of strings run through
+# `tpl`.
+extraObjects: []
+
+migrations:
+  # -- Run the migrations as a Helm hook (`pre-install,pre-upgrade`): the server rolls out
+  # after the Job succeeds. Set `false` for tools that do not run Helm hooks well: the Job is
+  # then a plain resource named with the release revision, and your pipeline must wait for
+  # it before the rollout.
+  useHelmHooks: true
+  # -- Deadline of the Job.
+  activeDeadlineSeconds: 600
+  # -- Retries of a failed run. Two runs at once are safe.
+  backoffLimit: 3
+  # -- Seconds a finished Job stays before Kubernetes removes it.
+  ttlSecondsAfterFinished: 3600
+  # -- Service account of the Job. A hook Job runs before the chart's service account exists,
+  # so the default is the namespace's. With `useHelmHooks: false` the chart's account is used.
+  serviceAccountName: ""
+  existingSecret:
+    # -- Secret with `MINDMOUNT_MIGRATE_DATABASE_URL`, the owner role's connection string,
+    # straight to Postgres (not through PgBouncer). It must exist before the install. The
+    # chart creates no Secret.
+    secretName: ""
+  # -- Environment variables of the Job, as for `env`.
+  env: []
+  # -- Environment sources of the Job, as for `envFrom`.
+  envFrom: []
+  # -- Extra containers in the Job pod. A container that never exits keeps the Job from
+  # finishing.
+  extraContainers: []
+  # -- Extra init containers in the Job pod.
+  extraInitContainers: []
+  # -- Extra volumes of the Job pod.
+  extraVolumes: []
+  # -- Extra mounts of the Job container.
+  extraVolumeMounts: []
+  # -- Annotations on the Job pod.
+  podAnnotations: {}
+  # -- Resources of the Job container.
+  resources: {}

@@ -1,0 +1,20 @@
+# Values of the install test (ci/install-test.sh): the settings as a file, the secrets from
+# Secrets the script makes, open mode so the test needs no token. Open mode is for tests only.
+existingSecret:
+  secretName: mindmount-server
+migrations:
+  existingSecret:
+    secretName: mindmount-migrate
+config: |
+  [auth]
+  mode = "none"
+
+  [blobs]
+  backend = "s3"
+  bucket = "mindmount"
+  region = "us-east-1"
+  endpoint = "http://s3:9000"
+  force_path_style = true
+env:
+  - name: AWS_REGION
+    value: us-east-1
