@@ -6,12 +6,17 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::context::RPCContext;
 use crate::rpcwire::*;
 use crate::transaction_tracker::TransactionTracker;
 use crate::vfs::NFSFileSystem;
+
+/// The wait after a first failed `accept`, doubled after each failure in a row.
+const ACCEPT_RETRY_FIRST: Duration = Duration::from_millis(10);
+/// The longest wait between two `accept` tries.
+const ACCEPT_RETRY_CAP: Duration = Duration::from_secs(1);
 
 /// A NFS Tcp Connection Handler
 pub struct NFSTcpListener<T: NFSFileSystem + Send + Sync + 'static> {
@@ -126,13 +131,14 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
     }
 
     /// Accepts and serves connections until `stop` completes, then returns and closes the
-    /// port. Connections already accepted are served on until their client closes them.
+    /// port. Connections already accepted are served on until their client closes them. A
+    /// failed `accept` never stops the listener (see `accept_retrying`).
     pub async fn handle_until(self, stop: impl Future<Output = ()> + Send) -> io::Result<()> {
         tokio::pin!(stop);
         loop {
             let (socket, peer) = tokio::select! {
                 () = &mut stop => return Ok(()),
-                accepted = self.listener.accept() => accepted?,
+                accepted = accept_retrying(|| self.listener.accept()) => accepted,
             };
             let context = RPCContext {
                 local_port: self.port,
@@ -148,6 +154,28 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
             tokio::spawn(async move {
                 let _ = process_socket(socket, context).await;
             });
+        }
+    }
+}
+
+/// The next connection. A failed `accept` (too many open files, a connection aborted
+/// before it was taken) is logged and tried again after a wait that doubles up to a cap:
+/// returning would leave the mount without a listener, and the client's next reconnect
+/// would find none.
+async fn accept_retrying<S, F, Fut>(mut accept: F) -> (S, std::net::SocketAddr)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<(S, std::net::SocketAddr)>>,
+{
+    let mut wait = ACCEPT_RETRY_FIRST;
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(error) => {
+                warn!(%error, retry_in = ?wait, "accepting an NFS connection failed");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(ACCEPT_RETRY_CAP);
+            },
         }
     }
 }
@@ -181,6 +209,30 @@ mod tests {
     use crate::nfs_handlers::tests::FakeFs;
 
     const STOP_WAIT: Duration = Duration::from_secs(5);
+    /// What `accept` fails with when the process is out of file descriptors (Linux and macOS).
+    const EMFILE: i32 = 24;
+
+    #[tokio::test]
+    async fn a_failed_accept_is_tried_again() {
+        let address: std::net::SocketAddr = "127.0.0.1:2049".parse().unwrap();
+        let mut failures = vec![
+            io::Error::from_raw_os_error(EMFILE),
+            io::Error::from(io::ErrorKind::ConnectionAborted),
+        ];
+        let mut tries = 0;
+        let accepted = tokio::time::timeout(
+            STOP_WAIT,
+            accept_retrying(|| {
+                tries += 1;
+                let next = failures.pop().map_or(Ok(("socket", address)), Err);
+                std::future::ready(next)
+            }),
+        )
+        .await
+        .expect("accepts once the errors stop");
+        assert_eq!(accepted, ("socket", address));
+        assert_eq!(tries, 3);
+    }
 
     #[tokio::test]
     async fn listener_stops_when_asked() {
