@@ -29,6 +29,7 @@ const LISTING_CALL_LIMIT: usize = 10_000;
 pub(crate) struct FakeFs {
     verifiers_received: Mutex<Vec<cookieverf3>>,
     creates: Mutex<Vec<CreateHow>>,
+    setattrs: Mutex<usize>,
 }
 
 fn entry_name(index: usize) -> String {
@@ -62,6 +63,7 @@ impl NFSFileSystem for FakeFs {
     }
 
     async fn setattr(&self, _id: fileid3, _setattr: sattr3) -> Result<fattr3, nfsstat3> {
+        *self.setattrs.lock().unwrap() += 1;
         Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
 
@@ -412,4 +414,31 @@ async fn link_and_mknod_answer_perm() {
     let mut mknod_rest = Vec::new();
     mknod.read_to_end(&mut mknod_rest).unwrap();
     assert_eq!(mknod_rest, empty_wcc, "empty folder wcc data");
+}
+
+/// A guarded SETATTR whose ctime differs from the file's gets one `NOT_SYNC` reply and
+/// changes nothing; the handler used to go on, call `setattr` and write a second reply.
+#[tokio::test]
+async fn setattr_with_a_stale_guard_answers_not_sync_once() {
+    let fs = Arc::new(FakeFs::default());
+    let context = context_over(&fs);
+    let args = encode(&SETATTR3args {
+        object: fs.id_to_fh(ROOT),
+        new_attribute: sattr3::default(),
+        guard: sattrguard3::obj_ctime(nfstime3 {
+            seconds: 5,
+            nseconds: 0,
+        }),
+    });
+
+    let mut reply = Vec::new();
+    nfsproc3_setattr(XID, &mut Cursor::new(args), &mut reply, &context)
+        .await
+        .unwrap();
+    let mut body = reply_body(reply);
+    assert_eq!(status_of(&mut body), nfsstat3::NFS3ERR_NOT_SYNC as u32);
+    let mut rest = Vec::new();
+    body.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, encode(&wcc_data::default()), "empty wcc data and nothing after it");
+    assert_eq!(*fs.setattrs.lock().unwrap(), 0, "the file system was not asked");
 }
