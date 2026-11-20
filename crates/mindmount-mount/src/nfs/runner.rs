@@ -185,7 +185,8 @@ trait Mounted {
     /// meanwhile, and the server takes them.
     async fn unmount(&mut self) -> Unmount;
     /// After a second signal: `umount -f` on macOS, bounded, so no dead mount is left
-    /// behind; nothing on Linux, whose first unmount already detached it.
+    /// behind; on Linux `umount -l` only while the table still lists the mount (no unmount
+    /// ran yet), since a first unmount already detached it.
     async fn force_unmount(&mut self);
     /// Completes once the mount left the mount table.
     async fn left_the_table(&mut self);
@@ -553,7 +554,7 @@ impl Mounted for LoopbackMount {
     }
 
     async fn force_unmount(&mut self) {
-        if self.os == Os::Linux {
+        if self.os == Os::Linux && !self.listed() {
             return;
         }
         let command = unmount_command(self.os, UnmountKind::Forced, &self.mountpoint);

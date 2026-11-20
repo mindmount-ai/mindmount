@@ -676,7 +676,8 @@ impl Sessions {
 
     /// At shutdown: no session closes on its own from now on. An idle close or a change
     /// already under way finishes first (each slot is taken once), so the core's shutdown
-    /// then finds its save queued or its buffer to save, never one half done.
+    /// then finds its save queued or its buffer to save, never one half done. The caller
+    /// bounds this wait by its deadline.
     pub(crate) async fn stop(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
         let slots: Vec<WriteSlot> = self.writes().values().cloned().collect();
@@ -685,11 +686,25 @@ impl Sessions {
         }
     }
 
-    /// Releases every session without a save (after the core's shutdown saved them).
+    /// Releases every session without a save (after the core's shutdown saved them). A
+    /// write session whose idle close still runs past the shutdown deadline is left to that
+    /// close, which releases it: waiting for it would hold the shutdown up.
     pub(crate) async fn release_all(&self) {
-        let written: Vec<Ino> = self.writes().keys().copied().collect();
-        for ino in written {
-            self.release(ino).await;
+        let written: Vec<(Ino, WriteSlot)> = self
+            .writes()
+            .iter()
+            .map(|(ino, slot)| (*ino, Arc::clone(slot)))
+            .collect();
+        for (ino, slot) in written {
+            // The guard owns the slot, so no other handle of it is left to count.
+            let Ok(mut alone) = slot.try_write_owned() else {
+                continue;
+            };
+            if let Some(open) = alone.take() {
+                self.inner.core.release(open.fh).await;
+            }
+            drop(alone);
+            self.forget_empty_write_slot(ino);
         }
         self.held().clear();
         let read: Vec<Ino> = self.slots().keys().copied().collect();

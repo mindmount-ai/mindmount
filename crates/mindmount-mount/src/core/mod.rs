@@ -529,8 +529,9 @@ impl MountCore {
         self.orphan_attr(ino)
     }
 
-    /// An unlinked or replaced inode's attributes, from the inode itself (its path names
-    /// another file or nothing): the last ones reported, with the size of its buffer.
+    /// An inode's attributes from the inode itself, with no request: the last ones reported,
+    /// with the size of its buffer. For an unlinked or replaced inode (its path names another
+    /// file or nothing), and for a live file being written (`written_attr`).
     pub(crate) fn orphan_attr(&self, ino: Ino) -> Result<Attr, Errno> {
         let (kind, last) = {
             let inodes = self.inner.inodes.lock();

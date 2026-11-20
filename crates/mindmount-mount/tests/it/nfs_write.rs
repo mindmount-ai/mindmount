@@ -214,6 +214,30 @@ async fn nfs_write_during_an_idle_close_is_saved_too() {
 }
 
 #[tokio::test]
+async fn nfs_shutdown_keeps_to_its_deadline_while_an_idle_save_runs() {
+    const DEADLINE: Duration = Duration::from_millis(500);
+    /// Room for a loaded box past the deadline.
+    const SLACK: Duration = Duration::from_secs(2);
+    let h = Harness::nfs().await;
+    h.put("/f.txt", "old content").await;
+    let mount = nfs_mount(&h, SAVE_IDLE);
+    let id = lookup_path(&mount, "/f.txt").await;
+
+    // The idle close's save waits on the held batch.
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    mount.write(id, 0, b"FIRST").await.unwrap();
+    hold.entered().await;
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(WAIT_LIMIT, mount.shutdown(DEADLINE))
+        .await
+        .expect("the shutdown does not wait for the idle save");
+    let took = started.elapsed();
+    assert!(took < DEADLINE + SLACK, "the shutdown took {took:?}");
+    hold.release();
+}
+
+#[tokio::test]
 async fn nfs_save_happens_before_rename() {
     let h = Harness::nfs().await;
     h.put("/repo/index", "old index").await;

@@ -71,10 +71,18 @@ impl NfsMount {
 
     /// Spec "Write sessions", "Shutdown": the core saves every live write and sends the
     /// queue, as on FUSE; then every session is released (nothing is left to save) and the
-    /// listings dropped.
+    /// listings dropped. Waiting for an idle close already under way (its save can be a
+    /// large upload) counts against `deadline`, so the whole pass keeps to it.
     pub async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
-        self.sessions.stop().await;
-        let report = self.core.shutdown(deadline).await;
+        let started = Instant::now();
+        if tokio::time::timeout(deadline, self.sessions.stop())
+            .await
+            .is_err()
+        {
+            tracing::warn!("an idle save still runs at the shutdown deadline");
+        }
+        let left = deadline.saturating_sub(started.elapsed());
+        let report = self.core.shutdown(left).await;
         self.sessions.release_all().await;
         self.listings.clear();
         report
