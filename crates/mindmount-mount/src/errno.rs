@@ -41,6 +41,8 @@ errnos!(
     ENOSPC,
     EXDEV,
     EOPNOTSUPP,
+    EMFILE,
+    ENFILE,
 );
 
 /// What the mount was doing; decides what a `412` means, and names the failure in the

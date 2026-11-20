@@ -10,6 +10,7 @@ rust-version = "1.99"
 # Versions shared by two or more crates. Features stay in each crate.
 [workspace.dependencies]
 anyhow = "1.0.104"
+async-trait = "0.1.92"
 base64 = "0.23.1"
 bytes = "1.12.1"
 chrono = "0.4.45"

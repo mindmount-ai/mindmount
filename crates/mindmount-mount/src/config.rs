@@ -24,6 +24,8 @@ pub const DEFAULT_RECURSIVE_WINDOW: Duration = Duration::from_secs(2);
 pub const DEFAULT_RECURSIVE_MIN_OPENDIRS: usize = 3;
 /// Subtree reads longer than this many pages are abandoned.
 pub const DEFAULT_SUBTREE_MAX_PAGES: usize = 50;
+/// How long a file has had no write before the NFS backend saves it: NFS has no `close`.
+pub const DEFAULT_NFS_SAVE_IDLE: Duration = Duration::from_millis(1000);
 /// The server's largest file (spec "Writing": 5 GiB); larger writes fail locally with `EFBIG`.
 pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -32,25 +34,26 @@ pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub enum ConfigError {
     /// The setting must be greater than 0.
     Zero(&'static str),
-    /// A `rejected_names` pattern is not a valid glob.
-    RejectedNames(globset::Error),
+    /// A pattern of `rejected_names`, `local_only_names` or `immediate_claim_names` is not a valid
+    /// glob.
+    NamePattern(globset::Error),
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigError::Zero(setting) => write!(f, "{setting} must be greater than 0"),
-            ConfigError::RejectedNames(error) => fmt::Display::fmt(error, f),
+            ConfigError::NamePattern(error) => fmt::Display::fmt(error, f),
         }
     }
 }
 
 impl std::error::Error for ConfigError {
-    // `RejectedNames` shows the glob error as its own text, so the glob error is not listed
+    // `NamePattern` shows the glob error as its own text, so the glob error is not listed
     // again as a cause (the CLI would print it twice).
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ConfigError::RejectedNames(error) => std::error::Error::source(error),
+            ConfigError::NamePattern(error) => std::error::Error::source(error),
             ConfigError::Zero(_) => None,
         }
     }
@@ -58,7 +61,41 @@ impl std::error::Error for ConfigError {
 
 impl From<globset::Error> for ConfigError {
     fn from(error: globset::Error) -> Self {
-        ConfigError::RejectedNames(error)
+        ConfigError::NamePattern(error)
+    }
+}
+
+/// How the mount reaches the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Fuse,
+    Nfs,
+}
+
+/// The operating system the mount runs on (it is built only for Unix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    MacOs,
+}
+
+impl Os {
+    pub fn current() -> Os {
+        if cfg!(target_os = "macos") {
+            Os::MacOs
+        } else {
+            Os::Linux
+        }
+    }
+}
+
+impl Backend {
+    /// FUSE is Linux only, and macOS has no FUSE of its own to rely on.
+    pub fn default_for(os: Os) -> Backend {
+        match os {
+            Os::Linux => Backend::Fuse,
+            Os::MacOs => Backend::Nfs,
+        }
     }
 }
 
@@ -67,6 +104,14 @@ impl From<globset::Error> for ConfigError {
 pub struct EntryOwner {
     pub uid: u32,
     pub gid: u32,
+}
+
+/// The calling process's user and group (the default owner shown for entries).
+#[cfg(unix)]
+pub fn process_owner() -> EntryOwner {
+    // SAFETY: getuid/getgid cannot fail and have no preconditions.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    EntryOwner { uid, gid }
 }
 
 /// Everything `MountCore` needs to know. Built by the CLI from flags and an optional TOML file.
@@ -94,6 +139,13 @@ pub struct MountConfig {
     pub recursive_min_opendirs: usize,
     pub subtree_max_pages: usize,
     pub rejected_names: NamePatterns,
+    /// Whether the mount notes when a folder's names change (`MetaCache::names_changed_at`).
+    /// Only the NFS backend reads the notes, for its folder times; set by `use_backend`.
+    pub note_folder_changes: bool,
+    /// New entries with these names, or below a folder with one, stay on this mount only.
+    pub local_only_names: NamePatterns,
+    /// How long a file has had no write before the NFS backend saves it.
+    pub nfs_save_idle: Duration,
     /// How long the first queued entry waits for company before the sender builds a batch;
     /// zero sends as soon as no batch is in flight.
     pub group_commit_window: Duration,
@@ -126,11 +178,24 @@ impl MountConfig {
             recursive_min_opendirs: DEFAULT_RECURSIVE_MIN_OPENDIRS,
             subtree_max_pages: DEFAULT_SUBTREE_MAX_PAGES,
             rejected_names: NamePatterns::default_rejected(),
+            note_folder_changes: false,
+            local_only_names: NamePatterns::default(),
+            nfs_save_idle: DEFAULT_NFS_SAVE_IDLE,
             group_commit_window: DEFAULT_GROUP_COMMIT_WINDOW,
             immediate_claim_names: NamePatterns::default_immediate_claim(),
             server_label: String::new(),
             token_file: None,
         }
+    }
+
+    /// Sets the backend's defaults: its `local_only_names`, and whether folder changes are
+    /// noted. Called before `apply`, so a `local_only_names` setting still wins.
+    pub fn use_backend(&mut self, backend: Backend) {
+        self.note_folder_changes = backend == Backend::Nfs;
+        self.local_only_names = match backend {
+            Backend::Fuse => NamePatterns::default(),
+            Backend::Nfs => NamePatterns::default_local_only_nfs(),
+        };
     }
 
     /// Applies a TOML `--config` file. A value that would break the mount is refused, naming
@@ -164,6 +229,12 @@ impl MountConfig {
         }
         if let Some(patterns) = settings.rejected_names {
             self.rejected_names = NamePatterns::new(&patterns)?;
+        }
+        if let Some(patterns) = settings.local_only_names {
+            self.local_only_names = NamePatterns::new(&patterns)?;
+        }
+        if let Some(ms) = settings.nfs_save_idle_ms {
+            self.nfs_save_idle = Duration::from_millis(greater_than_zero("nfs_save_idle_ms", ms)?);
         }
         if let Some(ms) = settings.group_commit_window_ms {
             self.group_commit_window = Duration::from_millis(ms);
@@ -203,6 +274,10 @@ pub struct MountSettings {
     /// 0: dirty buffers get no time to upload when the mount stops.
     pub shutdown_flush_deadline_secs: Option<u64>,
     pub rejected_names: Option<Vec<String>>,
+    /// Replaces the backend's default list; an empty list keeps everything on the server.
+    pub local_only_names: Option<Vec<String>>,
+    /// Above 0: a zero idle time would save a file between two writes of one program.
+    pub nfs_save_idle_ms: Option<u64>,
     /// 0: no window; the sender sends as soon as no batch is in flight.
     pub group_commit_window_ms: Option<u64>,
     pub immediate_claim_names: Option<Vec<String>>,
@@ -214,6 +289,7 @@ pub struct MountSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::names::DEFAULT_LOCAL_ONLY_NAMES_NFS;
 
     const TEST_OWNER: EntryOwner = EntryOwner {
         uid: 1000,
@@ -265,7 +341,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap_err();
-        assert!(matches!(refused, ConfigError::RejectedNames(_)));
+        assert!(matches!(refused, ConfigError::NamePattern(_)));
         assert_eq!(refused.to_string(), glob_error.to_string());
     }
 
@@ -288,6 +364,58 @@ mod tests {
         c.apply(settings).unwrap();
         assert!(c.immediate_claim_names.matches("a.pid"));
         assert!(!c.immediate_claim_names.matches("a.lock"));
+    }
+
+    #[test]
+    fn use_backend_nfs_sets_the_macos_names() {
+        let mut c = config();
+        c.use_backend(Backend::Nfs);
+        assert!(c.note_folder_changes);
+        assert_eq!(c.local_only_names.patterns(), DEFAULT_LOCAL_ONLY_NAMES_NFS);
+        assert!(c.local_only_names.matches("._report.md"));
+        assert!(!c.local_only_names.matches("report.md"));
+    }
+
+    #[test]
+    fn use_backend_fuse_keeps_local_only_empty() {
+        let mut c = config();
+        c.use_backend(Backend::Nfs);
+        c.use_backend(Backend::Fuse);
+        assert!(!c.note_folder_changes);
+        assert!(c.local_only_names.patterns().is_empty());
+        assert!(!c.local_only_names.matches(".DS_Store"));
+    }
+
+    #[test]
+    fn settings_override_local_only_names() {
+        let mut c = config();
+        c.use_backend(Backend::Nfs);
+        c.apply(toml_from_str(r#"local_only_names = ["*.tmp"]"#).unwrap())
+            .unwrap();
+        assert!(c.local_only_names.matches("a.tmp"));
+        assert!(!c.local_only_names.matches(".DS_Store"));
+    }
+
+    #[test]
+    fn zero_nfs_save_idle_is_refused() {
+        let mut c = config();
+        assert_eq!(c.nfs_save_idle, Duration::from_millis(1000));
+        c.apply(toml_from_str("nfs_save_idle_ms = 250").unwrap())
+            .unwrap();
+        assert_eq!(c.nfs_save_idle, Duration::from_millis(250));
+        let refused = c
+            .apply(toml_from_str("nfs_save_idle_ms = 0").unwrap())
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "nfs_save_idle_ms must be greater than 0"
+        );
+    }
+
+    #[test]
+    fn backend_defaults_per_os() {
+        assert_eq!(Backend::default_for(Os::Linux), Backend::Fuse);
+        assert_eq!(Backend::default_for(Os::MacOs), Backend::Nfs);
     }
 
     #[test]

@@ -80,6 +80,10 @@ pub struct FolderFeed {
     pub trust_cursor_at: Instant,
     pub status: FolderStatus,
     pub last_use: Instant,
+    /// Names this run of the folder's trust: a new number whenever its trust starts again
+    /// from a new cursor (a new subscription, a `start_over`, a use after `not_visible`), so a
+    /// reader can tell that changes in between may have reached it as no line.
+    pub trust_run: u64,
 }
 
 /// One websocket connection's feed.
@@ -184,6 +188,20 @@ struct Folder {
     /// answer for a subscribe whose unsubscribe it handled first, and the folder would never
     /// be confirmed again on this connection.
     unanswered: u32,
+}
+
+impl Folder {
+    /// Its trust starts again from `cursor`, received at `at`, as run `run`: no answer sent
+    /// before is trusted, and it is subscribed again. Every new trust cursor starts a new run
+    /// (spec "What the client caches").
+    fn restart_trust(&mut self, cursor: String, at: Instant, run: u64) {
+        self.feed.trust_cursor = cursor;
+        self.feed.trust_cursor_at = at;
+        self.feed.trust_run = run;
+        self.feed.status = FolderStatus::Requested;
+        self.sent = false;
+        self.unanswered = 0;
+    }
 }
 
 impl FeedState {
@@ -462,11 +480,7 @@ impl FeedState {
             if folder.feed.status.is_refused() {
                 continue;
             }
-            folder.feed.trust_cursor = cursor.clone();
-            folder.feed.trust_cursor_at = now;
-            folder.feed.status = FolderStatus::Requested;
-            folder.sent = false;
-            folder.unanswered = 0;
+            folder.restart_trust(cursor.clone(), now, take_next(&mut self.next_number));
         }
         self.hold(cursor, now);
     }
@@ -554,11 +568,13 @@ impl FeedState {
     fn start(&mut self, path: FsPath, cursor: &HeldCursor, now: Instant) {
         let number = self.next_number();
         self.oldest_first.insert(number, path.clone());
+        let trust_run = self.next_number();
         let feed = FolderFeed {
             trust_cursor: cursor.cursor.clone(),
             trust_cursor_at: cursor.received_at,
             status: FolderStatus::Requested,
             last_use: now,
+            trust_run,
         };
         self.folders.insert(
             path,
@@ -585,11 +601,9 @@ impl FeedState {
         if now.saturating_duration_since(since) < NOT_VISIBLE_RETRY {
             return false;
         }
-        folder.feed.trust_cursor = cursor.cursor.clone();
-        folder.feed.trust_cursor_at = cursor.received_at;
-        folder.feed.status = FolderStatus::Requested;
-        folder.sent = false;
-        folder.unanswered = 0;
+        let run = self.next_number();
+        let folder = self.folders.get_mut(path).expect("caller checked");
+        folder.restart_trust(cursor.cursor.clone(), cursor.received_at, run);
         true
     }
 
@@ -603,9 +617,14 @@ impl FeedState {
     }
 
     fn next_number(&mut self) -> u64 {
-        self.next_number += 1;
-        self.next_number
+        take_next(&mut self.next_number)
     }
+}
+
+/// The number after `counter`'s, which it becomes.
+fn take_next(counter: &mut u64) -> u64 {
+    *counter += 1;
+    *counter
 }
 
 #[cfg(test)]

@@ -54,7 +54,7 @@ fi
 # Several services share each image, so each image is built through one service. Without
 # prebuilt binaries the server and mount images share one Rust build: the mount image builds
 # it, and the server image then reuses its cached layer.
-"${compose[@]}" build mount-a runner
+"${compose[@]}" build mount-a mount-nfs runner
 "${compose[@]}" build migrate
 "${compose[@]}" up -d --no-build --wait
 

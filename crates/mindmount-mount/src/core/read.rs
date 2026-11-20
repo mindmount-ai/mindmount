@@ -16,7 +16,7 @@ use crate::errno::{Errno, Op, errno_for};
 
 use super::file_table::{FileVersion, ServedVersion};
 use super::{
-    CachedWhole, FetchFailure, Handle, KernelCopy, Layout, MountCore, Piece, RangeFetch,
+    Binding, CachedWhole, FetchFailure, Handle, KernelCopy, Layout, MountCore, Piece, RangeFetch,
     RecordOnFailure, VirtualNode, manifests,
 };
 
@@ -68,6 +68,9 @@ impl MountCore {
             None => {}
         }
         self.use_folder_of(ino);
+        if self.is_local_only(ino) {
+            return self.open_local_only(ino, mode);
+        }
         if mode.write || mode.truncate {
             return self.open_for_write(ino, mode).await;
         }
@@ -116,12 +119,7 @@ impl MountCore {
             self.use_folder_of(ino);
         }
         match handle {
-            Handle::Virtual(bytes) => {
-                let start =
-                    usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));
-                let end = (start + size as usize).min(bytes.len());
-                Ok(bytes.slice(start..end))
-            }
+            Handle::Virtual(bytes) => Ok(slice_at(&bytes, offset, size)),
             Handle::Read {
                 ino,
                 source: ReadSource::Whole { file, .. },
@@ -139,6 +137,7 @@ impl MountCore {
             Handle::Write {
                 state, readable, ..
             } => self.read_from_buffer(state, readable, offset, size).await,
+            Handle::LocalOnly { ino, file } => self.read_local_only(ino, &file, offset, size),
         }
     }
 
@@ -157,6 +156,38 @@ impl MountCore {
             self.inner.files.drop_kept_error(ino);
             self.forget_orphaned_file(ino);
         }
+    }
+
+    /// The server version a read handle serves, for a caller that keeps the handle across
+    /// requests (the NFS backend's read sessions). `None` for a handle with no server version
+    /// to compare: a write buffer, a local-only file or a virtual file.
+    pub(crate) fn served_etag(&self, fh: Fh) -> Result<Option<ETag>, Errno> {
+        Ok(match self.handle(fh)? {
+            Handle::Read {
+                source: ReadSource::Whole { version, .. },
+                ..
+            } => Some(version.etag),
+            Handle::Read {
+                source: ReadSource::Ranged(file),
+                ..
+            } => Some(file.etag.clone()),
+            Handle::Read {
+                source: ReadSource::Buffer(_),
+                ..
+            }
+            | Handle::Write { .. }
+            | Handle::LocalOnly { .. }
+            | Handle::Virtual(_) => None,
+        })
+    }
+
+    /// The ETag in the file's record, the one `getattr` answers from: a fresh record answers
+    /// with no request. A file no longer at its path is `ENOENT`.
+    pub(crate) async fn current_etag(&self, ino: Ino) -> Result<Option<ETag>, Errno> {
+        let Binding::Live { path, .. } = self.binding(ino) else {
+            return Err(Errno::ENOENT);
+        };
+        Ok(self.existing_meta(&path).await?.etag)
     }
 
     fn open_virtual(&self, file: VirtualNode, mode: OpenMode) -> Result<Opened, Errno> {
@@ -693,6 +724,15 @@ pub(crate) fn read_at(file: &std::fs::File, offset: u64, size: u32) -> io::Resul
     }
     buffer.truncate(filled);
     Ok(Bytes::from(buffer))
+}
+
+/// Up to `size` bytes of `bytes` at `offset`, fewer at its end: a read of a virtual file.
+pub(crate) fn slice_at(bytes: &Bytes, offset: u64, size: u32) -> Bytes {
+    let start = usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));
+    let end = start
+        .saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+        .min(bytes.len());
+    bytes.slice(start..end)
 }
 
 #[cfg(test)]

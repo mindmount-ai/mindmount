@@ -37,6 +37,13 @@ COPY --from=binary /mindmount /usr/local/bin/mindmount
 ENTRYPOINT ["mindmount"]
 CMD ["mount", "/shared/fs"]
 
+# The mount with the NFS backend on Linux: `mount -t nfs` needs the mount.nfs helper, and
+# that helper needs /etc/protocols (netbase) to resolve `tcp`, which the slim image lacks.
+FROM mount AS mount-nfs
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends nfs-common netbase \
+ && rm -rf /var/lib/apt/lists/*
+
 FROM debian:trixie-slim AS server
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 10001 --user-group --no-create-home mindmount

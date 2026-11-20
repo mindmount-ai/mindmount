@@ -1,0 +1,40 @@
+name: macos-smoke
+
+# A flagged extra, not a merge gate: the Linux end-to-end job is the gate. This job mounts the
+# NFS backend on a hosted Mac. It warns and passes when macOS refuses `mount_nfs`.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - crates/mindmount-nfs/**
+      - crates/mindmount-mount/**
+      - crates/mindmount-cli/**
+      - crates/mindmount-client/**
+      - crates/mindmount-proto/**
+      - Cargo.toml
+      - crates/*/Cargo.toml
+      - Cargo.lock
+      - .github/workflows/macos-smoke.yml
+      - .github/scripts/macos-smoke.sh
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-smoke:
+    runs-on: macos-latest
+    # A macOS network-volume privacy approval can wait forever; the job must not. The
+    # dead-mount step alone may wait up to 15 minutes.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Mount, write, git, unmount, time a dead mount
+        run: .github/scripts/macos-smoke.sh

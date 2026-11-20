@@ -91,7 +91,8 @@ impl MountCore {
                 self.with_kept_error(ino, opened_at, saved)
             }
             Handle::Read { ino, opened_at, .. } => self.with_kept_error(ino, opened_at, Ok(())),
-            Handle::Virtual(_) => Ok(()),
+            // Nothing to save: the content stays in this mount's work folder.
+            Handle::Virtual(_) | Handle::LocalOnly { .. } => Ok(()),
         }
     }
 
@@ -146,7 +147,7 @@ impl MountCore {
                 let sent = self.send_queue_and_wait().await;
                 self.with_kept_error(ino, opened_at, sent)
             }
-            Handle::Virtual(_) => Ok(()),
+            Handle::Virtual(_) | Handle::LocalOnly { .. } => Ok(()),
         }
     }
 

@@ -13,3 +13,12 @@ RUN git clone --depth 1 --branch fleetfs-xfs-v2026.03.20 https://github.com/flee
  && cp ltp/fsx /usr/local/bin/fsx
 # /tests is mounted read-only.
 ENV PYTHONDONTWRITEBYTECODE=1
+# The NFS workloads: npm installs offline from a cache filled here, with the benchmark's v1
+# lockfile and flags (docker/mount-bench/fixtures/prepare.sh); pv paces the slow writer.
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm pv \
+  && rm -rf /var/lib/apt/lists/*
+COPY --from=bench-npm package.json package-lock.json /npm-v1/
+RUN work=$(mktemp -d) && cp /npm-v1/package.json /npm-v1/package-lock.json "$work/" \
+ && cd "$work" && npm ci --prefer-offline --no-audit --no-fund --ignore-scripts --no-bin-links \
+      --loglevel=error --cache /npm-cache > /dev/null \
+ && rm -rf "$work"

@@ -10,9 +10,12 @@ use mindmount_client::{
 use mindmount_mount::attr::{Ino, ROOT_INO};
 use mindmount_mount::core::MountCore;
 use mindmount_mount::errno::Errno;
+use mindmount_mount::nfs::NfsMount;
+use mindmount_mount::nfs::server::nfs::{fileid3, filename3};
+use mindmount_mount::nfs::server::vfs::NFSFileSystem;
 use mindmount_mount::notify::RecordingNotifier;
 use mindmount_mount::remote::{RequestCounts, RequestKind};
-use mindmount_mount::{EntryOwner, Lookup, MountConfig, OpenMode};
+use mindmount_mount::{Backend, EntryOwner, Lookup, MountConfig, OpenMode};
 use mindmount_proto::BATCH_MAX_ITEMS;
 use mindmount_proto::api::{BatchItem, BatchPut};
 use mindmount_proto::path::FsPath;
@@ -97,6 +100,33 @@ pub async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// How often `wait_for` checks again: its checks may send requests.
+const WAIT_FOR_POLL: Duration = Duration::from_millis(20);
+
+/// Waits until `ready` holds. Fails the test, naming `what`, if it does not hold within
+/// `limit`.
+pub async fn wait_for(what: &str, limit: Duration, mut ready: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !ready().await {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(WAIT_FOR_POLL).await;
+    }
+}
+
+/// An NFS name.
+pub fn nfs_name(text: &str) -> filename3 {
+    text.as_bytes().into()
+}
+
+/// Mount-relative path → file id over NFS, looking up one name at a time like the client.
+pub async fn nfs_lookup_path(mount: &NfsMount, path: &str) -> fileid3 {
+    let mut id = mount.root_dir();
+    for segment in p(path).segments() {
+        id = mount.lookup(id, &nfs_name(segment)).await.unwrap();
+    }
+    id
+}
+
 /// A server, a `MountCore` over it, and helpers that drive the core the way the kernel
 /// would: lookups one name at a time, then open/read/write/flush/release.
 pub struct Harness {
@@ -117,6 +147,20 @@ impl Harness {
 
     pub async fn with_short_freshness() -> Self {
         Self::with_config(short_freshness).await
+    }
+
+    /// A mount on the `nfs` backend, with its default local-only names.
+    pub async fn nfs() -> Self {
+        Self::nfs_with(|_| {}).await
+    }
+
+    /// `nfs` with the mount's config adjusted by `customize` after the backend is chosen.
+    pub async fn nfs_with(customize: impl FnOnce(&mut MountConfig)) -> Self {
+        Self::with_config(|config| {
+            config.use_backend(Backend::Nfs);
+            customize(config);
+        })
+        .await
     }
 
     pub async fn as_user(principal: &str) -> Self {
@@ -240,6 +284,17 @@ impl Harness {
 
     pub fn counts(&self) -> RequestCounts {
         self.core.request_counts()
+    }
+
+    /// Requests since `before` that carry file bytes: puts, deltas and batches.
+    pub fn bodies_sent(&self, before: &RequestCounts) -> u64 {
+        let used = self.counts().since(before);
+        used[RequestKind::Put] + used[RequestKind::Patch] + used[RequestKind::Batch]
+    }
+
+    /// The NFS backend over this mount's core, saving a file after `save_idle` with no write.
+    pub fn nfs_mount(&self, save_idle: Duration) -> NfsMount {
+        NfsMount::new(self.core.clone(), save_idle)
     }
 
     /// Waits until at least `ranges` ranged GETs were sent since `before` and no range fetch

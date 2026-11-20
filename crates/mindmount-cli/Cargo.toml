@@ -22,7 +22,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 name = "mindmount"
 path = "src/main.rs"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 mindmount-mount = { version = "0.1.0", path = "../mindmount-mount" }
 toml.workspace = true
 
