@@ -154,12 +154,29 @@ affinity: {}
 topologySpreadConstraints: []
 # -- Priority class name.
 priorityClassName: ""
+# -- Runtime class name (for example `gvisor`).
+runtimeClassName: ""
+# -- DNS policy of the pod.
+dnsPolicy: ""
+# -- DNS config of the pod, as in the Kubernetes Pod.
+dnsConfig: {}
+# -- Extra `/etc/hosts` entries, as in the Kubernetes Pod.
+hostAliases: []
+# -- Container lifecycle hooks. A `preStop` sleep keeps a pod in service a few seconds longer,
+# for load balancers that remove it slowly. Keep `terminationGracePeriodSeconds` above it.
+lifecycle: {}
+# -- Annotations on the Deployment (not the pods).
+deploymentAnnotations: {}
 
 autoscaling:
   # -- Add a HorizontalPodAutoscaler.
   enabled: false
+  # -- Lowest number of pods.
   minReplicas: 2
+  # -- Highest number of pods.
   maxReplicas: 5
+  # -- Target average CPU use, as a percentage of the CPU request. The pods need
+  # `resources.requests.cpu`. A value above 100 is valid.
   targetCPUUtilizationPercentage: 80
   # -- Extra metrics, in autoscaling/v2 form. Replaces the CPU target when set.
   metrics: []
@@ -179,8 +196,11 @@ podDisruptionBudget:
 ingress:
   # -- Add an Ingress.
   enabled: false
+  # -- Ingress class name.
   className: ""
+  # -- Annotations on the Ingress.
   annotations: {}
+  # -- Hosts and their paths.
   hosts:
     - host: mindmount.example.com
       paths:
@@ -192,9 +212,11 @@ ingress:
 httpRoute:
   # -- Add a Gateway API HTTPRoute (the Gateway API CRDs must be installed).
   enabled: false
+  # -- Annotations on the HTTPRoute.
   annotations: {}
   # -- Gateways the route attaches to.
   parentRefs: []
+  # -- Host names the route answers to.
   hostnames: []
   # -- Rules. Empty: one rule that sends every path to the Service.
   rules: []
@@ -202,11 +224,20 @@ httpRoute:
 serviceMonitor:
   # -- Add a Prometheus Operator ServiceMonitor for `/metrics`.
   enabled: false
+  # -- Namespace of the ServiceMonitor. Empty: the release namespace.
   namespace: ""
+  # -- Scrape interval.
   interval: 30s
+  # -- Scrape timeout. Empty: the Prometheus default.
   scrapeTimeout: ""
+  # -- Keep the labels of the scraped metrics when they clash with the target's labels.
+  honorLabels: false
+  # -- Extra labels on the ServiceMonitor, for example the `release` label that a
+  # Prometheus selects on.
   labels: {}
+  # -- Relabelings, as in the ServiceMonitor endpoint.
   relabelings: []
+  # -- Metric relabelings, as in the ServiceMonitor endpoint.
   metricRelabelings: []
 
 networkPolicy:
@@ -256,6 +287,9 @@ migrations:
   extraVolumes: []
   # -- Extra mounts of the Job container.
   extraVolumeMounts: []
+  # -- Annotations on the Job itself, for example Argo CD hook annotations. With
+  # `useHelmHooks: true` they are added to the Helm hook annotations.
+  annotations: {}
   # -- Annotations on the Job pod.
   podAnnotations: {}
   # -- Resources of the Job container.

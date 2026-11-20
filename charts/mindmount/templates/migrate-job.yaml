@@ -2,19 +2,24 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   {{- if .Values.migrations.useHelmHooks }}
-  name: {{ include "mindmount.fullname" . }}-migrate
+  name: {{ include "mindmount.componentName" (dict "root" . "suffix" "-migrate") }}
   {{- else }}
   # A Job's spec cannot change, so every release revision gets a Job of its own.
-  name: {{ printf "%s-migrate-%d" (include "mindmount.fullname" .) (int .Release.Revision) | trunc 63 | trimSuffix "-" }}
+  name: {{ include "mindmount.componentName" (dict "root" . "suffix" (printf "-migrate-%d" (int .Release.Revision))) }}
   {{- end }}
   labels:
     {{- include "mindmount.labels" . | nindent 4 }}
     app.kubernetes.io/component: migrate
-  {{- if .Values.migrations.useHelmHooks }}
+  {{- if or .Values.migrations.useHelmHooks .Values.migrations.annotations }}
   annotations:
+    {{- if .Values.migrations.useHelmHooks }}
     "helm.sh/hook": pre-install,pre-upgrade
     "helm.sh/hook-weight": "0"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+    {{- end }}
+    {{- with .Values.migrations.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
@@ -27,7 +32,7 @@ spec:
       labels:
         # Not the server's selector labels, so the Deployment and the Service never pick up
         # the Job's pod.
-        app.kubernetes.io/name: {{ include "mindmount.name" . }}-migrate
+        app.kubernetes.io/name: {{ printf "%s-migrate" (include "mindmount.name" . | trunc 55 | trimSuffix "-") }}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: migrate
       {{- with .Values.migrations.podAnnotations }}

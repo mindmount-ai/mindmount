@@ -61,6 +61,49 @@ tests:
           value: 1
       - notExists:
           path: spec.maxUnavailable
+  - it: keeps a minAvailable of 0
+    template: templates/pdb.yaml
+    set:
+      podDisruptionBudget.enabled: true
+      podDisruptionBudget.minAvailable: 0
+    asserts:
+      - equal:
+          path: spec.minAvailable
+          value: 0
+      - notExists:
+          path: spec.maxUnavailable
+  - it: refuses a budget with neither value
+    template: templates/pdb.yaml
+    set:
+      podDisruptionBudget.enabled: true
+      podDisruptionBudget.maxUnavailable: null
+    asserts:
+      - failedTemplate:
+          errorMessage: "podDisruptionBudget: set minAvailable or maxUnavailable"
+  - it: shortens the metrics service name to fit 63 characters
+    template: templates/service.yaml
+    release:
+      name: abcdefghij-abcdefghij-abcdefghij-abcdefghij-abcdefghi
+    set:
+      metrics.service.enabled: true
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: "^.{1,63}$"
+        documentIndex: 1
+      - matchRegex:
+          path: metadata.name
+          pattern: "-metrics$"
+        documentIndex: 1
+  - it: scrapes with honorLabels when asked
+    template: templates/servicemonitor.yaml
+    set:
+      serviceMonitor.enabled: true
+      serviceMonitor.honorLabels: true
+    asserts:
+      - equal:
+          path: spec.endpoints[0].honorLabels
+          value: true
   - it: renders a metrics service and a service monitor for it
     templates:
       - templates/service.yaml

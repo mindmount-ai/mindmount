@@ -99,3 +99,54 @@ tests:
       - equal:
           path: spec.template.metadata.labels["app.kubernetes.io/name"]
           value: mindmount-migrate
+
+  - it: keeps every name and label value within 63 characters, for the longest release name
+    release:
+      name: abcdefghij-abcdefghij-abcdefghij-abcdefghij-abcdefghi
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: "^.{1,63}$"
+      - matchRegex:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          pattern: "^.{1,63}$"
+      - matchRegex:
+          path: metadata.name
+          pattern: "-migrate$"
+
+  - it: keeps the revision-named Job within 63 characters
+    release:
+      name: abcdefghij-abcdefghij-abcdefghij-abcdefghij-abcdefghi
+      revision: 12
+    set:
+      migrations.useHelmHooks: false
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: "^.{1,63}$"
+      - matchRegex:
+          path: metadata.name
+          pattern: "-migrate-12$"
+
+  - it: adds annotations of its own next to the hook annotations
+    set:
+      migrations.annotations:
+        example.com/note: kept
+    asserts:
+      - equal:
+          path: metadata.annotations["example.com/note"]
+          value: kept
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+
+  - it: carries only the annotations of its own when the hooks are off
+    set:
+      migrations.useHelmHooks: false
+      migrations.annotations:
+        argocd.argoproj.io/hook: PreSync
+    asserts:
+      - equal:
+          path: metadata.annotations
+          value:
+            argocd.argoproj.io/hook: PreSync

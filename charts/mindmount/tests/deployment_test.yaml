@@ -173,3 +173,44 @@ tests:
       - equal:
           path: spec.template.spec.topologySpreadConstraints[0].labelSelector.matchLabels["app.kubernetes.io/name"]
           value: mindmount
+
+  - it: passes the pod-level keys through
+    template: templates/deployment.yaml
+    set:
+      runtimeClassName: gvisor
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: [10.0.0.10]
+      hostAliases:
+        - ip: 10.1.1.1
+          hostnames: [db.internal]
+      deploymentAnnotations:
+        reloader.example.com/auto: "true"
+    asserts:
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: gvisor
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: None
+      - equal:
+          path: spec.template.spec.dnsConfig.nameservers[0]
+          value: 10.0.0.10
+      - equal:
+          path: spec.template.spec.hostAliases[0].ip
+          value: 10.1.1.1
+      - equal:
+          path: metadata.annotations["reloader.example.com/auto"]
+          value: "true"
+
+  - it: sets a container lifecycle
+    template: templates/deployment.yaml
+    set:
+      lifecycle:
+        preStop:
+          sleep:
+            seconds: 5
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].lifecycle.preStop.sleep.seconds
+          value: 5

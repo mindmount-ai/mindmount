@@ -10,7 +10,7 @@ you point the chart at them. The mount stays a sidecar in the pod that needs fil
 
 ## Requirements
 
-- Kubernetes Kubernetes: `>=1.29.0-0`, Helm 3.8 or later.
+- Kubernetes: `>=1.29.0-0`, Helm 3.8 or later.
 - A Postgres database with two login roles: an owner role for the migrations, and a separate
   non-owner role for the server (see [production setup](../../docs/guide/production.md#production-setup)).
 - An S3-compatible bucket and credentials for it.
@@ -115,14 +115,17 @@ CI also checks every `ci/*-values.yaml` with `kubeconform` and installs the char
 | affinity | object | `{}` | Affinity. |
 | autoscaling.behavior | object | `{}` | Scaling behavior, in autoscaling/v2 form. |
 | autoscaling.enabled | bool | `false` | Add a HorizontalPodAutoscaler. |
-| autoscaling.maxReplicas | int | `5` |  |
+| autoscaling.maxReplicas | int | `5` | Highest number of pods. |
 | autoscaling.metrics | list | `[]` | Extra metrics, in autoscaling/v2 form. Replaces the CPU target when set. |
-| autoscaling.minReplicas | int | `2` |  |
-| autoscaling.targetCPUUtilizationPercentage | int | `80` |  |
+| autoscaling.minReplicas | int | `2` | Lowest number of pods. |
+| autoscaling.targetCPUUtilizationPercentage | int | `80` | Target average CPU use, as a percentage of the CPU request. The pods need `resources.requests.cpu`. A value above 100 is valid. |
 | commonLabels | object | `{}` | Labels added to every resource. |
 | config | string | `""` | The server settings as a TOML file (see mindmount.example.toml), run through `tpl` and mounted at `/etc/mindmount/mindmount.toml`. Empty: no file, and the server runs on its defaults plus the environment. Secrets do not belong here: pass them with `env`, `envFrom` or `existingSecret`. An environment variable overrides the file. |
 | configMountPath | string | `"/etc/mindmount"` | Where the rendered `config` file is mounted. `MINDMOUNT_CONFIG` points at it. |
 | containerPorts | object | `{"http":7070,"metrics":9464}` | Ports inside the container. They must match `listen_addr` and `metrics_listen_addr` in the settings (the defaults are 7070 and 9464). |
+| deploymentAnnotations | object | `{}` | Annotations on the Deployment (not the pods). |
+| dnsConfig | object | `{}` | DNS config of the pod, as in the Kubernetes Pod. |
+| dnsPolicy | string | `""` | DNS policy of the pod. |
 | env | list | `[]` | Environment variables of the server: a list of `name` with `value` or `valueFrom` (`secretKeyRef`, `configMapKeyRef`). Run through `tpl`. |
 | envFrom | list | `[]` | Sources of environment variables of the server: a list of `secretRef` or `configMapRef`. Run through `tpl`. |
 | existingSecret.secretName | string | `""` | Name of a Secret you made; all its keys become environment variables of the server (for example `MINDMOUNT_DATABASE_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`). The chart creates no Secret. |
@@ -132,9 +135,10 @@ CI also checks every `ci/*-values.yaml` with `kubeconform` and installs the char
 | extraVolumeMounts | list | `[]` | Extra mounts of the server container. Run through `tpl`. |
 | extraVolumes | list | `[]` | Extra pod volumes. Run through `tpl`. |
 | fullnameOverride | string | `""` | Replaces the whole resource name prefix. |
-| httpRoute.annotations | object | `{}` |  |
+| hostAliases | list | `[]` | Extra `/etc/hosts` entries, as in the Kubernetes Pod. |
+| httpRoute.annotations | object | `{}` | Annotations on the HTTPRoute. |
 | httpRoute.enabled | bool | `false` | Add a Gateway API HTTPRoute (the Gateway API CRDs must be installed). |
-| httpRoute.hostnames | list | `[]` |  |
+| httpRoute.hostnames | list | `[]` | Host names the route answers to. |
 | httpRoute.parentRefs | list | `[]` | Gateways the route attaches to. |
 | httpRoute.rules | list | `[]` | Rules. Empty: one rule that sends every path to the Service. |
 | image.digest | string | `""` | Image digest (`sha256:...`). Wins over `tag` when set. |
@@ -142,17 +146,17 @@ CI also checks every `ci/*-values.yaml` with `kubeconform` and installs the char
 | image.repository | string | `""` | Server image repository. Required: no public image is published yet. |
 | image.tag | string | `""` | Image tag. Defaults to the chart's `appVersion`. |
 | imagePullSecrets | list | `[]` | Secrets that hold registry credentials, for example `[{name: regcred}]`. |
-| ingress.annotations | object | `{}` |  |
-| ingress.className | string | `""` |  |
+| ingress.annotations | object | `{}` | Annotations on the Ingress. |
+| ingress.className | string | `""` | Ingress class name. |
 | ingress.enabled | bool | `false` | Add an Ingress. |
-| ingress.hosts[0].host | string | `"mindmount.example.com"` |  |
-| ingress.hosts[0].paths[0].path | string | `"/"` |  |
-| ingress.hosts[0].paths[0].pathType | string | `"Prefix"` |  |
+| ingress.hosts | list | `[{"host":"mindmount.example.com","paths":[{"path":"/","pathType":"Prefix"}]}]` | Hosts and their paths. |
 | ingress.tls | list | `[]` | TLS blocks, as in the Kubernetes Ingress. |
+| lifecycle | object | `{}` | Container lifecycle hooks. A `preStop` sleep keeps a pod in service a few seconds longer, for load balancers that remove it slowly. Keep `terminationGracePeriodSeconds` above it. |
 | livenessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health","port":"http"},"periodSeconds":10,"timeoutSeconds":2}` | Probes. Full objects, so you can replace any field. `/health` says the process is up; `/ready` turns 503 on SIGTERM, so a pod that is shutting down leaves the load balancer. |
 | metrics.service.enabled | bool | `false` | Create a second Service for `/metrics`. It is also created when `serviceMonitor.enabled`. `/metrics` is unauthenticated: keep it inside the cluster. |
 | metrics.service.port | int | `9464` | Port of the metrics Service. |
 | migrations.activeDeadlineSeconds | int | `600` | Deadline of the Job. |
+| migrations.annotations | object | `{}` | Annotations on the Job itself, for example Argo CD hook annotations. With `useHelmHooks: true` they are added to the Helm hook annotations. |
 | migrations.backoffLimit | int | `3` | Retries of a failed run. Two runs at once are safe. |
 | migrations.env | list | `[]` | Environment variables of the Job, as for `env`. |
 | migrations.envFrom | list | `[]` | Environment sources of the Job, as for `envFrom`. |
@@ -188,6 +192,7 @@ CI also checks every `ci/*-values.yaml` with `kubeconform` and installs the char
 | replicaCount | int | `1` | Number of server pods. Ignored when `autoscaling.enabled`. The server supports several copies on one database and one bucket. |
 | resources | object | `{}` | Resources of the server container. Empty: none set. |
 | revisionHistoryLimit | int | `3` | Old ReplicaSets kept. |
+| runtimeClassName | string | `""` | Runtime class name (for example `gvisor`). |
 | securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true}` | Container security context. The server writes no files while it runs. |
 | service.annotations | object | `{}` | Annotations on the Service. |
 | service.labels | object | `{}` | Labels on the Service. |
@@ -198,12 +203,13 @@ CI also checks every `ci/*-values.yaml` with `kubeconform` and installs the char
 | serviceAccount.create | bool | `true` | Create a service account for the server pods. |
 | serviceAccount.name | string | `""` | Name of the service account. Generated when empty and `create` is true. |
 | serviceMonitor.enabled | bool | `false` | Add a Prometheus Operator ServiceMonitor for `/metrics`. |
-| serviceMonitor.interval | string | `"30s"` |  |
-| serviceMonitor.labels | object | `{}` |  |
-| serviceMonitor.metricRelabelings | list | `[]` |  |
-| serviceMonitor.namespace | string | `""` |  |
-| serviceMonitor.relabelings | list | `[]` |  |
-| serviceMonitor.scrapeTimeout | string | `""` |  |
+| serviceMonitor.honorLabels | bool | `false` | Keep the labels of the scraped metrics when they clash with the target's labels. |
+| serviceMonitor.interval | string | `"30s"` | Scrape interval. |
+| serviceMonitor.labels | object | `{}` | Extra labels on the ServiceMonitor, for example the `release` label that a Prometheus selects on. |
+| serviceMonitor.metricRelabelings | list | `[]` | Metric relabelings, as in the ServiceMonitor endpoint. |
+| serviceMonitor.namespace | string | `""` | Namespace of the ServiceMonitor. Empty: the release namespace. |
+| serviceMonitor.relabelings | list | `[]` | Relabelings, as in the ServiceMonitor endpoint. |
+| serviceMonitor.scrapeTimeout | string | `""` | Scrape timeout. Empty: the Prometheus default. |
 | startupProbe.failureThreshold | int | `30` |  |
 | startupProbe.httpGet.path | string | `"/ready"` |  |
 | startupProbe.httpGet.port | string | `"http"` |  |

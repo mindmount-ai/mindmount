@@ -81,13 +81,19 @@
     "affinity": { "type": "object" },
     "topologySpreadConstraints": { "type": "array" },
     "priorityClassName": { "type": "string" },
+    "runtimeClassName": { "type": "string" },
+    "dnsPolicy": { "type": "string" },
+    "dnsConfig": { "type": "object" },
+    "hostAliases": { "type": "array" },
+    "lifecycle": { "type": "object" },
+    "deploymentAnnotations": { "type": "object" },
     "autoscaling": {
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
         "minReplicas": { "type": "integer", "minimum": 1 },
         "maxReplicas": { "type": "integer", "minimum": 1 },
-        "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 1 },
         "metrics": { "type": "array" },
         "behavior": { "type": "object" }
       }
@@ -127,6 +133,7 @@
     "serviceMonitor": {
       "type": "object",
       "properties": {
+        "honorLabels": { "type": "boolean" },
         "enabled": { "type": "boolean" },
         "namespace": { "type": "string" },
         "interval": { "type": "string" },
@@ -164,6 +171,7 @@
         "extraInitContainers": { "type": "array" },
         "extraVolumes": { "type": "array" },
         "extraVolumeMounts": { "type": "array" },
+        "annotations": { "type": "object" },
         "podAnnotations": { "type": "object" },
         "resources": { "type": "object" }
       }

@@ -25,7 +25,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "mindmount.fullname" . }}-metrics
+  name: {{ include "mindmount.componentName" (dict "root" . "suffix" "-metrics") }}
   labels:
     {{- include "mindmount.labels" . | nindent 4 }}
     app.kubernetes.io/component: metrics

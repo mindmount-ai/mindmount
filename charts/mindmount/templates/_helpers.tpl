@@ -17,6 +17,15 @@
 {{- end }}
 {{- end }}
 
+{{/*
+A name for a part of the release: the full name, cut short so that the suffix fits in the 63
+characters Kubernetes allows for a name and for a label value (the Job name becomes a pod label).
+Call it with (dict "root" . "suffix" "-migrate").
+*/}}
+{{- define "mindmount.componentName" -}}
+{{- printf "%s%s" (include "mindmount.fullname" .root | trunc (int (sub 63 (len .suffix))) | trimSuffix "-") .suffix }}
+{{- end }}
+
 {{- define "mindmount.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}

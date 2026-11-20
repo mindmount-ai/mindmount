@@ -10,7 +10,7 @@ you point the chart at them. The mount stays a sidecar in the pod that needs fil
 
 ## Requirements
 
-- Kubernetes {{ template "chart.kubeVersionLine" . }}, Helm 3.8 or later.
+- {{ template "chart.kubeVersionLine" . }}, Helm 3.8 or later.
 - A Postgres database with two login roles: an owner role for the migrations, and a separate
   non-owner role for the server (see [production setup](../../docs/guide/production.md#production-setup)).
 - An S3-compatible bucket and credentials for it.

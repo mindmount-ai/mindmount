@@ -1,18 +1,15 @@
 name: chart-release
 
-# Pushes the chart to GitHub's container registry as an OCI chart, only when its `version` in
-# Chart.yaml has no tag there yet. A change that leaves the version alone publishes nothing.
+# Started by hand (Actions, chart-release, Run workflow) on main. Pushes the chart to GitHub's
+# container registry as an OCI chart, only when its `version` in Chart.yaml has no tag there yet.
+# A run that leaves the version alone publishes nothing.
 #
 #   helm install mindmount oci://ghcr.io/<owner>/charts/mindmount --version <version>
 #
 # The package is private until it is made public once in the GitHub UI (Packages, mindmount,
 # Package settings). Signing and the Artifact Hub listing belong to the launch work.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "charts/mindmount/**"
-      - ".github/workflows/chart-release.yml"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}
@@ -27,6 +24,7 @@ env:
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
