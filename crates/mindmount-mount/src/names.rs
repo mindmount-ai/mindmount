@@ -120,16 +120,7 @@ pub fn check_new_name(
     if parent == root && name == STATUS_DIR_NAME {
         return NameCheck::Reserved;
     }
-    let parent_below_root = if parent.is_same_or_descendant_of(root) && parent != root {
-        &parent.as_str()[root.child_prefix().len()..]
-    } else {
-        ""
-    };
-    let parent_segments = || {
-        parent_below_root
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-    };
+    let parent_segments = || segments_below_root(root, parent);
     if rejected.matches(name) || parent_segments().any(|segment| rejected.matches(segment)) {
         return NameCheck::Rejected;
     }
@@ -137,6 +128,20 @@ pub fn check_new_name(
         return NameCheck::LocalOnly;
     }
     NameCheck::Allowed
+}
+
+/// The names of `path` below `root`, outermost first: none for the root itself or a path
+/// outside it.
+pub fn segments_below_root<'a>(
+    root: &FsPath,
+    path: &'a FsPath,
+) -> impl Iterator<Item = &'a str> + use<'a> {
+    let below_root = if path.is_same_or_descendant_of(root) && path != root {
+        &path.as_str()[root.child_prefix().len()..]
+    } else {
+        ""
+    };
+    below_root.split('/').filter(|segment| !segment.is_empty())
 }
 
 #[cfg(test)]

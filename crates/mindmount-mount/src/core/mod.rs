@@ -31,6 +31,7 @@ pub(crate) use manifests::{Layout, Manifests, Piece};
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
 pub(crate) use range_fetches::{FetchFailure, RangeFetch, RangeFetches};
+pub(crate) use read::slice_at;
 use recent_listings::RecentListings;
 use rename_gate::{PathPass, RenameGate};
 pub use shutdown::ShutdownReport;

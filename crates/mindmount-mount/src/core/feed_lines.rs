@@ -184,11 +184,6 @@ impl MountCore {
         self.inner.feed.vouches_for(&folder, Instant::now())
     }
 
-    /// `feed_vouch_for_folder` as a yes or no.
-    pub fn feed_vouches_for_folder(&self, ino: Ino) -> bool {
-        self.feed_vouch_for_folder(ino).is_some()
-    }
-
     /// Spec "What the client caches" (NFS): when this mount last saw the names of folder
     /// `ino` change, through a record or a feed line (`MetaCache::names_changed_at`). This
     /// mount's own changes show in the folder's time already (`attr_of`).

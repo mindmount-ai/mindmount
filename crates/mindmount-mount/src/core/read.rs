@@ -119,12 +119,7 @@ impl MountCore {
             self.use_folder_of(ino);
         }
         match handle {
-            Handle::Virtual(bytes) => {
-                let start =
-                    usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));
-                let end = (start + size as usize).min(bytes.len());
-                Ok(bytes.slice(start..end))
-            }
+            Handle::Virtual(bytes) => Ok(slice_at(&bytes, offset, size)),
             Handle::Read {
                 ino,
                 source: ReadSource::Whole { file, .. },
@@ -729,6 +724,15 @@ pub(crate) fn read_at(file: &std::fs::File, offset: u64, size: u32) -> io::Resul
     }
     buffer.truncate(filled);
     Ok(Bytes::from(buffer))
+}
+
+/// Up to `size` bytes of `bytes` at `offset`, fewer at its end: a read of a virtual file.
+pub(crate) fn slice_at(bytes: &Bytes, offset: u64, size: u32) -> Bytes {
+    let start = usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));
+    let end = start
+        .saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+        .min(bytes.len());
+    bytes.slice(start..end)
 }
 
 #[cfg(test)]

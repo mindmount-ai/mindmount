@@ -1064,7 +1064,7 @@ async fn nfs_folder_time_moves_after_a_start_over_and_the_missed_name_shows() {
         Err(nfsstat3::NFS3ERR_NOENT)
     );
     wait_for("the feed to vouch for /p", async || {
-        h.core.feed_vouches_for_folder(folder)
+        h.core.feed_vouch_for_folder(folder).is_some()
     })
     .await;
     let before = mount.getattr(folder.0).await.unwrap().mtime;
@@ -1075,11 +1075,11 @@ async fn nfs_folder_time_moves_after_a_start_over_and_the_missed_name_shows() {
     // Made during the gap: the fake feed sends no line for it.
     h.put("/p/made-in-the-gap.txt", "y").await;
     wait_for("the feed to stop vouching", async || {
-        !h.core.feed_vouches_for_folder(folder)
+        h.core.feed_vouch_for_folder(folder).is_none()
     })
     .await;
     wait_for("the feed to vouch for /p again", async || {
-        h.core.feed_vouches_for_folder(folder)
+        h.core.feed_vouch_for_folder(folder).is_some()
     })
     .await;
 

@@ -18,6 +18,7 @@ use mindmount_proto::path::FsPath;
 use crate::attr::{Attr, Entry, Fh, Ino, Kind, Lookup, OpenMode, Opened};
 use crate::errno::Errno;
 use crate::inodes::Origin;
+use crate::names::segments_below_root;
 
 use super::{Handle, MountCore};
 
@@ -363,12 +364,7 @@ impl MountCore {
     /// `path`'s name, or a folder above it below the mount root, is a local-only name.
     fn has_local_only_name(&self, path: &FsPath) -> bool {
         let config = &self.inner.config;
-        let root = &config.root;
-        if path == root || !path.is_same_or_descendant_of(root) {
-            return false;
-        }
-        path.as_str()[root.child_prefix().len()..]
-            .split('/')
+        segments_below_root(&config.root, path)
             .any(|segment| config.local_only_names.matches(segment))
     }
 

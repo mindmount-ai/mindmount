@@ -21,7 +21,7 @@ use super::folder_times::FolderTimes;
 use super::listings::Listings;
 use super::sessions::Sessions;
 use crate::attr::{Attr, Ino, Kind, Lookup, OpenMode, ROOT_INO};
-use crate::core::{Binding, MountCore, ShutdownReport, VirtualNode};
+use crate::core::{Binding, MountCore, ShutdownReport, VirtualNode, slice_at};
 use crate::errno::Errno;
 use crate::shutdown_order::ShutdownCore;
 
@@ -199,9 +199,10 @@ impl NfsMount {
             text: Bytes::from(self.core.render_virtual_file(file)),
             reading_at: None,
         });
-        let (bytes, eof) = slice_of(&rendering.text, offset, count);
+        let bytes = slice_at(&rendering.text, offset, count);
+        let eof = offset.saturating_add(bytes.len() as u64) >= rendering.text.len() as u64;
         rendering.reading_at = (!eof).then(Instant::now);
-        (bytes, eof)
+        (bytes.to_vec(), eof)
     }
 }
 
@@ -233,15 +234,6 @@ fn virtual_file(ino: Ino) -> Option<VirtualNode> {
 /// Server names are UTF-8; a name that is not cannot exist there (as on FUSE).
 fn name_of(name: &filename3) -> Result<&str, nfsstat3> {
     std::str::from_utf8(name).map_err(|_| nfsstat_of(Errno::EINVAL))
-}
-
-/// Up to `count` bytes of `bytes` from `offset`, and whether they reach its end.
-fn slice_of(bytes: &Bytes, offset: u64, count: u32) -> (Vec<u8>, bool) {
-    let start = usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));
-    let end = start
-        .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
-        .min(bytes.len());
-    (bytes[start..end].to_vec(), end == bytes.len())
 }
 
 #[async_trait]

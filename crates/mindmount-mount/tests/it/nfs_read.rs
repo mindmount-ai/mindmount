@@ -484,7 +484,7 @@ async fn vouched_folder() -> (Harness, FeedTask, NfsMount, fileid3) {
     let folder = lookup_path(&mount, "/p").await;
     lookup_path(&mount, "/p/a").await;
     wait_for("the feed to vouch for /p", async || {
-        h.core.feed_vouches_for_folder(Ino(folder))
+        h.core.feed_vouch_for_folder(Ino(folder)).is_some()
     })
     .await;
     (h, feed, mount, folder)
@@ -537,7 +537,7 @@ async fn nfs_folder_time_stays_put_while_nothing_changes() {
     let (h, _feed, mount, folder) = vouched_folder().await;
     let before = folder_time(&mount, folder).await;
     tokio::time::sleep(PAST_A_FOLDER_TICK).await;
-    assert!(h.core.feed_vouches_for_folder(Ino(folder)));
+    assert!(h.core.feed_vouch_for_folder(Ino(folder)).is_some());
     assert_eq!(folder_time(&mount, folder).await, before);
 }
 
@@ -613,7 +613,7 @@ async fn nfs_folder_time_never_goes_back_after_a_rename() {
     let sub = lookup_path(&mount, "/p/sub").await;
     list_from(&mount, sub, 0, cookieverf3::default()).await;
     wait_for("the feed to vouch for /p/sub", async || {
-        h.core.feed_vouches_for_folder(Ino(sub))
+        h.core.feed_vouch_for_folder(Ino(sub)).is_some()
     })
     .await;
     let before = folder_time(&mount, sub).await;
@@ -633,7 +633,7 @@ async fn nfs_folder_time_never_goes_back_after_a_rename() {
     );
     lookup_path(&mount, "/p/moved/f").await;
     wait_for("the feed to vouch for /p/moved", async || {
-        h.core.feed_vouches_for_folder(Ino(sub))
+        h.core.feed_vouch_for_folder(Ino(sub)).is_some()
     })
     .await;
     assert!(
