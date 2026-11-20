@@ -30,6 +30,7 @@ pub(crate) struct FakeFs {
     verifiers_received: Mutex<Vec<cookieverf3>>,
     creates: Mutex<Vec<CreateHow>>,
     setattrs: Mutex<usize>,
+    getattrs: Mutex<usize>,
 }
 
 fn entry_name(index: usize) -> String {
@@ -56,6 +57,7 @@ impl NFSFileSystem for FakeFs {
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
+        *self.getattrs.lock().unwrap() += 1;
         Ok(fattr3 {
             fileid: id,
             ..fattr3::default()
@@ -71,8 +73,12 @@ impl NFSFileSystem for FakeFs {
         Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
 
-    async fn write(&self, _id: fileid3, _offset: u64, _data: &[u8]) -> Result<fattr3, nfsstat3> {
-        Err(nfsstat3::NFS3ERR_NOTSUPP)
+    async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
+        Ok(fattr3 {
+            fileid: id,
+            size: offset + u64::try_from(data.len()).unwrap(),
+            ..fattr3::default()
+        })
     }
 
     async fn create(
@@ -441,4 +447,76 @@ async fn setattr_with_a_stale_guard_answers_not_sync_once() {
     body.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, encode(&wcc_data::default()), "empty wcc data and nothing after it");
     assert_eq!(*fs.setattrs.lock().unwrap(), 0, "the file system was not asked");
+}
+
+/// A `WRITE` never asks the file system for the file's attributes first: that may wait on
+/// its server. The reply carries no attributes from before the write.
+#[tokio::test]
+async fn write_asks_for_no_attributes_before_writing() {
+    let fs = Arc::new(FakeFs::default());
+    let context = context_over(&fs);
+    let data = b"hello".to_vec();
+    let args = encode(&WRITE3args {
+        file: fs.id_to_fh(entry_id(0)),
+        offset: 0,
+        count: u32::try_from(data.len()).unwrap(),
+        stable: stable_how::FILE_SYNC as u32,
+        data,
+    });
+
+    let mut reply = Vec::new();
+    nfsproc3_write(XID, &mut Cursor::new(args), &mut reply, &context).await.unwrap();
+    let mut body = reply_body(reply);
+    assert_eq!(status_of(&mut body), nfsstat3::NFS3_OK as u32);
+    let written = decode::<WRITE3resok>(&mut body);
+    assert!(matches!(written.file_wcc.before, pre_op_attr::Void), "{:?}", written.file_wcc.before);
+    assert!(
+        matches!(written.file_wcc.after, post_op_attr::attributes(attr) if attr.size == 5),
+        "{:?}",
+        written.file_wcc.after
+    );
+    assert_eq!(*fs.getattrs.lock().unwrap(), 0, "the file system was not asked");
+}
+
+/// A listing reply with no room for one entry is `NFS3ERR_TOOSMALL` with the folder's
+/// attributes, not an empty page the client would ask for again with the same cookie.
+#[tokio::test]
+async fn a_listing_reply_with_no_room_for_an_entry_is_too_small() {
+    const NO_ROOM: u32 = 64;
+    let fs = Arc::new(FakeFs::default());
+    let context = context_over(&fs);
+
+    let readdir = encode(&READDIR3args {
+        dir: context.vfs.id_to_fh(ROOT),
+        cookie: 0,
+        cookieverf: cookieverf3::default(),
+        dircount: NO_ROOM,
+    });
+    let mut reply = Vec::new();
+    nfsproc3_readdir(XID, &mut Cursor::new(readdir), &mut reply, &context)
+        .await
+        .unwrap();
+    assert_too_small(reply);
+
+    let readdirplus = encode(&READDIRPLUS3args {
+        dir: context.vfs.id_to_fh(ROOT),
+        cookie: 0,
+        cookieverf: cookieverf3::default(),
+        dircount: READDIRPLUS_DIRCOUNT,
+        maxcount: NO_ROOM,
+    });
+    let mut reply = Vec::new();
+    nfsproc3_readdirplus(XID, &mut Cursor::new(readdirplus), &mut reply, &context)
+        .await
+        .unwrap();
+    assert_too_small(reply);
+}
+
+fn assert_too_small(reply: Vec<u8>) {
+    let mut body = reply_body(reply);
+    assert_eq!(status_of(&mut body), nfsstat3::NFS3ERR_TOOSMALL as u32);
+    assert!(matches!(decode::<post_op_attr>(&mut body), post_op_attr::attributes(_)));
+    let mut rest = Vec::new();
+    body.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty(), "nothing after the folder attributes: {rest:?}");
 }

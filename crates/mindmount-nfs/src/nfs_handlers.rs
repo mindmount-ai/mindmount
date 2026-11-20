@@ -807,7 +807,9 @@ fn byte_limit(count: nfs::count3) -> usize {
 /// Writes a listing reply (`READDIR3resok` or `READDIRPLUS3resok`) with as many entries as fit
 /// in `max_reply_bytes` and `max_dircount_bytes`. A reply cut short sends `eof = false`; the
 /// client then asks again from the last cookie it got. The cookies and the verifier are the
-/// file system's, passed through as they are.
+/// file system's, passed through as they are. When not even the first entry fits, the reply
+/// is `NFS3ERR_TOOSMALL`: an empty page with `eof = false` would have the client ask again
+/// with the same cookie, for ever.
 fn write_listing<E: XDR + std::fmt::Debug>(
     xid: u32,
     output: &mut impl Write,
@@ -820,7 +822,9 @@ fn write_listing<E: XDR + std::fmt::Debug>(
     let max_bytes_allowed = max_reply_bytes.saturating_sub(LISTING_REPLY_TAIL_BYTES);
     let mut accumulated_dircount: usize = 0;
     let mut all_entries_written = true;
-    let mut counting_output = crate::write_counter::WriteCounter::new(output);
+    let mut entries_written: usize = 0;
+    let mut reply = Vec::new();
+    let mut counting_output = crate::write_counter::WriteCounter::new(&mut reply);
 
     make_success_reply(xid).serialize(&mut counting_output)?;
     nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
@@ -839,17 +843,26 @@ fn write_listing<E: XDR + std::fmt::Debug>(
             trace!("  -- dirent {:?}", entry);
             counting_output.write_all(&write_buf)?;
             accumulated_dircount += added_dircount;
+            entries_written += 1;
         } else {
             trace!(" -- insufficient space. truncating");
             all_entries_written = false;
             break;
         }
     }
+    if entries_written == 0 && !all_entries_written {
+        debug!("  -- readdir reply too small for one entry");
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_TOOSMALL.serialize(output)?;
+        dir_attr.serialize(output)?;
+        return Ok(());
+    }
     // false flag for the end of the entry list
     false.serialize(&mut counting_output)?;
     let eof = all_entries_written && result.end;
     debug!("  -- readdir eof {:?}", eof);
     eof.serialize(&mut counting_output)?;
+    output.write_all(&reply)?;
     Ok(())
 }
 
@@ -1047,18 +1060,10 @@ pub async fn nfsproc3_write(
     }
     let id = id.unwrap();
 
-    // get the object attributes before the write
-    let pre_obj_attr = match context.vfs.getattr(id).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        Err(_) => nfs::pre_op_attr::Void,
-    };
+    // No attributes from before the write (RFC 1813 allows it): asking the file system
+    // for them may wait on its server, and a write must never wait on it. The Linux client
+    // then takes them from its cache; macOS does not use them.
+    let pre_obj_attr = nfs::pre_op_attr::Void;
 
     match context.vfs.write(id, args.offset, &args.data).await {
         Ok(fattr) => {
