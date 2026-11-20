@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use fuser::{MountOption, SessionACL};
 use mindmount_client::Client;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::adapter::{FuseNotifier, Mindmount};
 use crate::config::MountConfig;
-use crate::core::{MountCore, ShutdownReport};
-use crate::shutdown_order::ShutdownCore;
+use crate::core::MountCore;
+use crate::shutdown_order::{
+    FORCED_EXIT, ShutdownCore, Signals, log_shutdown, mount_runtime, termination_signals,
+};
 
 const FSNAME: &str = "mindmount";
 /// Requests are dispatched to tokio at once, so one kernel-reading thread is enough.
@@ -31,17 +32,13 @@ const FUSE_LOOP_EXIT_WAIT: Duration = Duration::from_secs(5);
 const LATE_SAVE_DEADLINE: Duration = Duration::from_secs(2);
 const FIRST_SAVE_PASS: &str = "flushed dirty buffers";
 const LATE_SAVE_PASS: &str = "saved writes made after the first save pass";
-const FORCED_EXIT: &str = "forced exit: a second signal stopped the shutdown";
 
 /// Mounts and blocks until a signal or an external unmount, then flushes dirty buffers.
 /// Must be called outside any tokio runtime (it creates its own).
 pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result<()> {
     clear_stale_mount(mountpoint)?;
     std::fs::create_dir_all(mountpoint)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("mindmount-mount")
-        .build()?;
+    let runtime = mount_runtime()?;
     let notifier_slot = Arc::new(OnceLock::new());
     let flush_deadline = config.shutdown_flush_deadline;
     let options = session_config(config.read_only);
@@ -229,7 +226,7 @@ async fn shut_down_unless_forced(
 
 /// Uploads every dirty buffer within the configured deadline.
 async fn save_open_files(core: &impl ShutdownCore, flush: Duration) {
-    log_shutdown(&core.shutdown(flush).await, FIRST_SAVE_PASS);
+    log_shutdown!(&core.shutdown(flush).await, FIRST_SAVE_PASS);
 }
 
 /// A mount still in use does not block exit.
@@ -251,11 +248,11 @@ async fn wait_for_fuse_loop(session: &mut impl Session, ending: Ending) -> FuseL
 /// Descriptors still open may have written since the first save pass: save those writes
 /// now, or log each one as not saved.
 async fn save_late_writes(core: &impl ShutdownCore, budget: Duration) {
-    log_shutdown(&core.shutdown(budget).await, LATE_SAVE_PASS);
+    log_shutdown!(&core.shutdown(budget).await, LATE_SAVE_PASS);
 }
 
-fn log_shutdown(report: &ShutdownReport, pass: &str) {
-    tracing::info!(saved = report.saved, failed = report.failed.len(), "{pass}");
+async fn termination() {
+    termination_signals!().next().await;
 }
 
 fn session_config(read_only: bool) -> fuser::Config {
@@ -275,20 +272,6 @@ fn session_config(read_only: bool) -> fuser::Config {
     options.acl = SessionACL::All;
     options.n_threads = Some(FUSE_LOOP_THREADS);
     options
-}
-
-async fn termination() {
-    let (Ok(mut term), Ok(mut interrupt)) = (
-        signal(SignalKind::terminate()),
-        signal(SignalKind::interrupt()),
-    ) else {
-        tracing::warn!("cannot listen for signals; running until unmounted");
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = interrupt.recv() => {}
-    }
 }
 
 /// A previous mount process died: its mount point answers ENOTCONN.
@@ -327,6 +310,7 @@ fn detach(mountpoint: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::ShutdownReport;
     use std::cell::RefCell;
     use std::rc::Rc;
 

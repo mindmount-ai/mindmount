@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use mindmount_client::Client;
 use mindmount_nfs::tcp::{NFSTcp, NFSTcpListener};
-use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -20,10 +19,12 @@ use super::mount_table::{self, AtMountPoint};
 use super::options::{LOOPBACK, export_name, mount_options, mount_source};
 use super::{NfsMount, open_files};
 use crate::config::{MountConfig, Os};
-use crate::core::{MountCore, ShutdownReport};
+use crate::core::MountCore;
 use crate::feed::FeedTask;
 use crate::notify::NoopNotifier;
-use crate::shutdown_order::ShutdownCore;
+use crate::shutdown_order::{
+    FORCED_EXIT, ShutdownCore, Signals, log_shutdown, mount_runtime, termination_signals,
+};
 
 /// How often the runner looks for its mount in the mount table: an `umount` does not
 /// always send the MOUNT protocol's `UMNT`, so the table is the only sure sign.
@@ -52,7 +53,6 @@ const MOUNT_IN_USE: &str =
     "the mount is in use; close the programs using it, or press Ctrl-C again";
 const FIRST_SAVE_PASS: &str = "saved open files";
 const LATE_SAVE_PASS: &str = "saved writes made during the first save pass";
-const FORCED_EXIT: &str = "forced exit: a second signal stopped the shutdown";
 const SERVER_STOPPED: &str = "the NFS server stopped; the mount was unmounted";
 
 /// Checks the mount table at `mountpoint` (spec "The runner", start-up), clears a stale
@@ -94,10 +94,7 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     let os = Os::current();
     let mountpoint = prepare(mountpoint)?;
     open_files::raise(os);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("mindmount-mount")
-        .build()?;
+    let runtime = mount_runtime()?;
     let flush_deadline = config.shutdown_flush_deadline;
     let save_idle = config.nfs_save_idle;
     let attr_ttl = config.attr_ttl;
@@ -112,7 +109,7 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     let outcome = runtime.block_on(async {
         // Before the mount exists: a signal from then on goes through the shutdown order
         // rather than killing the process under a live mount.
-        let mut signals = TerminationSignals::new();
+        let mut signals = termination_signals!();
         let feed = core.start_feed();
         let mut listener = NFSTcpListener::bind(&format!("{LOOPBACK}:0"), nfs.clone()).await?;
         let port = listener.get_listen_port();
@@ -195,11 +192,6 @@ trait Mounted {
     async fn ended(&mut self) -> Ending;
     /// Stops the change feed and the server.
     async fn stop_serving(&mut self);
-}
-
-/// SIGINT and SIGTERM.
-trait Signals {
-    async fn next(&mut self);
 }
 
 /// Mounts, confirms the table lists the mount, then serves until stopped. Signals that
@@ -351,13 +343,9 @@ async fn unmount_unless_forced(
 /// left. The late pass always runs: with no time left it still logs every unsaved file.
 async fn save_open_files(core: &impl ShutdownCore, flush: Duration) {
     let started = Instant::now();
-    log_shutdown(&core.shutdown(flush).await, FIRST_SAVE_PASS);
+    log_shutdown!(&core.shutdown(flush).await, FIRST_SAVE_PASS);
     let left = flush.saturating_sub(started.elapsed());
-    log_shutdown(&core.shutdown(left).await, LATE_SAVE_PASS);
-}
-
-fn log_shutdown(report: &ShutdownReport, pass: &str) {
-    tracing::info!(saved = report.saved, failed = report.failed.len(), "{pass}");
+    log_shutdown!(&core.shutdown(left).await, LATE_SAVE_PASS);
 }
 
 /// What the start-up does about the mount table's entry at the mount point.
@@ -640,35 +628,6 @@ async fn server_ended(server: &mut Option<JoinHandle<io::Result<()>>>) {
     }
 }
 
-struct TerminationSignals(Option<(Signal, Signal)>);
-
-impl TerminationSignals {
-    fn new() -> Self {
-        match (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
-            (Ok(term), Ok(interrupt)) => Self(Some((term, interrupt))),
-            _ => {
-                tracing::warn!("cannot listen for signals; running until unmounted");
-                Self(None)
-            }
-        }
-    }
-}
-
-impl Signals for TerminationSignals {
-    async fn next(&mut self) {
-        let Some((term, interrupt)) = &mut self.0 else {
-            return std::future::pending().await;
-        };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -679,6 +638,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::core::ShutdownReport;
 
     const FLUSH: Duration = Duration::from_secs(20);
 
