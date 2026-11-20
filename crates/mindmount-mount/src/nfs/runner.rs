@@ -16,9 +16,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::NfsMount;
 use super::mount_table::{self, AtMountPoint};
 use super::options::{LOOPBACK, export_name, mount_options, mount_source};
+use super::{NfsMount, open_files};
 use crate::config::{MountConfig, Os};
 use crate::core::{MountCore, ShutdownReport};
 use crate::feed::FeedTask;
@@ -92,6 +92,7 @@ pub fn prepare(mountpoint: &Path) -> io::Result<PathBuf> {
 pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result<()> {
     let os = Os::current();
     let mountpoint = prepare(mountpoint)?;
+    open_files::raise(os);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("mindmount-mount")

@@ -102,6 +102,11 @@ def test_ls_cat_grep_find(folder):
     assert len(listed) == len(set(listed)), "a name was listed twice"
     assert run(["cat", f"{local}/many/f0042.txt"]) == "line 42\n"
     assert run(["grep", "-rl", "needle", f"{local}/notes"]).split() == [f"{local}/notes/a.md"]
+    # Each file read keeps its read session open for the idle time: with the sidecar's soft
+    # limit of 256 open files, this works only because the mount raised it.
+    last = f"f{LISTED_FILES - 1:04}.txt"
+    assert run(["grep", "-rlx", f"line {LISTED_FILES - 1}", f"{local}/many"]).split() == [
+        f"{local}/many/{last}"]
     found = run(["find", local, "-name", "*.md"]).split()
     assert sorted(found) == [f"{local}/notes/a.md", f"{local}/notes/deep/b.md"]
 

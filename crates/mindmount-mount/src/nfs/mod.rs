@@ -8,6 +8,7 @@ pub mod errors;
 pub mod folder_times;
 mod listings;
 pub mod mount_table;
+mod open_files;
 pub mod options;
 pub mod runner;
 pub mod sessions;

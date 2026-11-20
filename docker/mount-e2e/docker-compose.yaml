@@ -97,6 +97,9 @@ services:
     # The NFS server listens on the container's loopback and its kernel client mounts it, so
     # both share the network namespace; no /dev/fuse is used.
     devices: []
+    # macOS's default soft limit of open files (256): the 3,000-file grep and the git
+    # workloads pass only if the runner raises it to the hard limit.
+    ulimits: { nofile: { soft: 256, hard: 65536 } }
     volumes:
       - type: bind
         source: *share

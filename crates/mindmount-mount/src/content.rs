@@ -104,14 +104,19 @@ impl ContentCache {
     }
 
     /// The cached file of `key`. An entry whose file cannot be opened is dropped, so the next
-    /// read fetches the content again instead of missing it forever. The file is opened under
-    /// the index lock, which `store` and `evict` also hold while they rename or unlink.
+    /// read fetches the content again instead of missing it forever; one that failed only
+    /// because the process has too many files open is kept. The file is opened under the
+    /// index lock, which `store` and `evict` also hold while they rename or unlink.
     pub fn get(&self, key: &ContentKey) -> Option<File> {
         let mut index = self.index.lock().unwrap();
         index.sizes.touch(key)?;
         let path = self.dir.join(key.file_name());
         match File::open(&path) {
             Ok(file) => Some(file),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                tracing::warn!(%error, "cannot open a cached file");
+                None
+            }
             Err(_) => {
                 if let Some(size) = index.sizes.remove(key) {
                     index.used -= size;
