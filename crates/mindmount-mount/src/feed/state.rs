@@ -190,6 +190,20 @@ struct Folder {
     unanswered: u32,
 }
 
+impl Folder {
+    /// Its trust starts again from `cursor`, received at `at`, as run `run`: no answer sent
+    /// before is trusted, and it is subscribed again. Every new trust cursor starts a new run
+    /// (spec "What the client caches").
+    fn restart_trust(&mut self, cursor: String, at: Instant, run: u64) {
+        self.feed.trust_cursor = cursor;
+        self.feed.trust_cursor_at = at;
+        self.feed.trust_run = run;
+        self.feed.status = FolderStatus::Requested;
+        self.sent = false;
+        self.unanswered = 0;
+    }
+}
+
 impl FeedState {
     /// `freshness` is the mount's `metadata_freshness`.
     pub fn new(freshness: Duration) -> Self {
@@ -466,13 +480,7 @@ impl FeedState {
             if folder.feed.status.is_refused() {
                 continue;
             }
-            folder.feed.trust_cursor = cursor.clone();
-            folder.feed.trust_cursor_at = now;
-            self.next_number += 1;
-            folder.feed.trust_run = self.next_number;
-            folder.feed.status = FolderStatus::Requested;
-            folder.sent = false;
-            folder.unanswered = 0;
+            folder.restart_trust(cursor.clone(), now, take_next(&mut self.next_number));
         }
         self.hold(cursor, now);
     }
@@ -593,13 +601,9 @@ impl FeedState {
         if now.saturating_duration_since(since) < NOT_VISIBLE_RETRY {
             return false;
         }
-        folder.feed.trust_cursor = cursor.cursor.clone();
-        folder.feed.trust_cursor_at = cursor.received_at;
-        folder.feed.status = FolderStatus::Requested;
-        folder.sent = false;
-        folder.unanswered = 0;
-        self.next_number += 1;
-        folder.feed.trust_run = self.next_number;
+        let run = self.next_number();
+        let folder = self.folders.get_mut(path).expect("caller checked");
+        folder.restart_trust(cursor.cursor.clone(), cursor.received_at, run);
         true
     }
 
@@ -613,9 +617,14 @@ impl FeedState {
     }
 
     fn next_number(&mut self) -> u64 {
-        self.next_number += 1;
-        self.next_number
+        take_next(&mut self.next_number)
     }
+}
+
+/// The number after `counter`'s, which it becomes.
+fn take_next(counter: &mut u64) -> u64 {
+    *counter += 1;
+    *counter
 }
 
 #[cfg(test)]
