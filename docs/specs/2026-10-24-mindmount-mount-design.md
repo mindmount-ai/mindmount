@@ -66,7 +66,7 @@ until close, every error as `EIO`, no client timeout. This design avoids each.
 
 ## Non-goals
 
-- macOS or Windows mounts. The mount is Linux-only; the core library builds everywhere.
+- Windows mounts. The FUSE mount is Linux-only; macOS has the NFS backend (below); the core library builds everywhere.
 - A local storage layer. Dependency folders and editor scratch files are rejected, not
   stored locally (may be revisited after real use).
 - Conflict copies or merging. A losing save is rejected.
@@ -77,6 +77,14 @@ until close, every error as `EIO`, no client timeout. This design avoids each.
 - Offline operation. Saves wait in a short in-memory queue (see "When uploads happen"); it is
   not a store: it does not survive a restart and holds nothing the mount cannot send.
 
+## NFS backend
+
+`mindmount mount --backend nfs` (the default on macOS) serves the same core through an
+in-process NFSv3 server on `127.0.0.1`, mounted with `mount_nfs` (macOS) or `mount -t nfs`
+(Linux). NFS has no open or close, so a file is saved after an idle time instead of at
+`close`, and macOS's own files (`.DS_Store`, `._*`) stay local. The design is
+`docs/specs/2026-11-19-macos-mount.md`; the user page is `docs/guide/macos.md`.
+
 ## Architecture
 
 ```
@@ -86,7 +94,7 @@ apps/mindmount/crates/
 │   ├── core/          # all behaviour; async (tokio); no fuser types; builds on macOS
 │   ├── adapter/       # fuser::Filesystem → core; Linux only
 │   └── status/        # virtual /.mindmount/ folder
-└── mindmount-cli/      # `mindmount mount` (Linux only)
+└── mindmount-cli/      # `mindmount mount` (FUSE on Linux, NFS on Linux and macOS)
 ```
 
 - **`core`** owns the inode table, metadata and content caches, write buffers, base-ETag

@@ -39,7 +39,7 @@ whole team of agents one place for those files, with the controls a company need
 ## Highlights
 
 <table>
-  <tr><td><b>🐧 Linux mount</b></td><td>Mount the files as an ordinary folder on Linux, so agents use <code>ls</code>, <code>cat</code>, <code>grep</code> and editors as usual.</td></tr>
+  <tr><td><b>🐧 Linux and macOS mount</b></td><td>Mount the files as an ordinary folder on Linux (FUSE) or macOS (a local NFS server, nothing to install), so agents use <code>ls</code>, <code>cat</code>, <code>grep</code> and editors as usual.</td></tr>
   <tr><td><b>🔐 Folder permissions</b></td><td>Read or read-write access per folder or file, for users, groups or the whole team. A folder you cannot read, with nothing readable inside, is left out of listings.</td></tr>
   <tr><td><b>⏪ File history</b></td><td>Keep every version in the folders you choose. Read, compare or restore a file or a whole folder as it was at any moment in its time window.</td></tr>
   <tr><td><b>📡 Change feed</b></td><td>A mount hears about changes in the folders it uses, so it answers from its cache and still shows other agents' changes within about a second.</td></tr>
@@ -53,7 +53,7 @@ whole team of agents one place for those files, with the controls a company need
 
 | Feature | Status | Feature | Status |
 |---|---|---|---|
-| Linux mount | ✅ Available | macOS mount | 🗓️ Planned |
+| Linux mount | ✅ Available | macOS mount | 🧪 Preview |
 | Permissions | ✅ Available | Audit log | ✅ Available |
 | File history | ✅ Available | Large files | ✅ Available |
 | Many tenants | ✅ Available | Change feed | ✅ Available |
@@ -118,7 +118,7 @@ the same walkthrough on a Linux host without containers.
 
 ```mermaid
 flowchart LR
-  A1[Agent with files] --> M[mindmount mount<br/>Linux, FUSE]
+  A1[Agent with files] --> M[mindmount mount<br/>Linux FUSE, macOS NFS]
   A2[Script] --> C[mindmount CLI]
   A3[Your platform] -->|HTTP| S
   M -->|HTTP| S
@@ -147,7 +147,7 @@ flowchart LR
 |---|---|---|---|---|---|
 | Built for | A team of agents sharing files | One machine | Objects for any app | Code that people review and merge | One agent's state |
 | Where data lives | Postgres and an S3-compatible store | The machine's disk | The bucket | A repository in every clone | One SQLite database file |
-| Used as a folder | Mount on Linux (macOS planned) | Yes | Through third-party tools | A checkout | Mount on Linux and macOS |
+| Used as a folder | Mount on Linux and macOS | Yes | Through third-party tools | A checkout | Mount on Linux and macOS |
 | Other access | HTTP API, CLI | Local programs | S3 API | git commands | SDKs (TypeScript, Python, Rust), CLI |
 | Permissions | Per folder or file, per user, group or tenant | Unix users and modes | Bucket and IAM policies | Per repository, set by the hosting service | Each agent works in its own database file |
 | Record of changes | Audit log of every change | None | Access logs, depending on the provider | Commits, with their author | Tool calls and file operations, queried with SQL |
@@ -155,9 +155,11 @@ flowchart LR
 
 Unlike git, a save in mindmount lands as it happens, with no commit or merge step.
 
-**Does it run on macOS?** The server and the CLI do. A macOS mount is planned (see
-[Feature & Status](#feature--status)); until then, mount inside a Linux container, as the
-playground does.
+**Does it run on macOS?** The server, the CLI and the mount do. The macOS mount is a preview:
+it is a local NFS server that macOS's own `mount_nfs` mounts, and it differs from Linux in a
+few ways (saves after a pause, no extended attributes); see
+[The mount on macOS](docs/guide/macos.md). The playground still mounts inside a Linux
+container.
 
 ## Status and limitations
 

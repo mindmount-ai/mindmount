@@ -412,8 +412,10 @@ changes there.
   an inode with its own origin (a new `Origin` variant, distinct from the core's
   existing local folders and pending creates). A file's content is a plain file
   `local/<ino>` in the mount's own work folder; a folder has no content on disk. The inode
-  table is the only place its path lives, so a rename of a folder above it (here, or seen
-  through the feed) carries it with no file moved.
+  table is the only place its path lives, so a rename of a folder above it made on this mount
+  carries it with no file moved. The feed has no move line: a folder renamed elsewhere
+  arrives as the old folder gone and a new entry, so its local-only entries are dropped, as
+  for a removal (the Mac page says Finder data of such a folder is lost).
 - Read, write, truncate, rename within the local-only side and delete work locally. These entries
   appear in their folder's listings on this mount only. They make no request, never
   enter the queue, and the feed never touches them. A lookup of a local-only name that has no
@@ -449,10 +451,10 @@ These go in the Mac page (`docs/guide/macos.md`), with measured numbers where th
 - No extended attributes: macOS keeps them in `._*` files, which stay local and are lost at
   unmount.
 - Names of the form `.nfs<hex>` are the client's: renaming a file to one deletes it.
-- A wedged or dead mount process makes programs fail with `EIO` after the soft timeout
-  (about 3 minutes on Linux; the macOS number comes from its smoke run); stop it with Ctrl-C or `umount`. The same
-  wait hits programs still inside the mount after it was stopped: on FUSE they get
-  `ENOTCONN` at once.
+- A dead mount process makes programs fail with `EIO` after about 3 minutes on Linux
+  (measured); a wedged one that keeps its port open was not measured, and the macOS number
+  comes from its smoke run. Stop the mount with Ctrl-C or `umount`. The same wait hits
+  programs still inside the mount after it was stopped: on FUSE they get `ENOTCONN` at once.
 - `negative_ttl_ms` has no NFS counterpart: the client caches "not found" for `actimeo`.
   `--uid`/`--gid` show as numbers on the Mac when no such local user exists.
 - Strict POSIX conformance (pjdfstest ctime, modes, ownership) does not match FUSE; there is

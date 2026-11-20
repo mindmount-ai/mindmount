@@ -16,6 +16,9 @@ English. A new internal term is added here first.
 - **Anchor**: a stored folder row. Folders are normally implicit; an anchor exists only
   where a folder needs to carry an ACL, a history policy or history stamps (when its history
   started or ended), or to be a link target.
+- **Backend**: how the mount reaches the kernel: `fuse` (the Linux default) or `nfs`
+  (the macOS default: a small NFS server inside the mount process, mounted on `127.0.0.1`).
+  The `--backend` flag chooses it; the core behind both is the same.
 - **Baseline**: the version a file gets when a policy change makes its folder versioned (on,
   or `inherit` or removal of an `off` anchor under an `on` one): a copy of its content as it
   is then, keyed by the file's newest change. A save never merges into it.
@@ -65,7 +68,9 @@ English. A new internal term is added here first.
   base at the same position keeps that base chunk; every other block is a new chunk. So a
   change to a large file sends, and writes, only the blocks it touches.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
-  yet. Example: after `write()` and before `close()`. After `close()` a new file's save, a save left to the last
+  yet. Example: after `write()` and before `close()`. On the `nfs` backend a file is dirty
+  from its first write until its save, which comes after the idle time (`nfs_save_idle_ms`),
+  not at `close`. After `close()` a new file's save, a save left to the last
   release, or a save whose close wait failed may still wait in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
@@ -119,13 +124,16 @@ English. A new internal term is added here first.
     state, upload or name changes.
   File locks a program takes on the mount (`flock`, `fcntl`) are not sent to the server, so
   they do not reach other mounts or API clients.
+- **Local-only name**: a name (`.DS_Store`, `._*`, …, the `local_only_names` setting) whose
+  new entries are kept in the mount's own work folder: they show in listings of that mount,
+  are never sent to the server and are gone when the mount stops.
 - **Manifest**: the list of a file's chunks in order, as chunk ids (`chunk_ids`) with their
   block hashes (`content_blocks`), stored on the file's row and on each of its versions.
   Chunk i holds bytes i × 4 MiB up to (i + 1) × 4 MiB. One chunk id can appear in many
   manifests.
 - **Mount**: the `mindmount mount` command, and the folder it serves. It shows a tenant's
-  files (or one subtree) as an ordinary Linux folder, so any program can read and write
-  them. It runs only on Linux, through FUSE.
+  files (or one subtree) as an ordinary folder, so any program can read and write them. It
+  runs on Linux through FUSE and on macOS through NFS (see **Backend**).
 - **Node**: one stored entry: a file, a link or an anchor. Implicit folders are not nodes.
 - **Open mode**: the server setting `auth.mode = "none"`, for local development only. The
   tenant comes from the `x-mindmount-tenant` header; every request runs as root (an admin
@@ -155,6 +163,9 @@ English. A new internal term is added here first.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   chunks of its manifest (`chunk_ids`), else `content_text`. So `content_text` is the file's
   content only when the other two are empty; otherwise it is searchable text only.
+- **Read session**: the `nfs` backend's stand-in for an open file for reading: NFS has no open,
+  so the backend keeps one core read handle per file, closed after the idle time and valid
+  only for the version it opened.
 - **Restore**: writing a file's or folder's content as it was at a moment back as new
   versions (`POST /v1/restore`); it never rewrites history, so a restore can be undone. A
   restored file copies the version's manifest (its chunks are shared) or its inline bytes, so
@@ -167,7 +178,7 @@ English. A new internal term is added here first.
   signature of the base, computed from the content cache only. Sent with the expected content
   hash; a base not wholly cached, or a diff of half the file or more, is a full upload.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
-  and `fsync`; a file only created or truncated is saved when its last descriptor is
+  and `fsync` (on the `nfs` backend, when the file has had no write for `nfs_save_idle_ms`); a file only created or truncated is saved when its last descriptor is
   released. `close` of an edited file waits for its save; a new file's save may wait in the group commit
   queue for a few milliseconds after `close` returns.
   A save succeeds only if the file is still the version the mount last saw. A save of a
@@ -198,3 +209,6 @@ English. A new internal term is added here first.
 - **Version number**: the counter of a file's changes. It goes up on every write, edit or
   metadata change of the file, and the ETag names it. Example: a conditional save with
   `If-Match` on version number 3 fails if someone already wrote version number 4.
+- **Write session**: the `nfs` backend's stand-in for an open file for writing: NFS has no
+  open or close, so the backend keeps one core write handle per file and closes it, which
+  saves the file, when no write has reached the file for `nfs_save_idle_ms`.

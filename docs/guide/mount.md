@@ -3,16 +3,19 @@
 Back to the [docs index](README.md). A guided first run is in [Two agents, one folder](tutorial-two-agents.md).
 
 `mindmount mount` shows a tenant's files (or one subtree of them) as a folder, so programs
-that only know how to read and write files can work on mindmount. It is Linux only (FUSE)
-and part of every Linux build of `mindmount` (the `Dockerfile`'s `mount` target holds that
-binary). It needs `/dev/fuse` and `fusermount3` (the `fuse3` package: `fuser` always mounts through
-`fusermount3`, even as root). Never run it on a macOS or Windows host; use a Linux
-container.
+that only know how to read and write files can work on mindmount. It has two backends. On Linux
+the default is FUSE; the mount is part of every Linux build of `mindmount` (the `Dockerfile`'s
+`mount` target holds that binary) and needs `/dev/fuse` and `fusermount3` (the `fuse3`
+package: `fuser` always mounts through `fusermount3`, even as root). On macOS the only
+backend is NFS, a small NFS server inside the process that the system's `mount_nfs` mounts;
+see [The mount on macOS](macos.md). Never run the FUSE mount on a macOS or Windows host.
+`--backend nfs` also runs on Linux (as root, with `mount.nfs` installed), where it is
+tested.
 
 ```
 mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only]
                [--token-file F | --token JWT] [--tenant T]
-               [--uid N --gid N] [--cache-dir D] [--config F] [-q|--quiet]
+               [--uid N --gid N] [--backend fuse|nfs] [--cache-dir D] [--config F] [-q|--quiet]
 ```
 
 - `<mountpoint>`: where to mount; created if missing. A stale mount left there by a dead
@@ -32,7 +35,10 @@ mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only]
   the workload's user. They default to the mount process's own user and group. The mount
   is opened to other users (`allow_other`); the kernel checks the shown modes and the
   server checks the token.
-- `--cache-dir` (default `/var/cache/mindmount`): a parent folder for the mount's content
+- `--backend` (`fuse` on Linux, `nfs` on macOS): how the mount reaches the kernel. `nfs` saves
+  a file after a pause in its writes instead of at `close`, and keeps macOS's own files
+  local (see [The mount on macOS](macos.md)). The other flags mean the same on both.
+- `--cache-dir` (default `/var/cache/mindmount`, `~/Library/Caches/mindmount` on macOS): a parent folder for the mount's content
   cache and write buffers. Several mounts may share it: each works only inside its own
   locked `mount-<random>/` folder and removes only the marked folders that crashed mounts
   left behind, never anything else.
@@ -247,6 +253,8 @@ How it behaves:
 
 ## Shutdown
 
+This is the FUSE backend. The NFS backend unmounts, then saves every file with unsaved writes within the same deadline; see [The mount on macOS](macos.md#build-and-mount).
+
 On `SIGTERM` or `SIGINT` the mount first lazily detaches itself (new opens stop; files
 that are open still save when they are closed), then sends the queue, batch after batch, and
 uploads every other dirty buffer at once within `shutdown_flush_deadline_secs`, and logs any
@@ -279,6 +287,10 @@ Unknown keys are an error.
 | `immediate_claim_names` | `["*.lock"]` | Name patterns (globs) whose exclusive create claims the name on the server at once |
 | `rejected_names` | the list above | Name patterns (globs) refused with `EPERM` |
 | `quiet` | `false` | Hide the mount's start, stop and save-report lines |
+| `local_only_names` | empty on `fuse`; on `nfs` `.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`, `.apdisk`, `.VolumeIcon.icns` | Name patterns (globs) whose new entries stay on this mount only: never sent to the server, gone when the mount stops |
+| `nfs_save_idle_ms` | `1000` | `nfs` only: how long a file must have had no write before it is saved (must be above 0) |
+
+On `nfs`, `attr_ttl_ms` also sets the NFS client's attribute cache, rounded up to whole seconds.
 
 A TTL of 0 is refused: it turned `ls -l` on 20,000 entries into 100,000 requests.
 

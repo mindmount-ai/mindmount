@@ -10,6 +10,7 @@ Start with the [README](../../README.md) for what mindmount is and a first run.
 **Use**
 
 - [The mount](mount.md): `mindmount mount`, how it behaves, the status folder, [settings](mount.md#mount-settings) and [limitations](mount.md#limitations).
+- [The mount on macOS](macos.md): the NFS backend, what differs from Linux, `.DS_Store` and npm.
 - [CLI](cli.md): every `mindmount` command, `--json` and exit status.
 - [File history](file-history.md): turn history on for a folder; read, compare and restore it as it was.
 - [Authentication](authentication.md): JWT issuers, scopes, open mode and development tokens.
