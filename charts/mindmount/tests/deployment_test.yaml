@@ -1,0 +1,216 @@
+suite: deployment
+templates:
+  - templates/deployment.yaml
+  - templates/configmap.yaml
+set:
+  image.repository: mindmount-server
+tests:
+  - it: needs an image repository
+    template: templates/deployment.yaml
+    set:
+      image.repository: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "image.repository is required"
+  - it: takes the image tag from appVersion, and a digest over a tag
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: mindmount-server:0.1.0
+  - it: uses the digest when set
+    template: templates/deployment.yaml
+    set:
+      image.tag: ci
+      image.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: mindmount-server@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - it: is hardened and non-root by default
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 10001
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: [ALL]
+  - it: probes /health and /ready
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /health
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /ready
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.httpGet.path
+          value: /ready
+  - it: leaves out the replica count when the autoscaler is on
+    template: templates/deployment.yaml
+    set:
+      autoscaling.enabled: true
+    asserts:
+      - notExists:
+          path: spec.replicas
+  - it: renders no config file and no volume when config is empty
+    template: templates/deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+      - notExists:
+          path: spec.template.spec.containers[0].env
+  - it: mounts the config file and rolls the pods when it changes
+    set:
+      config: |
+        listen_addr = "0.0.0.0:7070"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[0].name
+          value: MINDMOUNT_CONFIG
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env[0].value
+          value: /etc/mindmount/mindmount.toml
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0].mountPath
+          value: /etc/mindmount
+        template: templates/deployment.yaml
+      - exists:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/deployment.yaml
+      - matchRegex:
+          path: data["mindmount.toml"]
+          pattern: listen_addr
+        template: templates/configmap.yaml
+  - it: runs the config through tpl
+    template: templates/configmap.yaml
+    set:
+      config: |
+        bucket = "{{ .Release.Name }}-files"
+    asserts:
+      - matchRegex:
+          path: data["mindmount.toml"]
+          pattern: 'bucket = "RELEASE-NAME-files"'
+  - it: loads a named Secret and envFrom entries
+    template: templates/deployment.yaml
+    set:
+      existingSecret.secretName: server
+      envFrom:
+        - configMapRef:
+            name: extra
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].envFrom[0].secretRef.name
+          value: server
+      - equal:
+          path: spec.template.spec.containers[0].envFrom[1].configMapRef.name
+          value: extra
+  - it: passes env entries with secret and config map references
+    template: templates/deployment.yaml
+    set:
+      env:
+        - name: MINDMOUNT_DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: db
+              key: url
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.key
+          value: url
+  - it: adds extra containers, init containers, volumes and mounts, with tpl
+    template: templates/deployment.yaml
+    set:
+      extraContainers:
+        - name: sidecar
+          image: busybox
+          args: ["{{ .Release.Name }}"]
+      extraInitContainers:
+        - name: init
+          image: busybox
+      extraVolumes:
+        - name: v
+          emptyDir: {}
+      extraVolumeMounts:
+        - name: v
+          mountPath: /v
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: sidecar
+      - equal:
+          path: spec.template.spec.containers[1].args[0]
+          value: RELEASE-NAME
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: init
+      - equal:
+          path: spec.template.spec.volumes[0].name
+          value: v
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0].mountPath
+          value: /v
+  - it: spreads pods over zones with the chart's selector by default
+    template: templates/deployment.yaml
+    set:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].labelSelector.matchLabels["app.kubernetes.io/name"]
+          value: mindmount
+
+  - it: passes the pod-level keys through
+    template: templates/deployment.yaml
+    set:
+      runtimeClassName: gvisor
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: [10.0.0.10]
+      hostAliases:
+        - ip: 10.1.1.1
+          hostnames: [db.internal]
+      deploymentAnnotations:
+        reloader.example.com/auto: "true"
+    asserts:
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: gvisor
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: None
+      - equal:
+          path: spec.template.spec.dnsConfig.nameservers[0]
+          value: 10.0.0.10
+      - equal:
+          path: spec.template.spec.hostAliases[0].ip
+          value: 10.1.1.1
+      - equal:
+          path: metadata.annotations["reloader.example.com/auto"]
+          value: "true"
+
+  - it: sets a container lifecycle
+    template: templates/deployment.yaml
+    set:
+      lifecycle:
+        preStop:
+          sleep:
+            seconds: 5
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].lifecycle.preStop.sleep.seconds
+          value: 5

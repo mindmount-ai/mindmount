@@ -1,9 +1,32 @@
 name: ci
 
+# The Rust jobs run only when something they build, test or run changes: a docs, chart or README
+# change does not start them. `migrations/` is Rust's input (the tests read it at compile time),
+# and `docker/` holds the e2e and benchmark harnesses.
 on:
   pull_request:
+    paths:
+      - "crates/**"
+      - "migrations/**"
+      - "docker/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "Dockerfile"
+      - "docker-compose.yaml"
+      - ".github/workflows/ci.yml"
   push:
     branches: [main]
+    paths:
+      - "crates/**"
+      - "migrations/**"
+      - "docker/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "Dockerfile"
+      - "docker-compose.yaml"
+      - ".github/workflows/ci.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

@@ -1,0 +1,85 @@
+# Test fixtures for the install test: one Postgres and one RustFS (S3), no persistence.
+# Never use in production.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+data:
+  roles.sql: |
+    -- The server logs in as a non-owner member of mindmount_app, so row-level security applies.
+    -- The migration creates mindmount_app only when it is missing.
+    CREATE ROLE mindmount_app NOLOGIN;
+    CREATE ROLE mindmount_server LOGIN PASSWORD 'server-pass' IN ROLE mindmount_app;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: postgres }
+  template:
+    metadata:
+      labels: { app: postgres }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          env:
+            - { name: POSTGRES_PASSWORD, value: owner-pass }
+            - { name: POSTGRES_DB, value: mindmount }
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "postgres"] }
+            periodSeconds: 2
+          volumeMounts:
+            - { name: init, mountPath: /docker-entrypoint-initdb.d }
+      volumes:
+        - name: init
+          configMap: { name: postgres-init }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: { app: postgres }
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s3
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: s3 }
+  template:
+    metadata:
+      labels: { app: s3 }
+    spec:
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
+          # RustFS serves every folder under /data as a bucket, so the bucket is made first.
+          command: ["sh", "-c", "mkdir -p /data/mindmount && exec /entrypoint.sh rustfs"]
+          env:
+            - { name: RUSTFS_ACCESS_KEY, value: mindmountdev }
+            - { name: RUSTFS_SECRET_KEY, value: mindmountdevsecret }
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            tcpSocket: { port: 9000 }
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3
+spec:
+  selector: { app: s3 }
+  ports:
+    - port: 9000

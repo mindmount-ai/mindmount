@@ -1,0 +1,27 @@
+mindmount {{ .Chart.AppVersion }} is installed as {{ include "mindmount.fullname" . }}.
+
+The migrations ran {{ if .Values.migrations.useHelmHooks }}as a Helm hook before the rollout{{ else }}as the Job {{ include "mindmount.componentName" (dict "root" . "suffix" (printf "-migrate-%d" (int .Release.Revision))) }}: wait for it before you roll the server{{ end }}.
+
+Reach the API from your machine:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "mindmount.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+  curl http://localhost:{{ .Values.service.port }}/ready
+{{- if .Values.ingress.enabled }}
+
+Through the Ingress:
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}{{ (index .paths 0).path }}
+{{- end }}
+{{- end }}
+{{- if and .Values.httpRoute.enabled .Values.httpRoute.hostnames }}
+
+Through the HTTPRoute:
+{{- range .Values.httpRoute.hostnames }}
+  http://{{ . }}
+{{- end }}
+{{- end }}
+{{- if not (or .Values.existingSecret.secretName .Values.env .Values.envFrom) }}
+
+No database settings were given. Name a Secret in `existingSecret.secretName`, or set `env`,
+so the server gets MINDMOUNT_DATABASE_URL and the bucket credentials.
+{{- end }}

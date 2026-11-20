@@ -1,0 +1,11 @@
+{{- if .Values.config }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mindmount.fullname" . }}
+  labels:
+    {{- include "mindmount.labels" . | nindent 4 }}
+data:
+  mindmount.toml: |
+    {{- tpl .Values.config . | nindent 4 }}
+{{- end }}
