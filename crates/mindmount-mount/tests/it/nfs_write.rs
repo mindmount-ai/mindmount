@@ -5,12 +5,12 @@ use crate::common;
 
 use std::time::Duration;
 
-use common::{Harness, PAST_FRESHNESS, p, short_freshness};
+use common::{Harness, PAST_FRESHNESS, nfs_lookup_path, nfs_name, p, short_freshness, wait_for};
 use mindmount_client::ChangesFilter;
 use mindmount_mount::attr::Ino;
 use mindmount_mount::nfs::NfsMount;
 use mindmount_mount::nfs::server::nfs::{
-    fileid3, filename3, ftype3, nfspath3, nfsstat3, sattr3, set_mode3, set_size3,
+    fileid3, ftype3, nfspath3, nfsstat3, sattr3, set_mode3, set_size3,
 };
 use mindmount_mount::nfs::server::vfs::{CreateHow, NFSFileSystem};
 use mindmount_mount::remote::RequestKind;
@@ -25,9 +25,8 @@ const SAVE_IDLE: Duration = Duration::from_millis(200);
 const PAST_SAVE_IDLE: Duration = Duration::from_millis(700);
 /// Longer than any test runs: a save in such a test comes from something else.
 const NO_IDLE_CLOSE: Duration = Duration::from_secs(60);
-/// How long `eventually` waits before it fails the test, and how often it checks.
+/// How long `eventually_on_server` and `eventually_in_errors` wait before they fail the test.
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
-const WAIT_POLL: Duration = Duration::from_millis(20);
 /// Long enough for a spawned request to reach the point where it waits.
 const A_REQUEST_REACHES_ITS_WAIT: Duration = Duration::from_millis(150);
 /// The Linux client's silly-rename name for a file deleted while open (`fs/nfs/dir.c`).
@@ -35,28 +34,12 @@ const LINUX_SILLY_NAME: &str = ".nfs0000000000000001000000a1";
 /// The macOS client's silly-rename name (`nfs_vnops.c`).
 const MACOS_SILLY_NAME: &str = ".nfs.00000001.04d2";
 
-fn nfs_mount(h: &Harness, save_idle: Duration) -> NfsMount {
-    NfsMount::new(h.core.clone(), save_idle)
-}
-
-fn name(text: &str) -> filename3 {
-    text.as_bytes().into()
-}
-
 fn unchecked() -> CreateHow {
     CreateHow::Unchecked(sattr3::default())
 }
 
-async fn lookup_path(mount: &NfsMount, path: &str) -> fileid3 {
-    let mut id = mount.root_dir();
-    for segment in p(path).segments() {
-        id = mount.lookup(id, &name(segment)).await.unwrap();
-    }
-    id
-}
-
 async fn create(mount: &NfsMount, dir: fileid3, file: &str, how: CreateHow) -> fileid3 {
-    mount.create(dir, &name(file), how).await.unwrap().0
+    mount.create(dir, &nfs_name(file), how).await.unwrap().0
 }
 
 async fn read(mount: &NfsMount, id: fileid3) -> Vec<u8> {
@@ -97,44 +80,29 @@ async fn any_save_of_size(h: &Harness, size: usize) -> bool {
 
 /// Waits until the server holds `bytes` at `path`. Fails the test after `WAIT_LIMIT`.
 async fn eventually_on_server(h: &Harness, path: &str, bytes: &[u8]) {
-    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
-    loop {
-        if let Ok(read) = h.api().read(&p(path)).await
-            && read.as_ref() == bytes
-        {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{path} never held {:?}",
-            String::from_utf8_lossy(bytes)
-        );
-        tokio::time::sleep(WAIT_POLL).await;
-    }
+    let what = format!("{path} to hold {:?}", String::from_utf8_lossy(bytes));
+    wait_for(&what, WAIT_LIMIT, async || {
+        h.api()
+            .read(&p(path))
+            .await
+            .is_ok_and(|read| read.as_ref() == bytes)
+    })
+    .await;
 }
 
 /// Waits until the errors file names `errno`. Fails the test after `WAIT_LIMIT`.
 async fn eventually_in_errors(h: &Harness, errno: &str) {
-    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
-    while !h.core.error_log_text().contains(errno) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no {errno} line in the errors file: {}",
-            h.core.error_log_text()
-        );
-        tokio::time::sleep(WAIT_POLL).await;
-    }
-}
-
-fn saves_sent(h: &Harness, before: &mindmount_mount::remote::RequestCounts) -> u64 {
-    let since = h.counts().since(before);
-    since[RequestKind::Put] + since[RequestKind::Batch] + since[RequestKind::Patch]
+    let what = format!("an {errno} line in the errors file");
+    wait_for(&what, WAIT_LIMIT, async || {
+        h.core.error_log_text().contains(errno)
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn nfs_quiet_writer_is_saved_once_through_group_commit() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let before = h.counts();
 
     let id = create(&mount, mount.root_dir(), "notes.txt", unchecked()).await;
@@ -156,8 +124,8 @@ async fn nfs_idle_timer_counts_from_the_last_write_finishing() {
     let h = Harness::nfs().await;
     h.put("/f.txt", "0123456789").await;
     let idle = Duration::from_millis(400);
-    let mount = nfs_mount(&h, idle);
-    let id = lookup_path(&mount, "/f.txt").await;
+    let mount = h.nfs_mount(idle);
+    let id = nfs_lookup_path(&mount, "/f.txt").await;
     let before = h.counts();
 
     mount.write(id, 0, b"a").await.unwrap();
@@ -169,7 +137,7 @@ async fn nfs_idle_timer_counts_from_the_last_write_finishing() {
     mount.sessions().change_entered().await;
     tokio::time::sleep(idle * 2).await;
     assert_eq!(
-        saves_sent(&h, &before),
+        h.bodies_sent(&before),
         0,
         "a WRITE in flight keeps the file open"
     );
@@ -178,7 +146,7 @@ async fn nfs_idle_timer_counts_from_the_last_write_finishing() {
     second.await.unwrap().unwrap();
     tokio::time::sleep(idle / 2).await;
     assert_eq!(
-        saves_sent(&h, &before),
+        h.bodies_sent(&before),
         0,
         "the idle time counts from the last WRITE's finish"
     );
@@ -190,8 +158,8 @@ async fn nfs_idle_timer_counts_from_the_last_write_finishing() {
 async fn nfs_write_during_an_idle_close_is_saved_too() {
     let h = Harness::nfs().await;
     h.put("/f.txt", "old content").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
-    let id = lookup_path(&mount, "/f.txt").await;
+    let mount = h.nfs_mount(SAVE_IDLE);
+    let id = nfs_lookup_path(&mount, "/f.txt").await;
 
     // The idle close of an edited server file sends the queue and waits for it.
     let hold = h.core.hold_requests(RequestKind::Batch);
@@ -220,8 +188,8 @@ async fn nfs_shutdown_keeps_to_its_deadline_while_an_idle_save_runs() {
     const SLACK: Duration = Duration::from_secs(2);
     let h = Harness::nfs().await;
     h.put("/f.txt", "old content").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
-    let id = lookup_path(&mount, "/f.txt").await;
+    let mount = h.nfs_mount(SAVE_IDLE);
+    let id = nfs_lookup_path(&mount, "/f.txt").await;
 
     // The idle close's save waits on the held batch.
     let hold = h.core.hold_requests(RequestKind::Batch);
@@ -241,35 +209,35 @@ async fn nfs_shutdown_keeps_to_its_deadline_while_an_idle_save_runs() {
 async fn nfs_save_happens_before_rename() {
     let h = Harness::nfs().await;
     h.put("/repo/index", "old index").await;
-    let mount = nfs_mount(&h, NO_IDLE_CLOSE);
-    let repo = lookup_path(&mount, "/repo").await;
+    let mount = h.nfs_mount(NO_IDLE_CLOSE);
+    let repo = nfs_lookup_path(&mount, "/repo").await;
 
     let lock = create(&mount, repo, "index.lock", CreateHow::Exclusive).await;
     mount.write(lock, 0, b"new index content").await.unwrap();
     mount
-        .rename(repo, &name("index.lock"), repo, &name("index"))
+        .rename(repo, &nfs_name("index.lock"), repo, &nfs_name("index"))
         .await
         .unwrap();
     h.settle().await;
 
     assert_eq!(h.server_bytes("/repo/index").await, b"new index content");
     assert!(h.server_lacks("/repo/index.lock").await);
-    let index = lookup_path(&mount, "/repo/index").await;
+    let index = nfs_lookup_path(&mount, "/repo/index").await;
     assert_eq!(read(&mount, index).await, b"new index content");
 }
 
 #[tokio::test]
 async fn nfs_folder_rename_saves_the_files_written_below_it() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, NO_IDLE_CLOSE);
+    let mount = h.nfs_mount(NO_IDLE_CLOSE);
     let root = mount.root_dir();
-    let (dir, _) = mount.mkdir(root, &name("dir")).await.unwrap();
-    let (sub, _) = mount.mkdir(dir, &name("sub")).await.unwrap();
+    let (dir, _) = mount.mkdir(root, &nfs_name("dir")).await.unwrap();
+    let (sub, _) = mount.mkdir(dir, &nfs_name("sub")).await.unwrap();
     let file = create(&mount, sub, "f.txt", unchecked()).await;
     mount.write(file, 0, b"written below").await.unwrap();
 
     mount
-        .rename(root, &name("dir"), root, &name("moved"))
+        .rename(root, &nfs_name("dir"), root, &nfs_name("moved"))
         .await
         .unwrap();
     h.settle().await;
@@ -283,15 +251,15 @@ async fn nfs_rename_over_a_file_with_a_session_does_not_upload_the_target() {
     const TARGET_EDIT: &[u8] = b"an edit of the replaced file, 41 bytes...";
     let h = Harness::nfs().await;
     h.put("/t.txt", "target").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let root = mount.root_dir();
-    let target = lookup_path(&mount, "/t.txt").await;
+    let target = nfs_lookup_path(&mount, "/t.txt").await;
     mount.write(target, 0, TARGET_EDIT).await.unwrap();
     let source = create(&mount, root, "s.txt", unchecked()).await;
     mount.write(source, 0, b"source").await.unwrap();
 
     mount
-        .rename(root, &name("s.txt"), root, &name("t.txt"))
+        .rename(root, &nfs_name("s.txt"), root, &nfs_name("t.txt"))
         .await
         .unwrap();
     tokio::time::sleep(PAST_SAVE_IDLE).await;
@@ -313,21 +281,21 @@ async fn nfs_rename_over_a_file_with_a_session_does_not_upload_the_target() {
 async fn nfs_rename_over_a_read_file_serves_the_new_content() {
     let h = Harness::nfs().await;
     h.put("/target.txt", "old content").await;
-    let mount = nfs_mount(&h, NO_IDLE_CLOSE);
+    let mount = h.nfs_mount(NO_IDLE_CLOSE);
     let root = mount.root_dir();
-    let old = lookup_path(&mount, "/target.txt").await;
+    let old = nfs_lookup_path(&mount, "/target.txt").await;
     assert_eq!(read(&mount, old).await, b"old content");
 
     let tmp = create(&mount, root, "tmp.txt", unchecked()).await;
     mount.write(tmp, 0, b"new content!").await.unwrap();
     mount
-        .rename(root, &name("tmp.txt"), root, &name("target.txt"))
+        .rename(root, &nfs_name("tmp.txt"), root, &nfs_name("target.txt"))
         .await
         .unwrap();
     h.settle().await;
 
     assert_eq!(h.server_bytes("/target.txt").await, b"new content!");
-    let new = lookup_path(&mount, "/target.txt").await;
+    let new = nfs_lookup_path(&mount, "/target.txt").await;
     assert_ne!(new, old, "the name now holds the renamed file");
     assert_eq!(read(&mount, new).await, b"new content!");
     assert_eq!(
@@ -344,18 +312,18 @@ async fn nfs_rename_over_a_read_file_serves_the_new_content() {
 #[tokio::test]
 async fn nfs_remove_with_a_session_uploads_nothing() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let root = mount.root_dir();
     let before = h.counts();
 
     let id = create(&mount, root, "gone.txt", unchecked()).await;
     mount.write(id, 0, b"never saved").await.unwrap();
-    mount.remove(root, &name("gone.txt")).await.unwrap();
+    mount.remove(root, &nfs_name("gone.txt")).await.unwrap();
     tokio::time::sleep(PAST_SAVE_IDLE).await;
     h.settle().await;
 
     assert!(h.server_lacks("/gone.txt").await);
-    assert_eq!(saves_sent(&h, &before), 0);
+    assert_eq!(h.bodies_sent(&before), 0);
     assert!(!mount.sessions().has_write_session(Ino(id)));
     assert_eq!(mount.getattr(id).await.err(), Some(nfsstat3::NFS3ERR_STALE));
 }
@@ -366,18 +334,26 @@ async fn nfs_deleted_open_file_never_uploads() {
     const WRITTEN: &[u8] = b"written after the delete";
     let h = Harness::nfs().await;
     h.put("/work/tmp.bin", ORIGINAL.to_vec()).await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
-    let work = lookup_path(&mount, "/work").await;
-    let id = lookup_path(&mount, "/work/tmp.bin").await;
+    let mount = h.nfs_mount(SAVE_IDLE);
+    let work = nfs_lookup_path(&mount, "/work").await;
+    let id = nfs_lookup_path(&mount, "/work/tmp.bin").await;
     assert_eq!(read(&mount, id).await, ORIGINAL);
 
     mount
-        .rename(work, &name("tmp.bin"), work, &name(LINUX_SILLY_NAME))
+        .rename(
+            work,
+            &nfs_name("tmp.bin"),
+            work,
+            &nfs_name(LINUX_SILLY_NAME),
+        )
         .await
         .unwrap();
-    assert_eq!(mount.lookup(work, &name(LINUX_SILLY_NAME)).await, Ok(id));
     assert_eq!(
-        mount.lookup(work, &name("tmp.bin")).await,
+        mount.lookup(work, &nfs_name(LINUX_SILLY_NAME)).await,
+        Ok(id)
+    );
+    assert_eq!(
+        mount.lookup(work, &nfs_name("tmp.bin")).await,
         Err(nfsstat3::NFS3ERR_NOENT)
     );
     h.core.send_queue_and_wait().await.unwrap();
@@ -398,7 +374,10 @@ async fn nfs_deleted_open_file_never_uploads() {
         "no idle close of a held file"
     );
 
-    mount.remove(work, &name(LINUX_SILLY_NAME)).await.unwrap();
+    mount
+        .remove(work, &nfs_name(LINUX_SILLY_NAME))
+        .await
+        .unwrap();
     h.settle().await;
     assert!(h.server_lacks("/work/tmp.bin").await);
     assert!(h.server_lacks(&format!("/work/{LINUX_SILLY_NAME}")).await);
@@ -413,13 +392,13 @@ async fn nfs_deleted_open_file_never_uploads() {
 #[tokio::test]
 async fn nfs_deleted_open_local_only_file_reads_its_writes() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let root = mount.root_dir();
     let id = create(&mount, root, "._doc", unchecked()).await;
     mount.write(id, 0, b"finder info").await.unwrap();
 
     mount
-        .rename(root, &name("._doc"), root, &name(MACOS_SILLY_NAME))
+        .rename(root, &nfs_name("._doc"), root, &nfs_name(MACOS_SILLY_NAME))
         .await
         .unwrap();
     mount.write(id, 0, b"FINDER").await.unwrap();
@@ -427,7 +406,10 @@ async fn nfs_deleted_open_local_only_file_reads_its_writes() {
     tokio::time::sleep(PAST_SAVE_IDLE).await;
     assert_eq!(read(&mount, id).await, b"FINDER info");
 
-    mount.remove(root, &name(MACOS_SILLY_NAME)).await.unwrap();
+    mount
+        .remove(root, &nfs_name(MACOS_SILLY_NAME))
+        .await
+        .unwrap();
     assert_eq!(mount.getattr(id).await.err(), Some(nfsstat3::NFS3ERR_STALE));
 }
 
@@ -437,13 +419,18 @@ async fn nfs_deleted_open_local_only_file_reads_its_writes() {
 async fn nfs_deleted_open_server_entry_with_a_local_only_name_keeps_its_read_session() {
     let h = Harness::nfs().await;
     h.put("/.DS_Store", "stored by an API user").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let root = mount.root_dir();
-    let id = lookup_path(&mount, "/.DS_Store").await;
+    let id = nfs_lookup_path(&mount, "/.DS_Store").await;
     assert_eq!(read(&mount, id).await, b"stored by an API user");
 
     mount
-        .rename(root, &name(".DS_Store"), root, &name(MACOS_SILLY_NAME))
+        .rename(
+            root,
+            &nfs_name(".DS_Store"),
+            root,
+            &nfs_name(MACOS_SILLY_NAME),
+        )
         .await
         .unwrap();
     h.settle().await;
@@ -459,7 +446,10 @@ async fn nfs_deleted_open_server_entry_with_a_local_only_name_keeps_its_read_ses
         Some(nfsstat3::NFS3ERR_PERM)
     );
 
-    mount.remove(root, &name(MACOS_SILLY_NAME)).await.unwrap();
+    mount
+        .remove(root, &nfs_name(MACOS_SILLY_NAME))
+        .await
+        .unwrap();
     assert_eq!(mount.getattr(id).await.err(), Some(nfsstat3::NFS3ERR_STALE));
 }
 
@@ -469,25 +459,28 @@ async fn nfs_deleted_open_server_entry_with_a_local_only_name_keeps_its_read_ses
 async fn nfs_held_file_in_a_removed_folder_is_released() {
     let h = Harness::nfs().await;
     h.put("/dir/log.txt", "log").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let root = mount.root_dir();
-    let dir = lookup_path(&mount, "/dir").await;
-    let id = lookup_path(&mount, "/dir/log.txt").await;
+    let dir = nfs_lookup_path(&mount, "/dir").await;
+    let id = nfs_lookup_path(&mount, "/dir/log.txt").await;
     mount.write(id, 3, b" more").await.unwrap();
 
     mount
-        .rename(dir, &name("log.txt"), dir, &name(LINUX_SILLY_NAME))
+        .rename(dir, &nfs_name("log.txt"), dir, &nfs_name(LINUX_SILLY_NAME))
         .await
         .unwrap();
     h.settle().await;
-    mount.remove(root, &name("dir")).await.unwrap();
+    mount.remove(root, &nfs_name("dir")).await.unwrap();
     h.settle().await;
     assert_eq!(
         mount.getattr(dir).await.err(),
         Some(nfsstat3::NFS3ERR_STALE)
     );
 
-    mount.remove(dir, &name(LINUX_SILLY_NAME)).await.unwrap();
+    mount
+        .remove(dir, &nfs_name(LINUX_SILLY_NAME))
+        .await
+        .unwrap();
     assert!(!mount.sessions().has_write_session(Ino(id)));
     assert_eq!(mount.getattr(id).await.err(), Some(nfsstat3::NFS3ERR_STALE));
     assert!(h.server_lacks("/dir").await);
@@ -498,8 +491,8 @@ async fn nfs_held_file_in_a_removed_folder_is_released() {
 async fn nfs_write_past_freshness_makes_no_request() {
     let h = Harness::nfs_with(short_freshness).await;
     h.put("/f.txt", "0123456789").await;
-    let mount = nfs_mount(&h, NO_IDLE_CLOSE);
-    let id = lookup_path(&mount, "/f.txt").await;
+    let mount = h.nfs_mount(NO_IDLE_CLOSE);
+    let id = nfs_lookup_path(&mount, "/f.txt").await;
     mount.write(id, 0, b"a").await.unwrap();
     tokio::time::sleep(PAST_FRESHNESS).await;
 
@@ -528,7 +521,7 @@ async fn nfs_write_past_freshness_makes_no_request() {
 #[tokio::test]
 async fn nfs_refused_save_at_an_idle_close_names_its_cause() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     // Larger than a batch carries: saved by a direct upload, whose answer `flush` returns.
     let content = vec![b'x'; DEFAULT_INLINE_MAX_BYTES + 1];
     h.core.refuse_next(
@@ -552,8 +545,8 @@ async fn nfs_refused_save_at_an_idle_close_names_its_cause() {
 async fn nfs_write_over_a_newer_save_is_refused() {
     let h = Harness::nfs_with(short_freshness).await;
     h.put("/shared.txt", "version one").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
-    let id = lookup_path(&mount, "/shared.txt").await;
+    let mount = h.nfs_mount(SAVE_IDLE);
+    let id = nfs_lookup_path(&mount, "/shared.txt").await;
     assert_eq!(read(&mount, id).await, b"version one");
 
     h.put("/shared.txt", "VERSION TWO, saved elsewhere").await;
@@ -572,8 +565,8 @@ async fn nfs_write_over_a_newer_save_is_refused() {
 async fn nfs_read_write_read_returns_the_written_bytes() {
     let h = Harness::nfs().await;
     h.put("/rw.txt", "hello world").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
-    let id = lookup_path(&mount, "/rw.txt").await;
+    let mount = h.nfs_mount(SAVE_IDLE);
+    let id = nfs_lookup_path(&mount, "/rw.txt").await;
 
     assert_eq!(read(&mount, id).await, b"hello world");
     mount.write(id, 6, b"WORLD").await.unwrap();
@@ -589,14 +582,14 @@ async fn nfs_read_write_read_returns_the_written_bytes() {
 #[tokio::test]
 async fn nfs_unchecked_create_of_a_new_name() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let (id, attr) = mount
-        .create(mount.root_dir(), &name("new.txt"), unchecked())
+        .create(mount.root_dir(), &nfs_name("new.txt"), unchecked())
         .await
         .unwrap();
     assert_eq!(attr.size, 0);
     assert!(matches!(attr.ftype, ftype3::NF3REG));
-    assert_eq!(lookup_path(&mount, "/new.txt").await, id);
+    assert_eq!(nfs_lookup_path(&mount, "/new.txt").await, id);
 
     tokio::time::sleep(PAST_SAVE_IDLE).await;
     h.settle().await;
@@ -611,11 +604,11 @@ async fn nfs_unchecked_create_of_a_new_name() {
 async fn nfs_unchecked_create_of_an_existing_file_keeps_its_content() {
     let h = Harness::nfs().await;
     h.put("/keep.txt", "content").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
-    let existing = lookup_path(&mount, "/keep.txt").await;
+    let mount = h.nfs_mount(SAVE_IDLE);
+    let existing = nfs_lookup_path(&mount, "/keep.txt").await;
 
     let (id, attr) = mount
-        .create(mount.root_dir(), &name("keep.txt"), unchecked())
+        .create(mount.root_dir(), &nfs_name("keep.txt"), unchecked())
         .await
         .unwrap();
     assert_eq!(id, existing);
@@ -630,7 +623,7 @@ async fn nfs_unchecked_create_of_an_existing_file_keeps_its_content() {
 async fn nfs_unchecked_create_with_size_zero_cuts_it() {
     let h = Harness::nfs().await;
     h.put("/cut.txt", "content").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let size_zero = sattr3 {
         size: set_size3::size(0),
         ..sattr3::default()
@@ -639,7 +632,7 @@ async fn nfs_unchecked_create_with_size_zero_cuts_it() {
     let (_, attr) = mount
         .create(
             mount.root_dir(),
-            &name("cut.txt"),
+            &nfs_name("cut.txt"),
             CreateHow::Unchecked(size_zero),
         )
         .await
@@ -652,11 +645,11 @@ async fn nfs_unchecked_create_with_size_zero_cuts_it() {
 async fn nfs_guarded_create_of_an_existing_name_is_exist() {
     let h = Harness::nfs().await;
     h.put("/taken.txt", "content").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let created = mount
         .create(
             mount.root_dir(),
-            &name("taken.txt"),
+            &nfs_name("taken.txt"),
             CreateHow::Guarded(sattr3::default()),
         )
         .await;
@@ -667,9 +660,13 @@ async fn nfs_guarded_create_of_an_existing_name_is_exist() {
 async fn nfs_exclusive_create_of_an_existing_name_is_exist() {
     let h = Harness::nfs().await;
     h.put("/taken.txt", "content").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let created = mount
-        .create(mount.root_dir(), &name("taken.txt"), CreateHow::Exclusive)
+        .create(
+            mount.root_dir(),
+            &nfs_name("taken.txt"),
+            CreateHow::Exclusive,
+        )
         .await;
     assert_eq!(created.err(), Some(nfsstat3::NFS3ERR_EXIST));
     assert_eq!(h.server_bytes("/taken.txt").await, b"content");
@@ -679,13 +676,13 @@ async fn nfs_exclusive_create_of_an_existing_name_is_exist() {
 async fn nfs_create_over_a_folder_is_exist() {
     let h = Harness::nfs().await;
     h.put("/dir/x.txt", "x").await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     for how in [
         unchecked(),
         CreateHow::Guarded(sattr3::default()),
         CreateHow::Exclusive,
     ] {
-        let created = mount.create(mount.root_dir(), &name("dir"), how).await;
+        let created = mount.create(mount.root_dir(), &nfs_name("dir"), how).await;
         assert_eq!(created.err(), Some(nfsstat3::NFS3ERR_EXIST));
     }
 }
@@ -693,7 +690,7 @@ async fn nfs_create_over_a_folder_is_exist() {
 #[tokio::test]
 async fn nfs_exclusive_create_of_a_lock_file_claims_it_at_once() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, NO_IDLE_CLOSE);
+    let mount = h.nfs_mount(NO_IDLE_CLOSE);
     create(&mount, mount.root_dir(), "a.lock", CreateHow::Exclusive).await;
     assert!(
         !h.server_lacks("/a.lock").await,
@@ -704,7 +701,7 @@ async fn nfs_exclusive_create_of_a_lock_file_claims_it_at_once() {
 #[tokio::test]
 async fn nfs_setattr_mode_0444_is_accepted() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let id = create(&mount, mount.root_dir(), "object", unchecked()).await;
     mount.write(id, 0, b"git object").await.unwrap();
     let read_only_mode = sattr3 {
@@ -720,10 +717,15 @@ async fn nfs_setattr_mode_0444_is_accepted() {
 #[tokio::test]
 async fn nfs_symlink_is_perm() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h, SAVE_IDLE);
+    let mount = h.nfs_mount(SAVE_IDLE);
     let target: nfspath3 = b"elsewhere".as_slice().into();
     let made = mount
-        .symlink(mount.root_dir(), &name("link"), &target, &sattr3::default())
+        .symlink(
+            mount.root_dir(),
+            &nfs_name("link"),
+            &target,
+            &sattr3::default(),
+        )
         .await;
     assert_eq!(made.err(), Some(nfsstat3::NFS3ERR_PERM));
 }
@@ -733,8 +735,8 @@ async fn nfs_shutdown_saves_queued_and_open_files() {
     let h = Harness::nfs_with(|config| config.group_commit_window = NO_IDLE_CLOSE).await;
     // One mount closes its file soon (its save waits in the queue); the other keeps its
     // file open. Both serve one core.
-    let closing = nfs_mount(&h, SAVE_IDLE);
-    let keeping = nfs_mount(&h, NO_IDLE_CLOSE);
+    let closing = h.nfs_mount(SAVE_IDLE);
+    let keeping = h.nfs_mount(NO_IDLE_CLOSE);
     let root = closing.root_dir();
     let queued = create(&closing, root, "queued.txt", unchecked()).await;
     closing.write(queued, 0, b"queued").await.unwrap();

@@ -5,7 +5,9 @@ use crate::common;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use common::{Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, p, short_freshness};
+use common::{
+    Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, nfs_lookup_path, p, short_freshness, wait_for,
+};
 use mindmount_mount::attr::{Ino, ROOT_INO, STATUS_FILE_INO};
 use mindmount_mount::feed::FeedTask;
 use mindmount_mount::nfs::NfsMount;
@@ -23,18 +25,6 @@ const KEPT_OF_A_CUT_REPLY: usize = 7;
 /// The idle time of the tests that wait for a listing snapshot to expire.
 const SHORT_IDLE: Duration = Duration::from_millis(100);
 const PAST_SHORT_IDLE: Duration = Duration::from_millis(400);
-
-fn nfs_mount(h: &Harness) -> NfsMount {
-    NfsMount::new(h.core.clone(), DEFAULT_NFS_SAVE_IDLE)
-}
-
-async fn lookup_path(mount: &NfsMount, path: &str) -> fileid3 {
-    let mut id = mount.root_dir();
-    for name in p(path).segments() {
-        id = mount.lookup(id, &name.as_bytes().into()).await.unwrap();
-    }
-    id
-}
 
 fn file_names(count: usize) -> Vec<String> {
     (0..count).map(|index| format!("f{index:05}.txt")).collect()
@@ -124,10 +114,10 @@ async fn read_all(mount: &NfsMount, id: fileid3, chunk: u32) -> (Vec<u8>, usize)
 async fn nfs_lookup_and_getattr_match_the_core() {
     let h = Harness::nfs().await;
     h.put("/docs/a.md", "hello").await;
-    let mount = nfs_mount(&h);
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
     assert_eq!(mount.root_dir(), ROOT_INO.0);
 
-    let id = lookup_path(&mount, "/docs/a.md").await;
+    let id = nfs_lookup_path(&mount, "/docs/a.md").await;
     let ino = h.ino("/docs/a.md").await;
     assert_eq!(id, ino.0, "the file id is the core's inode number");
     let attr = mount.getattr(id).await.unwrap();
@@ -141,7 +131,7 @@ async fn nfs_lookup_and_getattr_match_the_core() {
     assert_eq!(attr.mtime.seconds, expected.mtime.seconds);
     assert!(matches!(attr.ftype, ftype3::NF3REG));
 
-    let docs = lookup_path(&mount, "/docs").await;
+    let docs = nfs_lookup_path(&mount, "/docs").await;
     let folder = mount.getattr(docs).await.unwrap();
     assert!(matches!(folder.ftype, ftype3::NF3DIR));
     assert_eq!(folder.nlink, 2);
@@ -164,8 +154,8 @@ async fn nfs_lookup_and_getattr_match_the_core() {
 async fn nfs_listing_larger_than_a_page_is_complete() {
     let h = Harness::nfs().await;
     let names = seed_big_folder(&h).await;
-    let mount = nfs_mount(&h);
-    let big = lookup_path(&mount, "/big").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let big = nfs_lookup_path(&mount, "/big").await;
 
     let first = page(&mount, big, 0, cookieverf3::default()).await;
     assert_ne!(
@@ -182,8 +172,8 @@ async fn nfs_listing_larger_than_a_page_is_complete() {
 async fn nfs_listing_survives_short_replies() {
     let h = Harness::nfs().await;
     let names = seed_big_folder(&h).await;
-    let mount = nfs_mount(&h);
-    let big = lookup_path(&mount, "/big").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let big = nfs_lookup_path(&mount, "/big").await;
 
     let mut listed = Vec::new();
     let (mut cookie, mut verifier) = (0, cookieverf3::default());
@@ -214,8 +204,8 @@ async fn nfs_two_listings_of_one_folder_do_not_mix() {
             .collect(),
     )
     .await;
-    let mount = nfs_mount(&h);
-    let two = lookup_path(&mount, "/two").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let two = nfs_lookup_path(&mount, "/two").await;
 
     let first_a = page(&mount, two, 0, cookieverf3::default()).await;
     h.write_file("/two/a-new.txt", b"new").await.unwrap();
@@ -239,8 +229,8 @@ async fn nfs_two_listings_of_one_folder_do_not_mix() {
 async fn nfs_listing_keeps_its_snapshot_through_a_cut_last_page() {
     let h = Harness::nfs().await;
     let names = seed_big_folder(&h).await;
-    let mount = nfs_mount(&h);
-    let big = lookup_path(&mount, "/big").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let big = nfs_lookup_path(&mount, "/big").await;
 
     let mut listed = Vec::new();
     let (mut cookie, mut verifier) = (0, cookieverf3::default());
@@ -271,8 +261,8 @@ async fn nfs_listing_keeps_its_snapshot_through_a_cut_last_page() {
 async fn nfs_listing_resumes_after_its_snapshot_expired() {
     let h = Harness::nfs().await;
     let names = seed_big_folder(&h).await;
-    let mount = NfsMount::new(h.core.clone(), SHORT_IDLE);
-    let big = lookup_path(&mount, "/big").await;
+    let mount = h.nfs_mount(SHORT_IDLE);
+    let big = nfs_lookup_path(&mount, "/big").await;
 
     let first = page(&mount, big, 0, cookieverf3::default()).await;
     tokio::time::sleep(PAST_SHORT_IDLE).await;
@@ -291,8 +281,8 @@ async fn nfs_listing_resumes_after_its_snapshot_expired() {
 async fn nfs_listing_resumes_after_its_cookie_entry_was_deleted() {
     let h = Harness::nfs().await;
     let names = seed_big_folder(&h).await;
-    let mount = nfs_mount(&h);
-    let big = lookup_path(&mount, "/big").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let big = nfs_lookup_path(&mount, "/big").await;
 
     let first = page(&mount, big, 0, cookieverf3::default()).await;
     let last_name = first.names.last().unwrap().clone();
@@ -309,8 +299,8 @@ async fn nfs_listing_resumes_after_its_cookie_entry_was_deleted() {
 async fn nfs_read_session_returns_new_bytes_after_a_change_elsewhere() {
     let h = Harness::nfs_with(short_freshness).await;
     h.put("/notes.txt", "first").await;
-    let mount = nfs_mount(&h);
-    let id = lookup_path(&mount, "/notes.txt").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let id = nfs_lookup_path(&mount, "/notes.txt").await;
     assert_eq!(
         mount.read(id, 0, 4096).await.unwrap(),
         (b"first".to_vec(), true)
@@ -335,8 +325,8 @@ async fn nfs_sequential_read_of_a_large_file_keeps_one_session() {
     let h = Harness::nfs_with(large).await;
     let data = crate::read_large::pattern(4 * MIB, 0);
     h.put("/big.bin", data.clone()).await;
-    let mount = nfs_mount(&h);
-    let id = lookup_path(&mount, "/big.bin").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let id = nfs_lookup_path(&mount, "/big.bin").await;
 
     let (read, reads) = read_all(&mount, id, 128 * 1024).await;
     assert_eq!(read, data);
@@ -347,7 +337,7 @@ async fn nfs_sequential_read_of_a_large_file_keeps_one_session() {
 #[tokio::test]
 async fn nfs_status_file_size_matches_its_bytes() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h);
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
     let size = mount.getattr(STATUS_FILE_INO.0).await.unwrap().size;
     // A request changes the status file's request counts between GETATTR and READ.
     assert!(matches!(
@@ -366,7 +356,7 @@ async fn nfs_status_file_size_matches_its_bytes() {
 async fn nfs_virtual_file_read_in_parts_is_one_rendering() {
     const PART: u32 = 64;
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h);
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
     let size = mount.getattr(STATUS_FILE_INO.0).await.unwrap().size;
     let mut text = Vec::new();
     loop {
@@ -394,7 +384,7 @@ async fn nfs_virtual_file_read_in_parts_is_one_rendering() {
 #[tokio::test]
 async fn nfs_unknown_file_id_is_stale() {
     let h = Harness::nfs().await;
-    let mount = nfs_mount(&h);
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
     let unknown: fileid3 = 999_999;
     let stale = Err(nfsstat3::NFS3ERR_STALE);
     assert_eq!(mount.getattr(unknown).await.map(|_| ()), stale);
@@ -417,9 +407,9 @@ async fn nfs_removed_file_id_is_stale() {
     let h = Harness::nfs_with(short_freshness).await;
     h.put("/gone.txt", "bye").await;
     h.put("/elsewhere.txt", "bye").await;
-    let mount = nfs_mount(&h);
-    let gone = lookup_path(&mount, "/gone.txt").await;
-    let elsewhere = lookup_path(&mount, "/elsewhere.txt").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let gone = nfs_lookup_path(&mount, "/gone.txt").await;
+    let elsewhere = nfs_lookup_path(&mount, "/elsewhere.txt").await;
     assert_eq!(
         mount.read(gone, 0, 10).await.unwrap(),
         (b"bye".to_vec(), true)
@@ -448,12 +438,12 @@ async fn nfs_removed_file_id_is_stale() {
 async fn nfs_read_only_mount_reports_read_only_capabilities() {
     let read_only = Harness::nfs_with(|config| config.read_only = true).await;
     assert!(matches!(
-        nfs_mount(&read_only).capabilities(),
+        read_only.nfs_mount(DEFAULT_NFS_SAVE_IDLE).capabilities(),
         VFSCapabilities::ReadOnly
     ));
     let writable = Harness::nfs().await;
     assert!(matches!(
-        nfs_mount(&writable).capabilities(),
+        writable.nfs_mount(DEFAULT_NFS_SAVE_IDLE).capabilities(),
         VFSCapabilities::ReadWrite
     ));
 }
@@ -462,28 +452,16 @@ async fn nfs_read_only_mount_reports_read_only_capabilities() {
 const PAST_A_FOLDER_TICK: Duration = Duration::from_millis(1_100);
 /// How long a test waits for the feed to do what it must before it fails.
 const FEED_LIMIT: Duration = Duration::from_secs(15);
-const POLL: Duration = Duration::from_millis(20);
-
-async fn wait_for(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-    let deadline = std::time::Instant::now() + FEED_LIMIT;
-    while !ready().await {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for {what}"
-        );
-        tokio::time::sleep(POLL).await;
-    }
-}
 
 /// An NFS mount whose feed vouches for `/p` (which holds `/p/a`), and `/p`'s file id.
 async fn vouched_folder() -> (Harness, FeedTask, NfsMount, fileid3) {
     let h = Harness::nfs().await;
     h.put("/p/a", "x").await;
     let feed = h.core.start_feed();
-    let mount = nfs_mount(&h);
-    let folder = lookup_path(&mount, "/p").await;
-    lookup_path(&mount, "/p/a").await;
-    wait_for("the feed to vouch for /p", async || {
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let folder = nfs_lookup_path(&mount, "/p").await;
+    nfs_lookup_path(&mount, "/p/a").await;
+    wait_for("the feed to vouch for /p", FEED_LIMIT, async || {
         h.core.feed_vouch_for_folder(Ino(folder)).is_some()
     })
     .await;
@@ -503,9 +481,9 @@ async fn folder_time(mount: &NfsMount, folder: fileid3) -> (u32, u32) {
 async fn nfs_folder_time_moves_every_second_while_the_feed_does_not_vouch() {
     let h = Harness::nfs().await;
     h.put("/docs/a.md", "hello").await;
-    let mount = nfs_mount(&h);
-    let docs = lookup_path(&mount, "/docs").await;
-    let file = lookup_path(&mount, "/docs/a.md").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let docs = nfs_lookup_path(&mount, "/docs").await;
+    let file = nfs_lookup_path(&mount, "/docs/a.md").await;
 
     let folder_before = mount.getattr(docs).await.unwrap().mtime;
     let root_before = mount.getattr(ROOT_INO.0).await.unwrap().mtime;
@@ -571,7 +549,7 @@ async fn nfs_folder_time_moves_on_a_feed_event_and_the_missed_name_shows() {
     let before = folder_time(&mount, folder).await;
 
     h.put("/p/made-elsewhere.txt", "hi").await;
-    wait_for("the folder's time to move", async || {
+    wait_for("the folder's time to move", FEED_LIMIT, async || {
         folder_time(&mount, folder).await != before
     })
     .await;
@@ -584,8 +562,8 @@ async fn nfs_folder_time_moves_on_a_feed_event_and_the_missed_name_shows() {
 async fn nfs_folder_time_moves_when_a_fresh_listing_differs() {
     let h = Harness::nfs().await;
     h.put("/p/a", "x").await;
-    let mount = nfs_mount(&h);
-    let folder = lookup_path(&mount, "/p").await;
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
+    let folder = nfs_lookup_path(&mount, "/p").await;
     list_from(&mount, folder, 0, cookieverf3::default()).await;
     let listed = h.core.names_changed_at(Ino(folder));
 
@@ -610,9 +588,9 @@ async fn nfs_folder_time_moves_when_a_fresh_listing_differs() {
 async fn nfs_folder_time_never_goes_back_after_a_rename() {
     let (h, _feed, mount, folder) = vouched_folder().await;
     h.put("/p/sub/f", "x").await;
-    let sub = lookup_path(&mount, "/p/sub").await;
+    let sub = nfs_lookup_path(&mount, "/p/sub").await;
     list_from(&mount, sub, 0, cookieverf3::default()).await;
-    wait_for("the feed to vouch for /p/sub", async || {
+    wait_for("the feed to vouch for /p/sub", FEED_LIMIT, async || {
         h.core.feed_vouch_for_folder(Ino(sub)).is_some()
     })
     .await;
@@ -631,8 +609,8 @@ async fn nfs_folder_time_never_goes_back_after_a_rename() {
         folder_time(&mount, sub).await >= before,
         "right after the rename"
     );
-    lookup_path(&mount, "/p/moved/f").await;
-    wait_for("the feed to vouch for /p/moved", async || {
+    nfs_lookup_path(&mount, "/p/moved/f").await;
+    wait_for("the feed to vouch for /p/moved", FEED_LIMIT, async || {
         h.core.feed_vouch_for_folder(Ino(sub)).is_some()
     })
     .await;

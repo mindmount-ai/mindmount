@@ -89,3 +89,27 @@ impl Signals for TerminationSignals {
         }
     }
 }
+
+/// Test fakes both runners' shutdown tests use.
+#[cfg(test)]
+pub(crate) mod fakes {
+    use super::*;
+
+    /// A core whose save never finishes: the server is gone and the deadline is far away.
+    pub(crate) struct HangingCore;
+
+    impl ShutdownCore for HangingCore {
+        async fn shutdown(&self, _deadline: Duration) -> ShutdownReport {
+            std::future::pending().await
+        }
+    }
+
+    /// A runtime whose clock moves only when every task waits, so no real time passes.
+    pub(crate) fn paused_clock() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+}

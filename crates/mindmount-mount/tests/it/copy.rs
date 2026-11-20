@@ -12,7 +12,7 @@ use common::{Harness, p, truncate_mode, wait_until};
 use mindmount_mount::OpenMode;
 use mindmount_mount::attr::{Fh, Ino, ROOT_INO};
 use mindmount_mount::errno::Errno;
-use mindmount_mount::remote::{RequestCounts, RequestKind};
+use mindmount_mount::remote::RequestKind;
 use mindmount_proto::error::{ApiError, ErrorCode};
 use mindmount_proto::ids::Version;
 
@@ -97,12 +97,6 @@ async fn close_both(h: &Harness, source: Open, dest: Open) {
     h.settle().await;
 }
 
-/// Requests since `before` that carry file bytes: puts, deltas and batches.
-fn bodies_sent(h: &Harness, before: &RequestCounts) -> u64 {
-    let used = h.counts().since(before);
-    used[RequestKind::Put] + used[RequestKind::Patch] + used[RequestKind::Batch]
-}
-
 fn not_found() -> ApiError {
     ApiError {
         code: ErrorCode::NotFound,
@@ -179,7 +173,7 @@ async fn cp_to_a_new_path_then_release_keeps_the_copy() {
     close_both(&h, source, dest).await;
 
     assert_eq!(h.server_bytes("/dst").await, b"small source");
-    assert_eq!(bodies_sent(&h, &before), 0, "no request with a body");
+    assert_eq!(h.bodies_sent(&before), 0, "no request with a body");
     assert_eq!(h.counts().since(&before)[RequestKind::Copy], 1);
     assert!(h.status_text().await.contains("queued: 0\n"));
     assert_eq!(h.read_file("/dst").await.unwrap(), b"small source");
@@ -206,11 +200,7 @@ async fn cp_over_an_existing_file_with_a_pending_truncate_copies() {
         Some(Version::new(2)),
         "the copy replaced version 1"
     );
-    assert_eq!(
-        bodies_sent(&h, &before),
-        0,
-        "the pending truncate is dropped"
-    );
+    assert_eq!(h.bodies_sent(&before), 0, "the pending truncate is dropped");
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
         "{}",
@@ -461,7 +451,7 @@ async fn an_unknown_copy_outcome_is_eio_and_release_saves_nothing() {
     assert!(has_save_line(&h, "/dst"), "{}", h.core.error_log_text());
     close_after_failure(&h, source, dest).await;
 
-    assert_eq!(bodies_sent(&h, &before), 0, "nothing saved over the copy");
+    assert_eq!(h.bodies_sent(&before), 0, "nothing saved over the copy");
     assert!(h.server_lacks("/dst").await);
     assert_eq!(h.try_ino("/dst").await, Ok(None), "stat matches the server");
 }
@@ -486,7 +476,7 @@ async fn a_lost_copy_answer_keeps_what_landed() {
     assert!(has_save_line(&h, "/dst"), "{}", h.core.error_log_text());
     close_after_failure(&h, source, dest).await;
 
-    assert_eq!(bodies_sent(&h, &before), 0, "nothing saved over the copy");
+    assert_eq!(h.bodies_sent(&before), 0, "nothing saved over the copy");
     assert_eq!(h.server_bytes("/dst").await, b"source");
     let ino = h.ino("/dst").await;
     assert_eq!(
@@ -512,5 +502,5 @@ async fn a_copy_answer_that_cannot_be_read_is_eio() {
     assert_eq!(answer, Err(Errno::EIO));
     assert!(has_save_line(&h, "/dst"), "{}", h.core.error_log_text());
     close_after_failure(&h, source, dest).await;
-    assert_eq!(bodies_sent(&h, &before), 0, "nothing saved over the copy");
+    assert_eq!(h.bodies_sent(&before), 0, "nothing saved over the copy");
 }

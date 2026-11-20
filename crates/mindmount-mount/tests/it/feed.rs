@@ -9,7 +9,9 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Harness, PAST_DEFAULT_FRESHNESS, is_found, is_missing, p, unreachable_core};
+use common::{
+    Harness, PAST_DEFAULT_FRESHNESS, is_found, is_missing, p, unreachable_core, wait_for,
+};
 use mindmount_client::ClientError;
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::Ino;
@@ -38,16 +40,8 @@ async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) ->
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
-async fn wait_for(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + FEED_LIMIT;
-    while !ready().await {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(POLL).await;
-    }
-}
-
 async fn wait_connected(h: &Harness) {
-    wait_for("the feed to connect", async || {
+    wait_for("the feed to connect", FEED_LIMIT, async || {
         h.status_text().await.contains("feed: connected\n")
     })
     .await;
@@ -55,7 +49,7 @@ async fn wait_connected(h: &Harness) {
 
 async fn wait_confirmed(h: &Harness, folder: &str) {
     let folder = p(folder);
-    wait_for("the folder's confirmation", async || {
+    wait_for("the folder's confirmation", FEED_LIMIT, async || {
         h.core.feed_confirmed(&folder)
     })
     .await;
@@ -63,7 +57,7 @@ async fn wait_confirmed(h: &Harness, folder: &str) {
 
 /// Waits until a line arrived since `before` lines were received.
 async fn wait_line(h: &Harness, before: u64) {
-    wait_for("a feed line", async || {
+    wait_for("a feed line", FEED_LIMIT, async || {
         h.core.feed_lines_received() > before
     })
     .await;
@@ -632,7 +626,7 @@ async fn ended_link_is_not_subscribed_again_until_its_use_starts_afresh() {
     h.api().delete(&p("/q/f")).await.unwrap();
     h.server.link("/q", "/t", false).await;
     let status = || h.core.feed_folder(&p("/q")).map(|folder| folder.status);
-    wait_for("the subscription to end", async || {
+    wait_for("the subscription to end", FEED_LIMIT, async || {
         status() == Some(FolderStatus::Refused)
     })
     .await;
@@ -644,7 +638,10 @@ async fn ended_link_is_not_subscribed_again_until_its_use_starts_afresh() {
         "not subscribed again"
     );
 
-    wait_for("the idle folder to go", async || status().is_none()).await;
+    wait_for("the idle folder to go", FEED_LIMIT, async || {
+        status().is_none()
+    })
+    .await;
     let _ = h.core.lookup(folder, "x").await;
     assert!(
         status().is_some(),
@@ -675,7 +672,7 @@ async fn ended_access_changed_drops_and_resubscribes_on_use() {
         )
         .await;
     let inner = p("/s/inner");
-    wait_for("the subscription to end", async || {
+    wait_for("the subscription to end", FEED_LIMIT, async || {
         h.core.feed_folder(&inner).is_none()
     })
     .await;
@@ -700,7 +697,7 @@ async fn a_folder_made_here_is_confirmed_at_a_later_use_once_the_server_has_it()
     let made = h.core.mkdir(ROOT_INO, "made").await.unwrap().attr.ino;
     let folder = p("/made");
     assert!(is_missing(&lookup(&h, made, "missing").await));
-    wait_for("the refusal", async || {
+    wait_for("the refusal", FEED_LIMIT, async || {
         matches!(
             h.core.feed_folder(&folder).map(|feed| feed.status),
             Some(FolderStatus::NotVisible { .. })
@@ -940,7 +937,10 @@ async fn reconnect_resubscribes_and_loses_nothing() {
     first_instance.shut_down();
     let lines = h.core.feed_lines_received();
     h.put("/p/f", "second").await;
-    wait_for("the folder on the new connection", async || confirmed_on(2)).await;
+    wait_for("the folder on the new connection", FEED_LIMIT, async || {
+        confirmed_on(2)
+    })
+    .await;
     wait_line(&h, lines).await;
 
     tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
@@ -1047,7 +1047,6 @@ async fn start_over_lists_nothing_by_itself_and_resubscribes_within_a_second() {
 #[tokio::test]
 async fn nfs_folder_time_moves_after_a_start_over_and_the_missed_name_shows() {
     use mindmount_mount::DEFAULT_NFS_SAVE_IDLE;
-    use mindmount_mount::nfs::NfsMount;
     use mindmount_mount::nfs::server::nfs::nfsstat3;
     use mindmount_mount::nfs::server::vfs::NFSFileSystem;
 
@@ -1056,14 +1055,14 @@ async fn nfs_folder_time_moves_after_a_start_over_and_the_missed_name_shows() {
     let mut fake = fake::FakeFeed::start(fake::Script::Auto).await;
     let _feed = h.core.start_feed_with(fake.opener());
     let mut connection = fake.next_connection().await;
-    let mount = NfsMount::new(h.core.clone(), DEFAULT_NFS_SAVE_IDLE);
+    let mount = h.nfs_mount(DEFAULT_NFS_SAVE_IDLE);
     let folder = h.ino("/p").await;
     let missed = b"made-in-the-gap.txt".as_slice().into();
     assert_eq!(
         mount.lookup(folder.0, &missed).await,
         Err(nfsstat3::NFS3ERR_NOENT)
     );
-    wait_for("the feed to vouch for /p", async || {
+    wait_for("the feed to vouch for /p", FEED_LIMIT, async || {
         h.core.feed_vouch_for_folder(folder).is_some()
     })
     .await;
@@ -1074,11 +1073,11 @@ async fn nfs_folder_time_moves_after_a_start_over_and_the_missed_name_shows() {
     });
     // Made during the gap: the fake feed sends no line for it.
     h.put("/p/made-in-the-gap.txt", "y").await;
-    wait_for("the feed to stop vouching", async || {
+    wait_for("the feed to stop vouching", FEED_LIMIT, async || {
         h.core.feed_vouch_for_folder(folder).is_none()
     })
     .await;
-    wait_for("the feed to vouch for /p again", async || {
+    wait_for("the feed to vouch for /p again", FEED_LIMIT, async || {
         h.core.feed_vouch_for_folder(folder).is_some()
     })
     .await;
@@ -1161,7 +1160,7 @@ async fn a_refused_feed_keeps_the_1s_rule() {
     let client = server.client();
     let h = Harness::over(server, client, |_| {});
     let _feed = h.core.start_feed();
-    wait_for("the refusal", async || {
+    wait_for("the refusal", FEED_LIMIT, async || {
         h.status_text().await.contains("feed: refused\n")
     })
     .await;

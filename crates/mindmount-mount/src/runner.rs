@@ -311,6 +311,7 @@ fn detach(mountpoint: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::core::ShutdownReport;
+    use crate::shutdown_order::fakes::{HangingCore, paused_clock};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -331,15 +332,6 @@ mod tests {
         async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
             self.0.borrow_mut().push(Event::Save(deadline));
             ShutdownReport::default()
-        }
-    }
-
-    /// A core whose save never finishes: the server is gone and the deadline is far away.
-    struct HangingCore;
-
-    impl ShutdownCore for HangingCore {
-        async fn shutdown(&self, _deadline: Duration) -> ShutdownReport {
-            std::future::pending().await
         }
     }
 
@@ -379,12 +371,7 @@ mod tests {
             events: events.clone(),
             loop_ends,
         };
-        let paused_clock = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        let outcome = paused_clock.block_on(async {
+        let outcome = paused_clock().block_on(async {
             let deadlines = Deadlines {
                 flush: FLUSH,
                 signalled_at: Instant::now(),
@@ -471,12 +458,7 @@ mod tests {
             events: events.clone(),
             loop_ends: true,
         };
-        let paused_clock = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        let outcome = paused_clock.block_on(async {
+        let outcome = paused_clock().block_on(async {
             let deadlines = Deadlines {
                 flush: FLUSH,
                 signalled_at: Instant::now(),
