@@ -53,6 +53,7 @@ const MOUNT_IN_USE: &str =
 const FIRST_SAVE_PASS: &str = "saved open files";
 const LATE_SAVE_PASS: &str = "saved writes made during the first save pass";
 const FORCED_EXIT: &str = "forced exit: a second signal stopped the shutdown";
+const SERVER_STOPPED: &str = "the NFS server stopped; the mount was unmounted";
 
 /// Checks the mount table at `mountpoint` (spec "The runner", start-up), clears a stale
 /// mount of a dead process, and creates the folder. Returns the mount point as the kernel
@@ -133,6 +134,7 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     });
     match outcome? {
         Outcome::Completed => Ok(()),
+        Outcome::ServerStopped => Err(io::Error::other(SERVER_STOPPED)),
         Outcome::NotListed => Err(io::Error::other(format!(
             "mounted, but the mount table does not list it at {}",
             mountpoint.display()
@@ -150,6 +152,8 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
 enum Outcome {
     /// Every shutdown step ran.
     Completed,
+    /// The NFS server ended on its own; every shutdown step ran after it.
+    ServerStopped,
     /// A second signal cut the shutdown short.
     Forced,
     /// The mount command succeeded but the table never listed the mount where the runner
@@ -185,6 +189,9 @@ trait Mounted {
     async fn force_unmount(&mut self);
     /// Completes once the mount left the mount table.
     async fn left_the_table(&mut self);
+    /// Completes once the mount left the mount table, or the NFS server ended on its own
+    /// (otherwise it ends only at `stop_serving`), and says which.
+    async fn ended(&mut self) -> Ending;
     /// Stops the change feed and the server.
     async fn stop_serving(&mut self);
 }
@@ -260,9 +267,12 @@ enum Ending {
     Signalled,
     /// Someone unmounted it.
     Unmounted,
+    /// The NFS server ended on its own: the mount would answer nothing, so it goes as at
+    /// a signal.
+    ServerEnded,
 }
 
-/// Serves until a signal or an external unmount, then shuts down.
+/// Serves until a signal, an external unmount or the server's end, then shuts down.
 async fn serve_until_stopped(
     core: &impl ShutdownCore,
     mount: &mut impl Mounted,
@@ -271,15 +281,18 @@ async fn serve_until_stopped(
 ) -> Outcome {
     let ending = tokio::select! {
         () = signals.next() => Ending::Signalled,
-        () = mount.left_the_table() => Ending::Unmounted,
+        ending = mount.ended() => ending,
     };
-    shut_down(core, mount, signals, flush, ending).await
+    match shut_down(core, mount, signals, flush, ending).await {
+        Outcome::Completed if ending == Ending::ServerEnded => Outcome::ServerStopped,
+        outcome => outcome,
+    }
 }
 
-/// The shutdown order: unmount (after a signal), save every open file within `flush`, save
-/// what came in meanwhile within what is left of it, stop the feed and the server. A second
-/// signal at any step forces exit; by the last step the mount is gone, so nothing is left
-/// to force.
+/// The shutdown order: unmount (unless someone else did), save every open file within
+/// `flush`, save what came in meanwhile within what is left of it, stop the feed and the
+/// server. A second signal at any step forces exit; by the last step the mount is gone, so
+/// nothing is left to force.
 async fn shut_down(
     core: &impl ShutdownCore,
     mount: &mut impl Mounted,
@@ -287,7 +300,7 @@ async fn shut_down(
     flush: Duration,
     ending: Ending,
 ) -> Outcome {
-    if ending == Ending::Signalled && unmount_unless_forced(mount, signals).await.is_err() {
+    if ending != Ending::Unmounted && unmount_unless_forced(mount, signals).await.is_err() {
         mount.force_unmount().await;
         return Outcome::Forced;
     }
@@ -529,19 +542,8 @@ impl Mounted for LoopbackMount {
         )))
     }
 
-    /// Whether this server's mount is the one at the mount point. An unreadable table
-    /// counts as listed: the runner keeps serving rather than stop under a live mount.
     fn listed(&self) -> bool {
-        match mount_table::read() {
-            Ok(entries) => {
-                mount_table::at_mount_point(&entries, &self.mountpoint)
-                    == AtMountPoint::LoopbackNfs { port: self.port }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "cannot read the mount table");
-                true
-            }
-        }
+        listed(&self.mountpoint, self.port)
     }
 
     async fn unmount(&mut self) -> Unmount {
@@ -573,11 +575,13 @@ impl Mounted for LoopbackMount {
     }
 
     async fn left_the_table(&mut self) {
-        loop {
-            tokio::time::sleep(MOUNT_TABLE_POLL).await;
-            if !self.listed() {
-                return;
-            }
+        left_the_table(&self.mountpoint, self.port).await;
+    }
+
+    async fn ended(&mut self) -> Ending {
+        tokio::select! {
+            () = left_the_table(&self.mountpoint, self.port) => Ending::Unmounted,
+            () = server_ended(&mut self.server) => Ending::ServerEnded,
         }
     }
 
@@ -595,6 +599,43 @@ impl Mounted for LoopbackMount {
                 Err(error) => tracing::error!(%error, "the NFS server task failed"),
             }
         }
+    }
+}
+
+/// Whether this server's mount is the one at the mount point. An unreadable table counts as
+/// listed: the runner keeps serving rather than stop under a live mount.
+fn listed(mountpoint: &Path, port: u16) -> bool {
+    match mount_table::read() {
+        Ok(entries) => {
+            mount_table::at_mount_point(&entries, mountpoint) == AtMountPoint::LoopbackNfs { port }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the mount table");
+            true
+        }
+    }
+}
+
+async fn left_the_table(mountpoint: &Path, port: u16) {
+    loop {
+        tokio::time::sleep(MOUNT_TABLE_POLL).await;
+        if !listed(mountpoint, port) {
+            return;
+        }
+    }
+}
+
+/// Completes once the server task ends, logging why, and takes it; pending without one.
+async fn server_ended(server: &mut Option<JoinHandle<io::Result<()>>>) {
+    let Some(task) = server.as_mut() else {
+        return std::future::pending().await;
+    };
+    let result = task.await;
+    *server = None;
+    match result {
+        Ok(Ok(())) => tracing::error!("the NFS server stopped; unmounting"),
+        Ok(Err(error)) => tracing::error!(%error, "the NFS server failed; unmounting"),
+        Err(error) => tracing::error!(%error, "the NFS server task failed; unmounting"),
     }
 }
 
@@ -684,6 +725,8 @@ mod tests {
         unmount_takes: Duration,
         /// Whether stopping the feed and the server never finishes.
         stop_hangs: bool,
+        /// Whether the server ends on its own.
+        server_ends: bool,
     }
 
     impl FakeMount {
@@ -697,6 +740,7 @@ mod tests {
                 mount_takes: Duration::ZERO,
                 unmount_takes: Duration::ZERO,
                 stop_hangs: false,
+                server_ends: false,
             }
         }
     }
@@ -729,6 +773,14 @@ mod tests {
             if !self.left {
                 std::future::pending::<()>().await;
             }
+        }
+
+        async fn ended(&mut self) -> Ending {
+            if std::mem::take(&mut self.server_ends) {
+                return Ending::ServerEnded;
+            }
+            self.left_the_table().await;
+            Ending::Unmounted
         }
 
         async fn stop_serving(&mut self) {
@@ -809,6 +861,29 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             [Event::Save(FLUSH), Event::Save(FLUSH), Event::Stop]
+        );
+    }
+
+    #[test]
+    fn a_server_that_ends_unmounts_then_saves_then_stops() {
+        let events = Events::default();
+        let core = FakeCore(events.clone());
+        let mut mount = FakeMount {
+            server_ends: true,
+            ..FakeMount::new(&events)
+        };
+        let (_sender, mut signals) = queued_signals(0);
+        let outcome =
+            paused_clock().block_on(serve_until_stopped(&core, &mut mount, &mut signals, FLUSH));
+        assert_eq!(outcome, Outcome::ServerStopped);
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::Unmount,
+                Event::Save(FLUSH),
+                Event::Save(FLUSH),
+                Event::Stop
+            ]
         );
     }
 
