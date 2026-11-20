@@ -1,6 +1,6 @@
 //! The core's attributes as NFSv3 attributes.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mindmount_nfs::nfs::{fattr3, ftype3, nfstime3, specdata3};
 
@@ -10,18 +10,9 @@ use crate::attr::{Attr, Kind};
 const FSID: u64 = 0;
 
 /// As FUSE's `file_attr`: every time is the modification time, a folder has two links and
-/// anything else one, and the file id is the inode number. A folder's time is the current
-/// whole second (see `folder_time`).
+/// anything else one, and the file id is the inode number.
 pub fn fattr_of(attr: &Attr) -> fattr3 {
-    fattr_at(attr, SystemTime::now())
-}
-
-/// `fattr_of` with the clock given.
-fn fattr_at(attr: &Attr, now: SystemTime) -> fattr3 {
-    let time = match attr.kind {
-        Kind::Dir => folder_time(now),
-        Kind::File | Kind::Symlink => nfstime_of(attr.mtime),
-    };
+    let time = nfstime_of(attr.mtime);
     fattr3 {
         ftype: ftype_of(attr.kind),
         mode: u32::from(attr.perm),
@@ -39,16 +30,12 @@ fn fattr_at(attr: &Attr, now: SystemTime) -> fattr3 {
     }
 }
 
-/// The NFS client keeps a folder's names, its "not found" answers and its listing until the
-/// folder's modification time changes, not for `actimeo`; a server folder's time never
-/// changes (folders made through the API have none). So a folder answers with the current
-/// whole second: each time the client checks a folder again after `actimeo` it sees a change
-/// and asks again, as FUSE's 1 s TTL does, and the replies within one second agree.
-fn folder_time(now: SystemTime) -> nfstime3 {
-    nfstime3 {
-        nseconds: 0,
-        ..nfstime_of(now)
-    }
+/// `now` cut to its whole second: the time a folder answers with while the feed does not
+/// vouch for it (spec "What the client caches"). Replies within one second agree, and each
+/// check the client makes after `actimeo` (at least 1 s) sees a new time.
+pub fn whole_second(now: SystemTime) -> SystemTime {
+    let since_epoch = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    UNIX_EPOCH + Duration::from_secs(since_epoch.as_secs())
 }
 
 fn ftype_of(kind: Kind) -> ftype3 {
@@ -71,8 +58,6 @@ fn nfstime_of(time: SystemTime) -> nfstime3 {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::attr::Ino;
 
@@ -101,16 +86,11 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_answers_with_the_current_whole_second() {
+    fn whole_second_drops_the_fraction() {
         let now = UNIX_EPOCH + Duration::new(1_800_000_000, 750_000_000);
-        let nfs = fattr_at(&attr(Kind::Dir), now);
-        for time in [nfs.atime, nfs.mtime, nfs.ctime] {
-            assert_eq!((time.seconds, time.nseconds), (1_800_000_000, 0));
-        }
-        let file = fattr_at(&attr(Kind::File), now);
         assert_eq!(
-            (file.mtime.seconds, file.mtime.nseconds),
-            (1_700_000_000, 5)
+            whole_second(now),
+            UNIX_EPOCH + Duration::from_secs(1_800_000_000)
         );
     }
 

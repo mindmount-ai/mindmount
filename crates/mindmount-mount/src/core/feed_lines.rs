@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use mindmount_proto::feed::Line;
 use mindmount_proto::path::FsPath;
@@ -61,6 +61,7 @@ impl MountCore {
             Line::Entry { path, meta } => self.apply_name_line(path, Some(meta), now),
             Line::Gone { path } => self.apply_name_line(path, None, now),
             Line::Relist { folder } => {
+                self.inner.meta.lock().note_names_changed(folder.clone());
                 feed.state().on_relist(folder, now);
                 self.inner.recent_listings.relist(folder);
                 self.inner.prefetcher.drop_folder(folder, false);
@@ -110,6 +111,10 @@ impl MountCore {
                 (LineAction::Apply, Some(meta)) => cache.put_line(path.clone(), meta.clone(), now),
                 (LineAction::Apply, None) => cache.absent_line(path, now),
                 (LineAction::Drop, _) => {
+                    // The change is not known here, so the folder's names may have changed.
+                    if let Some(parent) = &parent {
+                        cache.note_names_changed(parent.clone());
+                    }
                     cache.invalidate(path);
                     if meta.is_none() {
                         cache.drop_below(path);
@@ -169,6 +174,21 @@ impl MountCore {
             calls.push(KernelCall::Inode(ino));
         }
         calls
+    }
+
+    /// Spec "What the client caches" (NFS): whether every change to the names of folder
+    /// `ino` reaches this mount as a feed line now (`Feed::vouches_for`).
+    pub fn feed_vouches_for_folder(&self, ino: Ino) -> bool {
+        self.path_of(ino)
+            .is_ok_and(|folder| self.inner.feed.vouches_for(&folder, Instant::now()))
+    }
+
+    /// Spec "What the client caches" (NFS): when this mount last saw the names of folder
+    /// `ino` change, through a record or a feed line (`MetaCache::names_changed_at`). This
+    /// mount's own changes show in the folder's time already (`attr_of`).
+    pub fn names_changed_at(&self, ino: Ino) -> Option<SystemTime> {
+        let folder = self.path_of(ino).ok()?;
+        self.inner.meta.lock().names_changed_at(&folder)
     }
 
     /// Test seam: whether the feed confirmed `folder` on its connection.

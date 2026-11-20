@@ -115,6 +115,27 @@ impl Feed {
         }
     }
 
+    /// Whether every change to `folder`'s names reaches this mount as a line at `now`: the
+    /// feed keeps an answer asked now valid, and one `metadata_freshness` has passed since
+    /// the folder's trust cursor, so no answer from before it (which no line would correct)
+    /// is still valid. The NFS backend's folder time rests on it (spec "What the client
+    /// caches").
+    pub fn vouches_for(&self, folder: &FsPath, now: Instant) -> bool {
+        let state = self.state();
+        let Some(feed_folder) = state.folder(folder) else {
+            return false;
+        };
+        if now.saturating_duration_since(feed_folder.trust_cursor_at) < state.freshness() {
+            return false;
+        }
+        let asked_now = RecordFacts {
+            sent_at: now,
+            is_link: false,
+            raced: false,
+        };
+        trust::feed_trust_left(&asked_now, Some(feed_folder), &state, now).is_some()
+    }
+
     /// The mount used `folder` now: its subscription starts or stays (spec "Subscribing").
     pub fn use_folder(&self, folder: &FsPath) {
         self.state().subscribe_on_use(folder, Instant::now());

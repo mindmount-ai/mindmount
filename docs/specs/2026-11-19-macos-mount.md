@@ -377,9 +377,21 @@ the same 1 s freshness and feed trust as on FUSE.
 **What the client caches.** The NFS client keeps attributes and names for `actimeo` (1 s)
 and checks a file's change time at open before using its cached pages (close-to-open). It
 drops a folder's names, its "not found" answers and its listing only when the folder's
-modification time changes, and a server folder's time never does, so a folder answers with
-the current whole second: each check after `actimeo` sees a change (the Linux e2e found a
-name missed once never showing). The
+modification time changes (the Linux e2e found a name missed once never showing). So a
+folder's NFS time is a change time the core keeps:
+- While the feed vouches for the folder (it is confirmed, its connection's last cursor is
+  fresh, and one freshness window has passed since its trust cursor, so no answer from
+  before the cursor is still valid), the folder answers with the later of its own time
+  (which this mount's create, unlink, rename and `mkdir` move) and the last change of its
+  names the core saw: a record that appears, vanishes or becomes another entry (a lookup,
+  a listing or a feed line), a feed line the core could not apply, a relist. The time stays
+  put while nothing changes, so `tar`, `make`, `find -newer`, polling watchers and git's
+  untracked cache see no change that did not happen.
+- Otherwise (the feed is down, or the folder is not confirmed yet) a change elsewhere may
+  not reach the core, so the folder answers with the current whole second: each check after
+  `actimeo` sees a change and the client asks again.
+
+The status folder keeps its own time. FUSE is unchanged: its entries expire by TTL. The
 core's kernel notifications have nothing to call on NFS; the feed still keeps the core's
 own caches fresh and saves requests. A change made elsewhere shows within the feed's delay
 plus the client's attribute cache time; the e2e measures it and the Mac page states the

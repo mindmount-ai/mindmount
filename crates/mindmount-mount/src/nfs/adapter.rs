@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -15,7 +15,7 @@ use mindmount_nfs::nfs::{
 };
 use mindmount_nfs::vfs::{CreateHow, DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 
-use super::attrs::fattr_of;
+use super::attrs::{fattr_of, whole_second};
 use super::errors::{nfsstat_of, nfsstat_of_id};
 use super::listings::Listings;
 use super::sessions::Sessions;
@@ -137,6 +137,36 @@ impl NfsMount {
         }
     }
 
+    /// The NFS attributes of `attr`, a folder's with its folder time.
+    fn fattr(&self, attr: &Attr) -> fattr3 {
+        let mut attr = *attr;
+        if attr.kind == Kind::Dir {
+            attr.mtime = self.folder_time(attr.ino, attr.mtime);
+        }
+        fattr_of(&attr)
+    }
+
+    /// Spec "What the client caches": the NFS client keeps a folder's names, its "not
+    /// found" answers and its listing until the folder's modification time changes, not for
+    /// `actimeo`. While the feed vouches for the folder, every change to its names reaches
+    /// this mount, so the folder answers with the later of its own time (which this mount's
+    /// changes move) and the last change of its names the mount saw: a time that stays put
+    /// while nothing changes, so tools that compare folder times see none. Otherwise the
+    /// mount would not learn of a name the client stopped asking for, so the folder answers
+    /// with the current whole second and the client asks again after each `actimeo`. The
+    /// status folder never changes.
+    fn folder_time(&self, ino: Ino, mtime: SystemTime) -> SystemTime {
+        if VirtualNode::from_ino(ino).is_some() {
+            return mtime;
+        }
+        if !self.core.feed_vouches_for_folder(ino) {
+            return whole_second(SystemTime::now());
+        }
+        self.core
+            .names_changed_at(ino)
+            .map_or(mtime, |changed| changed.max(mtime))
+    }
+
     /// The text a `GETATTR` of a virtual file answers for: a new rendering, unless a read
     /// pass is under way.
     fn rendering_for_getattr(&self, file: VirtualNode) -> Bytes {
@@ -246,7 +276,7 @@ impl NFSFileSystem for NfsMount {
         if let Some(file) = virtual_file(ino) {
             attr.size = self.rendering_for_getattr(file).len() as u64;
         }
-        Ok(fattr_of(&attr))
+        Ok(self.fattr(&attr))
     }
 
     /// The size goes through the file's write session; mode, owner and times are accepted
@@ -260,7 +290,7 @@ impl NFSFileSystem for NfsMount {
             set_size3::size(size) => self.sessions.set_size(ino, size).await,
             set_size3::Void => self.core.getattr(ino).await.map(|entry| entry.attr),
         };
-        Ok(fattr_of(&attr.map_err(nfsstat_of_id)?))
+        Ok(self.fattr(&attr.map_err(nfsstat_of_id)?))
     }
 
     /// A short read is the end of the file: the core fills every read up to the end.
@@ -291,7 +321,7 @@ impl NFSFileSystem for NfsMount {
             .write(ino, offset, Bytes::copy_from_slice(data))
             .await
             .map_err(nfsstat_of_id)?;
-        Ok(fattr_of(&attr))
+        Ok(self.fattr(&attr))
     }
 
     /// Spec "`CREATE`": the name is looked up first, as the kernel does before a FUSE
@@ -324,7 +354,7 @@ impl NFSFileSystem for NfsMount {
             }
         };
         let attr = attr.map_err(nfsstat_of)?;
-        Ok((attr.ino.0, fattr_of(&attr)))
+        Ok((attr.ino.0, self.fattr(&attr)))
     }
 
     async fn mkdir(
@@ -338,7 +368,7 @@ impl NFSFileSystem for NfsMount {
             .mkdir(folder, name_of(dirname)?)
             .await
             .map_err(nfsstat_of)?;
-        Ok((entry.attr.ino.0, fattr_of(&entry.attr)))
+        Ok((entry.attr.ino.0, self.fattr(&entry.attr)))
     }
 
     /// `REMOVE` and `RMDIR`: the core's `unlink`, or `rmdir` for a folder, then the file's
@@ -428,7 +458,7 @@ impl NFSFileSystem for NfsMount {
             .into_iter()
             .map(|item| DirEntry {
                 fileid: item.attr.ino.0,
-                attr: fattr_of(&item.attr),
+                attr: self.fattr(&item.attr),
                 name: item.name.into_bytes().into(),
                 cookie: item.offset,
             })

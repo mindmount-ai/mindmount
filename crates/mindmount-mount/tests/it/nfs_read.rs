@@ -5,12 +5,13 @@ use crate::common;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use common::{Harness, PAST_FRESHNESS, p, short_freshness};
+use common::{Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, p, short_freshness};
 use mindmount_mount::attr::{Ino, ROOT_INO, STATUS_FILE_INO};
+use mindmount_mount::feed::FeedTask;
 use mindmount_mount::nfs::NfsMount;
 use mindmount_mount::nfs::attrs::fattr_of;
 use mindmount_mount::nfs::server::nfs::{cookieverf3, fileid3, ftype3, nfsstat3};
-use mindmount_mount::nfs::server::vfs::{NFSFileSystem, VFSCapabilities};
+use mindmount_mount::nfs::server::vfs::{CreateHow, NFSFileSystem, VFSCapabilities};
 use mindmount_mount::{DEFAULT_NFS_SAVE_IDLE, Lookup, MountConfig};
 
 const MIB: usize = 1024 * 1024;
@@ -459,13 +460,47 @@ async fn nfs_read_only_mount_reports_read_only_capabilities() {
 
 /// Past one whole-second tick of a folder's time.
 const PAST_A_FOLDER_TICK: Duration = Duration::from_millis(1_100);
+/// How long a test waits for the feed to do what it must before it fails.
+const FEED_LIMIT: Duration = Duration::from_secs(15);
+const POLL: Duration = Duration::from_millis(20);
+
+async fn wait_for(what: &str, mut ready: impl AsyncFnMut() -> bool) {
+    let deadline = std::time::Instant::now() + FEED_LIMIT;
+    while !ready().await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// An NFS mount whose feed vouches for `/p` (which holds `/p/a`), and `/p`'s file id.
+async fn vouched_folder() -> (Harness, FeedTask, NfsMount, fileid3) {
+    let h = Harness::nfs().await;
+    h.put("/p/a", "x").await;
+    let feed = h.core.start_feed();
+    let mount = nfs_mount(&h);
+    let folder = lookup_path(&mount, "/p").await;
+    lookup_path(&mount, "/p/a").await;
+    wait_for("the feed to vouch for /p", async || {
+        h.core.feed_vouches_for_folder(Ino(folder))
+    })
+    .await;
+    (h, feed, mount, folder)
+}
+
+async fn folder_time(mount: &NfsMount, folder: fileid3) -> (u32, u32) {
+    let time = mount.getattr(folder).await.unwrap().mtime;
+    (time.seconds, time.nseconds)
+}
 
 /// Spec "What the client caches": the NFS client drops a folder's names, its "not found"
-/// answers and its listing only when the folder's modification time changes. A folder made
-/// through the API kept the time 0 forever, so a name missed once never showed on the mount
-/// (found by the Linux e2e). A folder's time moves every second; a file's stays its own.
+/// answers and its listing only when the folder's modification time changes. While the feed
+/// does not vouch for a folder (here it never starts), the folder's time moves every second,
+/// so the client asks again; a file's stays its own.
 #[tokio::test]
-async fn nfs_folder_time_moves_so_the_client_drops_its_names() {
+async fn nfs_folder_time_moves_every_second_while_the_feed_does_not_vouch() {
     let h = Harness::nfs().await;
     h.put("/docs/a.md", "hello").await;
     let mount = nfs_mount(&h);
@@ -493,4 +528,78 @@ async fn nfs_folder_time_moves_so_the_client_drops_its_names() {
         (file_before.seconds, file_before.nseconds),
         "a file keeps its own time"
     );
+}
+
+/// A folder the feed vouches for keeps its time while nothing changes, so `tar`, `make`,
+/// `find -newer` and polling watchers see no change that did not happen.
+#[tokio::test]
+async fn nfs_folder_time_stays_put_while_nothing_changes() {
+    let (h, _feed, mount, folder) = vouched_folder().await;
+    let before = folder_time(&mount, folder).await;
+    tokio::time::sleep(PAST_A_FOLDER_TICK).await;
+    assert!(h.core.feed_vouches_for_folder(Ino(folder)));
+    assert_eq!(folder_time(&mount, folder).await, before);
+}
+
+/// This mount's own create in a vouched folder moves its time.
+#[tokio::test]
+async fn nfs_folder_time_moves_on_a_local_create() {
+    let (_h, _feed, mount, folder) = vouched_folder().await;
+    let before = folder_time(&mount, folder).await;
+    mount
+        .create(
+            folder,
+            &b"new.txt".as_slice().into(),
+            CreateHow::Unchecked(Default::default()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(folder_time(&mount, folder).await, before);
+}
+
+/// The Linux e2e found a name looked up once before it was made through the API never
+/// showing: the client kept its "not found" while the folder's time stayed put. A feed line
+/// for the new name moves the folder's time, and the name then answers.
+#[tokio::test]
+async fn nfs_folder_time_moves_on_a_feed_event_and_the_missed_name_shows() {
+    let (h, _feed, mount, folder) = vouched_folder().await;
+    let missed = b"made-elsewhere.txt".as_slice().into();
+    assert_eq!(
+        mount.lookup(folder, &missed).await,
+        Err(nfsstat3::NFS3ERR_NOENT)
+    );
+    let before = folder_time(&mount, folder).await;
+
+    h.put("/p/made-elsewhere.txt", "hi").await;
+    wait_for("the folder's time to move", async || {
+        folder_time(&mount, folder).await != before
+    })
+    .await;
+    assert!(mount.lookup(folder, &missed).await.is_ok());
+}
+
+/// A fresh listing whose names differ from what the mount had moves the folder's change
+/// time; one that lists the same names does not.
+#[tokio::test]
+async fn nfs_folder_time_moves_when_a_fresh_listing_differs() {
+    let h = Harness::nfs().await;
+    h.put("/p/a", "x").await;
+    let mount = nfs_mount(&h);
+    let folder = lookup_path(&mount, "/p").await;
+    list_from(&mount, folder, 0, cookieverf3::default()).await;
+    let listed = h.core.names_changed_at(Ino(folder));
+
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+    list_from(&mount, folder, 0, cookieverf3::default()).await;
+    assert_eq!(
+        h.core.names_changed_at(Ino(folder)),
+        listed,
+        "the same names"
+    );
+
+    h.put("/p/b", "y").await;
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+    list_from(&mount, folder, 0, cookieverf3::default()).await;
+    let changed = h.core.names_changed_at(Ino(folder));
+    assert!(changed > listed, "a new name: {changed:?} after {listed:?}");
 }

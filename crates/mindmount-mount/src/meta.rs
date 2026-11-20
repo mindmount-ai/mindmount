@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use mindmount_proto::ids::NodeId;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 
@@ -44,6 +45,10 @@ pub struct MetaCache {
     root: FsPath,
     prune_schedule: PruneSchedule,
     feed: Arc<Feed>,
+    /// When this mount last saw a folder's names change: an entry appeared, vanished or
+    /// became another entry (`insert_record`). The NFS backend's folder time (spec "What the
+    /// client caches"). Never pruned: one time per folder that changed.
+    names_changed: HashMap<FsPath, SystemTime>,
 }
 
 /// A server answer and when its request was *sent*: the time an answer is compared by.
@@ -83,6 +88,15 @@ impl Record {
 
     fn is_absence(&self) -> bool {
         matches!(self.answer, Answer::Absent)
+    }
+
+    /// The entry this record says is at its path, as a name in its folder: its kind and node.
+    /// `None` for an absence.
+    fn identity(&self) -> Option<(NodeKind, Option<NodeId>)> {
+        match &self.answer {
+            Answer::Found(meta) | Answer::FolderAttributes(meta) => Some((meta.kind, meta.node_id)),
+            Answer::Absent => None,
+        }
     }
 
     fn facts(&self) -> RecordFacts {
@@ -131,6 +145,7 @@ impl MetaCache {
             root,
             prune_schedule: PruneSchedule::new(),
             feed,
+            names_changed: HashMap::new(),
         }
     }
 
@@ -380,7 +395,16 @@ impl MetaCache {
         }
     }
 
+    /// The only writer of `records` besides `remove_record` and `prune`. A record whose entry
+    /// differs from the one held (or appears where none was held) changes its folder's names;
+    /// an absence where nothing was held changes nothing anyone was told.
     fn insert_record(&mut self, path: FsPath, record: Record) {
+        let held = self.records.get(&path).and_then(Record::identity);
+        if held != record.identity()
+            && let Some(folder) = path.parent()
+        {
+            self.note_names_changed(folder);
+        }
         self.absences += usize::from(record.is_absence());
         if let Some(replaced) = self.records.insert(path, record) {
             self.absences -= usize::from(replaced.is_absence());
@@ -391,6 +415,17 @@ impl MetaCache {
         if let Some(removed) = self.records.remove(path) {
             self.absences -= usize::from(removed.is_absence());
         }
+    }
+
+    /// `folder`'s names may have changed now, in a way no record shows (a feed line whose
+    /// change the mount could not apply, or a relist).
+    pub fn note_names_changed(&mut self, folder: FsPath) {
+        self.names_changed.insert(folder, SystemTime::now());
+    }
+
+    /// When this mount last saw `folder`'s names change (`insert_record`).
+    pub fn names_changed_at(&self, folder: &FsPath) -> Option<SystemTime> {
+        self.names_changed.get(folder).copied()
     }
 
     pub(crate) fn own_changes(&self) -> &OwnChangeLog {
@@ -490,6 +525,33 @@ mod tests {
 
     fn version(meta: Option<EntryMeta>) -> Option<Version> {
         meta.and_then(|meta| meta.version)
+    }
+
+    #[test]
+    fn names_change_when_an_entry_appears_or_vanishes_not_when_it_is_updated() {
+        let mut cache = MetaCache::new(Duration::from_secs(1), FsPath::root());
+        let folder = FsPath::root();
+        cache.absent_at(&p("/f"), Instant::now());
+        assert_eq!(
+            cache.names_changed_at(&folder),
+            None,
+            "nothing held was absent"
+        );
+
+        cache.put_at(p("/f"), record(Version::new(1)), Instant::now());
+        let appeared = cache.names_changed_at(&folder).expect("the entry appeared");
+        cache.put_at(p("/f"), record(Version::new(2)), Instant::now());
+        assert_eq!(
+            cache.names_changed_at(&folder),
+            Some(appeared),
+            "the same entry"
+        );
+
+        cache.absent_at(&p("/f"), Instant::now());
+        assert!(
+            cache.names_changed_at(&folder) > Some(appeared),
+            "the entry vanished"
+        );
     }
 
     #[test]
