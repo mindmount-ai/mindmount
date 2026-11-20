@@ -1,0 +1,65 @@
+name: chart-release
+
+# Started by hand (Actions, chart-release, Run workflow) on main. Pushes the chart to GitHub's
+# container registry as an OCI chart, only when its `version` in Chart.yaml has no tag there yet.
+# A run that leaves the version alone publishes nothing.
+#
+#   helm install mindmount oci://ghcr.io/<owner>/charts/mindmount --version <version>
+#
+# The package is private until it is made public once in the GitHub UI (Packages, mindmount,
+# Package settings). Signing and the Artifact Hub listing belong to the launch work.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  HELM_VERSION: v4.3.2
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Is this version published?
+        id: version
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          version=$(helm show chart charts/mindmount | sed -n 's/^version: //p')
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          # A registry answers 200 for a tag it has, 404 for one it has not; any other answer
+          # (no access, an outage) fails the job instead of publishing twice.
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $(printf '%s' "$GITHUB_TOKEN" | base64 -w0)" \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+            "https://ghcr.io/v2/${owner}/charts/mindmount/manifests/${version}")
+          case "$status" in
+            200) echo "mindmount $version is already published"; echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "mindmount $version is new"; echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "the registry answered $status" >&2; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Package and push
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm package charts/mindmount --destination "$RUNNER_TEMP"
+          helm push "$RUNNER_TEMP/mindmount-${VERSION}.tgz" "oci://ghcr.io/${owner}/charts"

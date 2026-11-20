@@ -20,6 +20,17 @@ Without `--release` the benchmark measures a debug server, which is slower and m
 targets. Each integration test binary starts its own Postgres and S3 containers on random
 ports and removes them when it exits.
 
+The Helm chart is in `charts/mindmount/`. Its checks need only Helm and the `helm-unittest` plugin:
+
+```bash
+helm lint --strict -f charts/mindmount/ci/default-values.yaml charts/mindmount
+helm unittest charts/mindmount
+helm-docs --chart-search-root charts   # regenerates the chart README from values.yaml
+```
+
+CI also validates every `charts/mindmount/ci/*-values.yaml` with `kubeconform` and installs the
+chart on kind (`charts/mindmount/ci/install-test.sh`, with a server image on the cluster).
+
 The mount is Linux only. Never mount on a macOS host: on macOS, `docker/dev/linux-check.sh`
 lints and tests the Linux-only code in a container, and `docker/mount-e2e/run.sh` runs real
 mounts in containers. [Performance](docs/guide/performance.md) describes both benchmarks.

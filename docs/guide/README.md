@@ -19,6 +19,7 @@ Start with the [README](../../README.md) for what mindmount is and a first run.
 **Run**
 
 - [Configuration and production setup](production.md): config keys, database roles, object storage, background jobs, several instances.
+- [The Helm chart](../../charts/mindmount/README.md): the server on Kubernetes.
 - [Running the mount as a sidecar](deploy/sidecar.md) and [on Kubernetes](deploy/kubernetes.md).
 - [Performance](performance.md): the server and mount benchmarks.
 

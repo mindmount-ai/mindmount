@@ -1,0 +1,9 @@
+# The smallest install: a database URL from a Secret you made, the S3 settings as env.
+image:
+  repository: mindmount-server
+  tag: ci
+existingSecret:
+  secretName: mindmount-server
+migrations:
+  existingSecret:
+    secretName: mindmount-migrate

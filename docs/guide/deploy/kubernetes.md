@@ -1,6 +1,25 @@
 # Kubernetes
 
-The mount as a native sidecar in a pod. Back to the [docs index](../README.md); the container setup is explained in [sidecar.md](sidecar.md).
+Back to the [docs index](../README.md).
+
+## The server
+
+The [Helm chart](../../../charts/mindmount/README.md) installs the server: a Deployment, a
+Service and a migrate Job that runs before every install and upgrade. Postgres and the bucket
+are yours; the chart creates no Secrets. Its README covers the Secrets to make, the settings
+(a TOML string or env), the deploy order and the Argo CD and Flux notes. No public image is
+published yet, so build one from the repo root and set `image.repository`.
+
+```bash
+helm install mindmount ./charts/mindmount \
+  --set image.repository=<registry>/mindmount-server \
+  --set existingSecret.secretName=mindmount-server \
+  --set migrations.existingSecret.secretName=mindmount-migrate
+```
+
+## The mount
+
+The mount as a native sidecar in a pod. The container setup is explained in [sidecar.md](sidecar.md).
 
 ```yaml
 spec:

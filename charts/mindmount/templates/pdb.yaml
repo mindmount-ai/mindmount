@@ -1,0 +1,26 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "mindmount.fullname" . }}
+  labels:
+    {{- include "mindmount.labels" . | nindent 4 }}
+spec:
+  {{- /* 0 is a valid value, so test for "not set", not for a false value. */}}
+  {{- $pdb := .Values.podDisruptionBudget }}
+  {{- $minSet := and (not (kindIs "invalid" $pdb.minAvailable)) (ne (toString $pdb.minAvailable) "") }}
+  {{- $maxSet := and (not (kindIs "invalid" $pdb.maxUnavailable)) (ne (toString $pdb.maxUnavailable) "") }}
+  {{- if $minSet }}
+  minAvailable: {{ $pdb.minAvailable }}
+  {{- else if $maxSet }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- else }}
+  {{- fail "podDisruptionBudget: set minAvailable or maxUnavailable" }}
+  {{- end }}
+  {{- with .Values.podDisruptionBudget.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ . }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "mindmount.selectorLabels" . | nindent 6 }}
+{{- end }}

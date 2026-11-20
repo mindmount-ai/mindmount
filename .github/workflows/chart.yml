@@ -1,0 +1,126 @@
+name: chart
+
+# The Helm chart: lint, render and validate it, unit-test its templates, check its README, and
+# install it on kind. Runs only when the chart or this workflow changes.
+on:
+  pull_request:
+    paths:
+      - "charts/**"
+      - ".github/workflows/chart.yml"
+      - "Dockerfile"
+  push:
+    branches: [main]
+    paths:
+      - "charts/**"
+      - ".github/workflows/chart.yml"
+      - "Dockerfile"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HELM_VERSION: v4.3.2
+  HELM_UNITTEST_VERSION: v1.2.1
+  KUBECONFORM_VERSION: v0.8.0
+  HELM_DOCS_VERSION: v1.14.2
+  CHART: charts/mindmount
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Install the test tools
+        run: |
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version "$HELM_UNITTEST_VERSION" --verify=false
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-arm64.tar.gz" | sudo tar -xz -C /usr/local/bin kubeconform
+          curl -fsSL "https://github.com/norwoodj/helm-docs/releases/download/${HELM_DOCS_VERSION}/helm-docs_${HELM_DOCS_VERSION#v}_Linux_arm64.tar.gz" | sudo tar -xz -C /usr/local/bin helm-docs
+
+      # Each ci/*-values.yaml is a case: the smallest install, every optional resource, the
+      # migrate Job as a plain resource, and the values of the install test. The image
+      # repository is required and not set in them, so it is set here.
+      - name: Lint
+        run: |
+          for values in "$CHART"/ci/*-values.yaml; do
+            helm lint --strict -f "$values" --set image.repository=mindmount-server "$CHART"
+          done
+
+      # The oldest Kubernetes the chart supports is the schema; the Gateway API and Prometheus
+      # Operator objects are checked against the community CRD schemas.
+      - name: Render and validate
+        run: |
+          for values in "$CHART"/ci/*-values.yaml; do
+            echo "== $values"
+            helm template release "$CHART" -f "$values" --set image.repository=mindmount-server | kubeconform -strict -summary \
+              -kubernetes-version 1.29.0 \
+              -schema-location default \
+              -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          done
+
+      - name: Unit tests
+        run: helm unittest "$CHART"
+
+      - name: The README is up to date
+        run: |
+          helm-docs --chart-search-root charts
+          git diff --exit-code -- "$CHART/README.md"
+
+  install:
+    # The same CPU as `validate`. The server image is built here with its debug binaries, as
+    # the mount end-to-end job does, so the workspace compiles once.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The chart's lowest Kubernetes minor (`kubeVersion`), and the newest one. kind 0.33
+          # ships no 1.29 image, so the floor uses the image of kind 0.27.0.
+          - name: kubernetes-1.29
+            node-image: kindest/node:v1.29.14@sha256:8703bd94ee24e51b778d5556ae310c6c0fa67d761fae6379c8e0bb480e6fea29
+          - name: kubernetes-1.37
+            node-image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    name: install (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: chart-${{ matrix.name }}
+
+      - name: Build the server
+        run: cargo build --locked -p mindmount-server
+
+      - name: Build the server image
+        run: |
+          mkdir -p "$RUNNER_TEMP/binary"
+          cp target/debug/mindmount-server "$RUNNER_TEMP/binary/mindmount-server"
+          # The image's `prebuilt` stage copies both binaries; the mount one is not used here.
+          touch "$RUNNER_TEMP/binary/mindmount"
+          docker buildx build --target server --load \
+            --build-arg BINARY_SOURCE=prebuilt \
+            --build-context "mindmount-binary=$RUNNER_TEMP/binary" \
+            -t mindmount-server:ci .
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: chart
+          node_image: ${{ matrix.node-image }}
+          version: v0.33.0
+
+      - name: Install the chart
+        run: |
+          kind load docker-image mindmount-server:ci --name chart
+          IMAGE_REPOSITORY=mindmount-server IMAGE_TAG=ci "$CHART/ci/install-test.sh"

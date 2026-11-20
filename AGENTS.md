@@ -17,6 +17,8 @@ the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 | `mindmount-cli` | The `mindmount` binary: API commands, and `mount` on Linux and macOS |
 | `mindmount-testkit` | Postgres and RustFS (S3) containers for tests (testcontainers) |
 
+The Helm chart for the server is `charts/mindmount/` (not a crate); `charts/mindmount/README.md` is generated.
+
 ## Commands (from the repo root)
 
 ```bash
@@ -25,6 +27,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace                       # needs Docker (testcontainers)
 ( set -e; tree=$(cargo tree --locked -p mindmount-cli -e normal --target all --prefix none); ! grep -E '^(mindmount-server|sqlx|aws-sdk-s3) ' <<<"$tree" )   # CLI dependency check: prints offending crates and fails
 docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the Linux-only lint and tests, in a Linux container
+helm lint --strict -f charts/mindmount/ci/default-values.yaml charts/mindmount && helm unittest charts/mindmount   # the chart; also `helm-docs --chart-search-root charts` after a values or template change
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min); also the NFS backend's workloads
 # .github/workflows/macos-smoke.yml: mounts the NFS backend on a hosted Mac (a flagged extra, not a merge gate)
 docker/mount-bench/run.sh [--smoke] | compare BEFORE AFTER   # agent work through the mount against local disk, three benchmark profiles (long)
