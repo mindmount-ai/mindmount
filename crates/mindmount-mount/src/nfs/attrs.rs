@@ -10,9 +10,18 @@ use crate::attr::{Attr, Kind};
 const FSID: u64 = 0;
 
 /// As FUSE's `file_attr`: every time is the modification time, a folder has two links and
-/// anything else one, and the file id is the inode number.
+/// anything else one, and the file id is the inode number. A folder's time is the current
+/// whole second (see `folder_time`).
 pub fn fattr_of(attr: &Attr) -> fattr3 {
-    let time = nfstime_of(attr.mtime);
+    fattr_at(attr, SystemTime::now())
+}
+
+/// `fattr_of` with the clock given.
+fn fattr_at(attr: &Attr, now: SystemTime) -> fattr3 {
+    let time = match attr.kind {
+        Kind::Dir => folder_time(now),
+        Kind::File | Kind::Symlink => nfstime_of(attr.mtime),
+    };
     fattr3 {
         ftype: ftype_of(attr.kind),
         mode: u32::from(attr.perm),
@@ -27,6 +36,18 @@ pub fn fattr_of(attr: &Attr) -> fattr3 {
         atime: time,
         mtime: time,
         ctime: time,
+    }
+}
+
+/// The NFS client keeps a folder's names, its "not found" answers and its listing until the
+/// folder's modification time changes, not for `actimeo`; a server folder's time never
+/// changes (folders made through the API have none). So a folder answers with the current
+/// whole second: each time the client checks a folder again after `actimeo` it sees a change
+/// and asks again, as FUSE's 1 s TTL does, and the replies within one second agree.
+fn folder_time(now: SystemTime) -> nfstime3 {
+    nfstime3 {
+        nseconds: 0,
+        ..nfstime_of(now)
     }
 }
 
@@ -77,6 +98,20 @@ mod tests {
         for time in [nfs.atime, nfs.mtime, nfs.ctime] {
             assert_eq!((time.seconds, time.nseconds), (1_700_000_000, 5));
         }
+    }
+
+    #[test]
+    fn a_folder_answers_with_the_current_whole_second() {
+        let now = UNIX_EPOCH + Duration::new(1_800_000_000, 750_000_000);
+        let nfs = fattr_at(&attr(Kind::Dir), now);
+        for time in [nfs.atime, nfs.mtime, nfs.ctime] {
+            assert_eq!((time.seconds, time.nseconds), (1_800_000_000, 0));
+        }
+        let file = fattr_at(&attr(Kind::File), now);
+        assert_eq!(
+            (file.mtime.seconds, file.mtime.nseconds),
+            (1_700_000_000, 5)
+        );
     }
 
     #[test]

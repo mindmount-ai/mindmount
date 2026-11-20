@@ -375,7 +375,11 @@ them (offsets as cookies make a shared file id harmless). The snapshot is the co
 the same 1 s freshness and feed trust as on FUSE.
 
 **What the client caches.** The NFS client keeps attributes and names for `actimeo` (1 s)
-and checks a file's change time at open before using its cached pages (close-to-open). The
+and checks a file's change time at open before using its cached pages (close-to-open). It
+drops a folder's names, its "not found" answers and its listing only when the folder's
+modification time changes, and a server folder's time never does, so a folder answers with
+the current whole second: each check after `actimeo` sees a change (the Linux e2e found a
+name missed once never showing). The
 core's kernel notifications have nothing to call on NFS; the feed still keeps the core's
 own caches fresh and saves requests. A change made elsewhere shows within the feed's delay
 plus the client's attribute cache time; the e2e measures it and the Mac page states the

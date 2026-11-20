@@ -456,3 +456,41 @@ async fn nfs_read_only_mount_reports_read_only_capabilities() {
         VFSCapabilities::ReadWrite
     ));
 }
+
+/// Past one whole-second tick of a folder's time.
+const PAST_A_FOLDER_TICK: Duration = Duration::from_millis(1_100);
+
+/// Spec "What the client caches": the NFS client drops a folder's names, its "not found"
+/// answers and its listing only when the folder's modification time changes. A folder made
+/// through the API kept the time 0 forever, so a name missed once never showed on the mount
+/// (found by the Linux e2e). A folder's time moves every second; a file's stays its own.
+#[tokio::test]
+async fn nfs_folder_time_moves_so_the_client_drops_its_names() {
+    let h = Harness::nfs().await;
+    h.put("/docs/a.md", "hello").await;
+    let mount = nfs_mount(&h);
+    let docs = lookup_path(&mount, "/docs").await;
+    let file = lookup_path(&mount, "/docs/a.md").await;
+
+    let folder_before = mount.getattr(docs).await.unwrap().mtime;
+    let root_before = mount.getattr(ROOT_INO.0).await.unwrap().mtime;
+    let file_before = mount.getattr(file).await.unwrap().mtime;
+    tokio::time::sleep(PAST_A_FOLDER_TICK).await;
+    let folder_after = mount.getattr(docs).await.unwrap().mtime;
+    let root_after = mount.getattr(ROOT_INO.0).await.unwrap().mtime;
+    let file_after = mount.getattr(file).await.unwrap().mtime;
+
+    assert!(
+        folder_after.seconds > folder_before.seconds,
+        "the folder's time moved"
+    );
+    assert!(
+        root_after.seconds > root_before.seconds,
+        "the root's time moved"
+    );
+    assert_eq!(
+        (file_after.seconds, file_after.nseconds),
+        (file_before.seconds, file_before.nseconds),
+        "a file keeps its own time"
+    );
+}
