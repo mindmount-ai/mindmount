@@ -382,14 +382,21 @@ folder's NFS time is a change time the core keeps:
 - While the feed vouches for the folder (it is confirmed, its connection's last cursor is
   fresh, and one freshness window has passed since its trust cursor, so no answer from
   before the cursor is still valid), the folder answers with the later of its own time
-  (which this mount's create, unlink, rename and `mkdir` move) and the last change of its
-  names the core saw: a record that appears, vanishes or becomes another entry (a lookup,
-  a listing or a feed line), a feed line the core could not apply, a relist. The time stays
-  put while nothing changes, so `tar`, `make`, `find -newer`, polling watchers and git's
-  untracked cache see no change that did not happen.
-- Otherwise (the feed is down, or the folder is not confirmed yet) a change elsewhere may
-  not reach the core, so the folder answers with the current whole second: each check after
-  `actimeo` sees a change and the client asks again.
+  (which this mount's create, unlink, rename and `mkdir` move), the last change of its
+  names the core saw (a record that appears, vanishes or becomes another entry, from a
+  lookup, a listing or a feed line; a feed line the core could not apply; a relist), and
+  when it first answered under the current run of its trust. A run starts again with every
+  new trust cursor (a new subscription, a `start_over`, a use after `not_visible`) and
+  after a lapse: changes in the gap may have arrived as no line, so the client must see a
+  new time. The time then stays put while nothing changes, so `tar`, `make`, `find -newer`,
+  polling watchers and git's untracked cache see no change that did not happen.
+- Otherwise (the folder's first use, a folder idle past the feed's 20 s, the feed down, the
+  folder not confirmed yet) a change elsewhere may not reach the core, so the folder answers
+  with the current whole second: each check after `actimeo` sees a change and the client
+  asks again. GNU `tar` of such a tree can report "file changed as we read it"; the macOS
+  page says so.
+- A folder never answers a time earlier than its last one (kept by file id), so it does not
+  go back after a lapse or a rename.
 
 The status folder keeps its own time. FUSE is unchanged: its entries expire by TTL. The
 core's kernel notifications have nothing to call on NFS; the feed still keeps the core's

@@ -55,11 +55,14 @@ a file when it has had no `WRITE` for 1 s (the `nfs_save_idle_ms` setting). Cons
 the change feed's delay: the feed keeps the mount's own caches current, and the NFS client
 keeps attributes and names for 1 s (`attr_ttl_ms`, rounded up to whole seconds). Measured in
 the Linux end-to-end run: 0.31 s. The kernel cannot be told to drop a name early; it looks
-at a folder again when the folder's time changes. While the change feed is connected, a
-folder's time changes only when its names change (here or elsewhere), so tools that compare
-folder times (`tar`, `make`, `find -newer`, file watchers) work as usual. While the feed is
-down, folders show the current second as their time, so the client keeps looking; `tar` may
-then report "file changed as we read it".
+at a folder again when the folder's time changes. While the change feed vouches for a
+folder, its time changes only when its names change (here or elsewhere). When it does not
+(the first use of a folder, a folder not used for about 20 s, or the feed is down), the
+folder shows the current second as its time, so the client keeps looking. Tools that
+compare folder times may then see a change that did not happen: GNU `tar` of such a tree can
+report "file changed as we read it" and exit 1; run it again, or pass
+`--warning=no-file-changed`. `make` with a folder as a prerequisite and `find -newer` can see
+the same.
 `negative_ttl_ms` has no effect: the client keeps "not found" for the same 1 s.
 
 **A dead mount shows as `EIO`.** The mount waits 60 s per try, twice, before NFS gives up.
