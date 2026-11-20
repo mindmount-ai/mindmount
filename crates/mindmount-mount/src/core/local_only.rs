@@ -42,8 +42,17 @@ impl MountCore {
             .join(ino.0.to_string())
     }
 
+    /// Whether this mount has local-only names at all. Without them (the FUSE default) no
+    /// entry is ever local-only, so the checks below answer at once, with no lock.
+    pub(super) fn keeps_local_only_names(&self) -> bool {
+        !self.inner.config.local_only_names.is_empty()
+    }
+
     /// Whether `ino` is a local-only entry (named or orphaned).
     pub(crate) fn is_local_only(&self, ino: Ino) -> bool {
+        if !self.keeps_local_only_names() {
+            return false;
+        }
         self.inner
             .inodes
             .lock()
@@ -54,6 +63,9 @@ impl MountCore {
     /// A server entry with a local-only name is never written (`EPERM`): this mount would
     /// never save it.
     pub(super) fn refuse_server_local_only(&self, ino: Ino) -> Result<(), Errno> {
+        if !self.keeps_local_only_names() {
+            return Ok(());
+        }
         let path = {
             let inodes = self.inner.inodes.lock();
             match inodes.get(ino) {
@@ -159,6 +171,9 @@ impl MountCore {
     /// A name in a local-only folder that has no local entry is absent: the server has
     /// nothing below a name it does not have.
     pub(super) fn lookup_in_local_only_folder(&self, path: &FsPath) -> Option<Lookup> {
+        if !self.keeps_local_only_names() {
+            return None;
+        }
         let folder = path.parent()?;
         let in_local_only = self
             .inner
@@ -398,6 +413,9 @@ impl MountCore {
     /// A server entry appeared at `path`: where a local-only entry has the name, the
     /// server's wins and the local one, with everything below it, is dropped.
     pub(super) fn server_entry_wins(&self, path: &FsPath) {
+        if !self.keeps_local_only_names() {
+            return;
+        }
         let dropped = self.inner.inodes.lock().drop_local_only_at(path);
         self.remove_local_content(&dropped);
     }
@@ -405,6 +423,9 @@ impl MountCore {
     /// The server no longer has the folder `folder`: the local-only entries below it go
     /// with it.
     pub(super) fn drop_local_only_below(&self, folder: &FsPath) {
+        if !self.keeps_local_only_names() {
+            return;
+        }
         let dropped = self.inner.inodes.lock().drop_local_only_below(folder);
         self.remove_local_content(&dropped);
     }

@@ -503,6 +503,9 @@ impl MountCore {
         locals_before: &[Ino],
         answered_from: Instant,
     ) {
+        if !self.keeps_local_only_names() {
+            return;
+        }
         let holding = self
             .inner
             .inodes

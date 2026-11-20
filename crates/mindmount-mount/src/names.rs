@@ -67,6 +67,10 @@ impl NamePatterns {
         &self.patterns
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
     pub fn matches(&self, name: &str) -> bool {
         self.set.is_match(name)
     }
