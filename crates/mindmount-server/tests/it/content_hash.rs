@@ -1,9 +1,7 @@
 //! The Dropbox content hash on every write (large-file writes spec, "The content hash"): the
 //! server computes it and the block hashes at commit, checks `x-mindmount-content-hash` when
-//! sent (`422 content_mismatch`), and keeps checking `Content-Digest` as plain SHA-256.
+//! sent (`422 content_mismatch`).
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use mindmount_proto::api::EditRequest;
 use mindmount_proto::content_hash::{ContentHash, ContentHasher};
 use mindmount_proto::error::ErrorCode;
@@ -11,7 +9,6 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use mindmount_proto::wire::CONTENT_HASH_HEADER;
 use reqwest::Method;
-use sha2::Digest;
 
 use crate::batch::{BatchForm, batch_answer, items_json, put_json, send_batch};
 use crate::blobs::queued;
@@ -137,32 +134,6 @@ async fn expected_hash_mismatch_is_422_and_stores_nothing() {
     )
     .await;
     assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-}
-
-#[tokio::test]
-async fn content_digest_still_checks_plain_sha256() {
-    let app = TestApp::spawn().await;
-    let digest = |body: &[u8]| format!("sha-256=:{}:", STANDARD.encode(sha2::Sha256::digest(body)));
-    let response = put(
-        &app,
-        "/a.txt",
-        INLINE_BODY,
-        Some(("content-digest", digest(b"other"))),
-    )
-    .await;
-    assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-    let response = put(
-        &app,
-        "/a.txt",
-        INLINE_BODY,
-        Some(("content-digest", digest(INLINE_BODY))),
-    )
-    .await;
-    assert_eq!(
-        response.status(),
-        201,
-        "the plain SHA-256 of the body matches"
-    );
 }
 
 #[tokio::test]

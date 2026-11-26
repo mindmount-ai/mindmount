@@ -11,13 +11,10 @@ use mindmount_proto::wire::CONTENT_HASH_HEADER;
 use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
-use crate::store::ids::Sha256;
 use crate::store::media::guess_media_type;
 use crate::store::preconditions::Precondition;
 
-const CONTENT_DIGEST_HEADER: &str = "content-digest";
 const GENERIC_BINARY: &str = "application/octet-stream";
-const SHA256_DIGEST_PREFIX: &str = "sha-256=:";
 const ANY_ETAG: &str = "*";
 const WEAK_PREFIX: &str = "W/";
 
@@ -150,28 +147,6 @@ pub fn json_object_header(
         )));
     }
     Ok(value)
-}
-
-/// RFC 9530 `Content-Digest: sha-256=:<base64>:`; other algorithms are ignored.
-pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<Sha256>> {
-    let Some(raw) = text_header(headers, CONTENT_DIGEST_HEADER)? else {
-        return Ok(None);
-    };
-    for part in raw.split(',').map(str::trim) {
-        if let Some(encoded) = part
-            .strip_prefix(SHA256_DIGEST_PREFIX)
-            .and_then(|rest| rest.strip_suffix(':'))
-        {
-            let bytes = STANDARD
-                .decode(encoded)
-                .map_err(|_| AppError::invalid_request("malformed Content-Digest"))?;
-            let digest: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| AppError::invalid_request("sha-256 digest must be 32 bytes"))?;
-            return Ok(Some(Sha256::from_bytes(digest)));
-        }
-    }
-    Ok(None)
 }
 
 /// `x-mindmount-content-hash`: the content hash the written file must have, 64 lowercase hex

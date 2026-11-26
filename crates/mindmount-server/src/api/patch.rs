@@ -18,7 +18,7 @@ use mindmount_proto::path::FsPath;
 
 use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation};
 use super::files::{WriteFields, WriteQuery, commit_ingested, manifest_flag, resolve_in_read_tx};
-use super::headers::{content_digest, content_hash, precondition};
+use super::headers::{content_hash, precondition};
 use super::idempotency::or_replay;
 use crate::app::AppState;
 use crate::delta::{BaseContent, apply_delta};
@@ -134,7 +134,7 @@ async fn write_delta(
 
 #[utoipa::path(
     patch, path = "/v1/files/{path}",
-    params(FilePath, ("if-match" = String, Header, description = "Required: the version the delta applies to"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`)"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the result must have (lowercase hex); `422 content_mismatch` otherwise"), ("content-digest" = Option<String>, Header, description = "RFC 9530 `sha-256` of the request body (the delta)"), IdempotencyHeader),
+    params(FilePath, ("if-match" = String, Header, description = "Required: the version the delta applies to"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`)"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the result must have (lowercase hex); `422 content_mismatch` otherwise"), IdempotencyHeader),
     request_body(content = Vec<u8>, description = "A librsync delta against the `If-Match` version", content_type = "application/octet-stream"),
     responses((status = 200, description = "Written: the entry, with `?manifest` a `WrittenWithManifest`", body = crate::openapi::bodies::WrittenBody), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
     tag = "files"
@@ -155,7 +155,6 @@ pub async fn patch_file(
             return Err(AppError::invalid_request("PATCH needs If-Match"));
         };
         let expected = ExpectedContent {
-            digest: content_digest(&headers)?,
             hash: content_hash(&headers)?,
         };
         let op = op.with_idempotency_key(key);

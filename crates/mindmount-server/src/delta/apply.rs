@@ -11,14 +11,13 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use mindmount_proto::delta::{DeltaDecoder, DeltaError, DeltaEvent, MAX_DELTA_COPIES};
-use sha2::Digest;
 
 use crate::app::AppState;
 use crate::chunks::build::build_from_delta;
 use crate::chunks::manifest::Manifest;
 use crate::error::{AppError, AppResult};
 use crate::ingest::{ExpectedContent, IngestLimits, Ingested, file_too_large, ingest};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
 use crate::store::node::NodeRow;
 
 /// The version a delta applies to: the file's row as it was read, and its content.
@@ -51,8 +50,7 @@ impl BaseContent {
 /// registered as pending uploads. A chunked base keeps every chunk the delta copies whole at
 /// its own position (`build_from_delta`). The base's manifest was read with its version and
 /// no lock: the write transaction refuses (`412`) if the version moved, and an unchanged
-/// version means the locked row still holds the ids it read. `expected.digest` is checked
-/// over the delta body (`Content-Digest` describes the bytes sent), `expected.hash` over the
+/// version means the locked row still holds the ids it read. `expected.hash` is checked over the
 /// result. A result over `max_file_bytes` is refused at the command header that would take
 /// it there. Holds no lock and no transaction.
 pub async fn apply_delta(
@@ -63,7 +61,7 @@ pub async fn apply_delta(
     limits: &IngestLimits,
     expected: ExpectedContent,
 ) -> AppResult<Ingested> {
-    let reader = DeltaReader::new(body, expected.digest, limits.max_file_bytes, base.size());
+    let reader = DeltaReader::new(body, limits.max_file_bytes, base.size());
     match &base.stored {
         BaseStored::Chunks(manifest) => {
             build_from_delta(state, tenant, manifest, reader, limits, expected).await
@@ -88,17 +86,13 @@ async fn stream_copy(
     let result = stream::try_unfold(applier, |mut applier| async move {
         Ok(applier.next_piece().await?.map(|piece| (piece, applier)))
     });
-    let result_hash = ExpectedContent {
-        digest: None,
-        hash: expected.hash,
-    };
     ingest(
         Box::pin(result),
         &state.db,
         &state.blobs,
         tenant,
         limits,
-        result_hash,
+        expected,
         &state.upload_slots,
     )
     .await
@@ -117,12 +111,10 @@ pub enum Span {
     Literal(Bytes),
 }
 
-/// Reads and decodes the delta body, checks its digest once it ends, and yields the result's
+/// Reads and decodes the delta body and yields the result's
 /// spans in order. Adjacent copies are joined, so a run of copies is one span.
 pub struct DeltaReader {
     body: BoxStream<'static, AppResult<Bytes>>,
-    /// The `Content-Digest` sent, and the SHA-256 of the body so far.
-    digest: Option<(Sha256, sha2::Sha256)>,
     decoder: DeltaDecoder,
     max_file_bytes: u64,
     body_ended: bool,
@@ -137,13 +129,11 @@ pub struct DeltaReader {
 impl DeltaReader {
     fn new(
         body: BoxStream<'static, AppResult<Bytes>>,
-        digest: Option<Sha256>,
         max_file_bytes: u64,
         base_size: u64,
     ) -> Self {
         Self {
             body,
-            digest: digest.map(|digest| (digest, sha2::Sha256::new())),
             decoder: DeltaDecoder::with_result_limit(max_file_bytes),
             max_file_bytes,
             body_ended: false,
@@ -206,7 +196,7 @@ impl DeltaReader {
     }
 
     /// The next decoded event, reading the body as needed; `None` once the body has ended,
-    /// its digest matched and the delta reached END.
+    /// the delta reached END.
     async fn next_event(&mut self) -> AppResult<Option<DeltaEvent>> {
         loop {
             if let Some(event) = self.events.pop_front() {
@@ -217,34 +207,18 @@ impl DeltaReader {
             }
             let Some(chunk) = self.body.next().await else {
                 self.body_ended = true;
-                self.check_digest()?;
                 self.decoder
                     .finish()
                     .map_err(|error| delta_error(error, self.max_file_bytes))?;
                 continue;
             };
             let chunk = chunk?;
-            if let Some((_, hasher)) = &mut self.digest {
-                hasher.update(&chunk);
-            }
             let events = self
                 .decoder
                 .feed(chunk)
                 .map_err(|error| delta_error(error, self.max_file_bytes))?;
             self.events.extend(events);
         }
-    }
-
-    fn check_digest(&mut self) -> AppResult<()> {
-        let Some((expected, hasher)) = self.digest.take() else {
-            return Ok(());
-        };
-        if Sha256::from_bytes(hasher.finalize().into()) != expected {
-            return Err(AppError::invalid_request(
-                "Content-Digest does not match the request body",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -292,7 +266,7 @@ mod tests {
 
     async fn read_all(copies: u64) -> AppResult<u64> {
         let body = stream::once(async move { Ok(delta_of_copies(copies)) }).boxed();
-        let mut reader = DeltaReader::new(body, None, u64::MAX, copies * 2);
+        let mut reader = DeltaReader::new(body, u64::MAX, copies * 2);
         let mut spans = 0;
         while reader.next_span().await?.is_some() {
             spans += 1;

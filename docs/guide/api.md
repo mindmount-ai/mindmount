@@ -71,8 +71,7 @@ Conditional and retried requests:
   the SHA-256 of those digests in order, as lowercase hex. It is not the file's `sha256sum`;
   `mindmount hash <file>` computes it locally. `PUT` and `PATCH` accept
   `x-mindmount-content-hash: <hex>`, the hash the result must have: a mismatch is
-  `422 content_mismatch` and nothing is stored. `Content-Digest: sha-256=…` keeps its meaning,
-  the plain SHA-256 of the request body.
+  `422 content_mismatch` and nothing is stored.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's

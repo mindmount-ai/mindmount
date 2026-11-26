@@ -5,7 +5,6 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use mindmount_proto::content_hash::{BlockHashes, ContentHash, ContentHasher};
-use sha2::Digest;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::blobs::BlobStore;
@@ -14,7 +13,7 @@ use crate::chunks::upload::{ChunkUploads, ChunkWriter, UPLOAD_HEARTBEAT};
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::TenantId;
 
 #[derive(Debug)]
 pub enum Stored {
@@ -80,9 +79,6 @@ impl Ingested {
 /// What a request says its content must be. Each is checked only when sent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExpectedContent {
-    /// `Content-Digest`: the plain SHA-256 of the body (RFC 9530); a mismatch is
-    /// `invalid_request`.
-    pub digest: Option<Sha256>,
     /// `x-mindmount-content-hash`: the content hash of the stored content; a mismatch is
     /// `content_mismatch`.
     pub hash: Option<ContentHash>,
@@ -90,13 +86,6 @@ pub struct ExpectedContent {
 
 impl ExpectedContent {
     fn check(&self, hashes: &Hashes) -> AppResult<()> {
-        if let (Some(expected), Some(actual)) = (self.digest, hashes.sha256)
-            && expected != actual
-        {
-            return Err(AppError::invalid_request(
-                "Content-Digest does not match the uploaded content",
-            ));
-        }
         match self.hash {
             Some(expected) if expected != hashes.hash => Err(AppError::content_mismatch()),
             _ => Ok(()),
@@ -133,10 +122,9 @@ impl IngestLimits {
 }
 
 /// The bytes a body has delivered so far: their count, against the file size limit, and their
-/// hashes. The plain SHA-256 is computed only when the request sent a `Content-Digest`.
+/// hashes.
 pub(crate) struct Progress {
     hasher: ContentHasher,
-    sha256: Option<sha2::Sha256>,
     size: u64,
     max_file_bytes: u64,
 }
@@ -145,14 +133,12 @@ pub(crate) struct Progress {
 struct Hashes {
     hash: ContentHash,
     blocks: BlockHashes,
-    sha256: Option<Sha256>,
 }
 
 impl Progress {
-    pub(crate) fn new(max_file_bytes: u64, expected: &ExpectedContent) -> Self {
+    pub(crate) fn new(max_file_bytes: u64) -> Self {
         Self {
             hasher: ContentHasher::new(),
-            sha256: expected.digest.map(|_| sha2::Sha256::new()),
             size: 0,
             max_file_bytes,
         }
@@ -164,21 +150,12 @@ impl Progress {
             return Err(file_too_large(self.max_file_bytes));
         }
         self.hasher.update(chunk);
-        if let Some(sha256) = &mut self.sha256 {
-            sha256.update(chunk);
-        }
         Ok(())
     }
 
     fn finish(self) -> Hashes {
         let (hash, blocks) = self.hasher.finish();
-        Hashes {
-            hash,
-            blocks,
-            sha256: self
-                .sha256
-                .map(|sha256| Sha256::from_bytes(sha256.finalize().into())),
-        }
+        Hashes { hash, blocks }
     }
 }
 
@@ -279,7 +256,7 @@ pub async fn ingest<S>(
 where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
-    let mut progress = Progress::new(limits.max_file_bytes, &expected);
+    let mut progress = Progress::new(limits.max_file_bytes);
     let (head, overflow) =
         match hold_inline_head(&mut body, limits.inline_max, &mut progress).await? {
             InlineHead::Whole(head) => return ingested_inline(head, progress, &expected),
