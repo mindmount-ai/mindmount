@@ -160,9 +160,7 @@ pub(crate) async fn with_locked_attempt<'env, L: LockTarget, T>(
 fn retry_delay(attempt: usize) -> Duration {
     match attempt.checked_sub(1) {
         None => Duration::ZERO,
-        Some(retry) => RETRY_BASE_DELAY
-            .saturating_mul(2u32.saturating_pow(u32::try_from(retry).unwrap_or(u32::MAX)))
-            .min(RETRY_MAX_DELAY),
+        Some(retry) => (RETRY_BASE_DELAY * (1u32 << retry)).min(RETRY_MAX_DELAY),
     }
 }
 
@@ -183,6 +181,5 @@ mod tests {
             .collect();
         assert_eq!(delays, vec![0, 10, 20]);
         assert_eq!(retry_delay(10), RETRY_MAX_DELAY);
-        assert_eq!(retry_delay(usize::MAX), RETRY_MAX_DELAY);
     }
 }

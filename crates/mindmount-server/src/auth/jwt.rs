@@ -3,7 +3,6 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::http::{HeaderMap, header};
-use base64::Engine;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
@@ -27,9 +26,6 @@ const JWKS_REFRESH: Duration = Duration::from_secs(600);
 const JWKS_ON_DEMAND_INTERVAL: Duration = Duration::from_secs(30);
 const ASYMMETRIC_ALGORITHMS: [Algorithm; 3] =
     [Algorithm::EdDSA, Algorithm::ES256, Algorithm::RS256];
-
-/// DER of the prime256v1 (P-256) curve OID, 1.2.840.10045.3.1.7.
-const P256_CURVE_OID_DER: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 
 #[derive(Deserialize)]
 struct Claims {
@@ -226,41 +222,12 @@ fn on_demand_fetch_due(last_fetch: Option<Instant>, now: Instant) -> bool {
     last_fetch.is_none_or(|at| now.saturating_duration_since(at) >= JWKS_ON_DEMAND_INTERVAL)
 }
 
-/// ES256 signatures are only defined on P-256, and `from_ec_pem` accepts other curves, so a
-/// key on another curve would load and then fail every token with a misleading error.
-fn is_p256_spki(pem: &str) -> bool {
-    let body: String = pem
-        .lines()
-        .map(str::trim)
-        .skip_while(|line| !line.starts_with("-----BEGIN"))
-        .skip(1)
-        .take_while(|line| !line.starts_with("-----END"))
-        .collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(body)
-        .is_ok_and(|der| {
-            der.windows(P256_CURVE_OID_DER.len())
-                .any(|window| window == P256_CURVE_OID_DER)
-        })
-}
-
 fn pem_key(pem: &str) -> anyhow::Result<VerifyKey> {
     let bytes = pem.as_bytes();
     if let Ok(key) = DecodingKey::from_ed_pem(bytes) {
         return Ok(VerifyKey {
             kid: None,
             algorithm: Algorithm::EdDSA,
-            key,
-        });
-    }
-    if let Ok(key) = DecodingKey::from_ec_pem(bytes) {
-        anyhow::ensure!(
-            is_p256_spki(pem),
-            "unsupported EC public key: only P-256 (ES256) is accepted"
-        );
-        return Ok(VerifyKey {
-            kid: None,
-            algorithm: Algorithm::ES256,
             key,
         });
     }
@@ -271,7 +238,11 @@ fn pem_key(pem: &str) -> anyhow::Result<VerifyKey> {
             key,
         });
     }
-    anyhow::bail!("unsupported public key: expected an Ed25519, P-256, or RSA PEM")
+    anyhow::ensure!(
+        DecodingKey::from_ec_pem(bytes).is_err(),
+        "an EC public key is accepted only from a JWKS (jwks_url): a PEM file takes Ed25519 or RSA"
+    );
+    anyhow::bail!("unsupported public key: expected an Ed25519 or RSA PEM")
 }
 
 fn jwks_keys(set: &JwkSet) -> Vec<VerifyKey> {
@@ -576,6 +547,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::{HeaderMap, HeaderValue, header};
+    use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     use super::*;
@@ -1187,36 +1159,16 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEK0xOVLAw7bUs4Cy3fyK5bNcQxoJ2
 QPLLAkzK0Zpr7sHVzNIJwv5zRpaKjp802/tqpgLq1KRbY/d5aahN4breTA==
 -----END PUBLIC KEY-----
 ";
-    const P384_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----
-MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAElYbk18bIZARYeUlSOnOyTWGqtXJVOASv
-odixQKJMkYci0+TRt1s4CHH0g8Z6h/+34dNYzDKc5Z9YerqJEZBtbMSrWNCg3r51
-8sWoAkN4yjZOEcamMKdtuIHo0Cs+6eyB
------END PUBLIC KEY-----
-";
-    /// The P-384 key above as JWK coordinates.
+    /// A P-384 key as JWK coordinates.
     const P384_X: &str = "lYbk18bIZARYeUlSOnOyTWGqtXJVOASvodixQKJMkYci0-TRt1s4CHH0g8Z6h_-3";
     const P384_Y: &str = "4dNYzDKc5Z9YerqJEZBtbMSrWNCg3r518sWoAkN4yjZOEcamMKdtuIHo0Cs-6eyB";
 
     #[test]
-    fn an_ec_pem_on_another_curve_is_refused() {
-        assert_eq!(
-            pem_key(P256_PUBLIC_PEM).unwrap().algorithm,
-            Algorithm::ES256
-        );
-        let error = pem_key(P384_PUBLIC_PEM)
+    fn an_ec_pem_is_refused_and_points_to_the_jwks() {
+        let error = pem_key(P256_PUBLIC_PEM)
             .err()
-            .expect("a P-384 key is refused");
-        assert!(format!("{error:#}").contains("P-256"), "{error:#}");
-    }
-
-    #[test]
-    fn a_p256_pem_with_comments_extra_blocks_or_crlf_loads() {
-        let noisy = format!(
-            "# issuer key, rotated 2026-11\n{P256_PUBLIC_PEM}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
-        );
-        assert_eq!(pem_key(&noisy).unwrap().algorithm, Algorithm::ES256);
-        let crlf = P256_PUBLIC_PEM.replace('\n', "\r\n");
-        assert_eq!(pem_key(&crlf).unwrap().algorithm, Algorithm::ES256);
+            .expect("an EC PEM is refused");
+        assert!(format!("{error:#}").contains("JWKS"), "{error:#}");
     }
 
     #[test]
