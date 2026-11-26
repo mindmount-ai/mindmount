@@ -156,7 +156,7 @@ pub async fn open_check(
     Ok((tx, snapshot))
 }
 
-/// The statements `mindmount_feed_rows` (migration `0010_change_feed.sql`) runs, `$1` being
+/// The statements `mindmount_feed_rows` (in the migration) runs, `$1` being
 /// `since` and `$2` the most rows each may read. Kept here because a SECURITY DEFINER function
 /// is not inlined: planning `SELECT * FROM mindmount_feed_rows($1, $2)` shows only a function
 /// scan, so query_plans plans these texts. The migration holds the same texts, which a test

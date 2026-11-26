@@ -1003,7 +1003,7 @@ async fn burst_gate(app: &TestApp, tenant: uuid::Uuid, statistics: BurstStatisti
     hub.subscribe(conn, &folders);
     // The tenant's project as it was before the burst. With stale statistics it looks like
     // the tiny tenants of its partition, and a generic plan reads all of its rows for one
-    // path: a large group's statements run with custom plans for that (migration 0010).
+    // path: a large group's statements run with custom plans for that (the migration).
     sqlx::query(SEED_PROJECT_SQL)
         .bind(tenant)
         .bind(BURST_PROJECT_FILES)

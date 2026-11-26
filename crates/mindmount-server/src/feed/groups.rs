@@ -1,6 +1,6 @@
 //! The reads a check needs for its (tenant, caller) groups, all in one call
-//! (`mindmount_feed_groups`, migrations `0010_change_feed.sql` and, as it is now,
-//! `0011_chunked_storage.sql`): each group's readable carriers and the stat of its paths. One round trip per check, whatever the number of groups (the
+//! (`mindmount_feed_groups`, in the migration): each group's readable carriers and the stat of
+//! its paths. One round trip per check, whatever the number of groups (the
 //! spec's scale-up step 1), where one call per statement per group cost about 3 round trips
 //! and a custom plan each.
 //!
@@ -305,14 +305,14 @@ mod tests {
 
     #[test]
     fn the_function_runs_the_statements_of_the_per_tenant_calls() {
-        // `mindmount_feed_nodes` runs the node facts statement, as 0010 created it; 0011
-        // re-created `mindmount_feed_groups`, which runs the stat and carriers statements.
-        const NODE_FACTS_MIGRATION: &str =
-            include_str!("../../../../migrations/0010_change_feed.sql");
-        const GROUPS_MIGRATION: &str =
-            include_str!("../../../../migrations/0011_chunked_storage.sql");
+        // `mindmount_feed_nodes` runs the node facts statement and `mindmount_feed_groups` the
+        // stat and carriers statements.
+        let migrations: String = crate::db::MIGRATOR
+            .iter()
+            .map(|migration| migration.sql.as_ref())
+            .collect();
         assert!(
-            GROUPS_MIGRATION.contains(&group_stat_sql()),
+            migrations.contains(&group_stat_sql()),
             "the migration's stat statement must be FEED_STAT_SQL:\n{}",
             group_stat_sql()
         );
@@ -321,20 +321,20 @@ mod tests {
             &crate::feed::rows::NODE_FACTS_VARIABLES,
         );
         assert!(
-            NODE_FACTS_MIGRATION.contains(&node_facts),
+            migrations.contains(&node_facts),
             "the migration's node facts statement must be NODE_FACTS_SQL:\n{node_facts}"
         );
         // A large group's statements run with custom plans, as dynamic SQL of the same texts.
         assert!(
-            GROUPS_MIGRATION.contains(FEED_STAT_SQL.as_str()),
+            migrations.contains(FEED_STAT_SQL.as_str()),
             "the migration's custom-plan stat statement must be FEED_STAT_SQL"
         );
         assert!(
-            NODE_FACTS_MIGRATION.contains(crate::feed::rows::NODE_FACTS_SQL),
+            migrations.contains(crate::feed::rows::NODE_FACTS_SQL),
             "the migration's custom-plan node facts statement must be NODE_FACTS_SQL"
         );
         assert!(
-            GROUPS_MIGRATION.contains(&group_carriers_sql()),
+            migrations.contains(&group_carriers_sql()),
             "the migration's carriers statement must be readable_carriers_sql:\n{}",
             group_carriers_sql()
         );
