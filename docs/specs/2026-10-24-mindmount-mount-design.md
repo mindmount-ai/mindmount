@@ -577,8 +577,8 @@ is used: the folders they touch are listed again, the rest of the read stays usa
 
     A save moves the base to the answered version; what is held stays held. A `422
     content_mismatch` on a delta is a mount bug: a line in `/.mindmount/errors` names the
-    base, the expected hash and the refused key, and one full upload follows (same
-    `If-Match`, new key), so the save itself succeeds. A delta of more than 65,536 `COPY`
+    base, the expected hash and the refused key, and the save fails with `EIO`: the bug shows
+    instead of being hidden by a slower full upload. A delta of more than 65,536 `COPY`
     commands (`MAX_DELTA_COPIES`) is not sent: the save is a full upload, and a rewrite delta
     the server refuses with `422 delta_too_complex` is sent whole the same way, with no error
     line.

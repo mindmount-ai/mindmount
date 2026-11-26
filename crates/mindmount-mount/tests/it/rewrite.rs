@@ -9,6 +9,7 @@ use bytes::Bytes;
 use common::proxy::Proxy;
 use common::{Harness, p, truncate_mode, wait_until};
 use mindmount_mount::attr::Fh;
+use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_proto::content_hash::ContentHasher;
 use mindmount_proto::error::{ApiError, ErrorCode};
@@ -312,10 +313,11 @@ async fn a_replayed_rewrite_answer_is_followed_by_a_full_upload_with_the_hash() 
     assert_same_bytes(&h.server_bytes("/data.csv").await, &model, "server");
 }
 
-/// A `422 content_mismatch` on a rewrite delta is a mount bug: logged with the base and the
-/// expected hash, then the file is saved by one full upload on the same base, under a new key.
+/// A `422 content_mismatch` on a rewrite delta is a mount bug: logged with the base, the
+/// expected hash and the key, and the save fails with `EIO` instead of being hidden by a full upload.
+/// The handle stays dirty, so its release saves the file whole, as for any failed save.
 #[tokio::test]
-async fn a_422_falls_back_to_a_full_upload_with_a_new_key() {
+async fn a_422_content_mismatch_fails_the_save_and_is_logged() {
     let (h, proxy) = Harness::behind_proxy().await;
     let base = csv();
     seeded_and_read(&h, &base).await;
@@ -332,36 +334,22 @@ async fn a_422_falls_back_to_a_full_upload_with_a_new_key() {
             item_index: None,
         },
     );
-    let before = h.counts();
-    assert_eq!(rewrite(&h, &model).await, Ok(()));
-    assert_eq!(
-        saves_since(&h, &before),
-        (1, 1),
-        "the refused delta, then a full upload"
+    let fh = open_truncated(&h).await;
+    write_all(&h, fh, &model).await;
+    assert_eq!(h.core.fsync(fh).await, Err(Errno::EIO));
+    assert!(
+        heads_of(&proxy, "put").is_empty(),
+        "no full upload hides the refusal"
     );
     let log = h.core.error_log_text();
     assert!(log.contains("mount bug"), "{log}");
     assert!(log.contains(base_etag.as_str()), "names the base: {log}");
-    let expected_hash = content_hash_hex(&model);
-    assert!(log.contains(&expected_hash), "names the hash: {log}");
-    let puts = heads_of(&proxy, "put");
-    let put = puts.last().unwrap();
-    assert_eq!(
-        header(put, "if-match"),
-        Some(base_etag.as_str().to_lowercase().as_str())
+    assert!(
+        log.contains(&content_hash_hex(&model)),
+        "names the hash: {log}"
     );
-    let key = header(put, "idempotency-key").unwrap();
-    let refused_key = log
-        .split("key=")
-        .nth(1)
-        .and_then(|rest| rest.split([' ', ')', ';', ',']).next())
-        .unwrap();
-    assert_ne!(key, refused_key, "a new key");
-    assert_eq!(
-        header(put, "x-mindmount-content-hash"),
-        Some(expected_hash.as_str())
-    );
-    assert_same_bytes(&h.server_bytes("/data.csv").await, &model, "server");
+    assert_same_bytes(&h.server_bytes("/data.csv").await, &base, "server");
+    h.core.release(fh).await;
 }
 
 /// A rewrite delta whose answer was lost is retried as a delta under its key, diffed again;
