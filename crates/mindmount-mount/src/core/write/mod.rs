@@ -28,11 +28,7 @@ mod warm;
 #[cfg(any(test, feature = "test-seams"))]
 pub use rewrite::SignatureHold;
 
-pub(super) use release::ReleasedWrites;
 pub(super) use upload::{Attempt, UploadOutcome, may_have_landed, outcome_unknown};
-
-const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
-const RECORD_WITHOUT_ETAG: &str = "record has no ETag";
 
 /// The state's lock, once the state is known not to be lost: a rejected save's handles fail
 /// with `ESTALE` (spec "Lost saves").
@@ -108,7 +104,7 @@ impl MountCore {
     pub(super) fn etag_of(&self, path: &FsPath, meta: &EntryMeta) -> Result<ETag, Errno> {
         meta.etag
             .clone()
-            .ok_or_else(|| self.log_failure(Op::Load, path, Errno::EIO, RECORD_WITHOUT_ETAG))
+            .ok_or_else(|| self.server_breach(Op::Load, path))
     }
 
     /// A failure of this mount's own disk (a write buffer), such as `ENOSPC`: always worth a
@@ -132,8 +128,7 @@ impl MountCore {
     /// Writes into the file's shared buffer. Past `MAX_FILE_BYTES` it is `EFBIG` before
     /// anything else. A single write longer than `u32::MAX` bytes is `EINVAL` before
     /// anything is written, because the reply cannot count it (the kernel's `max_write` keeps real
-    /// writes far below that). A handle released lately (a memory mapping's write-back) is
-    /// `EBADF`, logged once.
+    /// writes far below that).
     pub async fn write(&self, fh: Fh, offset: u64, data: Bytes) -> Result<u32, Errno> {
         check_file_size(offset.saturating_add(data.len() as u64))?;
         // The kernel never sends more than its `max_write`, far below `u32::MAX`.
@@ -142,14 +137,7 @@ impl MountCore {
             self.write_local_only(ino, &file, offset, &data)?;
             return Ok(written);
         }
-        let (ino, shared) = self.write_handle_state(fh).inspect_err(|_| {
-            if let Some(ino) = self.inner.released_writes.take(fh) {
-                let path = self.path_for_log(ino);
-                self.inner
-                    .errors
-                    .record(LoggedOp::Write, &path, Errno::EBADF, WRITE_AFTER_RELEASE);
-            }
-        })?;
+        let (ino, shared) = self.write_handle_state(fh)?;
         self.use_folder_of(ino);
         let mut state = lock_live(&shared).await?;
         state

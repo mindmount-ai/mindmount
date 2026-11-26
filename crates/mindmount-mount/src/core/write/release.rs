@@ -1,5 +1,4 @@
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use mindmount_proto::path::FsPath;
 use tokio::sync::Mutex as AsyncMutex;
@@ -16,40 +15,6 @@ use crate::locks::InodeGuard;
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
 const SAVE_AT_RELEASE_FAILED: &str = "the save left to the last close (a truncate or an empty create, no write) failed; the change is discarded";
-
-/// Released write handles remembered by `ReleasedWrites`.
-const RECENTLY_RELEASED_WRITES: usize = 64;
-
-/// Write handles released lately, oldest first. A write through one can still arrive (a
-/// memory mapping's pages written back after the last close): it is discarded, and logged
-/// once.
-#[derive(Default)]
-pub(crate) struct ReleasedWrites {
-    released: Mutex<VecDeque<ReleasedWrite>>,
-}
-
-struct ReleasedWrite {
-    fh: Fh,
-    ino: Ino,
-}
-
-impl ReleasedWrites {
-    /// Remembers the handle, forgetting the oldest beyond `RECENTLY_RELEASED_WRITES`.
-    pub fn remember(&self, fh: Fh, ino: Ino) {
-        let mut released = self.released.lock().unwrap();
-        if released.len() >= RECENTLY_RELEASED_WRITES {
-            released.pop_front();
-        }
-        released.push_back(ReleasedWrite { fh, ino });
-    }
-
-    /// The file of a recently released write handle, forgotten once asked for.
-    pub fn take(&self, fh: Fh) -> Option<Ino> {
-        let mut released = self.released.lock().unwrap();
-        let position = released.iter().position(|released| released.fh == fh)?;
-        released.remove(position).map(|released| released.ino)
-    }
-}
 
 /// What a flush leaves to do once its locks are gone.
 enum AfterQueue {

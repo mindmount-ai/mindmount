@@ -26,8 +26,6 @@ use crate::locks::InodeGuard;
 /// connection. A copy that may have landed is `copy_outcome_unknown`.
 const NOT_BY_REFERENCE: Errno = Errno::EOPNOTSUPP;
 
-const COPIED_WITHOUT_ETAG: &str = "the copy's answer has no ETag";
-
 /// The version of the source a copy names, with `x-mindmount-copy-source-if-match`.
 struct SourceVersion {
     path: FsPath,
@@ -199,7 +197,7 @@ impl MountCore {
             // As a save answered with no version: the copy happened, nothing can be pinned.
             state.mark_lost();
             self.apply_own_change(path, OwnChange::Wrote { meta });
-            return Err(self.log_failure(Op::Save, path, Errno::EIO, COPIED_WITHOUT_ETAG));
+            return Err(self.server_breach(Op::Save, path));
         };
         let size = file_size(&meta);
         if let Err(error) = state.replace_with_copy(etag.clone(), size) {

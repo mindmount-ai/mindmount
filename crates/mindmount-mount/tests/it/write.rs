@@ -737,24 +737,6 @@ async fn writing_past_the_largest_file_size_is_efbig() {
 }
 
 #[tokio::test]
-async fn a_write_to_a_released_handle_is_discarded_and_logged_once() {
-    let h = Harness::new().await;
-    h.put("/f.txt", "x").await;
-    let ino = h.ino("/f.txt").await;
-    let opened = h.core.open(ino, write_mode()).await.unwrap();
-    h.core.release(opened.fh).await;
-    for _ in 0..2 {
-        assert_eq!(
-            h.core.write(opened.fh, 0, Bytes::from_static(b"y")).await,
-            Err(Errno::EBADF)
-        );
-    }
-    let log = h.core.error_log_text();
-    assert_eq!(log.matches("write /f.txt EBADF").count(), 1, "{log}");
-    assert_eq!(h.server_bytes("/f.txt").await, b"x");
-}
-
-#[tokio::test]
 async fn truncating_a_status_file_is_erofs() {
     let h = Harness::new().await;
     for ino in [ERRORS_FILE_INO, STATUS_FILE_INO] {

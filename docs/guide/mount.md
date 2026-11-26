@@ -247,8 +247,7 @@ How it behaves:
     the mount held, in a confirmed folder.
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
   such as saves lost to `ESTALE`. The same lines go to the mount's log (standard
-  output). A line repeating the previous one's operation, path and error within 1 s is
-  dropped.
+  output).
 - `df` and other free-space checks see a synthetic 1 TiB, all free.
 
 ## Shutdown

@@ -24,7 +24,6 @@ use crate::remote::{Fresh, RemoteResult};
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
 
 const REWRITE_DELTA_MISMATCH: &str = "mount bug: a rewrite delta built other content than its expected content hash; saved by a full upload instead";
-const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
 const EXCLUSIVE_CREATE_LOST: &str = "exclusive create lost: before its first save, the name was taken (or the file it replaces changed) elsewhere";
 
 /// The response never arrived, so the server may or may not have applied the upload: keep
@@ -463,7 +462,7 @@ impl MountCore {
         let Some(etag) = meta.etag.clone() else {
             state.mark_lost();
             self.apply_own_change(path, OwnChange::Wrote { meta });
-            return Err(self.log_failure(Op::Save, path, Errno::EIO, SAVED_WITHOUT_ETAG));
+            return Err(self.server_breach(Op::Save, path));
         };
         let size = file_size(&meta);
         let version = meta.node_id.zip(meta.version);

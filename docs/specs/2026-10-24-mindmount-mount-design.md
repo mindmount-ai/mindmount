@@ -693,8 +693,6 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     failed fetch is logged and does not fail the `unlink` or `rename`.
   - A file or folder moved into a folder made by `mkdir` makes that folder a server
     folder: it is listed from the server, and `rmdir` of it is `ENOTEMPTY`.
-  - A write through a handle after its `release` (a memory mapping written back after
-    the last close) is discarded and logged once.
 - `truncate` (`setattr` size) goes into an open buffer, or else becomes a cut of a fresh
   partial buffer (nothing loaded) and a conditional save: a delta when the file keeps more
   than the inline limit.
