@@ -97,14 +97,12 @@ def test_mkstemp_fchmod_replace(folder):
     assert sorted(os.listdir(directory)) == ["report.txt"]
 
 
-def test_editor_style_save_costs_at_most_five_requests(folder):
+def test_editor_style_save_lands(folder):
+    # Its request budget is checked by bench.py ("editor-style save").
     put(f"{folder}/doc.md", "v1")
     target = f"{MOUNT_A}{folder}/doc.md"
     assert open(target).read() == "v1"
-    before = requests_of(MOUNT_A)
     editor_save(target)
-    used = delta(before, requests_of(MOUNT_A))
-    assert used["total"] <= 5, used
     sync_mount(MOUNT_A)
     assert get(f"{folder}/doc.md") == b"v2"
 

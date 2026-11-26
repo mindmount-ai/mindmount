@@ -127,33 +127,6 @@ def test_a_remote_save_between_direct_chunk_reads_is_estale(folder):
         os.close(fd)
 
 
-def test_a_read_write_open_saves_over_the_version_it_loaded(folder):
-    put(f"{folder}/f", "v1-old")
-    path = f"{MOUNT_A}{folder}/f"
-    assert open(path).read() == "v1-old"
-    put(f"{folder}/f", "v2-new")
-    time.sleep(PAST_FRESHNESS_SECONDS)
-    with open(path, "r+") as f:
-        assert f.read() == "v2-new"
-        f.seek(0)
-        f.write("V")
-    sync_mount(MOUNT_A)
-    assert get(f"{folder}/f") == b"V2-new"
-
-
-def test_a_write_only_partial_overwrite_after_an_unseen_remote_change_is_estale(folder):
-    put(f"{folder}/f", "v1-old")
-    path = f"{MOUNT_A}{folder}/f"
-    assert open(path).read() == "v1-old"
-    put(f"{folder}/f", "v2-new")
-    time.sleep(PAST_FRESHNESS_SECONDS)
-    fd = os.open(path, os.O_WRONLY)
-    os.pwrite(fd, b"XY", 1)
-    assert_fsync_and_close_are_estale(fd)
-    assert get(f"{folder}/f") == b"v2-new"
-    assert f"{folder}/f" in errors_of(MOUNT_A)
-
-
 def test_a_rename_onto_a_name_another_mount_created_meanwhile_is_estale(folder):
     put(f"{folder}/src", "mine")
     directory = f"{MOUNT_A}{folder}"

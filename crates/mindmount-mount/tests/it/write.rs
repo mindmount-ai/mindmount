@@ -907,6 +907,8 @@ async fn a_write_only_partial_overwrite_after_an_unseen_change_is_rejected() {
     assert_eq!(h.core.fsync(opened.fh).await, Err(Errno::ESTALE));
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/a.txt").await, b"v8");
+    let log = h.core.error_log_text();
+    assert!(log.contains("/a.txt"), "the refused save is listed: {log}");
 }
 
 // Concurrency model rule 6: the holes a full upload fetches are read in chunks.
