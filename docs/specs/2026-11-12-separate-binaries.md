@@ -2,8 +2,7 @@
 
 **Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12;
 approved by the owner on 2026-11-12, who kept the mount's default log level, added a quiet
-switch (decision 13) and chose host-side token minting for the playground (decision 10). Plan:
-`docs/plans/2026-11-12-separate-binaries.md`. Implemented in issue #43.
+switch (decision 13) and chose host-side token minting for the playground (decision 10). Implemented in issue #43.
 **Source:** initiative note `docs/product/initiatives/9-separate-binaries.md` (local, not in the
 repository). Its scope, "done when" and non-goals were agreed with the owner on 2026-11-12 and are
 taken as given here. Code facts are from `main` at `32425a8`.

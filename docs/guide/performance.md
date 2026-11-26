@@ -28,8 +28,7 @@ p50 1.0 ms, inline read 1.0 ms, list 3.1 ms (p99 6.0 ms), grep 170 ms. The first
 fresh connection pool is slower and is not held to the targets: stat about 32 ms, inline read
 about 5.5 ms, list about 171 ms on the Linux box (about 6 ms, 4–5 ms and 39 ms on the Mac).
 A batch takes all its advisory locks in
-one statement, so its time no longer grows with one database round trip per lock (before:
-1,000-file batch p50 359 ms, deep 927 ms, with a 0.33 ms round trip). The list query is
+one statement, so its time does not grow with one database round trip per lock. The list query is
 planned for its actual parameters on every call: a cached generic plan made the list p50
 flip between runs from about 3 ms to about 12.5 ms.
 
@@ -65,7 +64,7 @@ the cold read 0.75 s.
 | Operation | Spec target | Run 1 | Run 2 (time asserted) | Met |
 |---|---|---|---|---|
 | `ls -l`, 20,000 entries | ≤ 1 s, ≤ 20 list, ≤ 3 stat per started second, nothing else | 0.85 s, 23 (list 20, stat 3) | 0.81 s, 23 | yes |
-| `find`, 5,120 files in 585 folders | ≤ 0.5 s | 0.56 s, 9 (read_batch 6, list 2, stat 1) | 0.53 s, 9 | requests yes, time no (0.57 s before the fixes) |
+| `find`, 5,120 files in 585 folders | ≤ 0.5 s | 0.56 s, 9 (read_batch 6, list 2, stat 1) | 0.53 s, 9 | requests yes, time no |
 | First `grep -r` | ≤ 2 s | 1.58 s, 22 (read_batch 12, list 3, stat 7) | 1.56 s, 26 | yes |
 | Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer | 1.16 s, 20 (read_batch 12, get 0) | 1.14 s, 26 | yes |
 | Editor-style save | ≤ 5 requests | 3 (put 1, move 1, stat 1) | 3 | yes |
@@ -90,12 +89,8 @@ What the request counts rest on:
   run sends more of them; the benchmark allows 3 per started second (`3 * (floor(s) + 1)`)
   and no other kind of request.
 
-The cold 50 MB read still misses its time target. Each change was measured on its own
-(cold read, seconds): before the fixes 0.75; reading only the requested bytes of a
-cached chunk 0.60 (measured while other tests ran); four chunks of read-ahead instead of
-one 0.36; asking the kernel for 4 MiB of read-ahead and 64 background requests 0.40;
-caching downloaded chunks off the read path, with O(log n) eviction, 0.41. Diagnosis:
-the range requests are no longer what the reader waits for (the time stopped moving once
+The cold 50 MB read still misses its time target (about 0.4 s). The range requests are not
+what the reader waits for (the time stopped moving once
 four chunks were read ahead), and the server alone serves 50 sequential 1 MiB ranges at
 160–330 MB/s from the runner container. What is left is the kernel's read path. FUSE
 cannot raise read-ahead above what the kernel offers at `init` (its block-device

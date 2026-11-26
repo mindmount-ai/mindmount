@@ -27,4 +27,4 @@ Start with the [README](../../README.md) for what mindmount is and a first run.
 
 - [Glossary](../glossary.md): the terms these pages use.
 - [Contributing](../../CONTRIBUTING.md): building and testing the code.
-- Designs are in [specs/](../specs/), implementation plans in [plans/](../plans/).
+- Designs are in [specs/](../specs/).
