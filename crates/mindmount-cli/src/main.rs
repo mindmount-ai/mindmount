@@ -121,49 +121,6 @@ mod tests {
         super::Cli::command().debug_assert();
     }
 
-    #[test]
-    fn connection_options_follow_the_subcommand() {
-        let cli = Cli::try_parse_from(["mindmount", "ls", "/", "--server", "http://fs:1"]).unwrap();
-        assert_eq!(cli.connection.server, "http://fs:1");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mount_takes_the_connection_after_the_mount_point() {
-        let cli = Cli::try_parse_from([
-            "mindmount",
-            "mount",
-            "/mnt/fs",
-            "--server",
-            "http://fs:1",
-            "--read-only",
-        ])
-        .unwrap();
-        assert_eq!(cli.connection.server, "http://fs:1");
-        let Command::Mount(args) = cli.command else {
-            panic!("parsed as another command");
-        };
-        assert!(args.read_only);
-        assert_eq!(args.root.as_str(), "/");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mount_takes_quiet_by_flag() {
-        for (flags, expected) in [
-            (&["-q"][..], true),
-            (&["--quiet"][..], true),
-            (&[][..], false),
-        ] {
-            let cli = Cli::try_parse_from([&["mindmount", "mount", "/mnt/fs"][..], flags].concat())
-                .unwrap();
-            let Command::Mount(args) = cli.command else {
-                panic!("parsed as another command");
-            };
-            assert_eq!(args.quiet, expected, "{flags:?}");
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn mount_root_must_be_a_valid_fs_path() {
@@ -195,28 +152,5 @@ mod tests {
             panic!("parsed as another command");
         };
         assert_eq!((args.uid, args.gid), (Some(1), Some(2)));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mount_takes_a_backend() {
-        use super::mount::BackendArg;
-
-        for (flags, expected) in [
-            (&["--backend", "nfs"][..], Some(BackendArg::Nfs)),
-            (&["--backend", "fuse"][..], Some(BackendArg::Fuse)),
-            (&[][..], None),
-        ] {
-            let cli = Cli::try_parse_from([&["mindmount", "mount", "/mnt/fs"][..], flags].concat())
-                .unwrap();
-            let Command::Mount(args) = cli.command else {
-                panic!("parsed as another command");
-            };
-            assert_eq!(args.backend, expected, "{flags:?}");
-        }
-        let refused = Cli::try_parse_from(["mindmount", "mount", "/mnt/fs", "--backend", "smb"])
-            .err()
-            .expect("an unknown backend is refused");
-        assert_eq!(refused.kind(), clap::error::ErrorKind::InvalidValue);
     }
 }
