@@ -1,7 +1,7 @@
 //! Typed ids. Each wraps the value the wire and the database carry (a UUID or a 64-bit
 //! integer) and serializes as that value, so the JSON stays the same; the type keeps one id
 //! from being passed where another is expected. None derives `ToSchema`: a wire field names
-//! its old type with `schema(value_type = ..)`, so the OpenAPI document does not change.
+//! its wire type with `schema(value_type = ..)`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -139,8 +139,8 @@ impl ETag {
     /// The tag of a version of a file read at a moment: `"<node>:c<change>:<hash prefix>"`.
     /// The version's start change names it, and the first 8 hex digits of its content's hash
     /// tell its contents apart, since a merge into the version replaces them.
-    pub fn version(node_id: NodeId, change_id: ChangeId, sha_hex: &str) -> Self {
-        let prefix = sha_hex.get(..VERSION_TAG_HASH_DIGITS).unwrap_or(sha_hex);
+    pub fn version(node_id: NodeId, change_id: ChangeId, hash_hex: &str) -> Self {
+        let prefix = hash_hex.get(..VERSION_TAG_HASH_DIGITS).unwrap_or(hash_hex);
         Self(format!("\"{node_id}:c{change_id}:{prefix}\""))
     }
 

@@ -1,6 +1,5 @@
-//! Request and response bodies. Responses always carry every field (an explicit `null`).
-//! A request field added after v1 is skipped when `None`, so an old server never sees a key
-//! it does not know; v1 request fields are sent as `null`.
+//! Request and response bodies. Every field is always serialised: a `None` is an explicit
+//! `null`.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -29,11 +28,11 @@ pub struct TenantSettings {
 pub struct PutAnchorRequest {
     pub path: FsPath,
     /// The folder's history policy; `null` (or absent) inherits it from the folder above.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub history: Option<HistorySetting>,
     /// How many days a version is kept once its state ended: 1 to 365, 30 when absent. Only
     /// with `"on"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub window_days: Option<u16>,
 }
 
@@ -178,7 +177,7 @@ pub struct MoveRequest {
     pub overwrite: bool,
     /// With `overwrite`, replace the destination only while its ETag is this one.
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub target_if_match: Option<ETag>,
 }
 
@@ -242,19 +241,19 @@ pub struct BatchPut {
     /// The name of the `application/octet-stream` part that holds the content.
     pub body: String,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub if_match: Option<ETag>,
     /// Only `*`: the file must not exist. Never with `if_match`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub if_none_match: Option<String>,
     /// As the `Idempotency-Key` header.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub key: Option<uuid::Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub media_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub metadata: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub external_key: Option<String>,
 }
 
@@ -265,10 +264,10 @@ pub struct BatchPut {
 pub struct BatchDelete {
     pub path: FsPath,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub if_match: Option<ETag>,
     /// As the `Idempotency-Key` header.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub key: Option<uuid::Uuid>,
 }
 
@@ -288,9 +287,9 @@ pub struct BatchItems {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchItemResult {
     pub status: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub entry: Option<EntryMeta>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub error: Option<ApiError>,
 }
 
@@ -313,10 +312,10 @@ pub struct ReadBatchRequest {
     /// Response budget; defaults to, and is capped by, the server's `read_batch_max_bytes`.
     pub max_bytes: Option<usize>,
     /// Prefix mode: continue after this path, the `next_cursor` of the previous response.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub cursor: Option<String>,
     /// Inline content larger than this is left out; `0` returns metadata only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub inline_max_bytes: Option<u64>,
     /// Prefix mode: also return links and readable anchors, not only files.
     #[serde(default)]
@@ -388,7 +387,7 @@ pub struct ReadBatchItem {
 pub struct ReadBatchSummary {
     pub complete: bool,
     /// Prefix mode, when `complete` is false: pass it as `cursor` to continue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub next_cursor: Option<String>,
 }
 
@@ -669,15 +668,15 @@ pub struct RestoreRequest {
     /// A change id or an RFC 3339 time.
     #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub at: At,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub to: Option<FsPath>,
     #[serde(default)]
     pub overwrite: bool,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub if_match: Option<ETag>,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub if_unchanged_since: Option<ChangeId>,
 }
 
@@ -701,7 +700,7 @@ pub struct RestoreResponse {
 pub struct PurgeRequest {
     pub path: FsPath,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub before: Option<At>,
     #[serde(default)]
     pub dry_run: bool,
