@@ -12,6 +12,7 @@ use mindmount_proto::path::FsPath;
 
 use super::MountCore;
 use super::tables::Metadata;
+use crate::config::PREFETCH_INLINE_MAX_BYTES;
 use crate::content::ContentKey;
 use crate::feed::{Asks, Feed, InFlightGuard};
 use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
@@ -295,7 +296,7 @@ impl MountCore {
         let evictions_before = self.inner.content.evictions();
         let with_content = !prefetcher.content_is_cached(root, self.inner.content.evictions());
         let inline_max_bytes = if with_content {
-            self.inner.config.prefetch_inline_max_bytes
+            PREFETCH_INLINE_MAX_BYTES
         } else {
             0
         };

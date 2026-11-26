@@ -7,23 +7,23 @@ use serde::Deserialize;
 
 use crate::names::NamePatterns;
 
-pub const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(1);
-pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(1);
-pub const DEFAULT_METADATA_FRESHNESS: Duration = Duration::from_secs(1);
-pub const DEFAULT_CACHE_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024;
-pub const DEFAULT_WHOLE_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(1);
+const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(1);
+const DEFAULT_METADATA_FRESHNESS: Duration = Duration::from_secs(1);
+const DEFAULT_CACHE_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024;
+const DEFAULT_WHOLE_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Ranges fetched ahead of a sequential reader.
-pub const DEFAULT_READ_AHEAD_RANGES: usize = 4;
-pub const DEFAULT_PREFETCH_INLINE_MAX_BYTES: u64 = 64 * 1024;
-pub const DEFAULT_MAX_IN_FLIGHT: usize = 64;
-pub const DEFAULT_SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(20);
-pub const DEFAULT_ERROR_LOG_CAPACITY: usize = 100;
+const DEFAULT_READ_AHEAD_RANGES: usize = 4;
+pub(crate) const PREFETCH_INLINE_MAX_BYTES: u64 = 64 * 1024;
+const DEFAULT_MAX_IN_FLIGHT: usize = 64;
+const DEFAULT_SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(20);
+pub(crate) const ERROR_LOG_CAPACITY: usize = 100;
 /// How long the first queued entry waits for company before a batch is sent (0: no window).
-pub const DEFAULT_GROUP_COMMIT_WINDOW: Duration = Duration::from_millis(10);
-pub const DEFAULT_RECURSIVE_WINDOW: Duration = Duration::from_secs(2);
-pub const DEFAULT_RECURSIVE_MIN_OPENDIRS: usize = 3;
+const DEFAULT_GROUP_COMMIT_WINDOW: Duration = Duration::from_millis(10);
+pub(crate) const RECURSIVE_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const RECURSIVE_MIN_OPENDIRS: usize = 3;
 /// Subtree reads longer than this many pages are abandoned.
-pub const DEFAULT_SUBTREE_MAX_PAGES: usize = 50;
+const DEFAULT_SUBTREE_MAX_PAGES: usize = 50;
 /// How long a file has had no write before the NFS backend saves it: NFS has no `close`.
 pub const DEFAULT_NFS_SAVE_IDLE: Duration = Duration::from_millis(1000);
 /// The server's largest file (spec "Writing": 5 GiB); larger writes fail locally with `EFBIG`.
@@ -131,12 +131,8 @@ pub struct MountConfig {
     pub whole_file_max_bytes: u64,
     /// Ranges fetched ahead of a sequential reader of a large file (0: none).
     pub read_ahead_ranges: usize,
-    pub prefetch_inline_max_bytes: u64,
     pub max_in_flight: usize,
     pub shutdown_flush_deadline: Duration,
-    pub error_log_capacity: usize,
-    pub recursive_window: Duration,
-    pub recursive_min_opendirs: usize,
     pub subtree_max_pages: usize,
     pub rejected_names: NamePatterns,
     /// Whether the mount notes when a folder's names change (`MetaCache::names_changed_at`).
@@ -170,12 +166,8 @@ impl MountConfig {
             cache_capacity_bytes: DEFAULT_CACHE_CAPACITY_BYTES,
             whole_file_max_bytes: DEFAULT_WHOLE_FILE_MAX_BYTES,
             read_ahead_ranges: DEFAULT_READ_AHEAD_RANGES,
-            prefetch_inline_max_bytes: DEFAULT_PREFETCH_INLINE_MAX_BYTES,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             shutdown_flush_deadline: DEFAULT_SHUTDOWN_FLUSH_DEADLINE,
-            error_log_capacity: DEFAULT_ERROR_LOG_CAPACITY,
-            recursive_window: DEFAULT_RECURSIVE_WINDOW,
-            recursive_min_opendirs: DEFAULT_RECURSIVE_MIN_OPENDIRS,
             subtree_max_pages: DEFAULT_SUBTREE_MAX_PAGES,
             rejected_names: NamePatterns::default_rejected(),
             note_folder_changes: false,
@@ -222,7 +214,7 @@ impl MountConfig {
             self.read_ahead_ranges = ranges;
         }
         if let Some(n) = settings.max_in_flight {
-            self.max_in_flight = n.max(1);
+            self.max_in_flight = greater_than_zero("max_in_flight", n)?;
         }
         if let Some(secs) = settings.shutdown_flush_deadline_secs {
             self.shutdown_flush_deadline = Duration::from_secs(secs);
@@ -246,8 +238,11 @@ impl MountConfig {
     }
 }
 
-fn greater_than_zero(setting: &'static str, value: u64) -> Result<u64, ConfigError> {
-    if value == 0 {
+fn greater_than_zero<T: Default + PartialEq>(
+    setting: &'static str,
+    value: T,
+) -> Result<T, ConfigError> {
+    if value == T::default() {
         return Err(ConfigError::Zero(setting));
     }
     Ok(value)
@@ -269,7 +264,7 @@ pub struct MountSettings {
     pub whole_file_max_bytes: Option<u64>,
     /// 0: no read-ahead.
     pub read_ahead_ranges: Option<usize>,
-    /// 0 counts as 1: at least one request must be able to go out.
+    /// Above 0: at least one request must be able to go out.
     pub max_in_flight: Option<usize>,
     /// 0: dirty buffers get no time to upload when the mount stops.
     pub shutdown_flush_deadline_secs: Option<u64>,
@@ -310,7 +305,6 @@ mod tests {
         assert_eq!(c.read_ahead_ranges, 4);
         assert_eq!(c.max_in_flight, 64);
         assert_eq!(c.shutdown_flush_deadline, Duration::from_secs(20));
-        assert_eq!(c.error_log_capacity, 100);
     }
 
     #[test]
@@ -330,6 +324,14 @@ mod tests {
             .unwrap_err();
         assert!(matches!(refused, ConfigError::Zero("attr_ttl_ms")));
         assert_eq!(refused.to_string(), "attr_ttl_ms must be greater than 0");
+    }
+
+    #[test]
+    fn zero_max_in_flight_is_refused() {
+        let refused = config()
+            .apply(toml_from_str("max_in_flight = 0").unwrap())
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "max_in_flight must be greater than 0");
     }
 
     #[test]

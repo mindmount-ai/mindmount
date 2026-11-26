@@ -50,7 +50,7 @@ use mindmount_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Entry, Fh, Ino, Kind, Owner, link_text};
 use crate::buffer::WriteState;
-use crate::config::MountConfig;
+use crate::config::{ERROR_LOG_CAPACITY, MountConfig, RECURSIVE_MIN_OPENDIRS, RECURSIVE_WINDOW};
 use crate::content::ContentCache;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::feed::{Asks, Feed};
@@ -195,7 +195,7 @@ impl MountCore {
                 Arc::clone(&feed),
                 config.note_folder_changes,
             )),
-            errors: ErrorLog::new(config.error_log_capacity),
+            errors: ErrorLog::new(ERROR_LOG_CAPACITY),
             next_fh: AtomicU64::new(1),
             handles: HandleTable::default(),
             content,
@@ -207,7 +207,7 @@ impl MountCore {
             save_warms: tokio::sync::Semaphore::new(SAVE_WARMS_IN_FLIGHT),
             prefetcher: SubtreePrefetcher::new(
                 Arc::clone(&feed),
-                RecursiveDetector::new(config.recursive_window, config.recursive_min_opendirs),
+                RecursiveDetector::new(RECURSIVE_WINDOW, RECURSIVE_MIN_OPENDIRS),
             ),
             refreshing_root: AtomicBool::new(false),
             released_writes: ReleasedWrites::default(),
