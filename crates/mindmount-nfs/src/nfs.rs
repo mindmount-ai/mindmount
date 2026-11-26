@@ -1,5 +1,4 @@
 // this is just a complete enumeration of everything in the RFC
-#![allow(dead_code)]
 // And its nice to keep the original RFC names and case
 #![allow(non_camel_case_types)]
 
@@ -538,14 +537,6 @@ pub struct diropargs3 {
     pub name: filename3,
 }
 xdr_struct!(diropargs3, dir, name);
-
-#[allow(non_camel_case_types)]
-#[derive(Debug, Default)]
-pub struct symlinkdata3 {
-    pub symlink_attributes: sattr3,
-    pub symlink_data: nfspath3,
-}
-xdr_struct!(symlinkdata3, symlink_attributes, symlink_data);
 
 /// We define the root handle here
 pub fn get_root_mount_handle() -> Vec<u8> {

@@ -466,17 +466,6 @@ impl NFSFileSystem for NfsMount {
         })
     }
 
-    /// Symlinks cannot be created, as on FUSE (`EPERM`).
-    async fn symlink(
-        &self,
-        _dirid: fileid3,
-        _linkname: &filename3,
-        _symlink: &nfspath3,
-        _attr: &sattr3,
-    ) -> Result<(fileid3, fattr3), nfsstat3> {
-        Err(nfsstat3::NFS3ERR_PERM)
-    }
-
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
         let ino = self.known(id)?;
         let target = self.core.readlink(ino).await.map_err(nfsstat_of_id)?;

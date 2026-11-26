@@ -23,8 +23,7 @@ use crate::remote::{Fresh, RemoteResult};
 /// content (Concurrency model rule 4).
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
 
-const REWRITE_DELTA_MISMATCH: &str = "mount bug: a rewrite delta built other content than its expected content hash; saved by a full upload instead";
-const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
+const REWRITE_DELTA_MISMATCH: &str = "mount bug: a rewrite delta built other content than its expected content hash; the save is refused";
 const EXCLUSIVE_CREATE_LOST: &str = "exclusive create lost: before its first save, the name was taken (or the file it replaces changed) elsewhere";
 
 /// The response never arrived, so the server may or may not have applied the upload: keep
@@ -167,7 +166,7 @@ impl MountCore {
             SaveChoice::Rewrite => match self.rewrite_delta(state, path).await? {
                 Rewrite::Delta(delta) => {
                     let attempt = self.send_rewrite_delta(state, path, delta, key).await?;
-                    self.full_upload_if_mismatched(state, path, key, attempt)
+                    self.full_upload_if_too_complex(state, path, key, attempt)
                         .await?
                 }
                 // A pending `PATCH` is resent as one: its signature was cancelled meanwhile.
@@ -298,10 +297,10 @@ impl MountCore {
 
     /// A rewrite delta refused with `422 delta_too_complex` (too many COPY commands) is sent
     /// as one full upload. One refused with `422 content_mismatch` built other bytes than the buffer:
-    /// a bug in the mount's diff, logged with the base and the expected hash. Nothing was
-    /// stored, so the file is saved by one full upload on the same base, under a new key, and
-    /// the signature is dropped. Any other answer is returned as it is.
-    async fn full_upload_if_mismatched(
+    /// a bug in the mount's diff. It is logged with the base and the expected hash and the save
+    /// fails with `EIO`, so the bug shows instead of being hidden by a slower save. Nothing was
+    /// stored and the signature is dropped. Any other answer is returned as it is.
+    async fn full_upload_if_too_complex(
         &self,
         state: &mut WriteState,
         path: &FsPath,
@@ -332,8 +331,7 @@ impl MountCore {
         self.inner
             .errors
             .record(Op::Save.into(), path, Errno::EIO, &detail);
-        self.send_full(state, path, Uuid::new_v4(), attempt.sent_hash)
-            .await
+        Err(Errno::EIO)
     }
 
     /// Uploads the whole buffer on `condition` (see `SaveBase::condition`). The key is
@@ -463,7 +461,7 @@ impl MountCore {
         let Some(etag) = meta.etag.clone() else {
             state.mark_lost();
             self.apply_own_change(path, OwnChange::Wrote { meta });
-            return Err(self.log_failure(Op::Save, path, Errno::EIO, SAVED_WITHOUT_ETAG));
+            return Err(self.server_breach(Op::Save, path));
         };
         let size = file_size(&meta);
         let version = meta.node_id.zip(meta.version);

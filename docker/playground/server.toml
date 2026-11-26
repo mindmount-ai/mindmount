@@ -1,5 +1,5 @@
 # The playground server's auth. Everything else comes from MINDMOUNT_* variables in
-# docker-compose.yaml. MINDMOUNT_AUTH_MODE (set from PLAYGROUND_AUTH) overrides the mode.
+# docker-compose.yaml. MINDMOUNT_AUTH__MODE (set from PLAYGROUND_AUTH) overrides the mode.
 [auth]
 mode = "jwt"
 

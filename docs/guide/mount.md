@@ -114,7 +114,7 @@ How it behaves:
   range of it is still in the content cache. A new file, a file within the inline limit, a delta of half
   the file or more, and a rewrite of a file not read here send the whole file. Full uploads
   and rewrites carry the expected content hash; a delta the server refuses with
-  `422 content_mismatch` is listed in `/.mindmount/errors` as a mount bug and sent again whole. A delta of more than
+  `422 content_mismatch` is a mount bug: the save fails with `EIO` and the error is listed in `/.mindmount/errors`. A delta of more than
   65,536 `COPY` commands is never sent: the file goes whole (`422 delta_too_complex` from the
   server is answered the same way).
 - Folder prefetch: when a program probes names that are not there (a package manager looking for
@@ -247,8 +247,7 @@ How it behaves:
     the mount held, in a confirmed folder.
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
   such as saves lost to `ESTALE`. The same lines go to the mount's log (standard
-  output). A line repeating the previous one's operation, path and error within 1 s is
-  dropped.
+  output).
 - `df` and other free-space checks see a synthetic 1 TiB, all free.
 
 ## Shutdown

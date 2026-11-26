@@ -18,8 +18,9 @@ use mindmount_client::{
     RetryPolicy, SETTINGS_UPDATE_ATTEMPTS, Uuid, VersionsTarget, WriteCondition, WriteOptions,
 };
 use mindmount_proto::api::{
-    BatchDelete, BatchItem, BatchPut, EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest,
-    HistorySetting, MoveRequest, PurgeRequest, ReadBatchRequest, RestoreRequest,
+    AclEntry, BatchDelete, BatchItem, BatchPut, CreateLinkRequest, EditRequest, GlobRequest,
+    GrepLine, GrepOutput, GrepRequest, HistorySetting, LookupRequest, MoveRequest, PrincipalType,
+    PurgeRequest, ReadBatchRequest, RestoreRequest, SetAclRequest, SetMetadataRequest,
 };
 use mindmount_proto::content_hash::ContentHasher;
 use mindmount_proto::delta::{DELTA_MAGIC, END, put_copy_command, put_literal_header};
@@ -27,8 +28,9 @@ use mindmount_proto::error::ErrorCode;
 use mindmount_proto::feed::{MountMessage, ServerMessage, close_code};
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
-use mindmount_proto::wire::At;
+use mindmount_proto::types::NodeKind;
 use mindmount_proto::wire::NOT_STARTED_HEADER;
+use mindmount_proto::wire::{At, TreeQuery};
 
 fn client(app: &TestApp) -> Client {
     app.server.client()
@@ -183,6 +185,98 @@ async fn round_trips_every_file_operation() {
 /// The history calls against a real server: the version list by path and by node id, the
 /// reads at a moment (`get_file_at`, `stat_at`, `list_at`, `list_all_at`), restore, the
 /// anchors listing and purge, each change followed by the content invariant.
+/// The client's methods for the routes beyond files, history and search.
+#[tokio::test]
+async fn round_trips_the_tree_lookup_acl_metadata_link_and_folder_operations() {
+    let app = TestApp::spawn().await;
+    let fs = client(&app);
+    assert!(fs.readable_ids().await.unwrap().all);
+
+    fs.put(&p("/t/a.md"), "a", None).await.unwrap();
+    let written = fs.put(&p("/t/sub/b.md"), "b", None).await.unwrap();
+    let tree = fs
+        .tree(&TreeQuery {
+            path: p("/t"),
+            depth: None,
+            per_dir: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    let walked: Vec<(&str, u32)> = tree
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.depth))
+        .collect();
+    assert_eq!(walked, [("/t/a.md", 1), ("/t/sub", 1), ("/t/sub/b.md", 2)]);
+    assert!(tree.is_complete());
+
+    let found = fs
+        .lookup(&LookupRequest {
+            node_ids: Some(vec![written.node_id.unwrap()]),
+            external_keys: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.entries.len(), 1);
+    assert_eq!(found.entries[0].path, p("/t/sub/b.md"));
+    assert_eq!(found.entries[0].kind, NodeKind::File);
+
+    fs.set_metadata(&SetMetadataRequest {
+        path: p("/t/a.md"),
+        metadata: serde_json::json!({"owner": "bob"}),
+        if_version: None,
+    })
+    .await
+    .unwrap();
+    let meta = fs.stat(&p("/t/a.md")).await.unwrap().metadata.unwrap();
+    assert_eq!(meta["owner"], "bob");
+
+    let inherited = fs.acl(&p("/t/a.md")).await.unwrap();
+    assert_eq!(inherited.carrier_path, p("/"));
+    assert!(!inherited.explicit);
+    assert_eq!(inherited.entries[0].principal_type, PrincipalType::Tenant);
+    let set = fs
+        .set_acl(&SetAclRequest {
+            path: p("/t"),
+            entries: vec![AclEntry {
+                principal_type: PrincipalType::User,
+                principal_id: "bob".into(),
+                can_read: true,
+                can_write: false,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(set.explicit);
+    assert_eq!(set.carrier_path, p("/t"));
+    let bob = app.client_as("bob", &[]);
+    assert_eq!(bob.read(&p("/t/a.md")).await.unwrap(), "a");
+    let refused = bob.put(&p("/t/a.md"), "y", None).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Forbidden), "{refused:?}");
+    fs.clear_acl(&p("/t")).await.unwrap();
+    assert_eq!(fs.acl(&p("/t/a.md")).await.unwrap().carrier_path, p("/"));
+
+    let anchor = fs.put_anchor(&p("/kept"), None, None).await.unwrap();
+    assert!(!anchor.implicit);
+    let link = fs
+        .create_link(&CreateLinkRequest {
+            path: p("/shortcut"),
+            target: p("/t"),
+            traverse: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(link.link_target, Some(p("/t")));
+    assert_eq!(fs.read(&p("/shortcut/a.md")).await.unwrap(), "a");
+    fs.delete_link(&p("/shortcut")).await.unwrap();
+    fs.delete_anchor(&p("/kept")).await.unwrap();
+
+    let deleted = fs.delete_folder(&p("/t")).await.unwrap();
+    assert_eq!(deleted.deleted, 2);
+    assert!(fs.list_all(&p("/")).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn round_trips_every_history_operation() {
     let app = TestApp::spawn().await;

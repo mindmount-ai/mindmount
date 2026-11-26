@@ -18,7 +18,7 @@ use mindmount_server::chunks::manifest::Manifest;
 use mindmount_server::db::Db;
 use mindmount_server::error::AppError;
 use mindmount_server::ingest::{ExpectedContent, IngestLimits, Stored, content_hash_of, ingest};
-use mindmount_server::store::ids::{Sha256, TenantId};
+use mindmount_server::store::ids::TenantId;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -121,11 +121,10 @@ async fn queued_ids(db: &Db, tenant: TenantId, count: usize) -> Vec<Uuid> {
     .expect("the dropped upload is queued")
 }
 
-/// A `Content-Digest` no body has.
-fn wrong_digest() -> ExpectedContent {
+/// A content hash no body has.
+fn wrong_hash() -> ExpectedContent {
     ExpectedContent {
-        digest: Some(Sha256::from_bytes([0; 32])),
-        hash: None,
+        hash: Some(content_hash_of(b"other")),
     }
 }
 
@@ -313,7 +312,7 @@ async fn oversized_upload_is_rejected_while_streaming() {
 }
 
 #[tokio::test]
-async fn digest_mismatch_is_rejected() {
+async fn a_hash_mismatch_is_rejected() {
     let blobs = real_store();
     let slots = Semaphore::new(1);
     let error = ingest(
@@ -322,49 +321,37 @@ async fn digest_mismatch_is_rejected() {
         &blobs,
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
-        wrong_digest(),
+        wrong_hash(),
         &slots,
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.code, ErrorCode::ContentMismatch);
 }
 
 /// A mismatch is known only once the body has ended, after its chunks are written: their
 /// pending uploads are queued, so the delete worker deletes them.
 #[tokio::test]
 async fn a_mismatch_on_a_chunked_body_queues_its_chunks() {
-    let mismatches = [
-        (wrong_digest(), ErrorCode::InvalidRequest),
-        (
-            ExpectedContent {
-                digest: None,
-                hash: Some(content_hash_of(b"other")),
-            },
-            ErrorCode::ContentMismatch,
-        ),
-    ];
-    for (expected, code) in mismatches {
-        let store = RecordingStore::counting();
-        let blobs: Arc<dyn BlobStore> = Arc::new(store.clone());
-        let slots = Semaphore::new(1);
-        let db = test_db().await;
-        let tenant = TenantId::new_v4();
-        let error = ingest(
-            chunks(&[b'x'; 5000], 700),
-            &db,
-            &blobs,
-            tenant,
-            &limits(100, 1 << 20),
-            expected,
-            &slots,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, code);
-        assert_eq!(store.puts.load(Ordering::SeqCst), 1);
-        assert_eq!(queued_ids(&db, tenant, 1).await.len(), 1, "{code:?}");
-    }
+    let store = RecordingStore::counting();
+    let blobs: Arc<dyn BlobStore> = Arc::new(store.clone());
+    let slots = Semaphore::new(1);
+    let db = test_db().await;
+    let tenant = TenantId::new_v4();
+    let error = ingest(
+        chunks(&[b'x'; 5000], 700),
+        &db,
+        &blobs,
+        tenant,
+        &limits(100, 1 << 20),
+        wrong_hash(),
+        &slots,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ContentMismatch);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    assert_eq!(queued_ids(&db, tenant, 1).await.len(), 1);
 }
 
 #[tokio::test]

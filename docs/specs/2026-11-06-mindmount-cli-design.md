@@ -1,6 +1,6 @@
 # mindmount CLI: full API coverage
 
-**Status:** design approved by the user on 2026-11-06; revised after a spec review on 2026-11-07 (`cat` reads with `GET`, `read-batch` out of scope, `settings set` merges, usage errors stay clap text); implemented 2026-11-07 (plan docs/plans/2026-11-07-mindmount-cli-full-api.md).
+**Status:** design approved by the user on 2026-11-06; revised after a spec review on 2026-11-07 (`cat` reads with `GET`, `read-batch` out of scope, `settings set` merges, usage errors stay clap text); implemented 2026-11-07.
 
 ## Goal
 

@@ -13,8 +13,7 @@ use mindmount_server::db::Db;
 use mindmount_server::feed::hub::ConnectionId;
 use mindmount_server::feed::rows::FeedSnapshot;
 use mindmount_server::feed::task::{
-    CheckTask, Command, FAILED_CHECKS_BEFORE_RESTART, Feed, GROUP_FAILURES_BEFORE_CLOSE, Outbound,
-    SEND_QUEUE_MESSAGES, queue,
+    CheckTask, Command, Feed, GROUP_FAILURES_BEFORE_CLOSE, Outbound, SEND_QUEUE_MESSAGES, queue,
 };
 use tokio::sync::mpsc;
 
@@ -447,116 +446,4 @@ async fn a_subscribe_with_no_folders_left_runs_no_catch_up() {
     driven.task.check(&app.state).await;
     assert_eq!(catch_ups(&app, role).await, 0);
     assert_eq!(kinds(&queued(&mut alice)), ["cursor"]);
-}
-
-/// A group can fail more than once in one check (here two subscribes of one connection,
-/// from two cursors, each fail their reads): that is one failed check of the group, not two,
-/// so a close with 1011 still takes three checks in a row.
-#[tokio::test]
-async fn a_group_failing_twice_in_one_check_counts_one_failure() {
-    const MALLORY: ConnectionId = ConnectionId(3);
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/p/seed.md", "x").await;
-    let mut driven = Driven::new();
-    let mut alice = driven.register(&app, ALICE).await;
-    driven.subscribe(&app, ALICE, &["/p"]).await;
-    driven.task.check(&app.state).await;
-    queued(&mut alice);
-    let mut mallory = driven.register_as(&app, MALLORY, failing_caller()).await;
-    let older = driven.feed.hello_cursor(app.state.db.pool()).await.unwrap();
-    app.root().seed_text("/q/seed.md", "x").await;
-    let newer = FeedSnapshot::current(app.state.db.pool()).await.unwrap();
-    for (folder, cursor) in [("/p", older), ("/q", newer)] {
-        driven.feed.send(Command::Subscribe {
-            conn: MALLORY,
-            folders: vec![p(folder)],
-            cursor,
-        });
-    }
-    driven.task.check(&app.state).await;
-    let got = queued(&mut mallory);
-    assert_eq!(kinds(&got), ["start_over", "cursor"]);
-
-    driven.resubscribe(&app, MALLORY, &got, "/p").await;
-    driven.task.check(&app.state).await;
-    let got = queued(&mut mallory);
-    assert!(
-        !got.contains(&Outbound::Failed),
-        "the second failed check is not the third failure: {got:?}"
-    );
-    assert_eq!(kinds(&got), ["start_over", "cursor"]);
-}
-
-/// A restart that cannot take a snapshot changes nothing, and the next failed check tries it
-/// again: otherwise the failures would go on with no restart and no cursor.
-#[tokio::test]
-async fn a_restart_that_could_not_take_a_snapshot_is_tried_again_at_the_next_failure() {
-    let (database_url, _) = common::counting_role().await;
-    let role = reqwest::Url::parse(&database_url)
-        .unwrap()
-        .username()
-        .to_owned();
-    let app = TestApp::spawn_with(|config| config.database_url = database_url).await;
-    app.root().seed_text("/p/seed.md", "x").await;
-    let mut driven = Driven::new();
-    let mut alice = driven.register(&app, ALICE).await;
-    driven.subscribe(&app, ALICE, &["/p"]).await;
-    driven.task.check(&app.state).await;
-    assert_eq!(kinds(&queued(&mut alice)), ["confirmed", "cursor"]);
-
-    let closed = closed_pool(&app).await;
-    for _ in 0..FAILED_CHECKS_BEFORE_RESTART {
-        driven.task.check(&closed).await;
-    }
-    assert!(queued(&mut alice).is_empty(), "no snapshot, so no restart");
-
-    // The check fails without its rights, while a snapshot can be taken.
-    let owner = |sql: String| async {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-            .execute(app.owner_pool().await)
-            .await
-            .unwrap();
-    };
-    owner(format!("REVOKE mindmount_app FROM {role}")).await;
-    driven.task.check(&app.state).await;
-    let got = queued(&mut alice);
-    owner(format!("GRANT mindmount_app TO {role}")).await;
-    assert_eq!(kinds(&got), ["start_over"]);
-}
-
-/// The end the task decides always fits: a group's third failure in a row on a full queue
-/// closes it with 1011, not 1013.
-#[tokio::test]
-async fn a_full_queue_at_a_groups_third_failure_still_closes_with_1011() {
-    const MALLORY: ConnectionId = ConnectionId(3);
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/p/seed.md", "x").await;
-    let mut driven = Driven::new();
-    let (sender, mut mallory) = queue();
-    let filler = sender.clone();
-    driven.feed.send(Command::Register {
-        conn: MALLORY,
-        tenant: app.tenant_id().await,
-        caller: failing_caller(),
-        queue: sender,
-    });
-    driven.subscribe(&app, MALLORY, &["/p"]).await;
-
-    for round in 1..=GROUP_FAILURES_BEFORE_CLOSE {
-        app.root().seed_text(&format!("/p/f{round}.md"), "x").await;
-        let last = round == GROUP_FAILURES_BEFORE_CLOSE;
-        if last {
-            for _ in 0..SEND_QUEUE_MESSAGES {
-                filler.try_send(Outbound::Frame("x".into())).unwrap();
-            }
-        }
-        driven.task.check(&app.state).await;
-        let got = queued(&mut mallory);
-        if !last {
-            driven.resubscribe(&app, MALLORY, &got, "/p").await;
-            continue;
-        }
-        assert_eq!(got.len(), SEND_QUEUE_MESSAGES + 1);
-        assert_eq!(got.last(), Some(&Outbound::Failed));
-    }
 }

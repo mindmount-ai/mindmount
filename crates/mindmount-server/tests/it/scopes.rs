@@ -214,7 +214,7 @@ async fn error_of(request: RequestBuilder) -> (StatusCode, Value) {
 
 /// A file write checks the scope before the path; a file read parses the path first.
 #[tokio::test]
-async fn a_bad_file_path_and_a_missing_scope_answer_as_before() {
+async fn a_write_checks_the_scope_before_the_path_and_a_read_parses_the_path_first() {
     let app = TestApp::spawn().await;
     let issuer = app.issuer();
     let reader = issuer.token(&app.tenant, SUBJECT, READ_ONLY, None);

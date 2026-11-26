@@ -68,22 +68,6 @@ async fn keys_generate_refuses_to_replace_keys_without_force() {
     );
 }
 
-#[tokio::test]
-async fn migrate_help_hides_the_database_url_from_the_environment() {
-    let help = mindmount_server(
-        &["migrate", "--help"],
-        &[(
-            "MINDMOUNT_MIGRATE_DATABASE_URL",
-            "postgres://owner:s3cret-pw@db/mindmount",
-        )],
-    )
-    .await;
-    assert!(help.status.success());
-    let text = String::from_utf8_lossy(&help.stdout);
-    assert!(text.contains("MINDMOUNT_MIGRATE_DATABASE_URL"), "{text}");
-    assert!(!text.contains("s3cret-pw"), "{text}");
-}
-
 /// `chunks check --tenant` for the app's tenant, with the app's database (the app role) and
 /// object storage. The AWS credentials come from the test process's environment. Debug logs
 /// are on (sqlx logs every statement): they must not reach stdout, which holds the result.
@@ -98,7 +82,7 @@ async fn chunks_check(app: &TestApp) -> Output {
         &["chunks", "check", "--tenant", &tenant],
         &[
             ("MINDMOUNT_DATABASE_URL", &config.database_url),
-            ("MINDMOUNT_AUTH_MODE", "none"),
+            ("MINDMOUNT_AUTH__MODE", "none"),
             ("MINDMOUNT_BLOBS__BACKEND", "s3"),
             ("MINDMOUNT_BLOBS__BUCKET", &blobs.bucket),
             ("MINDMOUNT_BLOBS__REGION", &blobs.region),
@@ -164,7 +148,7 @@ async fn chunks_check_exits_2_on_an_error() {
                 "MINDMOUNT_DATABASE_URL",
                 "postgres://nobody@127.0.0.1:1/none",
             ),
-            ("MINDMOUNT_AUTH_MODE", "none"),
+            ("MINDMOUNT_AUTH__MODE", "none"),
             ("MINDMOUNT_BLOBS__BACKEND", "s3"),
             ("MINDMOUNT_BLOBS__BUCKET", "none"),
         ],

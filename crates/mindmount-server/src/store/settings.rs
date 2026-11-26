@@ -17,25 +17,18 @@ use super::idempotency::to_json;
 /// Bytes of the SHA-256 a settings tag keeps: enough to tell one admin's change from another's.
 const ETAG_DIGEST_BYTES: usize = 8;
 
-/// The ranges a tenant may set its settings in. A trait because `TenantSettings` is a wire
-/// type of `mindmount-proto`, which knows neither `TenantDefaults` nor `AppError`.
-pub trait ValidateSettings {
-    fn validate(&self, defaults: &TenantDefaults) -> AppResult<()>;
-}
-
-impl ValidateSettings for TenantSettings {
-    fn validate(&self, defaults: &TenantDefaults) -> AppResult<()> {
-        if self
-            .inline_max_bytes
-            .is_some_and(|bytes| bytes > defaults.max_inline_setting)
-        {
-            return Err(AppError::invalid_request(format!(
-                "inline_max_bytes must be at most {}",
-                defaults.max_inline_setting
-            )));
-        }
-        Ok(())
+/// The ranges a tenant may set its settings in.
+fn validate_settings(settings: &TenantSettings, defaults: &TenantDefaults) -> AppResult<()> {
+    if settings
+        .inline_max_bytes
+        .is_some_and(|bytes| bytes > defaults.max_inline_setting)
+    {
+        return Err(AppError::invalid_request(format!(
+            "inline_max_bytes must be at most {}",
+            defaults.max_inline_setting
+        )));
     }
+    Ok(())
 }
 
 /// The settings' entity tag: a hash of the decoded settings, not of the stored JSON, so the
@@ -106,7 +99,7 @@ pub async fn put(
     settings: &TenantSettings,
     swap_from: Option<&serde_json::Value>,
 ) -> AppResult<()> {
-    settings.validate(&state.config.limits.tenant_defaults)?;
+    validate_settings(settings, &state.config.limits.tenant_defaults)?;
     let stored = to_json(settings)?;
     let updated = sqlx::query(
         "UPDATE tenants SET settings = $2 WHERE id = $1 AND ($3::jsonb IS NULL OR settings = $3)",

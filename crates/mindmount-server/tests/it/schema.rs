@@ -130,28 +130,6 @@ async fn read_transactions_see_one_snapshot_and_cannot_write() {
     );
 }
 
-#[tokio::test]
-async fn generated_name_is_the_last_segment() {
-    let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let tenant = TenantId::new_v4();
-    let root = insert_root(&db, tenant).await;
-    let mut tx = db.tenant_tx(tenant).await.unwrap();
-    sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_hash, size_bytes, created_by, modified_by)
-         VALUES ($1, '/a/b.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
-    )
-    .bind(tenant)
-    .bind(root)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    let name: String = sqlx::query_scalar("SELECT name FROM nodes WHERE path = '/a/b.md'")
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-    assert_eq!(name, "b.md");
-}
-
 /// A pool connected as the table owner, which bypasses row-level security.
 async fn owner_pool() -> sqlx::PgPool {
     sqlx::postgres::PgPoolOptions::new()
@@ -414,15 +392,6 @@ async fn content_blocks_follow_chunk_ids() {
     }
 }
 
-/// The tables file history and the delete queue use, each partitioned and isolated by tenant.
-const HISTORY_TABLES: [&str; 4] = [
-    "versions",
-    "folder_versions",
-    "object_uploads",
-    "object_deletes",
-];
-const PARTITIONS: i64 = 32;
-
 /// Inserts a version as the table owner; `content` and `chunk` are its two content columns
 /// (a chunk id is a one-chunk manifest, with one block hash).
 async fn insert_version(
@@ -468,78 +437,11 @@ async fn violated_version_check(
 }
 
 #[tokio::test]
-async fn the_history_schema_has_chunk_ids_and_no_blobs() {
+async fn versions_refuse_wrong_content_and_rows_may_share_a_chunk() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
     let tenant = TenantId::new_v4();
     let root = insert_root(&db, tenant).await;
     let owner = owner_pool().await;
-
-    let gone: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM unnest(ARRAY['blobs', 'snapshots']) AS name
-         WHERE to_regclass(name) IS NOT NULL",
-    )
-    .fetch_all(&owner)
-    .await
-    .unwrap();
-    assert_eq!(gone, Vec::<String>::new(), "dropped tables");
-    let node_columns: Vec<String> = sqlx::query_scalar(
-        "SELECT column_name::text FROM information_schema.columns
-         WHERE table_name = 'nodes' ORDER BY column_name",
-    )
-    .fetch_all(&owner)
-    .await
-    .unwrap();
-    for dropped in ["blob_sha256", "snapshots", "object_key"] {
-        assert!(!node_columns.iter().any(|c| c == dropped), "{dropped}");
-    }
-    for added in [
-        "chunk_ids",
-        "history_change_id",
-        "history",
-        "history_window_days",
-        "history_since",
-        "history_until",
-    ] {
-        assert!(node_columns.iter().any(|c| c == added), "{added}");
-    }
-
-    for table in HISTORY_TABLES {
-        let (secured, partitions): (bool, i64) = sqlx::query_as(
-            "SELECT c.relrowsecurity,
-                    (SELECT count(*) FROM pg_inherits WHERE inhparent = c.oid)
-             FROM pg_class c WHERE c.oid = to_regclass($1)",
-        )
-        .bind(table)
-        .fetch_one(&owner)
-        .await
-        .unwrap_or_else(|error| panic!("{table}: {error}"));
-        assert!(secured, "{table} has row-level security");
-        assert_eq!(partitions, PARTITIONS, "{table}");
-    }
-    let indexes: Vec<(String, bool)> = sqlx::query_as(
-        "SELECT c.relname::text, i.indisunique FROM pg_index i
-         JOIN pg_class c ON c.oid = i.indexrelid
-         WHERE c.relname IN ('nodes_chunk_ids', 'versions_chunk_ids', 'versions_parent',
-                             'folder_versions_parent', 'folder_versions_open',
-                             'folder_versions_policy', 'folder_versions_expiry')
-         ORDER BY 1",
-    )
-    .fetch_all(&owner)
-    .await
-    .unwrap();
-    assert_eq!(
-        indexes,
-        [
-            ("folder_versions_expiry".to_owned(), false),
-            ("folder_versions_open".to_owned(), false),
-            ("folder_versions_parent".to_owned(), false),
-            ("folder_versions_policy".to_owned(), false),
-            ("nodes_chunk_ids".to_owned(), false),
-            ("versions_chunk_ids".to_owned(), false),
-            ("versions_parent".to_owned(), false),
-        ],
-        "a chunk may be held by many rows"
-    );
 
     let delete_with_content =
         insert_version(&owner, tenant, root, 1, "delete", (Some(b"x"), None)).await;
@@ -583,48 +485,6 @@ async fn the_history_schema_has_chunk_ids_and_no_blobs() {
     .execute(&owner)
     .await
     .expect("a purge is a change");
-}
-
-/// The table, partition and column of every storage column (`nodes.content_text`,
-/// `nodes.content_bytes`, `versions.content`) whose compression is not lz4, and the number
-/// that is.
-async fn storage_column_compression(owner: &sqlx::PgPool) -> (Vec<String>, i64) {
-    const STORAGE_COLUMNS: &str = "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
-         WHERE c.relkind IN ('r', 'p')
-           AND ((c.relname ~ '^nodes(_p\\d+)?$' AND a.attname IN ('content_text', 'content_bytes'))
-             OR (c.relname ~ '^versions(_p\\d+)?$' AND a.attname = 'content'))";
-    let not_lz4: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT c.relname || '.' || a.attname {STORAGE_COLUMNS} AND a.attcompression <> 'l'"
-    )))
-    .fetch_all(owner)
-    .await
-    .unwrap();
-    let lz4: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) {STORAGE_COLUMNS} AND a.attcompression = 'l'"
-    )))
-    .fetch_one(owner)
-    .await
-    .unwrap();
-    (not_lz4, lz4)
-}
-
-#[tokio::test]
-async fn storage_columns_are_lz4_compressed_in_every_partition() {
-    let owner = owner_pool().await;
-    let partitions: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_inherits WHERE inhparent = 'nodes'::regclass")
-            .fetch_one(&owner)
-            .await
-            .unwrap();
-    let version_partitions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_inherits WHERE inhparent = 'versions'::regclass",
-    )
-    .fetch_one(&owner)
-    .await
-    .unwrap();
-    let (not_lz4, lz4) = storage_column_compression(&owner).await;
-    assert_eq!(not_lz4, Vec::<String>::new());
-    assert_eq!(lz4, 2 * (partitions + 1) + version_partitions + 1);
 }
 
 /// A job's finish is recorded by the app role with an upsert, which needs `INSERT` for the

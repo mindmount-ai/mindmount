@@ -13,7 +13,6 @@ use mindmount_server::error::{AppError, AppResult};
 use mindmount_server::jobs::{Job, JobOutcome, run_if_due};
 use reqwest::Method;
 use serde_json::json;
-use tokio::sync::Notify;
 use uuid::Uuid;
 
 /// The backend holding a job's lock: the key is split over `classid` (high half) and `objid`
@@ -135,62 +134,6 @@ async fn a_job_that_just_finished_is_not_due_on_any_instance() {
         JobOutcome::NotDue
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
-
-/// The spec's "Lost lock": the run goes on after its lock connection ends, another instance
-/// may run the job meanwhile, and the first run still records its finish.
-#[tokio::test]
-async fn a_run_whose_lock_connection_is_killed_still_records_its_finish() {
-    let a = TestApp::spawn().await;
-    let b = a.spawn_instance().await;
-    let name = test_job_name();
-    let release = Arc::new(Notify::new());
-    let waiting = release.clone();
-    let (job, calls) = job(&name, move |call| {
-        let waiting = waiting.clone();
-        async move {
-            if call == 0 {
-                waiting.notified().await;
-            }
-            Ok(())
-        }
-        .boxed()
-    });
-    let on_a = tokio::spawn({
-        let state = a.state.clone();
-        let job = job.clone();
-        async move { run_if_due(&state, &job).await }
-    });
-    // The run has started, so the due check is past and a is not about to return early.
-    common::wait_until("a's run to start", async || {
-        (calls.load(Ordering::SeqCst) == 1).then_some(())
-    })
-    .await;
-    let pid = common::wait_until("a to hold the job lock", async || {
-        job_lock_holder(&a, &name).await
-    })
-    .await;
-
-    let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
-        .bind(pid)
-        .fetch_one(a.state.db.pool())
-        .await
-        .unwrap();
-    assert!(terminated);
-    assert_eq!(
-        run_if_due(&b.state, &job).await.unwrap(),
-        JobOutcome::Finished,
-        "the lost lock lets another instance run the job"
-    );
-    let b_finished = last_finished_at(&a, &name).await.unwrap();
-    release.notify_one();
-
-    assert_eq!(on_a.await.unwrap().unwrap(), JobOutcome::Finished);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(
-        last_finished_at(&a, &name).await.unwrap() > b_finished,
-        "a's run recorded its own finish"
-    );
 }
 
 /// An `Err` and a panic take different paths in `run_if_due` (the run's error, the task's

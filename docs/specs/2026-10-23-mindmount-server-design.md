@@ -126,7 +126,7 @@ A committed change always has its audit row: both are written in the same transa
 
 ## Identity and authentication
 
-### JWT mode (default, `MINDMOUNT_AUTH_MODE=jwt`)
+### JWT mode (default, `MINDMOUNT_AUTH__MODE=jwt`)
 
 `mindmount` stores no users. It trusts JWTs signed by configured issuers. This is the same
 model as PostgREST, Supabase Storage, Hasura, and the Kubernetes API server.
@@ -170,13 +170,13 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 
 - Signature, `iss`, `aud` and `exp` are required, with 60 s of clock skew allowed. `nbf`,
   when present, is checked with the same skew.
-- Allowed algorithms: EdDSA, ES256, RS256. ES256 keys must be on P-256. `none` is always rejected. HS256 is accepted
+- Allowed algorithms: EdDSA, ES256, RS256. ES256 keys must be on P-256 and come from a JWKS (a key file holds an Ed25519 or RSA key). `none` is always rejected. HS256 is accepted
   only when explicitly configured.
 - The `Authorization` scheme is matched ignoring case; a 401 carries `WWW-Authenticate: Bearer`.
 - Keys rotate by `kid` through the key set. Revocation relies on short lifetimes
   (5–15 minutes recommended); there is no server-side token state.
 
-### Open mode (`MINDMOUNT_AUTH_MODE=none`)
+### Open mode (`MINDMOUNT_AUTH__MODE=none`)
 
 - **Tenant:** taken from the `X-Mindmount-Tenant` header, or `default` when the header is absent.
 - **Caller:** every request runs as **root** (principal and actor `root`): admin scope, no ACL
@@ -306,8 +306,7 @@ same transaction.
 then the SHA-256 of those digests in order (32 bytes; lowercase hex in the API). It is not the
 `sha256sum` of the file. Content in S3 keeps its block hashes in `content_blocks`, next to
 `chunk_ids` (both set or both `NULL`, and `32 × cardinality(chunk_ids)` bytes long, which is
-`32 × ⌈size / 4 MiB⌉` by the size check; migrations `0009_content_hash.sql` and
-`0011_chunked_storage.sql`): one hash per chunk, so a delta write rehashes only the blocks it
+`32 × ⌈size / 4 MiB⌉` by the size check): one hash per chunk, so a delta write rehashes only the blocks it
 touches. Every row that copies a manifest (a version, a merge, a baseline, a restore, a copy, a
 move) copies `chunk_ids` and `content_blocks` together. Inline content keeps none: its hash is
 computed from its bytes.
@@ -349,8 +348,7 @@ CREATE INDEX versions_expiry ON versions (tenant_id, expires_at) WHERE expires_a
 CREATE INDEX versions_chunk_ids ON versions USING gin (chunk_ids) WITH (fastupdate = off);
 ```
 
-Constraints (migration `0008_file_history.sql`, recreated with `chunk_ids` by
-`0011_chunked_storage.sql`): `content` and `chunk_ids` are never both set; a delete version has
+Constraints (`migrations/0001_init.sql`): `content` and `chunk_ids` are never both set; a delete version has
 none of `content`, `chunk_ids` and `content_hash`; every other version has one of `content` and
 `chunk_ids`; `superseded_by` and `expires_at` are both set or both null. A version's op, principal, actor, carrier and start time are those of its `changes` row; `changes` is
 never pruned, so the join always finds it.
@@ -547,8 +545,8 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 |---|---|
 | `GET /v1/files/{*path}` | Stream the content. Supports `Range`. `?at=<change id or RFC 3339 time>` reads the file that was at the path at that moment (`fs:versions`; `404` when no version answers). `?manifest` answers `200` with the file's manifest as JSON instead of its bytes (see "Manifests and reads"); it honours `If-Match` and `at` as a read does, and a file within the inline limit answers an empty chunk list with its size. Every file streams through the server, whatever its storage: there is no redirect to object storage. |
 | `HEAD /v1/files/{*path}` | Metadata in headers only. |
-| `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`), `Content-Digest: sha-256=…` (integrity check of the body) and `x-mindmount-content-hash` (the expected content hash, 64 lowercase hex; a mismatch is `422 content_mismatch` and nothing is stored). Returns metadata, including `content_hash`, and the new ETag; with `?manifest`, the same JSON plus a `manifest` field (the format of `GET ?manifest`). With `x-mindmount-copy-source: <path>` (percent-encoded, with its leading `/`) and no body, it copies that file by reference instead (see "Copies"). A retry under one `Idempotency-Key` must send the same flags: a replay returns the first answer as it was given, so a retry that adds `?manifest` gets an answer without a manifest. |
-| `PATCH /v1/files/{*path}` | A delta write: the body is a librsync delta against the version `If-Match` names (required; `If-None-Match` is refused). Optional `x-mindmount-content-hash` and `Content-Digest` (of the delta) as on `PUT`. Answers as `PUT`, `?manifest` included (see "Delta writes"). |
+| `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`) and `x-mindmount-content-hash` (the expected content hash, 64 lowercase hex; a mismatch is `422 content_mismatch` and nothing is stored). Returns metadata, including `content_hash`, and the new ETag; with `?manifest`, the same JSON plus a `manifest` field (the format of `GET ?manifest`). With `x-mindmount-copy-source: <path>` (percent-encoded, with its leading `/`) and no body, it copies that file by reference instead (see "Copies"). A retry under one `Idempotency-Key` must send the same flags: a replay returns the first answer as it was given, so a retry that adds `?manifest` gets an answer without a manifest. |
+| `PATCH /v1/files/{*path}` | A delta write: the body is a librsync delta against the version `If-Match` names (required; `If-None-Match` is refused). Optional `x-mindmount-content-hash` as on `PUT`. Answers as `PUT`, `?manifest` included (see "Delta writes"). |
 | `DELETE /v1/files/{*path}` | Delete one file. Accepts `If-Match`. |
 | `POST /v1/edit` | `{path, old, new, replace_all, if_version}`: atomic replacement on the server. |
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
@@ -666,13 +664,11 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
    Design: `docs/specs/2026-11-12-small-files-in-postgres.md`.
 2. **Hash while uploading.** Every body chunk updates the content hash, and each full 4 MiB
    block's hash is that chunk's entry in `content_blocks`. At most
-   `limits.upload_chunks_in_flight` (default 4) chunk `PUT`s are in flight at once. A plain
-   SHA-256 is computed too when, and only when, a `Content-Digest` was sent.
+   `limits.upload_chunks_in_flight` (default 4) chunk `PUT`s are in flight at once.
 3. **Bounded memory.** About one chunk being filled plus `limits.upload_chunks_in_flight` chunks
    being sent (4 MiB each). A server-wide semaphore caps concurrent large uploads (default
    32); further uploads wait. `max_file_bytes` is checked as bytes arrive.
-4. **Complete.** Wait for the last chunk `PUT`, finalize the hashes, check `Content-Digest`
-   if it was sent (on mismatch: refuse with `invalid_request`) and the expected content hash
+4. **Complete.** Wait for the last chunk `PUT`, finalize the hashes and check the expected content hash
    if it was sent (on mismatch: refuse with `content_mismatch`).
 5. **Adopt the chunks inside the write transaction**, as defined in "Content storage": the
    transaction removes the request's pending upload rows, and fails with `unavailable` if the
@@ -1274,7 +1270,7 @@ it subscribed, so it can answer from its cache past 1 s.
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch, a malformed delta or expected hash, `PATCH` without `If-Match`, a malformed JSON body or query string, an unknown field in a request body, a request body idle past `limits.body_idle_timeout_secs` |
+| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, a malformed delta or expected hash, `PATCH` without `If-Match`, a malformed JSON body or query string, an unknown field in a request body, a request body idle past `limits.body_idle_timeout_secs` |
 | 401 | `unauthenticated` | Missing, expired, or untrusted token |
 | 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
 | 404 | `not_found` | Missing, or not readable by the caller |

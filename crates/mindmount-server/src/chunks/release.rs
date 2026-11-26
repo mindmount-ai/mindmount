@@ -3,7 +3,7 @@
 //!
 //! Under row-level security Postgres uses an index only for leakproof operators, and `@>` is
 //! not one, so the check runs in the definer function `mindmount_unused_chunks`
-//! (`0011_chunked_storage.sql`), which reads the GIN indexes on `chunk_ids` as the table owner,
+//! (in the migration), which reads the GIN indexes on `chunk_ids` as the table owner,
 //! for the tenant the transaction is scoped to only.
 
 use chrono::{DateTime, Utc};

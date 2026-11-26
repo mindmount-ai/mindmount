@@ -75,22 +75,6 @@ impl RangeSet {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller outside the tests yet")
-)]
-impl RangeSet {
-    /// Every offset of `range` is in the set (an empty range always is).
-    pub fn covers(&self, range: Range<u64>) -> bool {
-        self.missing_in(range).is_empty()
-    }
-
-    /// The number of offsets in the set.
-    pub fn total(&self) -> u64 {
-        self.iter().map(|range| range.end - range.start).sum()
-    }
-}
-
 #[cfg(test)]
 #[expect(
     clippy::single_range_in_vec_init,
@@ -128,8 +112,6 @@ mod tests {
         for (name, inserted, expected) in cases {
             let set = set_of(inserted);
             assert_eq!(listed(&set), expected, "{name}");
-            let total: u64 = expected.iter().map(|r| r.end - r.start).sum();
-            assert_eq!(set.total(), total, "{name}");
         }
     }
 
@@ -148,7 +130,7 @@ mod tests {
         }
         let mut set = set_of(&[0..2]);
         set.cut(0);
-        assert_eq!(set.total(), 0, "a cut to 0 empties it");
+        assert!(listed(&set).is_empty(), "a cut to 0 empties it");
     }
 
     #[test]
@@ -167,15 +149,5 @@ mod tests {
             assert_eq!(set.missing_in(range.clone()), expected, "{range:?}");
         }
         assert_eq!(RangeSet::default().missing_in(1..3), [1..3]);
-    }
-
-    #[test]
-    fn covers_only_ranges_held_whole() {
-        let set = set_of(&[2..4, 4..6]);
-        assert!(set.covers(2..6));
-        assert!(set.covers(3..5));
-        assert!(set.covers(9..9), "an empty range");
-        assert!(!set.covers(1..3));
-        assert!(!set.covers(5..7));
     }
 }

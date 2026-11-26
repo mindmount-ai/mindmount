@@ -35,7 +35,6 @@ const IF_NONE_MATCH_ANY: &str = "*";
 const DIRECT_SAVE_FAILED: &str =
     "the queued save, saved directly (too large for a batch, or a replay), failed";
 const DELETE_WITHOUT_BASE: &str = "a delete with no known base is never sent";
-const MISSING_RECORD: &str = "the batch answered a put without its record";
 const DISCARDED_AFTER_QUEUED_SAVE: &str =
     "unsaved changes discarded: the queued save did not save them and no handle is left";
 /// The errors line and log of a batch refused with `413` (spec "A whole batch refused"):
@@ -1187,7 +1186,7 @@ impl MountCore {
                     kind: SaveKind::Put,
                     with_manifest: false,
                 });
-                let errno = self.log_failure(Op::Save, &put.path, Errno::EIO, MISSING_RECORD);
+                let errno = self.server_breach(Op::Save, &put.path);
                 self.keep_save_error(put.ino, errno);
                 self.discard_if_unheld(&mut state, &put.state, &put.path, errno);
                 return;

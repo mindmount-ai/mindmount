@@ -82,7 +82,7 @@ pub struct ChangeRecord<'a> {
     /// The carrier before the change: set for a move, and for an ACL or anchor change that
     /// moved the node to another carrier.
     pub old_carrier_id: Option<CarrierId>,
-    /// For new content or a deleted file, the content's SHA-256.
+    /// For new content or a deleted file, the content hash.
     pub content_hash: Option<ContentHash>,
     /// With `content_hash`, the content's size in bytes.
     pub size_bytes: Option<i64>,

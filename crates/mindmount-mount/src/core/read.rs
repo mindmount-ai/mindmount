@@ -20,8 +20,6 @@ use super::{
     RecordOnFailure, VirtualNode, manifests,
 };
 
-const RECORD_WITHOUT_VERSION: &str = "the record names no node, version or ETag";
-
 /// How many times `open` makes the small-or-large decision: on the record, then once more on
 /// a fresh `stat` when the whole `GET` finds the file changed since that record. A file that
 /// keeps changing fails with `ESTALE` rather than looping.
@@ -145,7 +143,6 @@ impl MountCore {
         let handle = self.inner.handles.remove(fh);
         let ino = handle.as_ref().and_then(Handle::ino);
         if let Some(Handle::Write { ino, state, .. }) = handle {
-            self.inner.released_writes.remember(fh, ino);
             self.release_write(ino, state).await;
         }
         // A kept error goes only to a handle opened before it: with the last one gone,
@@ -396,7 +393,7 @@ impl MountCore {
         let (Some(node_id), Some(version), Some(etag)) =
             (meta.node_id, meta.version, meta.etag.clone())
         else {
-            return Err(self.log_failure(Op::Read, &meta.path, Errno::EIO, RECORD_WITHOUT_VERSION));
+            return Err(self.server_breach(Op::Read, &meta.path));
         };
         let served = ServedVersion {
             etag: etag.clone(),

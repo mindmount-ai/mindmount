@@ -1,11 +1,9 @@
 use std::io;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::context::RPCContext;
@@ -23,7 +21,6 @@ pub struct NFSTcpListener<T: NFSFileSystem + Send + Sync + 'static> {
     listener: TcpListener,
     port: u16,
     arcfs: Arc<T>,
-    mount_signal: Option<mpsc::Sender<bool>>,
     export_name: Arc<String>,
     transaction_tracker: Arc<TransactionTracker>,
 }
@@ -83,18 +80,6 @@ async fn process_socket(mut socket: tokio::net::TcpStream, context: RPCContext) 
     }
 }
 
-pub trait NFSTcp: Send + Sync {
-    /// Gets the true listening port. Useful if the bound port number is 0
-    fn get_listen_port(&self) -> u16;
-
-    /// Gets the true listening IP.
-    fn get_listen_ip(&self) -> IpAddr;
-
-    /// Sets a mount listener. A "true" signal will be sent on a mount
-    /// and a "false" will be sent on an unmount
-    fn set_mount_listener(&mut self, signal: mpsc::Sender<bool>);
-}
-
 impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
     /// Binds to a ipstr of the form [ip address]:port. For instance
     /// "127.0.0.1:12000". fs is an instance of an implementation
@@ -114,10 +99,14 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
             listener,
             port,
             arcfs: Arc::new(fs),
-            mount_signal: None,
             export_name: Arc::from("/".to_string()),
             transaction_tracker: Arc::new(TransactionTracker::new(Duration::from_secs(60))),
         })
+    }
+
+    /// The port the listener is bound to (the real one when the bound port was 0).
+    pub fn get_listen_port(&self) -> u16 {
+        self.port
     }
 
     /// Sets an optional NFS export name.
@@ -145,7 +134,6 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
                 client_addr: peer.to_string(),
                 auth: crate::rpc::auth_unix::default(),
                 vfs: self.arcfs.clone(),
-                mount_signal: self.mount_signal.clone(),
                 export_name: self.export_name.clone(),
                 transaction_tracker: self.transaction_tracker.clone(),
             };
@@ -177,24 +165,6 @@ where
                 wait = (wait * 2).min(ACCEPT_RETRY_CAP);
             },
         }
-    }
-}
-
-impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
-    /// Gets the true listening port. Useful if the bound port number is 0
-    fn get_listen_port(&self) -> u16 {
-        self.port
-    }
-
-    fn get_listen_ip(&self) -> IpAddr {
-        let addr = self.listener.local_addr().unwrap();
-        addr.ip()
-    }
-
-    /// Sets a mount listener. A "true" signal will be sent on a mount
-    /// and a "false" will be sent on an unmount
-    fn set_mount_listener(&mut self, signal: mpsc::Sender<bool>) {
-        self.mount_signal = Some(signal);
     }
 }
 

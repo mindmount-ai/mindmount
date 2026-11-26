@@ -2,7 +2,7 @@
 
 How the server decides who a caller is: JWTs from issuers you trust, or open mode for local use. Back to the [docs index](README.md).
 
-`auth.mode` (or `MINDMOUNT_AUTH_MODE`) selects one of two modes:
+`auth.mode` (or `MINDMOUNT_AUTH__MODE`) selects one of two modes:
 
 - **`jwt`** (the default). mindmount stores no users. It trusts JWTs from the issuers you
   configure:
@@ -16,7 +16,7 @@ How the server decides who a caller is: JWTs from issuers you trust, or open mod
 
   Tokens carry `tenant`, `sub`, optional `groups`, `scope` (`fs:read fs:write fs:history fs:versions fs:admin`),
   and optional `paths` (prefixes the token is limited to). Allowed algorithms: EdDSA, ES256,
-  RS256. ES256 keys must be on P-256: another curve fails at startup (a key file) or is skipped (a JWKS). The `Authorization` scheme is matched case-insensitively (`Bearer`, `bearer`), and a 401
+  RS256. A key file (`public_key_file`) holds an Ed25519 or RSA key; an ES256 key comes from a JWKS only, and must be on P-256: another curve is skipped. The `Authorization` scheme is matched case-insensitively (`Bearer`, `bearer`), and a 401
   carries `WWW-Authenticate: Bearer`. A token naming an unknown key id triggers a JWKS refetch, at most once every 30 s
   per issuer.
 

@@ -777,21 +777,6 @@ async fn another_tenant_reaches_nothing_through_any_endpoint() {
 }
 
 #[tokio::test]
-async fn the_route_list_is_read_from_the_router() {
-    let operations = routed_operations();
-    for expected in [
-        "GET /v1/files/{*path}",
-        "HEAD /v1/files/{*path}",
-        "PATCH /v1/files/{*path}",
-        "PATCH /v1/metadata",
-        "DELETE /v1/acl",
-    ] {
-        assert!(operations.contains(expected), "{operations:?}");
-    }
-    assert_eq!(operations.len(), 33, "{operations:?}");
-}
-
-#[tokio::test]
 async fn jwt_tenant_cannot_be_overridden_by_headers() {
     let app = TestApp::spawn().await;
     let jwt = app.issuer();

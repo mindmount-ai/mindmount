@@ -2,8 +2,7 @@
 
 **Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12;
 reviewed by the owner on 2026-11-12, who settled the four open items (see "Owner review") and
-reduced `/ready` to the shutdown flag. Implemented in issue #41 (plan
-`docs/plans/2026-11-12-several-server-copies.md`).
+reduced `/ready` to the shutdown flag. Implemented in issue #41.
 **Source:** initiative note `docs/product/initiatives/8-several-server-copies.md` (local, not in
 the repository). Code facts are from `main` at `33e5a99`.
 
@@ -270,8 +269,7 @@ scrape every instance (Prometheus adds the `instance` label).
   (`/ready`), "Limits" (per instance).
 - `jobs.rs` module and function docs, and the comments in `tests/it/jobs.rs`, that speak of the
   leader lock.
-- `docs/plans/` and the revision records of older specs are historical record and are not
-  rewritten.
+- The revision records of older specs are historical record and are not rewritten.
 
 ## Error handling
 
@@ -353,7 +351,7 @@ the owner proxy had left open:
   per period whatever the number of instances, a restart does not re-run a finished job, a lost
   lock still records the finish, and `/ready` turns 503 when shutdown starts.
 - No code or current doc mentions the leader lock, `jobs.interval_secs` or a settings TTL
-  (`docs/plans/` and older specs' revision records excepted).
+  (older specs' revision records excepted).
 - The PR states the speed benchmark numbers before and after removing the settings cache, and
   the manual PgBouncer run.
 - `cargo test --workspace` passes.

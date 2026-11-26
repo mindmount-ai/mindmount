@@ -37,7 +37,6 @@ use rename_gate::{PathPass, RenameGate};
 pub use shutdown::ShutdownReport;
 use tables::{HandleTable, Inodes, Metadata};
 pub(crate) use virtual_node::VirtualNode;
-use write::ReleasedWrites;
 
 use std::io;
 use std::sync::Arc;
@@ -50,7 +49,7 @@ use mindmount_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Entry, Fh, Ino, Kind, Owner, link_text};
 use crate::buffer::WriteState;
-use crate::config::MountConfig;
+use crate::config::{ERROR_LOG_CAPACITY, MountConfig, RECURSIVE_MIN_OPENDIRS, RECURSIVE_WINDOW};
 use crate::content::ContentCache;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::feed::{Asks, Feed};
@@ -107,7 +106,6 @@ pub(crate) struct Inner {
     pub prefetcher: SubtreePrefetcher,
     /// A background refresh of the root's record is in flight (see `getattr_root`).
     pub refreshing_root: AtomicBool,
-    pub released_writes: ReleasedWrites,
     /// Spec "Lock order": saves and creates below a path being renamed wait for the rename.
     pub renames: RenameGate,
     /// Spec "Mount: group commit": saves after `close` wait here and go in batches.
@@ -195,7 +193,7 @@ impl MountCore {
                 Arc::clone(&feed),
                 config.note_folder_changes,
             )),
-            errors: ErrorLog::new(config.error_log_capacity),
+            errors: ErrorLog::new(ERROR_LOG_CAPACITY),
             next_fh: AtomicU64::new(1),
             handles: HandleTable::default(),
             content,
@@ -207,10 +205,9 @@ impl MountCore {
             save_warms: tokio::sync::Semaphore::new(SAVE_WARMS_IN_FLIGHT),
             prefetcher: SubtreePrefetcher::new(
                 Arc::clone(&feed),
-                RecursiveDetector::new(config.recursive_window, config.recursive_min_opendirs),
+                RecursiveDetector::new(RECURSIVE_WINDOW, RECURSIVE_MIN_OPENDIRS),
             ),
             refreshing_root: AtomicBool::new(false),
-            released_writes: ReleasedWrites::default(),
             renames: RenameGate::default(),
             group_commit: GroupCommit::default(),
             #[cfg(any(test, feature = "test-seams"))]
@@ -645,7 +642,8 @@ impl MountCore {
         {
             feed.count_repeat();
         }
-        for attempt in 1..=STAT_ATTEMPTS {
+        let mut attempt = 1;
+        loop {
             let in_flight = feed.track(Asks::Path(path.clone()));
             let sent_at = Instant::now();
             let answer = match self.inner.remote.stat(path).await {
@@ -674,10 +672,9 @@ impl MountCore {
             match settled {
                 Some(result) => return Ok(result),
                 None if attempt == STAT_ATTEMPTS => return Ok(answer.map(Fresh::into_inner)),
-                None => {}
+                None => attempt += 1,
             }
         }
-        unreachable!("the last attempt returns")
     }
 
     /// A create or mkdir in a folder whose fresh record says `can_write: false` is `EACCES` at
@@ -813,6 +810,12 @@ impl MountCore {
         self.log_failure(op, path, errno, &error.to_string())
     }
 
+    /// The server answered without what the protocol promises (a record with its version and
+    /// ETag): nothing can be pinned or replaced, so it is `EIO`, logged.
+    pub(crate) fn server_breach(&self, op: Op, path: &FsPath) -> Errno {
+        self.log_failure(op, path, Errno::EIO, SERVER_BREACH_DETAIL)
+    }
+
     /// Records failures worth reading later (spec: errors file and log); returns the errno.
     pub(crate) fn log_failure(&self, op: Op, path: &FsPath, errno: Errno, detail: &str) -> Errno {
         if log_failure_records(errno) {
@@ -821,6 +824,8 @@ impl MountCore {
         errno
     }
 }
+
+const SERVER_BREACH_DETAIL: &str = "the server answered without a record naming its version";
 
 /// The failures `log_failure` records. The others (`ENOENT`, `EFBIG`, ...) are answers the
 /// program gets and acts on.

@@ -16,7 +16,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 
 use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
-    byte_range, check_read_if_match, client_holds, content_digest, content_hash, content_length,
+    byte_range, check_read_if_match, client_holds, content_hash, content_length,
     json_object_header, media_type_for, precondition,
 };
 use super::idempotency::{or_replay, success_status};
@@ -130,7 +130,6 @@ impl WriteFields {
             validate_external_key(key)?;
         }
         let expected = ExpectedContent {
-            digest: content_digest(headers)?,
             hash: content_hash(headers)?,
         };
         Ok(Self {
@@ -153,18 +152,13 @@ impl WriteFields {
     }
 
     /// The copy of `source` to `destination` with these fields. The content hash, if sent, is
-    /// the source's; a `Content-Digest` describes a body, which a copy has none of.
+    /// the source's.
     fn into_copy<'a>(
         self,
         source: &'a FsPath,
         source_if_match: Option<ETag>,
         destination: &'a FsPath,
     ) -> AppResult<CopyRequest<'a>> {
-        if self.expected.digest.is_some() {
-            return Err(AppError::invalid_request(
-                "a copy has no body for Content-Digest to describe",
-            ));
-        }
         Ok(CopyRequest {
             source,
             source_if_match,
@@ -193,8 +187,8 @@ impl WriteFields {
         }
     }
 
-    /// The fields of a write not committed, to write its content again. The digest and the
-    /// content hash were checked when the content was first read, so not again.
+    /// The fields of a write not committed, to write its content again. The content hash
+    /// was checked when the content was first read, so not again.
     fn from_request(write: WriteRequest<'_>) -> Self {
         Self {
             kind: write.kind,

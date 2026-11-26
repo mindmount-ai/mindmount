@@ -125,7 +125,7 @@ pub struct NodeRow {
     pub carrier_id: CarrierId,
     /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
-    /// For a file, the SHA-256 of its content.
+    /// For a file, the content hash.
     pub content_hash: Option<ContentHash>,
     /// For a file, the content's length in bytes.
     pub size_bytes: Option<i64>,

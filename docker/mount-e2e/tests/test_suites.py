@@ -57,5 +57,13 @@ def test_pjdfstest_subset_has_no_unexpected_failures(folder):
             failures.update(pjdfstest_failures(script, workdir))
     with open("/known-pjdfstest-failures.txt") as baseline:
         known = {entry for entry in (line.split("#")[0].strip() for line in baseline) if entry}
-    unexpected = sorted(set(failures) - known)
+    scripts = {entry for entry in known if ":" not in entry}
+    tests = known - scripts
+    failed_scripts = {key.split(":")[0] for key in failures}
+    unexpected = sorted(
+        key for key in failures if key not in tests and key.split(":")[0] not in scripts
+    )
     assert not unexpected, "\n".join(f"{key}: {failures[key][:300]}" for key in unexpected)
+    # The baseline cannot go stale: a listed test or script that now passes is listed no more.
+    stale = sorted((tests - set(failures)) | (scripts - failed_scripts))
+    assert not stale, "now passing, remove from known-pjdfstest-failures.txt:\n" + "\n".join(stale)

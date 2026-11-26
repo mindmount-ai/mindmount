@@ -14,12 +14,6 @@
 
 <p align="center"><i>The file system layer for agent platforms.</i></p>
 
-<!--
-Demo recording goes here once it exists: two agents mount the same folder, one sees /finance
-and the other does not, and `mindmount history` shows who changed what. No timings, no macOS.
-![Two agents mount the same folder; one sees /finance, the other does not](docs/assets/demo.svg)
--->
-
 > **Pre-release.** Interfaces may still change, and there are no release binaries yet: you
 > build it from source.
 

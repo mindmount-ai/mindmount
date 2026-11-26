@@ -1,7 +1,7 @@
 # Small files in Postgres, whatever their content: design
 
 **Status:** design approved by the owner in a brainstorming session, 2026-11-11; implemented
-2026-11-12 (plan `docs/plans/2026-11-12-small-files-in-postgres.md`, PR #39).
+2026-11-12 (PR #39).
 **Source:** GitHub issue [#37](https://github.com/ventos-ai/agent-fs/issues/37). This copy uses
 the mindmount names and Postgres 17, the minimum since #38.
 **Initiative:** `docs/product/initiatives/11-small-files-in-postgres.md`.

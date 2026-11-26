@@ -1,9 +1,7 @@
 # mindmount
 
 A multi-tenant file service for AI agents: an axum HTTP server over Postgres and S3, and a FUSE
-mount (`fuser`, and an NFS backend for macOS) that presents it as a folder. User docs: `README.md` (the front page) and `docs/guide/` (index: `docs/guide/README.md`). Designs: `docs/specs/`.
-Implementation plans (historical record; older ones say "run from `apps/mindmount`", which is now
-the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
+mount (`fuser`, and an NFS backend for macOS) that presents it as a folder. User docs: `README.md` (the front page) and `docs/guide/` (index: `docs/guide/README.md`). Designs: `docs/specs/`. Terms: `docs/glossary.md`.
 
 ## Crates
 

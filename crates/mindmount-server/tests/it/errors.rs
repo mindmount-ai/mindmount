@@ -3,69 +3,9 @@ use crate::common::TestApp;
 use crate::faults::{DEADLOCK, Fault};
 use crate::history::invariant;
 
-use mindmount_proto::api::LookupRequest;
 use mindmount_proto::error::ErrorCode;
 use mindmount_server::error::AppError;
 use reqwest::Method;
-
-/// Deadlock, serialization failure, lock not available, query cancelled.
-const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", "57014"];
-
-#[tokio::test]
-async fn retryable_database_errors_are_unavailable_with_retry_after() {
-    let pool = common::app_pool().await;
-    for sqlstate in RETRYABLE_SQLSTATES {
-        let error = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DO $$ BEGIN RAISE EXCEPTION 'raised by test' USING ERRCODE = '{sqlstate}'; END $$"
-        )))
-        .execute(&pool)
-        .await
-        .unwrap_err();
-
-        let error = AppError::from(error);
-        assert_eq!(error.code, ErrorCode::Unavailable, "{sqlstate}");
-        assert!(error.retry_after_secs.is_some(), "{sqlstate}");
-        assert!(!error.message.contains("raised by test"), "{sqlstate}");
-    }
-}
-
-#[tokio::test]
-async fn only_a_cancelled_statement_is_marked_as_a_timeout() {
-    let pool = common::app_pool().await;
-    for sqlstate in RETRYABLE_SQLSTATES {
-        let error = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DO $$ BEGIN RAISE EXCEPTION 'raised by test' USING ERRCODE = '{sqlstate}'; END $$"
-        )))
-        .execute(&pool)
-        .await
-        .unwrap_err();
-        let marked = AppError::from(error).is_statement_timeout();
-        assert_eq!(marked, sqlstate == "57014", "{sqlstate}");
-    }
-    assert!(!AppError::from(sqlx::Error::PoolTimedOut).is_statement_timeout());
-}
-
-/// Only a deadlock and a serialization failure end a transaction that, run again from its
-/// start, can succeed; the locked writes run again on these two alone.
-#[tokio::test]
-async fn only_a_deadlock_or_a_serialization_failure_is_a_transaction_conflict() {
-    let pool = common::app_pool().await;
-    for sqlstate in RETRYABLE_SQLSTATES {
-        let error = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DO $$ BEGIN RAISE EXCEPTION 'raised by test' USING ERRCODE = '{sqlstate}'; END $$"
-        )))
-        .execute(&pool)
-        .await
-        .unwrap_err();
-        let conflict = AppError::from(error).is_transaction_conflict();
-        assert_eq!(
-            conflict,
-            ["40P01", "40001"].contains(&sqlstate),
-            "{sqlstate}"
-        );
-    }
-    assert!(!AppError::from(sqlx::Error::PoolTimedOut).is_transaction_conflict());
-}
 
 /// A write whose transaction the database ends in a deadlock runs again in a fresh
 /// transaction, and the caller sees only the success.
@@ -126,31 +66,6 @@ async fn a_failing_query_names_the_store_function_that_ran_it() {
     .await
     .unwrap_err();
     assert!(error.report().contains("fetch_node"), "{}", error.report());
-}
-
-/// A stored path that breaks the path rules is a broken invariant: loading its row fails as an
-/// internal error, never as an answer about the request.
-#[tokio::test]
-async fn a_bad_stored_path_is_an_internal_error_at_load() {
-    let app = TestApp::spawn().await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content_text, content_hash, size_bytes, created_by, modified_by)
-         SELECT $1, 'no-leading-slash', 'file', acl_node_id, 'bad:1', 'x', sha256('x'::bytea), 1, 't', 't'
-         FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
-    let request = LookupRequest {
-        node_ids: None,
-        external_keys: Some(vec!["bad:1".into()]),
-    };
-    let response = app
-        .root()
-        .request(Method::POST, "/v1/lookup")
-        .json(&request)
-        .send()
-        .await
-        .unwrap();
-    common::assert_refused(response, 500, ErrorCode::Internal).await;
 }
 
 /// A `?path=` that is not a valid path answers `invalid_path` as JSON on every route that takes

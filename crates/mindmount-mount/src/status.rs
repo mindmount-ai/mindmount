@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -11,21 +10,10 @@ use serde::Deserialize;
 use crate::errno::{Errno, LoggedOp};
 use crate::feed::FeedReport;
 
-/// A line repeating the previous one's operation, path, error and detail within this window is
-/// dropped (several readers joined to one failed request each report it).
-const REPEAT_WINDOW: Duration = Duration::from_secs(1);
-
 /// The last `capacity` problems, newest last (spec "Status folder").
 pub struct ErrorLog {
     lines: Mutex<VecDeque<String>>,
     capacity: usize,
-    previous: Mutex<Option<PreviousLine>>,
-}
-
-/// The previous line's `op path errno detail`, and when it was recorded.
-struct PreviousLine {
-    text: String,
-    at: Instant,
 }
 
 impl ErrorLog {
@@ -33,16 +21,12 @@ impl ErrorLog {
         Self {
             lines: Mutex::new(VecDeque::with_capacity(capacity)),
             capacity,
-            previous: Mutex::new(None),
         }
     }
 
     /// One line: time, operation, path, error, detail. The same line goes to the mount's log.
     pub fn record(&self, op: LoggedOp, path: &FsPath, errno: Errno, detail: &str) {
         let op = op.label();
-        if self.repeats_previous(format!("{op} {path} {} {detail}", errno.name())) {
-            return;
-        }
         let detail = detail.replace(['\r', '\n'], " ");
         let line = format!(
             "{} {op} {path} {} {detail}",
@@ -58,20 +42,6 @@ impl ErrorLog {
             lines.pop_front();
         }
         lines.push_back(line);
-    }
-
-    fn repeats_previous(&self, what: String) -> bool {
-        let mut previous = self.previous.lock().unwrap();
-        let repeat = previous
-            .as_ref()
-            .is_some_and(|last| last.text == what && last.at.elapsed() < REPEAT_WINDOW);
-        if !repeat {
-            *previous = Some(PreviousLine {
-                text: what,
-                at: Instant::now(),
-            });
-        }
-        repeat
     }
 
     pub fn render(&self) -> String {
@@ -124,6 +94,8 @@ pub fn token_expiry(token_file: &Path) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     use crate::errno::Op;
 
     #[test]
@@ -141,31 +113,6 @@ mod tests {
         assert!(!text.contains(" /a "));
         assert!(text.contains(" /b ESTALE x"));
         assert!(text.contains(" /c ESTALE x"));
-    }
-
-    #[test]
-    fn a_line_repeating_the_previous_one_within_a_second_is_dropped() {
-        let log = ErrorLog::new(4);
-        let path = FsPath::parse("/a").unwrap();
-        log.record(Op::Read.into(), &path, Errno::ESTALE, "first");
-        log.record(Op::Read.into(), &path, Errno::ESTALE, "first");
-        log.record(Op::Read.into(), &path, Errno::EIO, "third");
-        let text = log.render();
-        assert_eq!(text.lines().count(), 2, "{text}");
-        assert!(text.contains("ESTALE first") && text.contains("EIO third"));
-    }
-
-    #[test]
-    fn two_failures_with_different_details_are_both_kept() {
-        let log = ErrorLog::new(4);
-        let path = FsPath::parse("/a").unwrap();
-        log.record(Op::Save.into(), &path, Errno::EIO, "disk full");
-        log.record(Op::Save.into(), &path, Errno::EIO, "connection reset");
-        let text = log.render();
-        assert!(
-            text.contains("disk full") && text.contains("connection reset"),
-            "{text}"
-        );
     }
 
     #[test]

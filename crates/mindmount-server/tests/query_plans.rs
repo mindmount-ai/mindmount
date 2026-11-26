@@ -1894,7 +1894,13 @@ const TENANT_XID_INDEX: &str = "_tenant_id_xid_idx";
 /// A feed cursor before every row: the first normal transaction id. A catch-up from it reads
 /// the tenant's whole history, the longest one.
 const EARLIEST_CURSOR: &str = "3:3:";
-const MIGRATION_0010: &str = include_str!("../../../migrations/0010_change_feed.sql");
+/// Every migration's SQL, so a statement a function runs can be checked against its Rust text.
+fn migrations_sql() -> String {
+    mindmount_server::db::MIGRATOR
+        .iter()
+        .map(|migration| migration.sql.as_ref())
+        .collect()
+}
 
 /// The change feed's reads (spec `docs/specs/2026-11-16-change-feed.md`, Design §1). The
 /// check reads every tenant's changes through `mindmount_feed_rows`: as the table owner, with
@@ -1906,7 +1912,7 @@ const MIGRATION_0010: &str = include_str!("../../../migrations/0010_change_feed.
 async fn feed_reads_probe_the_xid_indexes_in_every_partition(seeded: &Seeded) {
     for query in [FEED_NEW_RANGE_QUERY, FEED_IN_PROGRESS_QUERY] {
         assert!(
-            MIGRATION_0010.contains(query),
+            migrations_sql().contains(query),
             "mindmount_feed_rows must run this text:\n{query}"
         );
     }
@@ -2240,7 +2246,6 @@ const PLANNED_TENANT_CHUNKED_FILES: i64 = 2_000;
 const CHUNKS_PER_OBJECT_FILE: i64 = 8;
 /// A chunk's size, so a file's chunks pass the block-count check.
 const CHUNK_BYTES: i64 = 4 * 1024 * 1024;
-const MIGRATION_0011: &str = include_str!("../../../migrations/0011_chunked_storage.sql");
 
 /// The delete worker's check (spec `docs/specs/2026-11-17-chunked-storage.md`, Design §1).
 /// `mindmount_unused_chunks` runs `UNUSED_CHUNKS_QUERY` as dynamic SQL on the tenant's
@@ -2253,7 +2258,7 @@ const MIGRATION_0011: &str = include_str!("../../../migrations/0011_chunked_stor
 /// rows change.
 async fn unused_chunks_probe_the_gin_index_among_many_tenants(seeded: &Seeded) {
     assert!(
-        MIGRATION_0011.contains(UNUSED_CHUNKS_QUERY),
+        migrations_sql().contains(UNUSED_CHUNKS_QUERY),
         "mindmount_unused_chunks must run this text:\n{UNUSED_CHUNKS_QUERY}"
     );
     let app = &seeded.app;

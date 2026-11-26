@@ -17,7 +17,6 @@ use mindmount_proto::wire::{CONTENT_HASH_HEADER, IDEMPOTENCY_KEY_HEADER};
 use mindmount_server::auth::ROOT_PRINCIPAL;
 use mindmount_server::chunks::key::ChunkKey;
 use reqwest::{Method, Response};
-use sha2::Digest;
 
 use crate::blobs::{LARGE_FILE_BYTES, chunk_ids, put_large, queued};
 use crate::common::{self, ADMIN_SCOPES, Actor, TestApp, assert_refused, etag_of, wait_until};
@@ -480,28 +479,6 @@ async fn expected_hash_mismatch_is_422_and_queues_the_chunks() {
     let response = patch(&app, "/big.bin", Some(&large_tag), encode(&grow), &matching).await;
     assert_eq!(response.status(), 200, "a matching hash is stored");
     assert_stored(&app, "/big.bin", &expected, true).await;
-}
-
-#[tokio::test]
-async fn content_digest_covers_the_delta_body() {
-    let app = TestApp::spawn().await;
-    let etag = put_bytes(&app, "/f.md", b"abc".to_vec()).await;
-    let commands = [copy(0, 3), literal("d")];
-    let delta = encode(&commands);
-    let digest = |body: &[u8]| {
-        use base64::Engine;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(body));
-        ("content-digest", format!("sha-256=:{encoded}:"))
-    };
-    let of_result = [digest(b"abcd")];
-    let response = patch(&app, "/f.md", Some(&etag), delta.clone(), &of_result).await;
-    assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-    assert_stored(&app, "/f.md", b"abc", false).await;
-
-    let of_delta = [digest(&delta)];
-    let response = patch(&app, "/f.md", Some(&etag), delta, &of_delta).await;
-    assert_eq!(response.status(), 200, "the digest of the delta matches");
-    assert_stored(&app, "/f.md", b"abcd", false).await;
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ with `MINDMOUNT_*` env vars, `__` separating nested keys:
 | Variable | Key | Notes |
 |---|---|---|
 | `MINDMOUNT_DATABASE_URL` | `database_url` | The server's (non-owner) login role. |
-| `MINDMOUNT_AUTH_MODE` | `auth.mode` | `jwt` (default) or `none`. |
+| `MINDMOUNT_AUTH__MODE` | `auth.mode` | `jwt` (default) or `none`. |
 | `MINDMOUNT_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
 | `MINDMOUNT_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `MINDMOUNT_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |

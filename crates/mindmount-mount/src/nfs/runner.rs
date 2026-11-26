@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mindmount_client::Client;
-use mindmount_nfs::tcp::{NFSTcp, NFSTcpListener};
+use mindmount_nfs::tcp::NFSTcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
