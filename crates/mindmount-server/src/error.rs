@@ -477,6 +477,79 @@ mod tests {
         assert!(!is_connection_lost(&sqlx::Error::PoolTimedOut));
     }
 
+    /// A database error that carries only a SQLSTATE, as Postgres raises one.
+    #[derive(Debug)]
+    struct Sqlstate(&'static str);
+
+    impl fmt::Display for Sqlstate {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "raised by test ({})", self.0)
+        }
+    }
+
+    impl Error for Sqlstate {}
+
+    impl sqlx::error::DatabaseError for Sqlstate {
+        fn message(&self) -> &str {
+            "raised by test"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn raised(sqlstate: &'static str) -> AppError {
+        AppError::from(sqlx::Error::Database(Box::new(Sqlstate(sqlstate))))
+    }
+
+    #[test]
+    fn retryable_database_errors_are_unavailable_with_retry_after() {
+        for sqlstate in RETRYABLE_SQLSTATES {
+            let error = raised(sqlstate);
+            assert_eq!(error.code, ErrorCode::Unavailable, "{sqlstate}");
+            assert!(error.retry_after_secs.is_some(), "{sqlstate}");
+            assert!(!error.message.contains("raised by test"), "{sqlstate}");
+        }
+    }
+
+    #[test]
+    fn only_a_cancelled_statement_is_marked_as_a_timeout() {
+        for sqlstate in RETRYABLE_SQLSTATES {
+            assert_eq!(
+                raised(sqlstate).is_statement_timeout(),
+                sqlstate == STATEMENT_TIMEOUT_SQLSTATE,
+                "{sqlstate}"
+            );
+        }
+        assert!(!AppError::from(sqlx::Error::PoolTimedOut).is_statement_timeout());
+    }
+
+    /// Only a deadlock and a serialization failure end a transaction that, run again from its
+    /// start, can succeed; the locked writes run again on these two alone.
+    #[test]
+    fn only_a_deadlock_or_a_serialization_failure_is_a_transaction_conflict() {
+        for sqlstate in RETRYABLE_SQLSTATES {
+            assert_eq!(
+                raised(sqlstate).is_transaction_conflict(),
+                TRANSACTION_CONFLICT_SQLSTATES.contains(&sqlstate),
+                "{sqlstate}"
+            );
+        }
+        assert!(!AppError::from(sqlx::Error::PoolTimedOut).is_transaction_conflict());
+    }
+
     #[test]
     fn unauthenticated_answers_carry_www_authenticate() {
         let response = AppError::unauthenticated("missing bearer token").into_response();

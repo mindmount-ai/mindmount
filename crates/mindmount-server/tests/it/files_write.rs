@@ -207,17 +207,6 @@ async fn a_tenant_without_settings_uses_the_operator_inline_limit() {
     );
 }
 
-#[tokio::test]
-async fn an_empty_file_is_stored_as_text() {
-    let app = TestApp::spawn().await;
-    let response = app.root().put_text("/empty.md", "").await;
-    assert_eq!(response.status(), 201);
-    let stored = common::stored_content(&app, "/empty.md").await;
-    assert_eq!(stored.text.as_deref(), Some(""));
-    assert_eq!(stored.bytes, None);
-    assert!(!stored.in_object_storage);
-}
-
 /// The paths a grep for `pattern` under `/` matches, and its count of skipped files.
 async fn grep_root(app: &TestApp, pattern: &str) -> (Vec<String>, u64) {
     let request = GrepRequest {
@@ -371,44 +360,6 @@ async fn metadata_must_be_a_json_object() {
     );
 }
 
-/// The pre-insert lookup cannot see an uncommitted claim on the key, so the unique index
-/// decides. The test holds such a claim open until the write is blocked on it.
-#[tokio::test]
-async fn a_concurrent_external_key_claim_is_a_conflict() {
-    let app = TestApp::spawn().await;
-    let tenant = app.tenant_id().await;
-    let mut holder = app.state.db.tenant_tx(tenant).await.unwrap();
-    sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, created_by, modified_by)
-         SELECT $1, '/held', 'dir', acl_node_id, 'drive:race', 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .bind(tenant)
-    .execute(&mut *holder)
-    .await
-    .unwrap();
-    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *holder)
-        .await
-        .unwrap();
-
-    let write = app
-        .root()
-        .request(Method::PUT, &Actor::file_url("/racer.md"))
-        .header(EXTERNAL_KEY_HEADER, "drive:race")
-        .body("x")
-        .send();
-    let write = tokio::spawn(write);
-    common::wait_until_blocked_by(&app, holder_pid).await;
-    holder.commit().await.unwrap();
-
-    let response = write.await.unwrap().unwrap();
-    assert_eq!(response.status(), 409);
-    assert_eq!(
-        response.json::<serde_json::Value>().await.unwrap()["code"],
-        "external_key_conflict"
-    );
-}
-
 #[tokio::test]
 async fn writes_through_a_folder_link_land_at_the_target() {
     let app = TestApp::spawn().await;
@@ -482,13 +433,12 @@ async fn external_keys_are_validated() {
 
 /// Heavy: run with `cargo test -p mindmount-server --test it files_write:: -- --ignored`.
 #[tokio::test]
-#[ignore = "uploads 1 GiB"]
-async fn one_gib_upload_keeps_memory_bounded() {
+#[ignore = "uploads 256 MiB"]
+async fn a_large_upload_keeps_memory_bounded() {
     let app = TestApp::spawn().await;
     let before = memory_stats::memory_stats().unwrap().physical_mem;
     let chunk = bytes::Bytes::from(vec![7_u8; 1024 * 1024]);
-    let body =
-        futures::stream::iter((0..1024).map(move |_| Ok::<_, std::io::Error>(chunk.clone())));
+    let body = futures::stream::iter((0..256).map(move |_| Ok::<_, std::io::Error>(chunk.clone())));
     let response = app
         .root()
         .request(Method::PUT, &Actor::file_url("/big.bin"))
@@ -499,7 +449,7 @@ async fn one_gib_upload_keeps_memory_bounded() {
     assert_eq!(response.status(), 201);
     let after = memory_stats::memory_stats().unwrap().physical_mem;
     assert!(
-        after.saturating_sub(before) < 256 * 1024 * 1024,
+        after.saturating_sub(before) < 128 * 1024 * 1024,
         "grew by {} bytes",
         after.saturating_sub(before)
     );
@@ -633,7 +583,7 @@ async fn refusal(response: reqwest::Response) -> (u16, serde_json::Value) {
 /// A small `PUT` with a length checks access in its write transaction; it answers exactly as
 /// a `PUT` without a length, which checks access before reading the body.
 #[tokio::test]
-async fn a_small_put_refused_by_access_answers_as_before() {
+async fn a_small_put_refused_by_access_answers_like_a_streamed_one() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;

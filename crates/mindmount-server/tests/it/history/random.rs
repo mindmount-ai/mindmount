@@ -106,8 +106,9 @@ async fn fixed_seeds_run_every_step_kind() {
     assert!(missing.is_empty(), "never ran: {missing:?}; ran: {ran:?}");
 }
 
-/// Runs `MINDMOUNT_HISTORY_SEEDS` more seeds when it is set; nothing otherwise.
+/// Runs `MINDMOUNT_HISTORY_SEEDS` more seeds; run it with `--ignored`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "runs the seeds named by MINDMOUNT_HISTORY_SEEDS"]
 async fn seeds_from_the_environment() {
     let Ok(raw) = std::env::var(SEEDS_VAR) else {
         return;

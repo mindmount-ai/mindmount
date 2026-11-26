@@ -706,50 +706,15 @@ pub async fn counting_role() -> (String, u32) {
     (url.to_string(), u32::try_from(oid).unwrap())
 }
 
-/// A server on its own counting role (`counting_role`) and its oid.
+/// A server on its own counting role (`counting_role`) and its oid. It has one connection, so
+/// the warm-up requests prepare what the counted ones run.
 #[allow(dead_code)] // only some test binaries count statements
 pub async fn spawn_counting() -> (TestApp, u32) {
     let (database_url, role) = counting_role().await;
-    (spawn_counting_on(database_url).await, role)
-}
-
-/// A server on `database_url`, the URL of a counting role. It has one connection, so the
-/// warm-up requests prepare what the counted ones run.
-#[allow(dead_code)] // only some test binaries count statements
-pub async fn spawn_counting_on(database_url: String) -> TestApp {
-    TestApp::spawn_with(|config| {
+    let app = TestApp::spawn_with(|config| {
         config.database_url = database_url;
         config.limits.database.db_max_connections = 1;
     })
-    .await
-}
-
-/// Makes `pg_stat_statements` count how often `database_url`'s role plans each statement
-/// (`plans`). Off by default for its cost; set for the role before its server connects.
-#[allow(dead_code)] // only some test binaries count statements
-pub async fn track_planning_of(database_url: &str) {
-    let role = reqwest::Url::parse(database_url)
-        .unwrap()
-        .username()
-        .to_owned();
-    let admin = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER ROLE {role} SET pg_stat_statements.track_planning = on"
-    )))
-    .execute(&admin)
-    .await
-    .unwrap();
-    admin.close().await;
-}
-
-/// The statements one role planned since its statistics were reset, with their plan counts.
-#[allow(dead_code)] // only some test binaries count statements
-pub async fn plans_of(app: &TestApp, role: u32) -> Vec<(String, i64)> {
-    sqlx::query_as(
-        "SELECT query, plans FROM pg_stat_statements WHERE userid = $1::oid ORDER BY query",
-    )
-    .bind(i64::from(role))
-    .fetch_all(app.owner_pool().await)
-    .await
-    .unwrap()
+    .await;
+    (app, role)
 }

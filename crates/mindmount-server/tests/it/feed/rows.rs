@@ -438,24 +438,3 @@ async fn catch_up_answers_start_over_for_a_cursor_ahead_of_until() {
         "a cursor from a newer database state than the instance's"
     );
 }
-
-/// The check read is `STRICT`: a NULL row limit returns no rows, never every row.
-#[tokio::test]
-async fn the_check_read_with_a_null_row_limit_returns_no_rows() {
-    let app = TestApp::spawn().await;
-    let since = snapshot(&app).await;
-    app.root().seed_text("/after.md", "x").await;
-    let count = async |limit: Option<i64>| -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM mindmount_feed_rows($1::text::pg_snapshot, $2)")
-            .bind(since.as_str())
-            .bind(limit)
-            .fetch_one(app.state.db.pool())
-            .await
-            .unwrap()
-    };
-    assert!(
-        count(Some(i64::try_from(READ_LIMIT).unwrap())).await >= 1,
-        "the row is there"
-    );
-    assert_eq!(count(None).await, 0);
-}

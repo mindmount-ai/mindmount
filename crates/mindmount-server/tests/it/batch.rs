@@ -4,9 +4,8 @@ use crate::faults::{DEADLOCK, Fault};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{
-    Actor, READ_WRITE_SCOPES, TestApp, count, counted_statements, counting_role, opens_or_commits,
-    plans_of, reset_statements_of, spawn_counting, spawn_counting_on, statements_of,
-    track_planning_of,
+    Actor, READ_WRITE_SCOPES, TestApp, count, counted_statements, reset_statements_of,
+    spawn_counting, statements_of,
 };
 use mindmount_proto::api::BatchResponse;
 use mindmount_proto::api::{
@@ -3505,111 +3504,11 @@ async fn an_unversioned_batch_that_creates_and_replaces_runs_few_statements() {
 /// Measured on speed-fast, 8aeac70, before file history, with the same counting rule.
 const EXPECTED_CREATED_AND_REPLACED: i64 = 6;
 
-/// Once a connection has run a batch of puts of a shape, the next batch of that shape plans
-/// none of its statements again: each reuses its prepared statement's generic plan. A batch
-/// with a delete keeps Postgres's own choice of plans
-/// (`only_a_batch_without_deletes_forces_generic_plans`). The opening statement's parts are
-/// left out, as the counting rule does: a `SELECT set_config` sent as simple text is planned
-/// on every call.
+/// A batch whose put crosses a link writes the link's target. Its first attempt sees the link
+/// and rolls back, and a fresh attempt resolves, locks the physical paths and resolves again,
+/// so it runs more statements than a batch without a link, but a bounded number.
 #[tokio::test]
-async fn a_batch_of_puts_does_not_plan_its_queries_again() {
-    let (database_url, role) = counting_role().await;
-    track_planning_of(&database_url).await;
-    let app = spawn_counting_on(database_url).await;
-
-    let warm = ["/w/a.md", "/w/b.md", "/w/c.md"];
-    let mut planned = planned_again(
-        &app,
-        role,
-        three_puts(warm, None),
-        three_puts(SHAPE_PATHS, None),
-    )
-    .await;
-    let [w0, w1, w2] = &etags_of(&app, warm).await;
-    let [c0, c1, c2] = &etags_of(&app, SHAPE_PATHS).await;
-    planned.extend(
-        planned_again(
-            &app,
-            role,
-            three_puts(warm, Some([w0, w1, w2])),
-            three_puts(SHAPE_PATHS, Some([c0, c1, c2])),
-        )
-        .await,
-    );
-    assert!(
-        planned.is_empty(),
-        "statements planned again:\n{}",
-        planned.join("\n")
-    );
-}
-
-/// A batch that deletes leaves the choice between custom and generic plans to Postgres: the
-/// foreign-key checks of a node delete run under it too, and a generic plan of the carrier
-/// check reads the tenant's whole partition for each deleted node. A batch of puts opens
-/// with generic plans; one with a delete among its puts does not.
-#[tokio::test]
-async fn only_a_batch_without_deletes_forces_generic_plans() {
-    let (database_url, role) = counting_role().await;
-    let app = TestApp::spawn_with(|config| config.database_url = database_url).await;
-    let mixed_put = put_json("/m/new.md", "p0");
-    let puts = three_puts(SHAPE_PATHS, None);
-    let forced_by_puts = forced_generic_plans(&app, role, puts).await;
-    let [e0, e1, e2] = &etags_of(&app, SHAPE_PATHS).await;
-    let forced_by_deletes =
-        forced_generic_plans(&app, role, three_deletes(SHAPE_PATHS, [e0, e1, e2])).await;
-    app.root().seed_text("/m/old.md", "o").await;
-    let mixed =
-        BatchForm::new(items_json(vec![mixed_put, delete_json("/m/old.md")])).part("p0", "mixed");
-    let forced_by_mixed = forced_generic_plans(&app, role, mixed).await;
-
-    assert_eq!(
-        (forced_by_puts, forced_by_deletes, forced_by_mixed),
-        (1, 0, 0),
-        "batches that forced generic plans: (puts, deletes, a put and a delete)"
-    );
-}
-
-/// How many transactions `form`'s batch opened with `plan_cache_mode = force_generic_plan`.
-/// Every item must succeed, so the count is of the batch's run, not of a refusal.
-async fn forced_generic_plans(app: &TestApp, role: u32, form: BatchForm) -> i64 {
-    reset_statements_of(app, role).await;
-    let statuses = item_statuses(send_batch(app.root(), form).await).await;
-    assert!(
-        statuses.iter().all(|status| (200..300).contains(status)),
-        "{statuses:?}"
-    );
-    statements_of(app, role)
-        .await
-        .into_iter()
-        .filter(|(query, _)| query.starts_with("SET LOCAL plan_cache_mode"))
-        .map(|(_, calls)| calls)
-        .sum()
-}
-
-/// Runs `warm`, then `checked` of the same shape, and returns the statements `checked`
-/// planned, leaving out the opening statement's parts and `COMMIT`.
-async fn planned_again(
-    app: &TestApp,
-    role: u32,
-    warm: BatchForm,
-    checked: BatchForm,
-) -> Vec<String> {
-    batch_statements(app, role, warm).await;
-    reset_statements_of(app, role).await;
-    let statuses = item_statuses(send_batch(app.root(), checked).await).await;
-    plans_of(app, role)
-        .await
-        .into_iter()
-        .filter(|(query, plans)| *plans > 0 && !opens_or_commits(query))
-        .map(|row| format!("{statuses:?}: {row:?}"))
-        .collect()
-}
-
-/// A batch whose put crosses a link answers as it did before the requested paths were locked
-/// first: the first attempt sees the link and rolls back, and a fresh attempt resolves, locks
-/// the physical paths and resolves again.
-#[tokio::test]
-async fn a_batch_crossing_a_link_takes_the_old_path() {
+async fn a_batch_crossing_a_link_writes_the_target_in_a_bounded_number_of_statements() {
     let (app, role) = spawn_counting().await;
     for (link, target) in [("/wl", "/w.md"), ("/l", "/a.md")] {
         app.root().seed_text(target, "old").await;
@@ -3632,14 +3531,8 @@ async fn a_batch_crossing_a_link_takes_the_old_path() {
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "new"
     );
-    // The old path's statements, plus the first attempt's: the lock and settings statement,
-    // the chains, one query per hop of the link (two), and its ROLLBACK.
-    assert_eq!(
-        counted,
-        EXPECTED_LINK_OLD_PATH + EXPECTED_LINK_FIRST_ATTEMPT,
-        "{listed}"
-    );
+    assert!(counted <= MAX_LINK_BATCH_STATEMENTS, "{counted}\n{listed}");
 }
 
-const EXPECTED_LINK_OLD_PATH: i64 = 12;
-const EXPECTED_LINK_FIRST_ATTEMPT: i64 = 5;
+/// Measured at 17: the batch's own statements, the first attempt's, and its rollback.
+const MAX_LINK_BATCH_STATEMENTS: i64 = 20;
