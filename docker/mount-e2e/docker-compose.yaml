@@ -105,7 +105,7 @@ services:
         source: *share
         target: /share
         bind: { propagation: rshared, create_host_path: true }
-      - ./nfs.toml:/nfs.toml:ro
+      - ../mount-bench/mount.toml:/nfs.toml:ro
     healthcheck: { test: ["CMD", "cat", "/share/nfs/fs/.mindmount/status"], interval: 2s, retries: 60 }
     depends_on: [mindmount]
   runner:
