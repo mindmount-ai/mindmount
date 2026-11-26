@@ -66,7 +66,7 @@ services:
     <<: *server-build
     command: ["serve", "--config", "/etc/mindmount/server.toml"]
     environment:
-      MINDMOUNT_AUTH_MODE: ${PLAYGROUND_AUTH:-jwt}
+      MINDMOUNT_AUTH__MODE: ${PLAYGROUND_AUTH:-jwt}
       MINDMOUNT_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
       MINDMOUNT_BLOBS__BACKEND: s3
       MINDMOUNT_BLOBS__BUCKET: mindmount

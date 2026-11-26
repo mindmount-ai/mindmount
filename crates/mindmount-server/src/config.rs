@@ -10,27 +10,17 @@ use reqwest::Url;
 use serde::{Deserialize, Deserializer};
 
 const ENV_PREFIX: &str = "MINDMOUNT_";
-const AUTH_MODE_ENV: &str = "MINDMOUNT_AUTH_MODE";
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("limits.{0} must be at least 1")]
-    NotPositive(&'static str),
-    /// A zero period makes the job due at every check, so it would run back to back.
-    #[error("jobs.{0} must be at least 1")]
-    ZeroJobInterval(&'static str),
-    /// A zero interval would run the feed's checks back to back.
-    #[error("feed.check_interval_ms must be at least 1")]
-    ZeroFeedCheckInterval,
+    #[error("{section}.{key} must be at least 1")]
+    NotPositive {
+        section: &'static str,
+        key: &'static str,
+    },
     #[error("feed.connection_age_min_secs must not exceed feed.connection_age_max_secs")]
     FeedConnectionAgeRange,
-    /// A zero limit would start every feed over at every check with a row.
-    #[error("feed.check_row_limit must be at least 1")]
-    ZeroFeedCheckRowLimit,
-    /// A zero timeout would turn the timeout off: Postgres reads 0 as "no limit".
-    #[error("feed.check_statement_timeout_ms must be at least 1")]
-    ZeroFeedCheckStatementTimeout,
     /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
     /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
     /// and every `PUT` body read into memory.
@@ -267,12 +257,20 @@ impl Limits {
 /// A limit's key and its value widened to `u64`.
 type NamedLimit = (&'static str, u64);
 
-/// Zero would hang uploads (no part size, no upload slots) or make every request fail.
-fn require_positive(limits: &[NamedLimit]) -> Result<(), ConfigError> {
+/// Zero would hang uploads (no part size, no upload slots), make every request fail, run a
+/// job or a feed check back to back (a zero period), start every feed over at each check with a
+/// row (a zero row limit) or turn the feed's statement timeout off (Postgres reads 0 as "no
+/// limit").
+fn require_positive(section: &'static str, limits: &[NamedLimit]) -> Result<(), ConfigError> {
     match limits.iter().find(|(_, value)| *value == 0) {
-        Some((key, _)) => Err(ConfigError::NotPositive(key)),
+        Some((key, _)) => Err(ConfigError::NotPositive { section, key }),
         None => Ok(()),
     }
+}
+
+/// A period in whole milliseconds, for `require_positive`.
+fn millis(period: Duration) -> u64 {
+    u64::try_from(period.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The requested size, or `default` when none is asked for, capped at `max` and at least 1.
@@ -351,7 +349,7 @@ impl UploadLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive("limits", &self.positive_limits())
     }
 }
 
@@ -400,7 +398,7 @@ impl BatchLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive("limits", &self.positive_limits())
     }
 }
 
@@ -443,7 +441,7 @@ impl ListingLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive("limits", &self.positive_limits())
     }
 }
 
@@ -496,7 +494,7 @@ impl SearchLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive("limits", &self.positive_limits())
     }
 }
 
@@ -526,7 +524,7 @@ impl HistoryLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive("limits", &self.positive_limits())
     }
 }
 
@@ -548,7 +546,7 @@ impl LinkLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive("limits", &self.positive_limits())
     }
 }
 
@@ -575,7 +573,7 @@ impl MetadataLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive("limits", &self.positive_limits())
     }
 }
 
@@ -603,7 +601,7 @@ impl TenantDefaults {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())?;
+        require_positive("limits", &self.positive_limits())?;
         if self.inline_max_bytes > self.max_inline_setting {
             return Err(ConfigError::InlineDefaultAboveCeiling {
                 inline_max_bytes: self.inline_max_bytes,
@@ -635,7 +633,7 @@ impl DatabaseLimits {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive("limits", &self.positive_limits())
     }
 }
 
@@ -683,16 +681,19 @@ impl Default for JobsConfig {
 impl JobsConfig {
     /// A zero period would make a job due at every check.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let intervals = [
-            ("maintenance_interval_secs", self.maintenance_interval),
-            ("object_delete_interval_secs", self.object_delete_interval),
-        ];
-        for (name, interval) in intervals {
-            if interval.is_zero() {
-                return Err(ConfigError::ZeroJobInterval(name));
-            }
-        }
-        Ok(())
+        require_positive(
+            "jobs",
+            &[
+                (
+                    "maintenance_interval_secs",
+                    millis(self.maintenance_interval),
+                ),
+                (
+                    "object_delete_interval_secs",
+                    millis(self.object_delete_interval),
+                ),
+            ],
+        )
     }
 }
 
@@ -762,17 +763,19 @@ impl Default for FeedConfig {
 
 impl FeedConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.check_interval.is_zero() {
-            return Err(ConfigError::ZeroFeedCheckInterval);
-        }
+        require_positive(
+            "feed",
+            &[
+                ("check_interval_ms", millis(self.check_interval)),
+                ("check_row_limit", widen(self.check_row_limit)),
+                (
+                    "check_statement_timeout_ms",
+                    millis(self.check_statement_timeout),
+                ),
+            ],
+        )?;
         if self.connection_age_min > self.connection_age_max {
             return Err(ConfigError::FeedConnectionAgeRange);
-        }
-        if self.check_row_limit == 0 {
-            return Err(ConfigError::ZeroFeedCheckRowLimit);
-        }
-        if self.check_statement_timeout.is_zero() {
-            return Err(ConfigError::ZeroFeedCheckStatementTimeout);
         }
         Ok(())
     }
@@ -800,7 +803,6 @@ fn default_prefix() -> String {
 
 impl Config {
     /// File first, then `MINDMOUNT_*` env vars (`__` separates nested keys).
-    /// `MINDMOUNT_AUTH_MODE` is the documented single-underscore alias for `auth.mode`.
     #[allow(clippy::result_large_err)] // figment::Error is the mandated return type
     pub fn load(file: Option<&Path>) -> Result<Self, figment::Error> {
         let mut figment = Figment::new();
@@ -808,12 +810,7 @@ impl Config {
             figment = figment.merge(Toml::file(file));
         }
         let config: Self = figment
-            .merge(Env::prefixed(ENV_PREFIX).split("__").ignore(&["auth_mode"]))
-            .merge(
-                Env::raw()
-                    .only(&[AUTH_MODE_ENV])
-                    .map(|_| "auth.mode".into()),
-            )
+            .merge(Env::prefixed(ENV_PREFIX).split("__"))
             .extract()?;
         config
             .validate()
@@ -945,7 +942,7 @@ mod tests {
     fn env_overrides_file() {
         Jail::expect_with(|jail| {
             jail.create_file("mindmount.toml", MINIMAL)?;
-            jail.set_env("MINDMOUNT_AUTH_MODE", "none");
+            jail.set_env("MINDMOUNT_AUTH__MODE", "none");
             jail.set_env("MINDMOUNT_BLOBS__BUCKET", "other");
             jail.set_env("MINDMOUNT_LIMITS__LIST_MAX", "50");
             jail.set_env("MINDMOUNT_METRICS_LISTEN_ADDR", "127.0.0.1:9999");
@@ -1291,9 +1288,9 @@ mod tests {
         });
     }
 
-    /// The key names an operator writes today in a config file.
+    /// A config file with an issuer of each key source and the job intervals loads.
     #[test]
-    fn todays_config_keys_still_load() {
+    fn a_config_file_with_each_issuer_key_source_loads() {
         Jail::expect_with(|jail| {
             jail.create_file(
                 "mindmount.toml",

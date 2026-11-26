@@ -4,7 +4,7 @@ database_url = "postgres://mindmount_server:change-me@localhost:5433/mindmount"
 shutdown_drain_secs = 5   # keep serving this long after SIGTERM while /ready answers 503
 
 [auth]
-mode = "jwt"            # or "none" (open mode; also MINDMOUNT_AUTH_MODE=none)
+mode = "jwt"            # or "none" (open mode; also MINDMOUNT_AUTH__MODE=none)
 
 # The development issuer: `mindmount-server keys generate` writes ./dev-keys, and
 # `mindmount-server token mint` signs tokens with this issuer and audience by default.

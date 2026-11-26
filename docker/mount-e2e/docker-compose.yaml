@@ -45,7 +45,7 @@ services:
     image: mindmount-mount-e2e/server
     build: { context: ../.., dockerfile: Dockerfile, target: server, <<: *build-args }
     environment:
-      MINDMOUNT_AUTH_MODE: none
+      MINDMOUNT_AUTH__MODE: none
       MINDMOUNT_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
       MINDMOUNT_BLOBS__BACKEND: s3
       MINDMOUNT_BLOBS__BUCKET: mindmount

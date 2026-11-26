@@ -11,7 +11,7 @@ pub enum Auth {
     Bearer(String),
     /// A JWT read from this file: again when the file changes, and after a `401`.
     TokenFile(PathBuf),
-    /// Open mode (`MINDMOUNT_AUTH_MODE=none`).
+    /// Open mode (`MINDMOUNT_AUTH__MODE=none`).
     Open(OpenIdentity),
 }
 

@@ -46,7 +46,7 @@ services:
     # Blob settings, written by run.sh; never a caller's credentials (real-s3.yaml passes those).
     env_file: ${BENCH_SERVER_ENV_FILE:?run through run.sh}
     environment:
-      MINDMOUNT_AUTH_MODE: none
+      MINDMOUNT_AUTH__MODE: none
       # Plain logs, saved to the run folder.
       NO_COLOR: "1"
       # The login role run.sh creates, a member of mindmount_app: row-level security applies,

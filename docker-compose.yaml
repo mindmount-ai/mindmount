@@ -30,7 +30,7 @@ services:
   mindmount:
     build: .
     environment:
-      MINDMOUNT_AUTH_MODE: none
+      MINDMOUNT_AUTH__MODE: none
       # Dev only: the compose stack connects as the owner. Production uses a non-owner
       # login role that is a member of mindmount_app, so row-level security applies.
       MINDMOUNT_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
