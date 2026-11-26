@@ -149,7 +149,7 @@ pub async fn handle_nfs(
         NFSProgram::NFSPROC3_RMDIR => nfsproc3_remove(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_RENAME => nfsproc3_rename(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_MKDIR => nfsproc3_mkdir(xid, input, output, context).await?,
-        NFSProgram::NFSPROC3_SYMLINK => nfsproc3_symlink(xid, input, output, context).await?,
+        NFSProgram::NFSPROC3_SYMLINK => nfsproc3_symlink(xid, output)?,
         NFSProgram::NFSPROC3_READLINK => nfsproc3_readlink(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_LINK => nfsproc3_link(xid, output)?,
         NFSProgram::NFSPROC3_MKNOD => nfsproc3_mknod(xid, output)?,
@@ -168,6 +168,15 @@ fn nfsproc3_link(xid: u32, output: &mut impl Write) -> Result<(), anyhow::Error>
     make_success_reply(xid).serialize(output)?;
     nfs::nfsstat3::NFS3ERR_PERM.serialize(output)?;
     nfs::post_op_attr::Void.serialize(output)?;
+    nfs::wcc_data::default().serialize(output)?;
+    Ok(())
+}
+
+/// Symlinks cannot be created: `NFS3ERR_PERM`, as the FUSE mount answers `EPERM`.
+/// `SYMLINK3resfail` carries the folder's wcc data, left empty.
+fn nfsproc3_symlink(xid: u32, output: &mut impl Write) -> Result<(), anyhow::Error> {
+    make_success_reply(xid).serialize(output)?;
+    nfs::nfsstat3::NFS3ERR_PERM.serialize(output)?;
     nfs::wcc_data::default().serialize(output)?;
     Ok(())
 }
@@ -1751,135 +1760,6 @@ pub async fn nfsproc3_mkdir(
         },
         Err(e) => {
             debug!("mkdir error {:?} --> {:?}", xid, e);
-            // serialize CREATE3resfail
-            make_success_reply(xid).serialize(output)?;
-            e.serialize(output)?;
-            wcc_res.serialize(output)?;
-        },
-    }
-
-    Ok(())
-}
-
-/*
-      SYMLINK3res NFSPROC3_SYMLINK(SYMLINK3args) = 10;
-
-      struct symlinkdata3 {
-           sattr3    symlink_attributes;
-           nfspath3  symlink_data;
-      };
-
-      struct SYMLINK3args {
-           diropargs3    where;
-           symlinkdata3  symlink;
-      };
-
-      struct SYMLINK3resok {
-           post_op_fh3   obj;
-           post_op_attr  obj_attributes;
-           wcc_data      dir_wcc;
-      };
-
-      struct SYMLINK3resfail {
-           wcc_data      dir_wcc;
-      };
-
-      union SYMLINK3res switch (nfsstat3 status) {
-      case NFS3_OK:
-           SYMLINK3resok   resok;
-      default:
-           SYMLINK3resfail resfail;
-      };
-*/
-
-#[allow(non_camel_case_types)]
-#[derive(Debug, Default)]
-struct SYMLINK3args {
-    dirops: nfs::diropargs3,
-    symlink: nfs::symlinkdata3,
-}
-xdr_struct!(SYMLINK3args, dirops, symlink);
-
-pub async fn nfsproc3_symlink(
-    xid: u32,
-    input: &mut impl Read,
-    output: &mut impl Write,
-    context: &RPCContext,
-) -> Result<(), anyhow::Error> {
-    // if we do not have write capabilities
-    if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
-        warn!("No write capabilities.");
-        make_success_reply(xid).serialize(output)?;
-        nfs::nfsstat3::NFS3ERR_ROFS.serialize(output)?;
-        nfs::wcc_data::default().serialize(output)?;
-        return Ok(());
-    }
-    let mut args = SYMLINK3args::default();
-    args.deserialize(input)?;
-
-    debug!("nfsproc3_symlink({:?}, {:?}) ", xid, args);
-
-    // find the directory we are supposed to create the
-    // new file in
-    let dirid = context.vfs.fh_to_id(&args.dirops.dir);
-    if let Err(stat) = dirid {
-        // directory does not exist
-        make_success_reply(xid).serialize(output)?;
-        stat.serialize(output)?;
-        nfs::wcc_data::default().serialize(output)?;
-        error!("Directory does not exist");
-        return Ok(());
-    }
-    // found the directory, get the attributes
-    let dirid = dirid.unwrap();
-
-    // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.getattr(dirid).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        Err(stat) => {
-            error!("Cannot stat directory");
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-            return Ok(());
-        },
-    };
-
-    let res = context
-        .vfs
-        .symlink(dirid, &args.dirops.name, &args.symlink.symlink_data, &args.symlink.symlink_attributes)
-        .await;
-
-    // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.getattr(dirid).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
-    };
-    let wcc_res = nfs::wcc_data {
-        before: pre_dir_attr,
-        after: post_dir_attr,
-    };
-
-    match res {
-        Ok((fid, fattr)) => {
-            debug!("symlink success --> {:?}, {:?}", fid, fattr);
-            make_success_reply(xid).serialize(output)?;
-            nfs::nfsstat3::NFS3_OK.serialize(output)?;
-            // serialize CREATE3resok
-            let fh = context.vfs.id_to_fh(fid);
-            nfs::post_op_fh3::handle(fh).serialize(output)?;
-            nfs::post_op_attr::attributes(fattr).serialize(output)?;
-            wcc_res.serialize(output)?;
-        },
-        Err(e) => {
-            debug!("symlink error --> {:?}", e);
             // serialize CREATE3resfail
             make_success_reply(xid).serialize(output)?;
             e.serialize(output)?;

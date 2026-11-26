@@ -9,9 +9,7 @@ use common::{Harness, PAST_FRESHNESS, nfs_lookup_path, nfs_name, p, short_freshn
 use mindmount_client::ChangesFilter;
 use mindmount_mount::attr::Ino;
 use mindmount_mount::nfs::NfsMount;
-use mindmount_mount::nfs::server::nfs::{
-    fileid3, ftype3, nfspath3, nfsstat3, sattr3, set_mode3, set_size3,
-};
+use mindmount_mount::nfs::server::nfs::{fileid3, ftype3, nfsstat3, sattr3, set_mode3, set_size3};
 use mindmount_mount::nfs::server::vfs::{CreateHow, NFSFileSystem};
 use mindmount_mount::remote::RequestKind;
 use mindmount_proto::DEFAULT_INLINE_MAX_BYTES;
@@ -712,22 +710,6 @@ async fn nfs_setattr_mode_0444_is_accepted() {
     let attr = mount.setattr(id, read_only_mode).await.unwrap();
     assert_eq!(attr.size, 10);
     eventually_on_server(&h, "/object", b"git object").await;
-}
-
-#[tokio::test]
-async fn nfs_symlink_is_perm() {
-    let h = Harness::nfs().await;
-    let mount = h.nfs_mount(SAVE_IDLE);
-    let target: nfspath3 = b"elsewhere".as_slice().into();
-    let made = mount
-        .symlink(
-            mount.root_dir(),
-            &nfs_name("link"),
-            &target,
-            &sattr3::default(),
-        )
-        .await;
-    assert_eq!(made.err(), Some(nfsstat3::NFS3ERR_PERM));
 }
 
 #[tokio::test]

@@ -150,17 +150,6 @@ pub trait NFSFileSystem: Sync {
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3>;
 
-    /// Makes a symlink with the following attributes.
-    /// If not supported due to readonly file system
-    /// this should return Err(nfsstat3::NFS3ERR_ROFS)
-    async fn symlink(
-        &self,
-        dirid: fileid3,
-        linkname: &filename3,
-        symlink: &nfspath3,
-        attr: &sattr3,
-    ) -> Result<(fileid3, fattr3), nfsstat3>;
-
     /// Reads a symlink
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3>;
 

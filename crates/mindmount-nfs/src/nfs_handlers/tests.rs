@@ -136,16 +136,6 @@ impl NFSFileSystem for FakeFs {
         })
     }
 
-    async fn symlink(
-        &self,
-        _dirid: fileid3,
-        _linkname: &filename3,
-        _symlink: &nfspath3,
-        _attr: &sattr3,
-    ) -> Result<(fileid3, fattr3), nfsstat3> {
-        Err(nfsstat3::NFS3ERR_NOTSUPP)
-    }
-
     async fn readlink(&self, _id: fileid3) -> Result<nfspath3, nfsstat3> {
         Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
@@ -157,7 +147,6 @@ fn context_over(fs: &Arc<FakeFs>) -> RPCContext {
         client_addr: "test".to_string(),
         auth: crate::rpc::auth_unix::default(),
         vfs: fs.clone(),
-        mount_signal: None,
         export_name: Arc::new("/".to_string()),
         transaction_tracker: Arc::new(TransactionTracker::new(Duration::from_secs(60))),
     }
@@ -402,7 +391,7 @@ async fn call(context: &RPCContext, procedure: NFSProgram) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn link_and_mknod_answer_perm() {
+async fn link_symlink_and_mknod_answer_perm() {
     let fs = Arc::new(FakeFs::default());
     let context = context_over(&fs);
     let empty_wcc = encode(&wcc_data::default());
@@ -414,6 +403,12 @@ async fn link_and_mknod_answer_perm() {
     let mut expected_link_rest = encode(&post_op_attr::Void);
     expected_link_rest.extend(&empty_wcc);
     assert_eq!(link_rest, expected_link_rest, "empty file attributes and folder wcc data");
+
+    let mut symlink = reply_body(call(&context, NFSProgram::NFSPROC3_SYMLINK).await);
+    assert_eq!(status_of(&mut symlink), nfsstat3::NFS3ERR_PERM as u32);
+    let mut symlink_rest = Vec::new();
+    symlink.read_to_end(&mut symlink_rest).unwrap();
+    assert_eq!(symlink_rest, empty_wcc, "empty folder wcc data");
 
     let mut mknod = reply_body(call(&context, NFSProgram::NFSPROC3_MKNOD).await);
     assert_eq!(status_of(&mut mknod), nfsstat3::NFS3ERR_PERM as u32);
