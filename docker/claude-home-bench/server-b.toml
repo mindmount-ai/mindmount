@@ -1,0 +1,18 @@
+# Server B, cloud-like profile: Postgres and S3 through toxiproxy (1 ms / 20 ms downstream latency).
+# jobs.enabled = false: server A runs the background jobs.
+listen_addr = "127.0.0.1:7071"
+metrics_listen_addr = "127.0.0.1:9465"
+database_url = "postgres://postgres:postgres@127.0.0.1:15432/mindmount"
+
+[auth]
+mode = "none"
+
+[jobs]
+enabled = false
+
+[blobs]
+backend = "s3"
+bucket = "mindmount"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:19000"
+force_path_style = true

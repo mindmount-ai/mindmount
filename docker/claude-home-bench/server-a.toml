@@ -1,0 +1,18 @@
+# Server A, local profile: Postgres and S3 directly. Runs the background jobs (docs/guide/production.md).
+listen_addr = "127.0.0.1:7070"
+metrics_listen_addr = "127.0.0.1:9464"
+# Dev only, as the repo's docker-compose.yaml: connects as the owner.
+database_url = "postgres://postgres:postgres@127.0.0.1:5433/mindmount"
+
+[auth]
+mode = "none"
+
+[jobs]
+enabled = true
+
+[blobs]
+backend = "s3"
+bucket = "mindmount"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:9090"
+force_path_style = true

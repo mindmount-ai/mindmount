@@ -1,0 +1,3 @@
+# Mount setting for the "cloud-like + local-only" arm: Claude Code's per-process scratch folders
+# stay on the mount's own disk (see README.md, "The slow spot").
+local_only_names = ["shell-snapshots", "session-env"]

@@ -1,0 +1,35 @@
+# claude-home-bench: Postgres + RustFS (S3) + toxiproxy for the two-instance latency spike.
+# Based on the repo's docker-compose.yaml. The servers run natively on the host (see up.sh).
+name: claude-home-bench
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: mindmount
+    # max_locks_per_transaction as in docker/mount-bench/postgres-profile.conf (deep batches).
+    command: ["postgres", "-c", "max_locks_per_transaction=256"]
+    ports: ["127.0.0.1:5433:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
+  s3:
+    image: rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
+    # RustFS serves every folder under /data as a bucket, so the bucket is made before it starts.
+    entrypoint: ["sh", "-c", "mkdir -p /data/mindmount && exec /entrypoint.sh rustfs"]
+    environment:
+      RUSTFS_ACCESS_KEY: mindmountdev
+      RUSTFS_SECRET_KEY: mindmountdevsecret
+    ports: ["127.0.0.1:9090:9000"]
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    command: ["-host=0.0.0.0"]
+    # 8474 admin API; 15432 -> postgres:5432; 19000 -> s3:9000 (proxies created by up.sh)
+    ports:
+      - "127.0.0.1:8474:8474"
+      - "127.0.0.1:15432:15432"
+      - "127.0.0.1:19000:19000"
