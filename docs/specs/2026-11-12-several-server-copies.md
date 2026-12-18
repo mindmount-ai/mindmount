@@ -3,8 +3,7 @@
 **Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12;
 reviewed by the owner on 2026-11-12, who settled the four open items (see "Owner review") and
 reduced `/ready` to the shutdown flag. Implemented in issue #41.
-**Source:** initiative note `docs/product/initiatives/8-several-server-copies.md` (local, not in
-the repository). Code facts are from `main` at `33e5a99`.
+**Source:** the several-server-copies initiative. Code facts are from `main` at `33e5a99`.
 
 ## Goal
 

@@ -3,8 +3,7 @@
 **Status:** designed in a brainstorming session with the owner proxy (an agent that answers
 as the owner would), 2026-11-12. The owner said not to wait for his approval of the spec; choices that need him are listed under "Needs
 your call" in the issue's decisions comment, each with the default this spec uses.
-**Source:** initiative note `docs/product/initiatives/3-speed-fast.md` (local, not in the
-repository). Its decisions 1–14 and "done when" were agreed with the owner on 2026-11-12 and are
+**Source:** the speed initiative. Its decisions 1–14 and "done when" were agreed with the owner on 2026-11-12 and are
 taken as given here. This is the second of two stacked PRs: it is built on branch
 `feat/speed-benchmark` (PR #46, head `15a2eda`) and judged with that PR's harness,
 `docker/mount-bench/` (spec `2026-11-12-speed-benchmark.md`). Code facts are from `15a2eda`.

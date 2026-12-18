@@ -4,7 +4,7 @@
 2026-11-12 (PR #39).
 **Source:** issue #37 in the project's earlier, private repository. This copy uses
 the mindmount names and Postgres 17, the minimum since #38.
-**Initiative:** `docs/product/initiatives/11-small-files-in-postgres.md`.
+**Initiative:** small files in Postgres.
 
 ## Goal
 
@@ -208,8 +208,6 @@ before the PR.
 - `mindmount.example.toml`: the renamed settings.
 - Operator note: suggest `wal_compression = lz4` (compresses full-page images in the
   write-ahead log; Postgres setting, not ours).
-- `docs/product/initiatives/11-small-files-in-postgres.md`: marked as specified, linking this
-  issue.
 
 ## Non-goals
 
