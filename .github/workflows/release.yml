@@ -1,22 +1,21 @@
 # Release: one button. Actions, release, Run workflow on main, with the version (`0.2.0`, or
 # `0.2.0-rc.1` for a pre-release) and `dry-run` (on by default).
 #
-# - `version` checks the version: semver, higher than every released one (older versions are
-#   not patched) and not tagged yet. The version lives only in the tag: Cargo.toml and
-#   Chart.yaml hold the `0.0.0` placeholder, and the build gets the version from
-#   MINDMOUNT_VERSION (crates/build-version.rs).
-# - In parallel: `linux` (x86_64 and arm64) and `macos` (arm64 and x86_64) run the unit tests
-#   and build the CLI (and, on Linux, the server) once; `images` puts those same Linux binaries
-#   into the server and mount images, pushed by digest when publishing, so nothing is visible
-#   until the end; `assemble` writes SHA256SUMS and the notes.
+# - `version` (.github/scripts/release-version.sh): semver, higher than every released version
+#   (older versions are not patched) and not tagged yet. The version lives only in the tag:
+#   Cargo.toml and Chart.yaml hold the `0.0.0` placeholder, and the build is given the version.
+# - `build` calls build.yml with the version, read-only: the binaries, the archives and the
+#   images, all checked, the images smoke-tested.
+# - `notes`: the release notes, with the changes GitHub generates from the merged pull requests'
+#   titles (it needs `contents: write` for that; it writes nothing).
 # - `publish`, only when everything is green and it is not a dry run, in the `release`
-#   environment: tags the images (`latest` too, unless a pre-release), publishes the chart at
-#   the same version, creates the tag on the commit that was built and the GitHub release, and
-#   attests the provenance of the archives and images.
+#   environment. It ships exactly what `build` tested, rebuilding nothing: pushes the image
+#   archives by digest and tags them (`latest` too, unless a pre-release), publishes the chart
+#   at the same version, attests the provenance of the archives and images, and creates the tag
+#   on the commit that was built, with the GitHub release.
 #
-# A pull request that changes the release path runs it as a dry run, as chart.yml does for the
-# chart. Linux binaries are built on Ubuntu 22.04 so they need glibc 2.35 or newer (Ubuntu
-# 22.04+, Debian 12+); the jobs check that floor.
+# A pull request that changes this file or its scripts runs it as a dry run, which also checks
+# the call into build.yml.
 name: release
 
 on:
@@ -33,9 +32,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
-      - ".github/release-notes.md"
-      - "Dockerfile"
-      - "crates/build-version.rs"
+      - ".github/scripts/release-version.sh"
+      - ".github/scripts/release-push-images.sh"
 
 permissions:
   contents: read
@@ -46,15 +44,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
   REGISTRY: ghcr.io/mindmount-ai
+  # skopeo v1.20.0 (multi-arch index), to push the OCI archives as they are.
+  SKOPEO_IMAGE: quay.io/skopeo/stable@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4
 
 jobs:
   version:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
-      commit: ${{ steps.version.outputs.commit }}
       publish: ${{ steps.version.outputs.publish }}
       prerelease: ${{ steps.version.outputs.prerelease }}
       previous: ${{ steps.version.outputs.previous }}
@@ -67,364 +65,45 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry-run }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          publish=false
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            version="0.0.0-pr.$PR_NUMBER"
-          else
-            version=$INPUT_VERSION
-            if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
-              echo "::error::'$version' is not X.Y.Z or X.Y.Z-rc.N"
-              exit 1
-            fi
-            if [ "$DRY_RUN" != true ]; then
-              if [ "$GITHUB_REF" != refs/heads/main ]; then
-                echo "::error::a release runs on main, not $GITHUB_REF"
-                exit 1
-              fi
-              publish=true
-            fi
-          fi
-          prerelease=false
-          [[ "$version" == *-* ]] && prerelease=true
+        run: .github/scripts/release-version.sh
 
-          # The newest released version by semver (a release outranks its rcs): a release must
-          # be newer, and not tagged yet. A pull request's dry run only reads it, for the notes.
-          check=$([ "$GITHUB_EVENT_NAME" = pull_request ] && echo no || echo yes)
-          git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/v||' > tags
-          previous=$(python3 -I - "$version" "$check" tags <<'PY'
-          import re, sys
-          version, check, path = sys.argv[1:]
-          def key(v):
-              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?", v)
-              return m and (int(m[1]), int(m[2]), int(m[3]), m[4] is None, int(m[4] or 0))
-          tags = [t for t in open(path).read().split() if key(t)]
-          previous = max(tags, key=key) if tags else ""
-          if check == "yes" and version in tags:
-              sys.exit(f"::error::v{version} is already tagged")
-          if check == "yes" and previous and key(version) <= key(previous):
-              sys.exit(f"::error::{version} is not higher than the latest release, {previous}; older versions are not patched")
-          # The notes start at the previous version; a release's at the previous release, not its rcs.
-          if "-" not in version:
-              stable = [t for t in tags if "-" not in t]
-              previous = max(stable, key=key) if stable else ""
-          print(previous)
-          PY
-          )
-          {
-            echo "version=$version"
-            echo "commit=${GITHUB_SHA::12}"
-            echo "publish=$publish"
-            echo "prerelease=$prerelease"
-            echo "previous=$previous"
-          } >> "$GITHUB_OUTPUT"
-          echo "mindmount $version from ${GITHUB_SHA::12} (previous: ${previous:-none}), publish: $publish, pre-release: $prerelease" >> "$GITHUB_STEP_SUMMARY"
-
-  # The CLI archive and, for the images, the server binary, once per architecture.
-  linux:
+  build:
     needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            arch: amd64
-            runner: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            arch: arm64
-            runner: ubuntu-22.04-arm
-    runs-on: ${{ matrix.runner }}
-    env:
-      MINDMOUNT_VERSION: ${{ needs.version.outputs.version }}
-      MINDMOUNT_COMMIT: ${{ needs.version.outputs.commit }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: release-${{ matrix.target }}
-
-      # The unit tests of every crate in the archive (no Docker needed), on this target.
-      - name: Unit tests
-        run: >-
-          cargo test --locked --target "$TARGET" --lib --bins
-          -p mindmount-cli -p mindmount-mount -p mindmount-client -p mindmount-proto -p mindmount-nfs
-
-      # Two commands, as in the Dockerfile: one would merge the two packages' features.
-      - name: Build
-        run: |
-          cargo build --locked --profile dist --target "$TARGET" -p mindmount-server
-          cargo build --locked --profile dist --target "$TARGET" -p mindmount-cli
-          mkdir -p binaries
-          cp "target/$TARGET/dist/mindmount" "target/$TARGET/dist/mindmount-server" binaries/
-
-      - name: Check the binaries
-        run: |
-          for bin in mindmount mindmount-server; do
-            expected="$bin $MINDMOUNT_VERSION (commit $MINDMOUNT_COMMIT)"
-            actual=$("binaries/$bin" --version)
-            if [ "$actual" != "$expected" ]; then
-              echo "::error::$bin --version printed '$actual', expected '$expected'"
-              exit 1
-            fi
-            floor=$(objdump -T "binaries/$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
-            echo "$bin on $TARGET needs glibc $floor" >> "$GITHUB_STEP_SUMMARY"
-            if [ "$(printf '%s\n' "$floor" 2.35 | sort -V | tail -1)" != 2.35 ]; then
-              echo "::error::$bin needs glibc $floor, newer than the promised 2.35"
-              exit 1
-            fi
-          done
-          binaries/mindmount mount --help > /dev/null
-
-      - name: Package
-        run: |
-          name="mindmount-$TARGET"
-          mkdir -p "$name" dist
-          cp binaries/mindmount LICENSE NOTICE README.md "$name/"
-          tar -czf "dist/$name.tar.gz" "$name"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: archive-${{ matrix.target }}
-          path: dist/
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: binaries-${{ matrix.arch }}
-          path: binaries/
-          if-no-files-found: error
-          retention-days: 3
-
-  macos:
-    needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-15
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
-    env:
-      MINDMOUNT_VERSION: ${{ needs.version.outputs.version }}
-      MINDMOUNT_COMMIT: ${{ needs.version.outputs.commit }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Unit tests
-        run: >-
-          cargo test --locked --target "$TARGET" --lib --bins
-          -p mindmount-cli -p mindmount-mount -p mindmount-client -p mindmount-proto -p mindmount-nfs
-
-      - name: Build
-        run: cargo build --locked --profile dist --target "$TARGET" -p mindmount-cli
-
-      - name: Check the binary
-        run: |
-          bin="target/$TARGET/dist/mindmount"
-          expected="mindmount $MINDMOUNT_VERSION (commit $MINDMOUNT_COMMIT)"
-          actual=$("$bin" --version)
-          if [ "$actual" != "$expected" ]; then
-            echo "::error::--version printed '$actual', expected '$expected'"
-            exit 1
-          fi
-          "$bin" mount --help > /dev/null
-
-      - name: Package
-        run: |
-          name="mindmount-$TARGET"
-          mkdir -p "$name" dist
-          cp "target/$TARGET/dist/mindmount" LICENSE NOTICE README.md "$name/"
-          tar -czf "dist/$name.tar.gz" "$name"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: archive-${{ matrix.target }}
-          path: dist/
-          if-no-files-found: error
-
-  # The images hold the Linux binaries above (the Dockerfile's `prebuilt` source): the same
-  # files, and the same checksums, as the archives.
-  images:
-    needs: [version, linux]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      packages: write
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      PUBLISH: ${{ needs.version.outputs.publish }}
-      ARCH: ${{ matrix.arch }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: binaries-${{ matrix.arch }}
-          path: ${{ runner.temp }}/binaries
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - if: needs.version.outputs.publish == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      # Published: pushed by digest, untagged; `publish` tags both architectures together.
-      # Dry run: written to OCI archives and kept as run artifacts.
-      - name: Outputs
-        id: out
-        run: |
-          mkdir -p images
-          for image in mindmount-server mindmount; do
-            if [ "$PUBLISH" = true ]; then
-              out="type=image,name=$REGISTRY/$image,push-by-digest=true,name-canonical=true,push=true"
-            else
-              out="type=oci,dest=images/$image-$ARCH.tar"
-            fi
-            echo "${image//-/_}=$out" >> "$GITHUB_OUTPUT"
-          done
-
-      - name: Server image
-        id: server
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: server
-          platforms: linux/${{ matrix.arch }}
-          build-args: BINARY_SOURCE=prebuilt
-          build-contexts: mindmount-binary=${{ runner.temp }}/binaries
-          cache-from: type=gha,scope=release-server-${{ matrix.arch }}
-          cache-to: type=gha,scope=release-server-${{ matrix.arch }},mode=max
-          labels: |
-            org.opencontainers.image.title=mindmount-server
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.version.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=Apache-2.0
-          outputs: ${{ steps.out.outputs.mindmount_server }}
-
-      - name: Mount image
-        id: mount
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: mount
-          platforms: linux/${{ matrix.arch }}
-          build-args: BINARY_SOURCE=prebuilt
-          build-contexts: mindmount-binary=${{ runner.temp }}/binaries
-          cache-from: type=gha,scope=release-mount-${{ matrix.arch }}
-          cache-to: type=gha,scope=release-mount-${{ matrix.arch }},mode=max
-          labels: |
-            org.opencontainers.image.title=mindmount
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.version.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=Apache-2.0
-          outputs: ${{ steps.out.outputs.mindmount }}
-
-      - name: Digests
-        if: needs.version.outputs.publish == 'true'
-        env:
-          SERVER_DIGEST: ${{ steps.server.outputs.digest }}
-          MOUNT_DIGEST: ${{ steps.mount.outputs.digest }}
-        run: |
-          mkdir -p digests
-          echo "$SERVER_DIGEST" > "digests/mindmount-server-$ARCH"
-          echo "$MOUNT_DIGEST" > "digests/mindmount-$ARCH"
-
-      - if: needs.version.outputs.publish == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: digests-${{ matrix.arch }}
-          path: digests/
-          if-no-files-found: error
-
-      - if: needs.version.outputs.publish != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: images-${{ matrix.arch }}
-          path: images/
-          if-no-files-found: error
-          retention-days: 3
-
-  # The release's files: the archives, SHA256SUMS and the notes (.github/release-notes.md, then
-  # the changes since the previous release, from the merged pull requests' titles). Kept as an
-  # artifact in every run, so a dry run shows exactly what a release would publish.
-  assemble:
-    needs: [version, linux, macos]
+  notes:
+    needs: version
     runs-on: ubuntu-24.04
     permissions:
       contents: write # generate-notes needs it; it writes nothing
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PREVIOUS: ${{ needs.version.outputs.previous }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+      GENERATE: "true"
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: archive-*
-          path: release
-          merge-multiple: true
-
-      - name: SHA256SUMS and notes
+      - name: Notes
         run: |
-          (cd release && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS)
-          envsubst "\${VERSION}" < .github/release-notes.md > release-notes.md
-          if grep -nF "\${" release-notes.md; then
-            echo "::error::release notes still hold a placeholder"
-            exit 1
-          fi
-          # The changes; GitHub writes them from the pull requests merged since $PREVIOUS.
-          args=(-f "tag_name=v$VERSION" -f "target_commitish=$GITHUB_SHA")
-          [ -n "$PREVIOUS" ] && args+=(-f "previous_tag_name=v$PREVIOUS")
-          if changes=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" "${args[@]}" --jq .body); then
-            printf '\n%s\n' "$changes" >> release-notes.md
-          else
-            # A pull request's token cannot call it; a release always can.
-            echo "::warning::the changes were not generated; a release adds them"
-            printf '\n## What'"'"'s Changed\n\n(generated at release)\n' >> release-notes.md
-          fi
-          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
-          mv release-notes.md release/
+          mkdir -p notes
+          .github/scripts/release-notes.sh notes/release-notes.md
+          cat notes/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release
-          path: release/
+          name: notes
+          path: notes/
           if-no-files-found: error
 
   publish:
     if: needs.version.outputs.publish == 'true'
-    needs: [version, images, assemble]
+    needs: [version, build, notes]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -440,6 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # build.yml's artifacts are this run's: the archives and SHA256SUMS, and the images.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
@@ -447,9 +127,17 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: digests-*
-          path: digests
+          name: notes
+          path: notes
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: images-*
+          path: images
           merge-multiple: true
+
+      - name: Check the archives
+        run: cd release && sha256sum -c SHA256SUMS
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -459,20 +147,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # A pre-release gets its version only; `latest` stays on the newest release.
-      - name: Tag the images
+      - name: Push the images
         id: images
-        run: |
-          for image in mindmount-server mindmount; do
-            tags=(-t "$REGISTRY/$image:$VERSION")
-            [ "$PRERELEASE" = true ] || tags+=(-t "$REGISTRY/$image:latest")
-            docker buildx imagetools create "${tags[@]}" \
-              "$REGISTRY/$image@$(cat "digests/$image-amd64")" \
-              "$REGISTRY/$image@$(cat "digests/$image-arm64")"
-            digest=$(docker buildx imagetools inspect "$REGISTRY/$image:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
-            echo "${image//-/_}=$digest" >> "$GITHUB_OUTPUT"
-            echo "$REGISTRY/$image:$VERSION $digest" >> "$GITHUB_STEP_SUMMARY"
-          done
+        run: .github/scripts/release-push-images.sh images
 
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
@@ -508,6 +185,5 @@ jobs:
         run: |
           flags=(--latest)
           [ "$PRERELEASE" = true ] && flags=(--prerelease --latest=false)
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "mindmount $VERSION" --notes-file release/release-notes.md "${flags[@]}" \
-            release/*.tar.gz release/SHA256SUMS
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "mindmount $VERSION" \
+            --notes-file notes/release-notes.md "${flags[@]}" release/*.tar.gz release/SHA256SUMS

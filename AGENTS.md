@@ -29,7 +29,7 @@ docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the
 helm lint --strict -f charts/mindmount/ci/default-values.yaml charts/mindmount && helm unittest charts/mindmount   # the chart; also `helm-docs --chart-search-root charts` after a values or template change
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min); also the NFS backend's workloads
 # .github/workflows/macos-smoke.yml: mounts the NFS backend on a hosted Mac (a flagged extra, not a merge gate)
-# Releasing (the owner's call): Actions, release, Run workflow on main with the version (X.Y.Z or X.Y.Z-rc.N) and dry-run off. It builds and checks everything, then publishes the images, the chart and the GitHub release and creates the tag. A dry run (the default, and on a PR that changes release.yml, the Dockerfile, the notes or crates/build-version.rs) publishes nothing. Cargo.toml and Chart.yaml stay at the 0.0.0 placeholder: the tag is the version.
+# Releasing (the owner's call): Actions, release, Run workflow on main with the version (X.Y.Z or X.Y.Z-rc.N) and dry-run off. release.yml checks the version, calls build.yml (binaries, archives, images, all checked and smoke-tested, nothing published), then publishes exactly those files: the images, the chart, the tag and the GitHub release. A dry run (the default) publishes nothing. build.yml also runs on a PR that changes the release path and every Monday on main. Cargo.toml and Chart.yaml stay at the 0.0.0 placeholder: the tag is the version.
 docker/mount-bench/run.sh [--smoke] | compare BEFORE AFTER   # agent work through the mount against local disk, three benchmark profiles (long)
 cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
@@ -104,6 +104,9 @@ database, and several worktrees can test at the same time.
   (`000N_description.sql`), and an applied migration is never edited. Before the first release,
   a change may edit an applied migration in place; it then states that dev databases must be
   recreated.
+- Workflows keep `run:` blocks short: logic longer than about five lines, or any embedded
+  Python, goes into `.github/scripts/*.sh` (a header comment, `set -euo pipefail`, inputs as env
+  vars or arguments), clean under shellcheck and actionlint.
 - Retries use exponential backoff with a cap. No credentials in code or logs.
 - The user prefers small choices made and stated as defaults rather than asked as questions; ask
   only for decisions that are truly theirs.
