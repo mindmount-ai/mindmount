@@ -1,0 +1,299 @@
+# Build: everything a release ships, built and checked, and nothing published. release.yml calls
+# it with the version and publishes exactly what it produced; it also runs on its own:
+# - on a pull request that changes the release path, as `0.0.0-pr.<n>`;
+# - every Monday on main, as `0.0.0-dev`, so a change that breaks only the release build (a
+#   dependency that needs a newer glibc, a failure under fat LTO, Intel macOS) shows within a week.
+#
+# Jobs, in parallel where they can be:
+# - `linux` (x86_64, arm64) and `macos` (arm64, x86_64): unit tests on the target, the `dist`
+#   build (fat LTO, stripped), checks (.github/scripts/release-check-binaries.sh) and the CLI
+#   archive. Linux builds on Ubuntu 22.04, so the binaries need glibc 2.35 at most.
+# - `images` (amd64, arm64): the server and mount images around those same Linux binaries (the
+#   Dockerfile's `prebuilt` source), written to OCI archives, then a smoke test of the archives
+#   (--version, and `migrate` against Postgres 17).
+# - `assemble`: SHA256SUMS and the notes.
+#
+# Artifacts: `archive-<target>`, `images-<arch>` (the OCI archives) and `release` (archives,
+# SHA256SUMS, notes). It only reads the repository: publishing is release.yml's alone.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "The version the binaries and images carry"
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - ".github/workflows/build.yml"
+      - ".github/scripts/release-check-binaries.sh"
+      - ".github/scripts/release-package.sh"
+      - ".github/scripts/release-smoke-images.sh"
+      - ".github/scripts/release-notes.sh"
+      - ".github/release-notes.md"
+      - "Dockerfile"
+      - "crates/build-version.rs"
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  # github.workflow is the caller's name when release.yml calls this, so the two never share a
+  # group. A pull request's newer push cancels its older build.
+  group: ${{ github.workflow }}-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'build' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # skopeo v1.20.0 (multi-arch index), for the OCI archives.
+  SKOPEO_IMAGE: quay.io/skopeo/stable@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4
+
+jobs:
+  stamp:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.stamp.outputs.version }}
+      commit: ${{ steps.stamp.outputs.commit }}
+    steps:
+      - name: Version
+        id: stamp
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          version=${INPUT_VERSION:-0.0.0-dev}
+          [ -z "$INPUT_VERSION" ] && [ -n "$PR_NUMBER" ] && version="0.0.0-pr.$PR_NUMBER"
+          printf 'version=%s\ncommit=%s\n' "$version" "${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "build $version from ${GITHUB_SHA::12}" >> "$GITHUB_STEP_SUMMARY"
+
+  linux:
+    needs: stamp
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            arch: amd64
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      MINDMOUNT_VERSION: ${{ needs.stamp.outputs.version }}
+      MINDMOUNT_COMMIT: ${{ needs.stamp.outputs.commit }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      # The unit tests of every crate in the archive (no Docker needed), on this target.
+      - name: Unit tests
+        run: >-
+          cargo test --locked --target "$TARGET" --lib --bins
+          -p mindmount-cli -p mindmount-mount -p mindmount-client -p mindmount-proto -p mindmount-nfs
+
+      # Two commands, as in the Dockerfile: one would merge the two packages' features.
+      - name: Build
+        run: |
+          cargo build --locked --profile dist --target "$TARGET" -p mindmount-server
+          cargo build --locked --profile dist --target "$TARGET" -p mindmount-cli
+          mkdir -p binaries
+          cp "target/$TARGET/dist/mindmount" "target/$TARGET/dist/mindmount-server" binaries/
+
+      - name: Check
+        run: .github/scripts/release-check-binaries.sh binaries mindmount mindmount-server
+
+      - name: Package
+        run: .github/scripts/release-package.sh binaries/mindmount "$TARGET" dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: binaries/
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    needs: stamp
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      MINDMOUNT_VERSION: ${{ needs.stamp.outputs.version }}
+      MINDMOUNT_COMMIT: ${{ needs.stamp.outputs.commit }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Unit tests
+        run: >-
+          cargo test --locked --target "$TARGET" --lib --bins
+          -p mindmount-cli -p mindmount-mount -p mindmount-client -p mindmount-proto -p mindmount-nfs
+
+      - name: Build
+        run: cargo build --locked --profile dist --target "$TARGET" -p mindmount-cli
+
+      - name: Check
+        run: .github/scripts/release-check-binaries.sh "target/$TARGET/dist" mindmount
+
+      - name: Package
+        run: .github/scripts/release-package.sh "target/$TARGET/dist/mindmount" "$TARGET" dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  # The images hold the Linux binaries above: the same files, and the same checksums, as the
+  # archives. They are written to OCI archives, tested here, and pushed as they are by
+  # release.yml. Provenance and SBOM attestations are off here, so each archive holds one image
+  # manifest; release.yml attests the published images.
+  images:
+    needs: [stamp, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: mindmount
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 30
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.stamp.outputs.version }}
+      COMMIT: ${{ needs.stamp.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: ${{ runner.temp }}/binaries
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - run: mkdir -p images
+
+      - name: Server image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: server
+          platforms: linux/${{ matrix.arch }}
+          build-args: BINARY_SOURCE=prebuilt
+          build-contexts: mindmount-binary=${{ runner.temp }}/binaries
+          cache-from: type=gha,scope=release-server-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-server-${{ matrix.arch }},mode=max
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=mindmount-server
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.stamp.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          outputs: type=oci,dest=images/mindmount-server-${{ matrix.arch }}.tar
+
+      - name: Mount image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: mount
+          platforms: linux/${{ matrix.arch }}
+          build-args: BINARY_SOURCE=prebuilt
+          build-contexts: mindmount-binary=${{ runner.temp }}/binaries
+          cache-from: type=gha,scope=release-mount-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-mount-${{ matrix.arch }},mode=max
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=mindmount
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.stamp.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          outputs: type=oci,dest=images/mindmount-${{ matrix.arch }}.tar
+
+      - name: Smoke test
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/mindmount
+        run: .github/scripts/release-smoke-images.sh images "$ARCH"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images-${{ matrix.arch }}
+          path: images/
+          if-no-files-found: error
+          retention-days: 3
+
+  # The release's files: the archives, SHA256SUMS and the notes, whose changes are a placeholder
+  # here (release.yml's `notes` generates them). Kept as an artifact in every run.
+  assemble:
+    needs: [stamp, linux, macos]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.stamp.outputs.version }}
+      GENERATE: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: release
+          merge-multiple: true
+
+      - name: SHA256SUMS and notes
+        run: |
+          (cd release && sha256sum -- *.tar.gz | tee SHA256SUMS)
+          .github/scripts/release-notes.sh release/release-notes.md
+          cat release/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error

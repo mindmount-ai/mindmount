@@ -161,3 +161,25 @@ async fn token_and_token_file_conflict() {
     assert_eq!(ran.code, 2, "{}", ran.stderr);
     assert!(ran.stderr.contains("--token-file"), "{}", ran.stderr);
 }
+
+#[test]
+fn version_names_the_build_version_and_the_commit() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mindmount"))
+        .arg("--version")
+        .output()
+        .expect("run mindmount --version");
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    // The build script's version, never the `0.0.0` placeholder in Cargo.toml: a release's
+    // version, a `git describe` of this checkout, or `0.0.0-dev`.
+    let version = env!("MINDMOUNT_BUILD_VERSION");
+    assert_ne!(version, env!("CARGO_PKG_VERSION"));
+    assert!(!version.starts_with('v'), "{version}");
+    assert_eq!(
+        stdout,
+        format!(
+            "mindmount {version} (commit {})\n",
+            env!("MINDMOUNT_BUILD_COMMIT")
+        )
+    );
+}

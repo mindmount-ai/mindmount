@@ -15,9 +15,19 @@ mod keys;
 mod migrate;
 mod token;
 
+/// `--version`: the version and the commit this was built from, set by the build script
+/// (crates/build-version.rs): the release's version, else `git describe`, else `0.0.0-dev`.
+const VERSION: &str = concat!(
+    env!("MINDMOUNT_BUILD_VERSION"),
+    " (commit ",
+    env!("MINDMOUNT_BUILD_COMMIT"),
+    ")"
+);
+
 #[derive(Parser)]
 #[command(
     name = "mindmount-server",
+    version = VERSION,
     about = "The mindmount server: run it and administer it"
 )]
 struct Cli {

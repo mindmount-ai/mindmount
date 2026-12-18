@@ -1,0 +1,189 @@
+# Release: one button. Actions, release, Run workflow on main, with the version (`0.2.0`, or
+# `0.2.0-rc.1` for a pre-release) and `dry-run` (on by default).
+#
+# - `version` (.github/scripts/release-version.sh): semver, higher than every released version
+#   (older versions are not patched) and not tagged yet. The version lives only in the tag:
+#   Cargo.toml and Chart.yaml hold the `0.0.0` placeholder, and the build is given the version.
+# - `build` calls build.yml with the version, read-only: the binaries, the archives and the
+#   images, all checked, the images smoke-tested.
+# - `notes`: the release notes, with the changes GitHub generates from the merged pull requests'
+#   titles (it needs `contents: write` for that; it writes nothing).
+# - `publish`, only when everything is green and it is not a dry run, in the `release`
+#   environment. It ships exactly what `build` tested, rebuilding nothing: pushes the image
+#   archives by digest and tags them (`latest` too, unless a pre-release), publishes the chart
+#   at the same version, attests the provenance of the archives and images, and creates the tag
+#   on the commit that was built, with the GitHub release.
+#
+# A pull request that changes this file or its scripts runs it as a dry run, which also checks
+# the call into build.yml.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release: X.Y.Z, or X.Y.Z-rc.N for a pre-release (no leading v)"
+        required: true
+        type: string
+      dry-run:
+        description: "Dry run: build and check everything, publish nothing"
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/scripts/release-version.sh"
+      - ".github/scripts/release-push-images.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  # One release at a time; a pull request's dry run only waits for its own previous run.
+  group: release-${{ github.event_name == 'pull_request' && github.ref || 'dispatch' }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/mindmount-ai
+  # skopeo v1.20.0 (multi-arch index), to push the OCI archives as they are.
+  SKOPEO_IMAGE: quay.io/skopeo/stable@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      previous: ${{ steps.version.outputs.previous }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: .github/scripts/release-version.sh
+
+  build:
+    needs: version
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  notes:
+    needs: version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # generate-notes needs it; it writes nothing
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PREVIOUS: ${{ needs.version.outputs.previous }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+      GENERATE: "true"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Notes
+        run: |
+          mkdir -p notes
+          .github/scripts/release-notes.sh notes/release-notes.md
+          cat notes/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes/
+          if-no-files-found: error
+
+  publish:
+    if: needs.version.outputs.publish == 'true'
+    needs: [version, build, notes]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+      HELM_VERSION: v4.3.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # build.yml's artifacts are this run's: the archives and SHA256SUMS, and the images.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: notes
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: images-*
+          path: images
+          merge-multiple: true
+
+      - name: Check the archives
+        run: cd release && sha256sum -c SHA256SUMS
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push the images
+        id: images
+        run: .github/scripts/release-push-images.sh images
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      # The chart, at the release's version, next to the images:
+      #   helm install mindmount oci://ghcr.io/mindmount-ai/charts/mindmount --version X.Y.Z
+      - name: Publish the chart
+        run: |
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm package charts/mindmount --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP"
+          helm push "$RUNNER_TEMP/mindmount-$VERSION.tgz" "oci://$REGISTRY/charts"
+
+      # Provenance for the archives and both images, before the release announces them.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*.tar.gz
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/mindmount-server
+          subject-digest: ${{ steps.images.outputs.mindmount_server }}
+          push-to-registry: true
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/mindmount
+          subject-digest: ${{ steps.images.outputs.mindmount }}
+          push-to-registry: true
+
+      # The tag is created here, on the commit that was built.
+      - name: GitHub release
+        run: |
+          flags=(--latest)
+          [ "$PRERELEASE" = true ] && flags=(--prerelease --latest=false)
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "mindmount $VERSION" \
+            --notes-file notes/release-notes.md "${flags[@]}" release/*.tar.gz release/SHA256SUMS

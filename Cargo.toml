@@ -3,6 +3,10 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
+# A placeholder: the version lives in the release tag, not here. A release build gets it from
+# `MINDMOUNT_VERSION`, and other builds from `git describe` (see crates/build-version.rs).
+# mindmount-nfs keeps its own version.
+version = "0.0.0"
 edition = "2024"
 publish = false
 rust-version = "1.99"
@@ -64,3 +68,14 @@ print_stdout = "warn"
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 cast_possible_wrap = "warn"
+
+# The released binaries and images (the release workflow builds with `--profile dist`): one
+# codegen unit and whole-program LTO for speed and size, symbols stripped. Kept apart from
+# `release`, which benchmarks and local end-to-end runs build often: fat LTO makes every build
+# several times slower. Not `panic = "abort"`: tokio relies on unwinding to keep a panicking task
+# from taking down the process.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,9 @@
+# Builds the server image from this checkout instead of pulling the published one:
+#   docker compose -f docker-compose.yaml -f docker-compose.build.yaml up -d --build
+services:
+  migrate:
+    image: mindmount-server:dev
+    build: .
+  mindmount:
+    image: mindmount-server:dev
+    build: .

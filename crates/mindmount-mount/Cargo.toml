@@ -1,14 +1,14 @@
 [package]
 name = "mindmount-mount"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-mindmount-client = { version = "0.1.0", path = "../mindmount-client" }
-mindmount-proto = { version = "0.1.0", path = "../mindmount-proto" }
+mindmount-client = { path = "../mindmount-client" }
+mindmount-proto = { path = "../mindmount-proto" }
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true

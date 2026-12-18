@@ -1,3 +1,7 @@
+# The quickstart stack: Postgres, RustFS (S3), migrations and the server from its published image,
+# `latest` unless MINDMOUNT_VERSION names a release (`MINDMOUNT_VERSION=0.2.0 docker compose up -d`).
+# Contributors build the server from this checkout instead:
+#   docker compose -f docker-compose.yaml -f docker-compose.build.yaml up -d --build
 services:
   postgres:
     image: postgres:17-alpine
@@ -20,7 +24,7 @@ services:
     ports: ["9090:9000"]
 
   migrate:
-    build: .
+    image: ghcr.io/mindmount-ai/mindmount-server:${MINDMOUNT_VERSION:-latest}
     command: ["migrate"]
     environment:
       MINDMOUNT_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
@@ -28,7 +32,7 @@ services:
       postgres: { condition: service_healthy }
 
   mindmount:
-    build: .
+    image: ghcr.io/mindmount-ai/mindmount-server:${MINDMOUNT_VERSION:-latest}
     environment:
       MINDMOUNT_AUTH__MODE: none
       # Dev only: the compose stack connects as the owner. Production uses a non-owner

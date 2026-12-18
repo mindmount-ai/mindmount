@@ -102,5 +102,6 @@ mindmount-server token mint --key ./dev-keys/issuer.key --tenant demo --sub alic
 
 A new tenant's root grants `tenant:*` read and write, so every token of the tenant with
 `fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`mindmount acl set`,
-or `PUT /v1/acl`). Run `cargo run -p mindmount-server --` where `mindmount-server` is not installed, and
-`cargo run -p mindmount-cli --` where `mindmount` is not installed.
+or `PUT /v1/acl`). `mindmount` comes from the [release](../../README.md#install). The server
+ships as an image only, so where `mindmount-server` is not installed, run
+`cargo run -p mindmount-server --` from the checkout.

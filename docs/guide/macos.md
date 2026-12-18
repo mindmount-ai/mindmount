@@ -9,15 +9,27 @@ extension, no `sudo` and nothing else installed. The same NFS code runs on Linux
 `--backend nfs` (the [backend](../glossary.md) is FUSE by default there), where the test
 suite exercises it in containers. The server and the CLI run on a Mac as before.
 
-## Build and mount
+## Install and mount
 
-There are no release binaries yet; build from source (see [Contributing](../../CONTRIBUTING.md)):
+Download the release for your Mac (`aarch64-apple-darwin` for Apple silicon,
+`x86_64-apple-darwin` for Intel), check it and mount:
 
 ```
-cargo build --release -p mindmount-cli      # the binary is target/release/mindmount
+target=aarch64-apple-darwin
+base=https://github.com/mindmount-ai/mindmount/releases/latest/download
+curl -fL -O "$base/mindmount-$target.tar.gz" -O "$base/SHA256SUMS"
+shasum -a 256 -c SHA256SUMS --ignore-missing
+tar -xzf "mindmount-$target.tar.gz"
+sudo install "mindmount-$target/mindmount" /usr/local/bin/
+mindmount --version
 mkdir -p ~/work/fs
 mindmount mount ~/work/fs --server http://localhost:7070 --token-file ~/.mindmount/token
 ```
+
+The binary is not signed or notarized yet: Gatekeeper blocks a browser download, but not one
+made with `curl`. If you used a browser, run `xattr -d com.apple.quarantine ./mindmount` on
+the unpacked binary first. To build from source instead, see [Contributing](../../CONTRIBUTING.md)
+(`cargo build --release -p mindmount-cli`).
 
 - On macOS the backend defaults to `nfs`. `--backend fuse` exits with "the FUSE backend is
   Linux only; macOS uses --backend nfs".

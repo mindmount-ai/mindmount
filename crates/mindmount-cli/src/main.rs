@@ -11,8 +11,17 @@ mod logging;
 mod mount;
 mod output;
 
+/// `--version`: the version and the commit this was built from, set by the build script
+/// (crates/build-version.rs): the release's version, else `git describe`, else `0.0.0-dev`.
+const VERSION: &str = concat!(
+    env!("MINDMOUNT_BUILD_VERSION"),
+    " (commit ",
+    env!("MINDMOUNT_BUILD_COMMIT"),
+    ")"
+);
+
 #[derive(Parser)]
-#[command(name = "mindmount", about = "Multi-tenant file service for agents")]
+#[command(name = "mindmount", version = VERSION, about = "Multi-tenant file service for agents")]
 struct Cli {
     #[command(flatten)]
     connection: commands::Connection,

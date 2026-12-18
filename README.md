@@ -14,8 +14,7 @@
 
 <p align="center"><i>The file system layer for agent platforms.</i></p>
 
-> **Pre-release.** Interfaces may still change, and there are no release binaries yet: you
-> build it from source.
+> **Pre-release:** interfaces may still change.
 
 ## Why mindmount
 
@@ -52,30 +51,68 @@ whole team of agents one place for those files, with the controls a company need
 | File history | ✅ Available | Large files | ✅ Available |
 | Many tenants | ✅ Available | Change feed | ✅ Available |
 | HTTP API and CLI | ✅ Available | [Helm charts](docs/guide/deploy/kubernetes.md) | ✅ Available |
-| Release packages | 🗓️ Planned | | |
+| [Release packages](#install) | ✅ Available | | |
 
 - A folder you cannot read, with nothing readable inside, is left out of listings.
 - File history is off until an admin turns it on for a folder, with a time window of 1 to 365 days.
 
+## Install
+
+Each release has the `mindmount` binary (the CLI and the mount) for Linux and macOS, and two
+images. Pick your target: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`aarch64-apple-darwin` or `x86_64-apple-darwin`.
+
+```bash
+target=x86_64-unknown-linux-gnu
+base=https://github.com/mindmount-ai/mindmount/releases/latest/download   # or releases/download/vX.Y.Z
+curl -fL -O "$base/mindmount-$target.tar.gz" -O "$base/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing     # on macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
+tar -xzf "mindmount-$target.tar.gz"
+sudo install "mindmount-$target/mindmount" /usr/local/bin/
+mindmount --version
+```
+
+- **Linux:** glibc 2.35 or later (Ubuntu 22.04+, Debian 12+) and the `ca-certificates`
+  package; the mount also needs `fuse3`.
+- **macOS:** the binary is not signed yet, so download it with `curl` as above; a browser
+  download is blocked by Gatekeeper. The mount needs nothing installed
+  ([The mount on macOS](docs/guide/macos.md)).
+
+The server ships as an image only. Both images are for amd64 and arm64, tagged with the
+version and `latest` (pin the version in production):
+
+```bash
+docker pull ghcr.io/mindmount-ai/mindmount-server:latest   # the server
+docker pull ghcr.io/mindmount-ai/mindmount:latest          # the CLI and the mount
+```
+
+[Configuration and production setup](docs/guide/production.md) and the
+[Helm chart](docs/guide/deploy/kubernetes.md) cover running the server for real.
+
 ## Quickstart
 
-You need Docker with Compose. Get the code and run everything from the repo root.
+You need Docker with Compose. The stack below uses the published server image; get the code
+(or just `docker-compose.yaml`) and run it from the repo root.
 
 ### 1. Store and find files (no mount)
 
 ```bash
-docker compose up -d        # Postgres, S3 (RustFS), migrations and the server, built from source
-curl -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
-curl localhost:7070/v1/files/docs/cargo.toml
+docker compose up -d        # Postgres, S3 (RustFS), migrations and the server
+echo "hello from mindmount" > hello.md
+curl -T hello.md localhost:7070/v1/files/docs/hello.md
+curl localhost:7070/v1/files/docs/hello.md
 curl 'localhost:7070/v1/list?path=/docs'
 ```
 
-With a Rust toolchain, the CLI does the same and more:
+With the [`mindmount` binary](#install), the CLI does the same and more:
 
 ```bash
-cargo run -p mindmount-cli -- ls /docs
-cargo run -p mindmount-cli -- grep -i workspace /docs
+mindmount ls /docs
+mindmount grep -i hello /docs
 ```
+
+Working on mindmount itself? Build the server from your checkout instead:
+`docker compose -f docker-compose.yaml -f docker-compose.build.yaml up -d --build`.
 
 This stack runs in **open mode**: every request runs as the tenant's root. It is for your
 own machine only. [Authentication](docs/guide/authentication.md) covers real tokens.
@@ -157,8 +194,7 @@ container.
 
 ## Status and limitations
 
-- **Pre-release.** Interfaces may change. There are no release binaries or published images
-  yet; build from source.
+- **Pre-release.** Interfaces may change.
 - **The mount is not a local disk.** No executable bits (run scripts with their interpreter),
   no hard links, and a save that loses a race with another writer fails rather than making a
   conflict copy. Some cache and editor-swap names, such as `__pycache__` and `*.swp`, are
