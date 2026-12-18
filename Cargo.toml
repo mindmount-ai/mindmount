@@ -3,6 +3,10 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
+# A placeholder: the version lives in the release tag, not here. A release build gets it from
+# `MINDMOUNT_VERSION`, and other builds from `git describe` (see crates/build-version.rs).
+# mindmount-nfs keeps its own version.
+version = "0.0.0"
 edition = "2024"
 publish = false
 rust-version = "1.99"

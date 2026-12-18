@@ -5,11 +5,12 @@ Back to the [docs index](README.md).
 ## Install
 
 The server ships as a multi-arch image (amd64 and arm64), tagged with the version and `latest`.
-Pin the version in production:
+Pin the version in production (`X.Y.Z` is the release you run, from the
+[releases page](https://github.com/mindmount-ai/mindmount/releases)):
 
 ```bash
-docker pull ghcr.io/mindmount-ai/mindmount-server:0.1.0
-docker run --rm ghcr.io/mindmount-ai/mindmount-server:0.1.0 --version
+docker pull ghcr.io/mindmount-ai/mindmount-server:X.Y.Z
+docker run --rm ghcr.io/mindmount-ai/mindmount-server:X.Y.Z --version
 ```
 
 Its entrypoint is `mindmount-server` and its default command `serve`, so `migrate`, `keys` and

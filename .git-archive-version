@@ -1,0 +1,4 @@
+# Filled in by `git archive` (export-subst in .gitattributes), so a source archive of a tag
+# (GitHub's "Source code" downloads) knows its version. In a checkout it stays as written.
+describe: $Format:%(describe:tags=true,match=v[0-9]*)$
+commit: $Format:%H$

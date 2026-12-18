@@ -1,6 +1,6 @@
 [package]
 name = "mindmount-server"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ name = "mindmount-server"
 path = "src/bin/mindmount-server/main.rs"
 
 [dependencies]
-mindmount-proto = { version = "0.1.0", path = "../mindmount-proto", features = ["openapi", "sqlx"] }
+mindmount-proto = { path = "../mindmount-proto", features = ["openapi", "sqlx"] }
 anyhow.workspace = true
 async-trait.workspace = true
 # Its defaults minus `rustls`, which adds a legacy hyper 0.14 / rustls 0.21 client next to

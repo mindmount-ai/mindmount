@@ -8,7 +8,7 @@ replicaCount: 1
 image:
   # -- Server image repository.
   repository: ghcr.io/mindmount-ai/mindmount-server
-  # -- Image tag. Defaults to the chart's `appVersion`.
+  # -- Image tag. Defaults to the chart's `appVersion` (`latest` for a chart from a checkout).
   tag: ""
   # -- Image digest (`sha256:...`). Wins over `tag` when set.
   digest: ""

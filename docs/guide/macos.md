@@ -15,12 +15,12 @@ Download the release for your Mac (`aarch64-apple-darwin` for Apple silicon,
 `x86_64-apple-darwin` for Intel), check it and mount:
 
 ```
-v=0.1.0 target=aarch64-apple-darwin
-base=https://github.com/mindmount-ai/mindmount/releases/download/v$v
-curl -fL -O "$base/mindmount-$v-$target.tar.gz" -O "$base/SHA256SUMS"
+target=aarch64-apple-darwin
+base=https://github.com/mindmount-ai/mindmount/releases/latest/download
+curl -fL -O "$base/mindmount-$target.tar.gz" -O "$base/SHA256SUMS"
 shasum -a 256 -c SHA256SUMS --ignore-missing
-tar -xzf "mindmount-$v-$target.tar.gz"
-sudo install "mindmount-$v-$target/mindmount" /usr/local/bin/
+tar -xzf "mindmount-$target.tar.gz"
+sudo install "mindmount-$target/mindmount" /usr/local/bin/
 mindmount --version
 mkdir -p ~/work/fs
 mindmount mount ~/work/fs --server http://localhost:7070 --token-file ~/.mindmount/token

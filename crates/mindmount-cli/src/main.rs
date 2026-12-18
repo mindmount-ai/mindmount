@@ -1,5 +1,4 @@
 use std::process::ExitCode;
-use std::sync::LazyLock;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use commands::Respond;
@@ -12,15 +11,17 @@ mod logging;
 mod mount;
 mod output;
 
-/// `--version`: the package version and the commit it was built from. Release builds set
-/// `MINDMOUNT_COMMIT`; other builds say `unknown`.
-static VERSION: LazyLock<String> = LazyLock::new(|| {
-    let commit = option_env!("MINDMOUNT_COMMIT").unwrap_or("unknown");
-    format!("{} (commit {commit})", env!("CARGO_PKG_VERSION"))
-});
+/// `--version`: the version and the commit this was built from, set by the build script
+/// (crates/build-version.rs): the release's version, else `git describe`, else `0.0.0-dev`.
+const VERSION: &str = concat!(
+    env!("MINDMOUNT_BUILD_VERSION"),
+    " (commit ",
+    env!("MINDMOUNT_BUILD_COMMIT"),
+    ")"
+);
 
 #[derive(Parser)]
-#[command(name = "mindmount", version = VERSION.as_str(), about = "Multi-tenant file service for agents")]
+#[command(name = "mindmount", version = VERSION, about = "Multi-tenant file service for agents")]
 struct Cli {
     #[command(flatten)]
     connection: commands::Connection,

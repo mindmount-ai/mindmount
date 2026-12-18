@@ -63,12 +63,12 @@ images. Pick your target: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu
 `aarch64-apple-darwin` or `x86_64-apple-darwin`.
 
 ```bash
-v=0.1.0 target=x86_64-unknown-linux-gnu
-base=https://github.com/mindmount-ai/mindmount/releases/download/v$v
-curl -fL -O "$base/mindmount-$v-$target.tar.gz" -O "$base/SHA256SUMS"
+target=x86_64-unknown-linux-gnu
+base=https://github.com/mindmount-ai/mindmount/releases/latest/download   # or releases/download/vX.Y.Z
+curl -fL -O "$base/mindmount-$target.tar.gz" -O "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS --ignore-missing     # on macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
-tar -xzf "mindmount-$v-$target.tar.gz"
-sudo install "mindmount-$v-$target/mindmount" /usr/local/bin/
+tar -xzf "mindmount-$target.tar.gz"
+sudo install "mindmount-$target/mindmount" /usr/local/bin/
 mindmount --version
 ```
 
@@ -79,11 +79,11 @@ mindmount --version
   ([The mount on macOS](docs/guide/macos.md)).
 
 The server ships as an image only. Both images are for amd64 and arm64, tagged with the
-version and `latest`:
+version and `latest` (pin the version in production):
 
 ```bash
-docker pull ghcr.io/mindmount-ai/mindmount-server:0.1.0   # the server
-docker pull ghcr.io/mindmount-ai/mindmount:0.1.0          # the CLI and the mount
+docker pull ghcr.io/mindmount-ai/mindmount-server:latest   # the server
+docker pull ghcr.io/mindmount-ai/mindmount:latest          # the CLI and the mount
 ```
 
 [Configuration and production setup](docs/guide/production.md) and the

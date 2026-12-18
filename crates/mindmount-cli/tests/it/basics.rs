@@ -163,19 +163,23 @@ async fn token_and_token_file_conflict() {
 }
 
 #[test]
-fn version_names_the_package_version_and_the_commit() {
+fn version_names_the_build_version_and_the_commit() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_mindmount"))
         .arg("--version")
         .output()
         .expect("run mindmount --version");
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("utf-8");
-    let commit = option_env!("MINDMOUNT_COMMIT").unwrap_or("unknown");
+    // The build script's version, never the `0.0.0` placeholder in Cargo.toml: a release's
+    // version, a `git describe` of this checkout, or `0.0.0-dev`.
+    let version = env!("MINDMOUNT_BUILD_VERSION");
+    assert_ne!(version, env!("CARGO_PKG_VERSION"));
+    assert!(!version.starts_with('v'), "{version}");
     assert_eq!(
         stdout,
         format!(
-            "mindmount {} (commit {commit})\n",
-            env!("CARGO_PKG_VERSION")
+            "mindmount {version} (commit {})\n",
+            env!("MINDMOUNT_BUILD_COMMIT")
         )
     );
 }

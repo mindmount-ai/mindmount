@@ -3,9 +3,18 @@ templates:
   - templates/deployment.yaml
   - templates/configmap.yaml
 tests:
-  - it: uses the published server image, tagged with the chart's appVersion
+  - it: uses the published server image, tagged with the released chart's appVersion
+    template: templates/deployment.yaml
+    chart:
+      version: 0.2.0
+      appVersion: 0.2.0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/mindmount-ai/mindmount-server:0.2.0
+  - it: uses latest from a checkout, whose appVersion is the 0.0.0 placeholder
     template: templates/deployment.yaml
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: ghcr.io/mindmount-ai/mindmount-server:0.1.0
+          value: ghcr.io/mindmount-ai/mindmount-server:latest

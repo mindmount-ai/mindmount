@@ -12,11 +12,11 @@ another machine replace the target with `aarch64-unknown-linux-gnu`, `aarch64-ap
 `x86_64-apple-darwin`:
 
 ```bash
-curl -fLO https://github.com/mindmount-ai/mindmount/releases/download/v${VERSION}/mindmount-${VERSION}-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/mindmount-ai/mindmount/releases/download/v${VERSION}/mindmount-x86_64-unknown-linux-gnu.tar.gz
 curl -fLO https://github.com/mindmount-ai/mindmount/releases/download/v${VERSION}/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing     # on macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
-tar -xzf mindmount-${VERSION}-x86_64-unknown-linux-gnu.tar.gz
-sudo install mindmount-${VERSION}-x86_64-unknown-linux-gnu/mindmount /usr/local/bin/
+tar -xzf mindmount-x86_64-unknown-linux-gnu.tar.gz
+sudo install mindmount-x86_64-unknown-linux-gnu/mindmount /usr/local/bin/
 mindmount --version
 ```
 
@@ -27,10 +27,16 @@ docker pull ghcr.io/mindmount-ai/mindmount-server:${VERSION}   # the server
 docker pull ghcr.io/mindmount-ai/mindmount:${VERSION}          # the CLI and the mount
 ```
 
+The Helm chart, at the same version:
+
+```bash
+helm install mindmount oci://ghcr.io/mindmount-ai/charts/mindmount --version ${VERSION}
+```
+
 A local stack (Postgres, S3, the server) in one command, from a checkout of this tag:
 
 ```bash
-docker compose up -d
+MINDMOUNT_VERSION=${VERSION} docker compose up -d
 ```
 
 ## Requirements

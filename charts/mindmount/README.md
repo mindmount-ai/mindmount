@@ -1,6 +1,6 @@
 # mindmount
 
-![Version: 0.1.0](https://img.shields.io/badge/Version-0.1.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.1.0](https://img.shields.io/badge/AppVersion-0.1.0-informational?style=flat-square)
+![Version: 0.0.0](https://img.shields.io/badge/Version-0.0.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.0.0](https://img.shields.io/badge/AppVersion-0.0.0-informational?style=flat-square)
 
 The mindmount server, a shared file system for AI agents, on Postgres and an S3-compatible store. Back to the [docs index](../../docs/guide/README.md).
 
@@ -144,7 +144,7 @@ CI also checks every `ci/*-values.yaml` with `kubeconform` and installs the char
 | image.digest | string | `""` | Image digest (`sha256:...`). Wins over `tag` when set. |
 | image.pullPolicy | string | `"IfNotPresent"` | Image pull policy. |
 | image.repository | string | `"ghcr.io/mindmount-ai/mindmount-server"` | Server image repository. |
-| image.tag | string | `""` | Image tag. Defaults to the chart's `appVersion`. |
+| image.tag | string | `""` | Image tag. Defaults to the chart's `appVersion` (`latest` for a chart from a checkout). |
 | imagePullSecrets | list | `[]` | Secrets that hold registry credentials, for example `[{name: regcred}]`. |
 | ingress.annotations | object | `{}` | Annotations on the Ingress. |
 | ingress.className | string | `""` | Ingress class name. |

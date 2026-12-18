@@ -54,13 +54,15 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 {{- end }}
 
-{{/* The image: the repository with a digest, else a tag (the chart's appVersion by default). */}}
+{{/* The image: the repository with a digest, else a tag: the chart's appVersion by default, and
+`latest` for a chart from a checkout, whose appVersion is the 0.0.0 placeholder. */}}
 {{- define "mindmount.image" -}}
 {{- $repository := required "image.repository is required" .Values.image.repository -}}
 {{- if .Values.image.digest }}
 {{- printf "%s@%s" $repository .Values.image.digest }}
 {{- else }}
-{{- printf "%s:%s" $repository (default .Chart.AppVersion .Values.image.tag) }}
+{{- $appVersion := ternary "latest" .Chart.AppVersion (eq .Chart.AppVersion "0.0.0") }}
+{{- printf "%s:%s" $repository (default $appVersion .Values.image.tag) }}
 {{- end }}
 {{- end }}
 
