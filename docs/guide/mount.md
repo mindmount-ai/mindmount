@@ -252,7 +252,7 @@ How it behaves:
 
 ## Shutdown
 
-This is the FUSE backend. The NFS backend unmounts, then saves every file with unsaved writes within the same deadline; see [The mount on macOS](macos.md#build-and-mount).
+This is the FUSE backend. The NFS backend unmounts, then saves every file with unsaved writes within the same deadline; see [The mount on macOS](macos.md#install-and-mount).
 
 On `SIGTERM` or `SIGINT` the mount first lazily detaches itself (new opens stop; files
 that are open still save when they are closed), then sends the queue, batch after batch, and

@@ -14,8 +14,6 @@ you point the chart at them. The mount stays a sidecar in the pod that needs fil
 - A Postgres database with two login roles: an owner role for the migrations, and a separate
   non-owner role for the server (see [production setup](../../docs/guide/production.md#production-setup)).
 - An S3-compatible bucket and credentials for it.
-- A server image. No public image is published yet, so build it from the repo root
-  (`docker build -t <registry>/mindmount-server .`) and set `image.repository`.
 
 ## Install
 
@@ -30,9 +28,11 @@ kubectl create secret generic mindmount-server \
   --from-literal=AWS_ACCESS_KEY_ID=… --from-literal=AWS_SECRET_ACCESS_KEY=…
 ```
 
+The server image is `ghcr.io/mindmount-ai/mindmount-server`, tagged with the chart's
+`appVersion`; set `image.tag` or `image.digest` to run another build.
+
 ```bash
 helm install mindmount ./charts/mindmount \
-  --set image.repository=<registry>/mindmount-server \
   --set existingSecret.secretName=mindmount-server \
   --set migrations.existingSecret.secretName=mindmount-migrate \
   --set-file config=mindmount.toml
@@ -143,7 +143,7 @@ CI also checks every `ci/*-values.yaml` with `kubeconform` and installs the char
 | httpRoute.rules | list | `[]` | Rules. Empty: one rule that sends every path to the Service. |
 | image.digest | string | `""` | Image digest (`sha256:...`). Wins over `tag` when set. |
 | image.pullPolicy | string | `"IfNotPresent"` | Image pull policy. |
-| image.repository | string | `""` | Server image repository. Required: no public image is published yet. |
+| image.repository | string | `"ghcr.io/mindmount-ai/mindmount-server"` | Server image repository. |
 | image.tag | string | `""` | Image tag. Defaults to the chart's `appVersion`. |
 | imagePullSecrets | list | `[]` | Secrets that hold registry credentials, for example `[{name: regcred}]`. |
 | ingress.annotations | object | `{}` | Annotations on the Ingress. |

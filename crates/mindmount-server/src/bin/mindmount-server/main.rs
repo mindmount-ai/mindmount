@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::LazyLock;
 
 use clap::{Parser, Subcommand};
 use mindmount_server::config::Config;
@@ -15,9 +16,17 @@ mod keys;
 mod migrate;
 mod token;
 
+/// `--version`: the package version and the commit it was built from. Release builds set
+/// `MINDMOUNT_COMMIT`; other builds say `unknown`.
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    let commit = option_env!("MINDMOUNT_COMMIT").unwrap_or("unknown");
+    format!("{} (commit {commit})", env!("CARGO_PKG_VERSION"))
+});
+
 #[derive(Parser)]
 #[command(
     name = "mindmount-server",
+    version = VERSION.as_str(),
     about = "The mindmount server: run it and administer it"
 )]
 struct Cli {

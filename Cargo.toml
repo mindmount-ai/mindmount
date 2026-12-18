@@ -64,3 +64,14 @@ print_stdout = "warn"
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 cast_possible_wrap = "warn"
+
+# The released binaries and images (the release workflow builds with `--profile dist`): one
+# codegen unit and whole-program LTO for speed and size, symbols stripped. Kept apart from
+# `release`, which benchmarks and local end-to-end runs build often: fat LTO makes every build
+# several times slower. Not `panic = "abort"`: tokio relies on unwinding to keep a panicking task
+# from taking down the process.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true

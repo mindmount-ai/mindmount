@@ -54,9 +54,9 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 {{- end }}
 
-{{/* The image. The repository is required: no public image is published yet. */}}
+{{/* The image: the repository with a digest, else a tag (the chart's appVersion by default). */}}
 {{- define "mindmount.image" -}}
-{{- $repository := required "image.repository is required (no public image is published yet)" .Values.image.repository -}}
+{{- $repository := required "image.repository is required" .Values.image.repository -}}
 {{- if .Values.image.digest }}
 {{- printf "%s@%s" $repository .Values.image.digest }}
 {{- else }}

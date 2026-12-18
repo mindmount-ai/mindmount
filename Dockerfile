@@ -8,8 +8,16 @@
 # run. Prebuilt binaries must be linked against glibc no newer than the runtime images' (Debian
 # trixie, 2.41); GitHub's Ubuntu 24.04 runners have 2.39.
 ARG BINARY_SOURCE=build
+# CARGO_PROFILE is the cargo profile the `build` source compiles with: `release` by default, so
+# local images and the end-to-end and benchmark stacks build quickly; the release workflow passes
+# `dist` (fat LTO, stripped). MINDMOUNT_COMMIT is printed by `--version` (.git is not in the
+# build context).
+ARG CARGO_PROFILE=release
+ARG MINDMOUNT_COMMIT=unknown
 
 FROM rust:1.99.1-trixie AS build
+ARG CARGO_PROFILE
+ARG MINDMOUNT_COMMIT
 WORKDIR /src
 COPY . .
 # Two cargo commands, not one `cargo build -p A -p B`: one command merges features across both
@@ -17,9 +25,9 @@ COPY . .
 # Crates with the same features compile once, since the target directory is shared.
 RUN --mount=type=cache,id=mindmount-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=mindmount-target,target=/src/target,sharing=locked \
-    cargo build --locked --release -p mindmount-server \
- && cargo build --locked --release -p mindmount-cli \
- && cp target/release/mindmount target/release/mindmount-server /
+    MINDMOUNT_COMMIT="$MINDMOUNT_COMMIT" cargo build --locked --profile "$CARGO_PROFILE" -p mindmount-server \
+ && MINDMOUNT_COMMIT="$MINDMOUNT_COMMIT" cargo build --locked --profile "$CARGO_PROFILE" -p mindmount-cli \
+ && cp "target/$CARGO_PROFILE/mindmount" "target/$CARGO_PROFILE/mindmount-server" /
 
 FROM scratch AS prebuilt
 COPY --from=mindmount-binary --chmod=0755 mindmount /mindmount

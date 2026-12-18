@@ -29,6 +29,7 @@ docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the
 helm lint --strict -f charts/mindmount/ci/default-values.yaml charts/mindmount && helm unittest charts/mindmount   # the chart; also `helm-docs --chart-search-root charts` after a values or template change
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min); also the NFS backend's workloads
 # .github/workflows/macos-smoke.yml: mounts the NFS backend on a hosted Mac (a flagged extra, not a merge gate)
+# .github/workflows/release.yml: a pushed v* tag builds and publishes the archives, images and GitHub release; started by hand, or on a PR that changes it, the Dockerfile or the notes, it is a dry run that publishes nothing. Tagging is the owner's call.
 docker/mount-bench/run.sh [--smoke] | compare BEFORE AFTER   # agent work through the mount against local disk, three benchmark profiles (long)
 cargo test --release -p mindmount-server --test bench -- --ignored --nocapture --test-threads=1   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README

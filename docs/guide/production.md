@@ -2,6 +2,22 @@
 
 Back to the [docs index](README.md).
 
+## Install
+
+The server ships as a multi-arch image (amd64 and arm64), tagged with the version and `latest`.
+Pin the version in production:
+
+```bash
+docker pull ghcr.io/mindmount-ai/mindmount-server:0.1.0
+docker run --rm ghcr.io/mindmount-ai/mindmount-server:0.1.0 --version
+```
+
+Its entrypoint is `mindmount-server` and its default command `serve`, so `migrate`, `keys` and
+`token` run from the same image. On Kubernetes, use the [Helm chart](deploy/kubernetes.md).
+The `mindmount` CLI and mount come as [release archives](../../README.md#install) and as the
+image `ghcr.io/mindmount-ai/mindmount`. To build either from source, see
+[Contributing](../../CONTRIBUTING.md).
+
 ## Configuration
 
 `mindmount-server serve --config mindmount.toml` (or `MINDMOUNT_CONFIG`). Every key can be overridden

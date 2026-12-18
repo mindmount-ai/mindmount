@@ -6,8 +6,8 @@
 replicaCount: 1
 
 image:
-  # -- Server image repository. Required: no public image is published yet.
-  repository: ""
+  # -- Server image repository.
+  repository: ghcr.io/mindmount-ai/mindmount-server
   # -- Image tag. Defaults to the chart's `appVersion`.
   tag: ""
   # -- Image digest (`sha256:...`). Wins over `tag` when set.

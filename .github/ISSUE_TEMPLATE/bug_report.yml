@@ -1,0 +1,63 @@
+name: Bug report
+description: Something in the server, the mount or the CLI does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Remove tokens, keys and private paths from logs before you paste them.
+        A security problem goes to the [security policy](https://github.com/mindmount-ai/mindmount/security/policy), not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `mindmount --version` and `mindmount-server --version`, or the image tags.
+      placeholder: mindmount 0.1.0 (commit 0123456789ab), ghcr.io/mindmount-ai/mindmount-server:0.1.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and version
+      description: Where the mount or the CLI runs, and where the server runs if that differs.
+      placeholder: Ubuntu 24.04 (mount), Kubernetes 1.31 (server)
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Mount backend
+      options:
+        - fuse
+        - nfs
+        - none (no mount involved)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. mindmount mount /mnt/fs ...
+        2. echo hi > /mnt/fs/a.md
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server or mount logs
+      description: The lines around the problem. `RUST_LOG=debug` gives more.
+      render: text
+  - type: textarea
+    id: status-folder
+    attributes:
+      label: The mount's status folder
+      description: If a mount is involved, the contents of `<mount>/.mindmount/errors` and `<mount>/.mindmount/status`.
+      render: text

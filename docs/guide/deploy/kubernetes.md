@@ -7,12 +7,11 @@ Back to the [docs index](../README.md).
 The [Helm chart](../../../charts/mindmount/README.md) installs the server: a Deployment, a
 Service and a migrate Job that runs before every install and upgrade. Postgres and the bucket
 are yours; the chart creates no Secrets. Its README covers the Secrets to make, the settings
-(a TOML string or env), the deploy order and the Argo CD and Flux notes. No public image is
-published yet, so build one from the repo root and set `image.repository`.
+(a TOML string or env), the deploy order and the Argo CD and Flux notes. The server image is
+`ghcr.io/mindmount-ai/mindmount-server`; its tag defaults to the chart's `appVersion`.
 
 ```bash
 helm install mindmount ./charts/mindmount \
-  --set image.repository=<registry>/mindmount-server \
   --set existingSecret.secretName=mindmount-server \
   --set migrations.existingSecret.secretName=mindmount-migrate
 ```
@@ -25,7 +24,7 @@ The mount as a native sidecar in a pod. The container setup is explained in [sid
 spec:
   initContainers:
     - name: mindmount-mount            # native sidecar (Kubernetes 1.29+)
-      image: mindmount-mount:latest
+      image: ghcr.io/mindmount-ai/mindmount:0.1.0
       restartPolicy: Always
       args: ["mount", "/shared/fs", "--uid", "1000", "--gid", "1000",
              "--token-file", "/var/run/mindmount/token"]
