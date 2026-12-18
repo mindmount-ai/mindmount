@@ -12,7 +12,7 @@ body:
     attributes:
       label: Version
       description: The output of `mindmount --version` and `mindmount-server --version`, or the image tags.
-      placeholder: mindmount 0.1.0 (commit 0123456789ab), ghcr.io/mindmount-ai/mindmount-server:0.1.0
+      placeholder: mindmount X.Y.Z (commit 0123456789ab), ghcr.io/mindmount-ai/mindmount-server:X.Y.Z
     validations:
       required: true
   - type: input
