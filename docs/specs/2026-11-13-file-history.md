@@ -1,7 +1,7 @@
 # File history and storage: design
 
 **Status:** designed on 2026-11-13 by the tech lead with the owner proxy, from the scope the
-owner agreed on 2026-11-12 (initiative note `docs/product/initiatives/4-file-history.md`,
+owner agreed on 2026-11-12 (the file-history initiative,
 decisions 1–13 and the defaults accepted with them). Stacked on the speed-fast branch
 (`feat/speed-fast`, PR #48).
 

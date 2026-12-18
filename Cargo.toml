@@ -6,6 +6,7 @@ members = ["crates/*"]
 edition = "2024"
 publish = false
 rust-version = "1.99"
+license = "Apache-2.0"
 
 # Versions shared by two or more crates. Features stay in each crate.
 [workspace.dependencies]

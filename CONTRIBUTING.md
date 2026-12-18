@@ -44,3 +44,8 @@ mounts in containers. [Performance](docs/guide/performance.md) describes both be
   mount spec (`docs/specs/2026-10-24-mindmount-mount-design.md`) and [docs/guide/mount.md](docs/guide/mount.md).
 - A server schema change is a new file in `migrations/`; an applied migration is never edited.
 - Pull requests follow [`.github/pull_request_template.md`](.github/pull_request_template.md).
+
+## Licence
+
+Contributions are made under the Apache License 2.0, as its section 5 describes; there is no CLA
+and no DCO sign-off.

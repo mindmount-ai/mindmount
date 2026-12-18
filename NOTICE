@@ -1,0 +1,11 @@
+mindmount
+Copyright 2026 Or Levi
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software from nfsserve (https://github.com/huggingface/nfsserve),
+vendored in crates/mindmount-nfs and licensed under the BSD 3-Clause License:
+  Copyright (c) 2023, XetData
+  Copyright (c) 2025, Hugging Face
+See crates/mindmount-nfs/LICENSE for its full licence and crates/mindmount-nfs/VENDORED.md for
+the changes made to it.

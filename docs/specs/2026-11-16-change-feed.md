@@ -1,7 +1,7 @@
 # Change feed: design
 
 **Status:** designed on 2026-11-16 by the tech lead with the owner proxy, from the scope the
-owner agreed on 2026-11-15/16 (initiative note `docs/product/initiatives/15-change-feed.md`,
+owner agreed on 2026-11-15/16 (the change-feed initiative,
 decisions 1–6 and the defaults stated there). Owner decisions on the issue (#59,
 2026-11-16): subscriptions by path (decision 1), trust from the cursor of a folder's first use
 (decision 5), and the hard-to-reverse items approved (the `changes.xid` column and index, and
@@ -1021,7 +1021,6 @@ and `git checkout`, local and cloud-like, against the latest run.
   "Change notifications (long-poll on `changes.id`)" goes. README "Mount" section to match.
 - Server spec (`2026-10-23-mindmount-server-design.md`): `GET /v1/feed`, the `changes.xid`
   column, the hub, the settings and the metrics.
-- `docs/product/initiatives/15-change-feed.md`: status, and a link to this spec.
 
 ## After large-file writes
 

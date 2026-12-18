@@ -2,8 +2,7 @@
 
 **Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12. The
 owner reviews it on the issue and on the PR.
-**Source:** initiative note `docs/product/initiatives/2-speed-measure.md` (local, not in the
-repository). Its decisions 1–7 and "done when" were agreed with the owner on 2026-11-12 and are
+**Source:** the speed-measurement initiative. Its decisions 1–7 and "done when" were agreed with the owner on 2026-11-12 and are
 taken as given here. The next initiative, "speed: make it fast" (`3-speed-fast.md`), is built
 on this branch and judged with this harness. Code facts are from `main` at `9a97f0a`.
 

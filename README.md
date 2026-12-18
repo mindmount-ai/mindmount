@@ -51,7 +51,7 @@ whole team of agents one place for those files, with the controls a company need
 | Permissions | ✅ Available | Audit log | ✅ Available |
 | File history | ✅ Available | Large files | ✅ Available |
 | Many tenants | ✅ Available | Change feed | ✅ Available |
-| HTTP API and CLI | ✅ Available | Helm charts | 🗓️ Planned |
+| HTTP API and CLI | ✅ Available | [Helm charts](docs/guide/deploy/kubernetes.md) | ✅ Available |
 | Release packages | 🗓️ Planned | | |
 
 - A folder you cannot read, with nothing readable inside, is left out of listings.
@@ -180,3 +180,9 @@ container.
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build and test.
+
+## Licence
+
+mindmount is licensed under the [Apache License 2.0](LICENSE). The vendored NFS server in
+`crates/mindmount-nfs` keeps its [BSD 3-Clause licence](crates/mindmount-nfs/LICENSE); see
+[NOTICE](NOTICE).

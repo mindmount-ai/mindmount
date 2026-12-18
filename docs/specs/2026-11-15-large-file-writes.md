@@ -1,7 +1,7 @@
 # Large-file writes: design
 
 **Status:** designed on 2026-11-15 by the tech lead with the owner proxy, from the scope the
-owner agreed on 2026-11-14 (initiative note `docs/product/initiatives/14-large-file-writes.md`,
+owner agreed on 2026-11-14 (the large-file-writes initiative,
 decisions 1–5 and the defaults accepted with them). Built on main at ce673a0 (file history,
 #50).
 

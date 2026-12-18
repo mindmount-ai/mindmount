@@ -1,7 +1,7 @@
 # Chunked storage: design
 
 **Status:** designed on 2026-11-17 by the tech lead with the owner proxy, from the scope the
-owner agreed on 2026-11-16/17 (initiative note `docs/product/initiatives/16-chunked-storage.md`,
+owner agreed on 2026-11-16/17 (the chunked-storage initiative,
 decisions 1–7, the defaults accepted with them, the out-of-scope list and the "For the spec"
 list). The owner approved the design on #61 (2026-11-17); his answers are recorded under
 "Owner decisions on the issue".
