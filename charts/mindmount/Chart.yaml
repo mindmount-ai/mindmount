@@ -9,9 +9,11 @@ appVersion: "0.1.0"
 # The `-0` lets managed-cloud versions such as 1.29.3-gke.1 match.
 kubeVersion: ">=1.29.0-0"
 keywords: [files, agents, s3, postgres]
-home: https://github.com/ventos-ai/mindmount
+home: https://github.com/mindmount-ai/mindmount
 sources:
-  - https://github.com/ventos-ai/mindmount
+  - https://github.com/mindmount-ai/mindmount
 maintainers:
-  - name: ventos-ai
-    url: https://github.com/ventos-ai
+  - name: mindmount-ai
+    url: https://github.com/mindmount-ai
+annotations:
+  artifacthub.io/license: Apache-2.0

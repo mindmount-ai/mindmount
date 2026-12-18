@@ -2,7 +2,7 @@
 
 **Status:** design approved by the owner in a brainstorming session, 2026-11-11; implemented
 2026-11-12 (PR #39).
-**Source:** GitHub issue [#37](https://github.com/ventos-ai/agent-fs/issues/37). This copy uses
+**Source:** issue #37 in the project's earlier, private repository. This copy uses
 the mindmount names and Postgres 17, the minimum since #38.
 **Initiative:** `docs/product/initiatives/11-small-files-in-postgres.md`.
 
