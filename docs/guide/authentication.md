@@ -17,7 +17,8 @@ How the server decides who a caller is: JWTs from issuers you trust, or open mod
   Tokens carry `tenant`, `sub`, optional `groups`, `scope` (`fs:read fs:write fs:history fs:versions fs:admin`),
   and optional `paths` (prefixes the token is limited to). Allowed algorithms: EdDSA, ES256,
   RS256. A key file (`public_key_file`) holds an Ed25519 or RSA key; an ES256 key comes from a JWKS only, and must be on P-256: another curve is skipped. The `Authorization` scheme is matched case-insensitively (`Bearer`, `bearer`), and a 401
-  carries `WWW-Authenticate: Bearer`. A token naming an unknown key id triggers a JWKS refetch, at most once every 30 s
+  carries `WWW-Authenticate: Bearer`. A token longer than 16 KB (16,384 bytes) is refused with the
+  same `401` as an invalid one. A token naming an unknown key id triggers a JWKS refetch, at most once every 30 s
   per issuer.
 
   HS256 (a shared secret) is off by default. To accept it from one issuer, set

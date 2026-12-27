@@ -173,6 +173,7 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 - Allowed algorithms: EdDSA, ES256, RS256. ES256 keys must be on P-256 and come from a JWKS (a key file holds an Ed25519 or RSA key). `none` is always rejected. HS256 is accepted
   only when explicitly configured.
 - The `Authorization` scheme is matched ignoring case; a 401 carries `WWW-Authenticate: Bearer`.
+- A token longer than 16 KB is a 401 before anything of it is decoded.
 - Keys rotate by `kid` through the key set. Revocation relies on short lifetimes
   (5–15 minutes recommended); there is no server-side token state.
 
