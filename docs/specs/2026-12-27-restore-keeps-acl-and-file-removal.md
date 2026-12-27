@@ -32,7 +32,8 @@ Throwaway tests on `main` showed both problems.
   restore it, as today.
 - **Copies.** A restore whose source file still exists elsewhere is a copy, and takes the ACL of
   where it lands, as `cp` does. So if `f` was moved from `/w` to a private folder, restoring `/w` to
-  before the move puts a copy of the old content in `/w` again.
+  before the move puts a copy of the old content in `/w` again. It is refused only where another file,
+  open to more people, holds the path (see "A different file at the path").
 - **Making a private folder again by hand.** After `/priv` is deleted, a new `/priv` has the ACL of
   the folder above. The authentication guide says so.
 - **Links, history policies, metadata and external keys** still do not come back. A folder that
@@ -64,7 +65,7 @@ it inherited from.
    nothing the last ACL did not. If not, it comes back with a copy of its last ACL as its own.
 
 Before 3 is decided, a **folder restore brings back the carrier folders** its files need: a folder with
-its own ACL that was deleted, that governed a file coming back below it, and that lies at or below the
+its own ACL when it was deleted, that governed a file coming back below it, and that lies at or below the
 restored folder. It returns with its ACL and its node id, unless its path is in use or a node below it
 would change carrier. Of two such folders at one path, the later one returns.
 
@@ -106,8 +107,9 @@ puts back at an older path (it was moved inside the folder) it is the carrier it
 ### A different file at the path
 
 A folder restore writes an old version over the file that is there now. When that is not the file that
-was deleted, the old text gets the ACL of the file there. So the same comparison applies: if that ACL
-grants something the deleted file's last ACL did not, the path counts as taken and the restore is refused
+was there, the old text gets the ACL of the file there. So the same comparison applies, also when the
+old file still exists elsewhere, for example after two files swapped names: if that ACL grants something
+the old file's ACL (its last one, or its current one) did not, the path counts as taken and the restore is refused
 with `409 already_exists`, as for any taken path. A single-file restore already refuses a different file
 without `--overwrite`; with it, the file there keeps its ACL.
 
@@ -121,8 +123,9 @@ without `--overwrite`; with it, the file there keeps its ACL.
   writes the `policy` row that `PUT /v1/acl` writes for a new anchor.
 - The folder returns with its old node id because the other files deleted with it name it in the log:
   their history is again visible to those who read the folder.
-- **Cost:** a fixed number of extra statements per restore, whatever the number of files, and none for a
-  file that lands under the carrier it had.
+- **Cost:** at most five lookups per restore, whatever the number of files, then a few writes for each
+  file or folder that gets its own ACL. Finding an ACL reads the file's log back to its last `acl` row:
+  0.8 ms for a file saved 5,000 times since (measured), so there is no new index.
 
 ## Rule 2: removing a file that has its own ACL
 
@@ -144,7 +147,8 @@ without `--overwrite`; with it, the file there keeps its ACL.
   same access, or the whole restore is refused with the same error.
 - **Error:** `403 forbidden`, "moving or deleting a file or folder with its own ACL needs write
   access on the folder above it".
-- Admins are not limited. A file that inherits costs no extra query.
+- Admins are not limited. A file that inherits costs no extra query; one with its own ACL costs one
+  lookup of its folder's carrier, also in a batch.
 - It protects the file's place and ACL, not its content: Alice can still save an empty file.
 - **On a mount** the folder already shows as read-only (`0555`), so `rm` and `mv` there already
   fail with `EACCES` for ordinary users. The kernel lets root and some NFS clients past those modes, and

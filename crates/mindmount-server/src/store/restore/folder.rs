@@ -414,8 +414,9 @@ impl<'a> Plan<'a> {
     }
 
     /// Decides who gets access to the files that come back as themselves (`undelete`): the folders
-    /// that return with their ACL and the carrier above each file. A file that would write such a
-    /// file's content into a different one, open to more people, takes the path (`Taken`).
+    /// that return with their ACL and the carrier above each file. A different file at a path takes
+    /// it (`Taken`) when it is open to more people than the one whose content it would get, deleted
+    /// or not.
     async fn grant_access(
         &self,
         conn: &mut PgConnection,
@@ -426,7 +427,7 @@ impl<'a> Plan<'a> {
             .writes
             .iter()
             .copied()
-            .filter(|(file, node)| node.id != file.node_id && undelete(file.node_id))
+            .filter(|(file, node)| node.id != file.node_id)
             .collect();
         let returning = || {
             self.returns
@@ -438,12 +439,7 @@ impl<'a> Plan<'a> {
             .chain(replaced.iter().map(|(file, _)| *file))
             .map(|file| file.node_id)
             .collect();
-        let deleting = self
-            .deletes
-            .iter()
-            .map(|node| (node.id, node.carrier_id))
-            .collect();
-        let mut last = LastAcls::of(conn, tenant, &files, &deleting).await?;
+        let mut last = LastAcls::of(conn, tenant, &files).await?;
 
         let inherited: Vec<(&FsPath, CarrierId)> = returning()
             .filter_map(|file| Some((&file.path, last.inherited_from(file.node_id)?)))

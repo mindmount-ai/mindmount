@@ -40,22 +40,26 @@ LEFT JOIN LATERAL (
 ) live ON true
 "#;
 
-/// The nodes among `$2` that are gone because they were deleted, with where and by which change.
-/// An anchor removed with its ACL or policy ends in a `policy` row instead: an admin took it
-/// away on purpose. A `purge` row may name a node at another path, so it does not count.
+/// The nodes among `$2` that were deleted while they had their own ACL, with where and by which
+/// change. One whose ACL an admin took away first does not count: its last row is a `policy` row
+/// when the anchor went with the ACL, or a `delete` row that names the carrier above. A `purge` row may name a node at another path, so it does not count.
 pub const DELETED_FOLDERS_SQL: &str = r#"
 SELECT u.id, last.path, last.id AS change_id
 FROM unnest($2::uuid[]) AS u(id)
 CROSS JOIN LATERAL (
-    SELECT c.id, c.path, c.op FROM changes c
+    SELECT c.id, c.path, c.op, c.acl_node_id FROM changes c
     WHERE c.tenant_id = $1 AND c.node_id = u.id AND c.op <> 'purge'
     ORDER BY c.id DESC LIMIT 1
 ) last
-WHERE last.op = 'delete'
+WHERE last.op = 'delete' AND last.acl_node_id = u.id
   AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.id = u.id)
 "#;
 
-/// The last ACLs of the files a restore brings back.
+/// The carriers of the files among `$2` that exist.
+pub const CURRENT_CARRIERS_SQL: &str =
+    "SELECT id, acl_node_id FROM nodes WHERE tenant_id = $1 AND id = ANY($2)";
+
+/// The last ACLs of the files a restore brings back; for a file that still exists, the current.
 #[derive(Default)]
 pub(super) struct LastAcls {
     /// Each file's carrier when it was deleted: the file itself when it had its own ACL.
@@ -64,24 +68,28 @@ pub(super) struct LastAcls {
 }
 
 impl LastAcls {
-    /// The carriers of `files`, which are gone or which this restore deletes: `deleting` has the
-    /// carrier each of those has now, the change log that of the others.
+    /// The carriers of `files`: of one that still exists (this restore may be about to delete it),
+    /// the one it has now; of the others, the one the change log names.
     pub(super) async fn of(
         conn: &mut PgConnection,
         tenant: TenantId,
         files: &[NodeId],
-        deleting: &HashMap<NodeId, CarrierId>,
     ) -> AppResult<Self> {
-        let mut carriers = HashMap::with_capacity(files.len());
-        let mut gone = Vec::new();
-        for file in files {
-            match deleting.get(file) {
-                Some(carrier) => {
-                    carriers.insert(*file, *carrier);
-                }
-                None => gone.push(*file),
-            }
+        if files.is_empty() {
+            return Ok(Self::default());
         }
+        let current: Vec<(NodeId, CarrierId)> = sqlx::query_as(CURRENT_CARRIERS_SQL)
+            .bind(tenant)
+            .bind(files)
+            .fetch_all(&mut *conn)
+            .await
+            .db("current_carriers")?;
+        let mut carriers: HashMap<NodeId, CarrierId> = current.into_iter().collect();
+        let gone: Vec<NodeId> = files
+            .iter()
+            .copied()
+            .filter(|file| !carriers.contains_key(file))
+            .collect();
         for (file, carrier, _) in delete_carriers(conn, tenant, &gone).await? {
             carriers.insert(file, carrier);
         }

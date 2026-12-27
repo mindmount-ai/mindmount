@@ -3,8 +3,6 @@
 //! copied in S3: its version's key gains a reference, or its inline bytes are copied in the
 //! write transaction, so a restore makes no S3 call.
 
-use std::collections::HashMap;
-
 use mindmount_proto::api::{AclEntry, RestoreRequest, RestoreResponse};
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
@@ -215,7 +213,7 @@ async fn own_acl_of(
     above: CarrierId,
     moved: bool,
 ) -> AppResult<Option<Vec<AclEntry>>> {
-    let mut last = LastAcls::of(conn, tenant, &[file], &HashMap::new()).await?;
+    let mut last = LastAcls::of(conn, tenant, &[file]).await?;
     if moved && last.inherited_from(file).is_some() {
         return Ok(None);
     }

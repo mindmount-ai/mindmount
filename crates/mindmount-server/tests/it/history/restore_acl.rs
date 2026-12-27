@@ -364,6 +364,37 @@ async fn a_folder_an_admin_closed_does_not_open_again() {
     assert_eq!(readers_of_new(&app, "/w/open/new").await, ONLY_ALICE);
 }
 
+/// The history policy keeps the folder when its ACL goes, so it is deleted without one.
+#[tokio::test]
+async fn a_folder_closed_before_its_delete_does_not_open_again() {
+    let app = open_folder().await;
+    set_acl(&app, "/w", &["alice"]).await;
+    set_acl(&app, "/w/open", &["alice", "bob"]).await;
+    history_on(&app, "/w/open", 30).await;
+    seed(&app, "/w/open/e", "e").await;
+    seed(&app, "/w/open/h", "h").await;
+    let then = latest(&app).await;
+    delete(&app, "/w/open/e").await;
+    remove_acl(&app, "/w/open").await;
+    remove_folder(&app, "/w/open").await;
+    restore_at(&app, "/w", then).await;
+    assert_eq!(readers(&app, "/w/open/e").await, ONLY_ALICE);
+    assert_eq!(readers(&app, "/w/open/h").await, ONLY_ALICE);
+    assert_eq!(readers_of_new(&app, "/w/open/new").await, ONLY_ALICE);
+}
+
+/// With history on, the restore deletes the file that was not there then, so the path is free.
+#[tokio::test]
+async fn a_folder_comes_back_where_the_restore_clears_its_path() {
+    let app = open_folder().await;
+    let then = private_folder(&app).await;
+    remove_folder(&app, "/w/priv").await;
+    seed(&app, "/w/priv/notes", "bob's").await;
+    restore_at(&app, "/w/priv", then).await;
+    assert_eq!(app.root().get_file("/w/priv/notes").await.status(), 404);
+    assert_eq!(readers_of_new(&app, "/w/priv/new").await, ONLY_ALICE);
+}
+
 /// Bob's file stays where history is off, and he must still read it.
 #[tokio::test]
 async fn a_folder_path_in_use_gives_the_files_their_own_copies() {
@@ -436,6 +467,28 @@ async fn a_folder_restore_does_not_write_a_private_file_into_an_open_one() {
     restore_at(&app, "/w/priv", then).await;
     assert_eq!(readers(&app, "/w/priv/f").await, ONLY_ALICE);
     assert_eq!(readers(&app, "/w/priv/g").await, ONLY_ALICE);
+}
+
+/// The private file still exists, at another path: its old text must not land in the open file
+/// that took its place.
+#[tokio::test]
+async fn a_folder_restore_does_not_write_a_moved_private_file_into_an_open_one() {
+    for swapped in [true, false] {
+        let app = open_folder().await;
+        seed(&app, "/w/a", "private").await;
+        set_acl(&app, "/w/a", &["alice"]).await;
+        seed(&app, "/w/b", "open").await;
+        let then = latest(&app).await;
+        mv(&app, "/w/a", "/elsewhere").await;
+        mv(&app, "/w/b", "/w/a").await;
+        if swapped {
+            mv(&app, "/elsewhere", "/w/b").await;
+        }
+        let refused = post(&app.root(), &request("/w", then)).await;
+        assert_refused(refused, 409, ErrorCode::AlreadyExists).await;
+        let bob = app.user("bob").get_file("/w/a").await;
+        assert_eq!(bob.text().await.unwrap(), "open", "swapped: {swapped}");
+    }
 }
 
 /// The folder moved away, so its files' history is still Alice's to see.

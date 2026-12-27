@@ -3,6 +3,7 @@
 
 use crate::batch::{BatchForm, send_batch};
 use crate::common;
+use crate::faults::Fault;
 use crate::folders::{ALICE_WRITES, NO_WRITE_ABOVE, delete_folder};
 use crate::history::policy::history_on;
 use crate::history::restore::{latest, request as restore_request};
@@ -15,6 +16,8 @@ use reqwest::Method;
 use serde_json::json;
 
 const ALICE_READS: (&str, &str, bool, bool) = ("user", "alice", true, false);
+/// SQLSTATE of an error that a rerun of the bulk write cannot be expected to cure.
+const UNIQUE_VIOLATION: &str = "23505";
 const REMOVALS: &str = "SELECT count(*) FROM changes WHERE op IN ('delete', 'move')";
 
 /// Alice reads `/ro` and writes only `/ro/a` and `/ro/sub/b`, which have their own ACLs. She can
@@ -93,6 +96,20 @@ async fn a_batch_refuses_only_the_deletes_that_need_the_folder() {
         (403, ErrorCode::Forbidden)
     );
     assert_eq!(error.message, NO_WRITE_ABOVE);
+    assert_eq!(answer.items[1].status, 204);
+    assert_eq!(app.user("alice").get_file("/ro/a").await.status(), 200);
+}
+
+/// A bulk write that fails sends the items one by one, through the single-file code.
+#[tokio::test]
+async fn a_batch_sent_one_by_one_refuses_the_same_deletes() {
+    let app = read_only_folder().await;
+    let fault = Fault::install(&app, "nodes", "DELETE", UNIQUE_VIOLATION, 1).await;
+    let answer = batch_delete(app.user("alice"), &["/ro/a", "/open/f"]).await;
+    let fired = fault.fired(&app).await;
+    fault.remove(&app).await;
+    assert_eq!(fired, 2, "the bulk delete, then the single one");
+    assert_eq!(answer.items[0].status, 403);
     assert_eq!(answer.items[1].status, 204);
     assert_eq!(app.user("alice").get_file("/ro/a").await.status(), 200);
 }
