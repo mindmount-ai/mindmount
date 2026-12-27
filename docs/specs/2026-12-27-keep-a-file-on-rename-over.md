@@ -1,12 +1,12 @@
 # Keep a file when another is renamed over it
 
-Status: draft. Follows `2026-12-27-parent-write-and-kept-permissions.md`; it replaces that spec's
-rule 2 and finishes the request the rule started.
+Status: draft, reviewed. Follows `2026-12-27-parent-write-and-kept-permissions.md` and replaces its
+rule 2.
 
 ## Problem
 
-Many programs save by writing a temp file and renaming it over the old one. For the server that
-replaces one file with another. `report.md` has 10 versions; an editor saves it that way. Then:
+Many programs save by writing a temp file and renaming it over the old one. The server treats that as
+one file replacing another. `report.md` has 10 versions, and an editor saves it that way. Then:
 
 - `report.md` has a new id, and its version list starts again. The 10 versions belong to the old id.
 - The log shows a delete of `report.md` that nobody made.
@@ -16,168 +16,190 @@ replaces one file with another. `report.md` has 10 versions; an editor saves it 
 
 ## Goal
 
-Renaming a file over an existing file is a save of the existing file. It keeps its id, versions,
-links, ACL, metadata and external key, and gets the moved file's content. The moved file ends as a
-deleted file at its old path.
+Renaming a file over an existing file is a save of the existing file. `report.md` keeps its id,
+versions, links, metadata and external key, and gets the temp file's content. It keeps its ACL too,
+with one exception (see "ACL"). The temp file ends as a deleted file at its old path.
+
+Programs see no difference: one that still has the temp file open goes on reading and writing.
 
 ### Not in scope
 
-- Saves that do not replace a file: rename `f` to a backup name (or delete it), then put a new `f`.
-- Telling an editor's save from `mv draft.md report.md`. The server cannot, so both follow the rule.
+- Saves that replace nothing: rename `f` to a backup name (or delete it), then create a new `f`.
+- Telling an editor's save from `mv draft.md report.md`. The server cannot, so the rule covers both.
 - Joining version lists that earlier renames already split.
-- Moves of folders, and moves to a free name. They stay as they are.
+- Folder moves, and moves to a free name. They stay as they are.
 
 ## The rule
 
-`POST /v1/move` with `overwrite`, when a file moves onto a file, does this in one transaction:
+When `POST /v1/move` with `overwrite` moves a file onto a file, one transaction does this:
 
-1. **Checks:** as today, in the same order, up to `target_if_match`. The caller needs write access on
-   both files. Write access on the destination's folder is no longer needed on its own: the folder
-   keeps the same file, so this is the same as a `PUT` to it. (Rule 2 asked for it because the
-   folder's file changed.)
-2. **Content:** the destination file gets the moved file's content by reference, as
-   `store/copy.rs` does it. No chunk is uploaded or copied. Its version number goes up by one. Its
-   `media_type` becomes the moved file's if that has one.
-3. **The moved file is deleted**, as `DELETE /v1/files` does it: its links go too, and its history
-   ends at its old path.
+1. **Check** as today, in the same order. The caller needs write access on both files.
+2. **ACL**, only in the exception below.
+3. **Save** the temp file's content into `report.md`. Large content is taken over by reference, so
+   nothing is uploaded or copied in S3. The version number goes up by one. `media_type` becomes the
+   temp file's, if it has one.
+4. **Remember the temp file's last ETag** on `report.md` (next section).
+5. **Delete** the temp file, as `DELETE /v1/files` does.
+
+This reuses the write of a server-side copy (`store/copy.rs`) and the file delete (`store/files.rs`).
+
+**Rule 2's folder check goes away.** It asked for write access on the folder when `report.md` had its
+own ACL, because the folder then held a different file. Now it holds the same file, and whoever can
+write `report.md` can already `PUT` the same content.
+
+### The temp file's ETag stays good until the next save
+
+An ETag names a file id and a version. A program writes `tmp`, renames it to `report.md`, and writes
+one more line through the same open file. The mount sends that line with the ETag of `tmp`, whose id
+is gone. The server would answer `412`, and the program would lose the line with `ESTALE`. A second
+save by rename, or `rm report.md`, would fail the same way.
+
+So the server accepts either ETag for `report.md`: its own, or the last one of the temp file. Both
+name the same bytes.
+
+- It is stored on the row of `report.md`: the temp file's id and version, and the version of
+  `report.md` that took the content. It counts only while `report.md` is still at that version. So
+  the next write ends it, and no writer has to remember to clear it.
+- It counts wherever the server compares a tag with the current version: `If-Match` on reads,
+  writes, deltas and deletes, `If-None-Match` on reads, a move's `target_if_match`, a copy's source
+  tag, and the same fields in a batch and a file restore. One function does the comparison for all.
+- Answers always carry the file's own ETag.
+- Lost updates are still caught. Once anyone else saves `report.md`, the temp file's ETag fails with
+  `412`, like any old one.
 
 ### ACL
 
-| Destination has its own ACL | Moved file has its own ACL | Result |
+| `report.md` has its own ACL | The temp file has its own ACL | Result |
 |---|---|---|
-| yes | no or yes | the destination's stays; nothing is copied |
-| no | no | the destination keeps its folder's |
-| no | yes | the destination takes over the moved file's entries |
+| yes | no or yes | that of `report.md` stays |
+| no | no | `report.md` keeps its folder's |
+| no | yes | `report.md` takes over the temp file's ACL |
 
-The last row is as it is today. Without it, a file only Alice can read would become readable by the
-whole folder. It writes an `acl` row at the destination. The destination's old versions then follow
-the new ACL, as the server spec says for every file ("History access"). A caller who can write both
-files could already give the same readers that content.
+The last row is the exception, and it is how a move works today. Example: everyone can read
+`report.md`, and Alice renames a file only she can read over it.
+
+- With the exception, her content stays private. Everyone else loses `report.md` and its old versions.
+- Without it, the whole folder could read what she kept private.
+
+Only an admin can give a file its own ACL, so an editor's temp file does not have one. The entries are
+copied, and `report.md` gets its own ACL, before the content is written. An `acl` row records it.
 
 ### History
 
-- **The destination** gets a version of kind `save` when its folder is versioned now, by the rules of
-  any save: it merges into the caller's version of the same minute, and content equal to the old
-  makes no version. Elsewhere its newest version ends, as for any save.
-- **The moved file** gets a delete version, or its newest version ends, by the policy at its old path.
-- No `move` version is made. `move` stays for a file that changes its path.
+- **`report.md`** gets a version by the rules of any save. In a folder that keeps history, that is a
+  version of kind `save`; two saves by the same person in one minute become one version; equal content
+  makes none. In a folder that keeps no history, no version is made.
+- **The temp file** gets a delete version if its folder keeps history.
+- No `move` version is made. That kind stays for a file that changes its path.
 
-### Log and feed
+### Log and change feed
 
-Two rows with one `operation_id`: `write` on the destination, then `delete` on the moved file at its
-old path, plus `unlink` rows for links to the moved file. There is no `move` row and no
-`acl_kept_from`. Neither row names the other path: a reader of the destination may not be allowed to
-know the source's.
+Rows with one `operation_id`, in this order: `acl` on `report.md` (the exception only), `write` on
+`report.md`, `delete` on the temp file, and `unlink` for each link to the temp file. There is no `move`
+row, and nothing writes `acl_kept_from` any more. Neither row names the other path, because someone
+who can read `report.md` may not be allowed to know where the content came from.
 
-The feed needs no new line: a mount already handles a write and a delete.
-
-### Answer
-
-`MoveResponse` gets one optional field, set only when a file was replaced:
-
-```json
-{"from": "/d/tmp", "to": "/d/report.md", "moved": 1,
- "replaced": {"entry": {"...": "the destination's metadata, as from stat"},
-              "source_etag": "\"<moved id>:<version>\""}}
-```
-
-`source_etag` is the version of the moved file whose content was taken. A stored answer without the
-field still reads.
+**One gap in the change feed must be closed.** When a file with its own ACL is deleted, its entries go
+with it, so the feed cannot tell that a caller could read it, and sends them nothing. Another mount
+then keeps listing the file. A plain `DELETE` has this gap today; rule 2 avoided it for renames with an
+extra `acl` row. The fix covers both: the delete of a file with its own ACL makes the feed tell mounts
+to list its folder again (`relist`), which names no file.
 
 ## The mount
 
-After a rename over a file, the inode of the temp file is the one at the new name, as today, and the
-program may still have it open. Everything the mount keeps for that inode names the temp file's id,
-which is gone. The mount moves it to the new version from the answer:
+One small change, for speed. Nothing else in the mount needs to know.
 
-1. **The base of the next save** (`served`, and the write buffer's base) becomes the new ETag. Bytes
-   written and not saved yet stay as they are. Without this, a program that renames its temp file and
-   writes on through the same descriptor loses that write with `ESTALE`.
-2. **Read handles on a large file** are pinned to an ETag. They move to the new one, so they go on
-   reading.
-3. **Caches:** the whole-file copy, the kept manifest and the kernel's pages count as the new version,
-   so reading a file just saved downloads nothing, as today.
-4. **The metadata** in the answer is kept as the mount's own change, which saves the next `stat`.
+After the rename, the mount's cached copy is stored under the temp file's id and version. At the next
+open it asks "changed since this ETag?". The server knows the ETag and answers `304 Not Modified`, so
+nothing is downloaded. The change: the mount then keeps the copy under the new version too, so later
+opens send no request, as today. If this fails, the cost is one request.
 
-Each step applies only to state whose ETag is `source_etag`. If another machine changed the temp file
-just before the rename, the mount's copy is not what the server used, and it stays as it is: the next
-save or read fails with `ESTALE`, as any lost race does.
+**Handles on the replaced file** keep reading its old content, as today. A large file that is not in
+the cache fails with `ESTALE`, also as today.
 
-**Handles on the replaced file** keep their old content as today: a small file from the open cached
-copy, a write buffer as an orphan that is never saved. A large file not in the cache fails with
-`ESTALE`, also as today.
+**Other mounts** see an ordinary save of `report.md`.
 
-**Other mounts** see a save of `report.md`. An edit there that is not saved yet fails with `ESTALE`,
-as when anyone else saves.
+## What gets lost
+
+- **The temp file's external key, metadata and links.** `draft.md` has the key `doc-42`. After
+  `mv draft.md report.md`, a lookup of `doc-42` finds nothing. Today the key moves along. The mount
+  sets none of these; API clients can.
+- **`draft.md`'s own versions** stay under `draft.md`, as a deleted file. If it had its own ACL, only
+  admins can read them, as for any deleted file.
+- **The log says `draft.md` was deleted.** The shared `operation_id` is the only link to the save of
+  `report.md`.
 
 ## Failure and concurrency
 
 - One transaction: a refused or failed move changes neither file.
-- Path locks are those of a move (both paths exclusive). The two node rows are locked in id order,
-  as a copy locks them, before any version or folder row.
-- A retry with the same idempotency key gets the first answer, `replaced` included.
-- The temp file's chunk ids go to the delete queue as in any delete. The worker keeps every chunk
-  another file or version still holds, so the destination's content is safe.
+- Both paths are locked exclusively, as for any move. Both file rows are locked `FOR UPDATE` in id
+  order, before any version or folder row.
+- A retry with the same idempotency key gets the first answer. Exception: a caller who could write the
+  temp file only through its own ACL no longer has access to its path, and gets that error instead.
+- The temp file's chunks go to the delete queue. The worker keeps each chunk that a file or a version
+  still holds, so the content of `report.md` is safe.
 
-## Order of upgrade
+## Migration and upgrade
 
-No migration. The three mixed cases:
+A new migration adds three nullable columns to `nodes`. Existing rows need no change.
 
-| Server | Mount | Effect |
-|---|---|---|
-| new | new | as above |
-| old | new | no `replaced` in the answer: the mount does what it does today |
-| new | old | a program that writes on through the temp file's descriptor after the rename gets `ESTALE`; other saves work |
-
-So upgrade the mounts first, or both together. The release notes say so.
+Server and mounts can be upgraded in any order. An old mount works: the server accepts the ETags it
+sends. It only sends one small request more when it opens such a file. Going back to an old server is
+safe as well: it ignores the columns, and renames work as before.
 
 ## Approaches
 
-- **Keep the old file and put the content in it (chosen).** Id, versions, links, ACL and log are right
-  without extra rules, and rule 2's copying of ACL entries is needed in one case only.
-- **Keep the moved file and give it the old versions.** The mount needs no change. But the id still
-  changes, the log still shows the false delete, links need code of their own, and version rows are
-  rewritten on each save.
-- **Only for names that look like temp files.** Editors use many names, and the result of a `mv` would
-  depend on a guess.
+- **Keep the old file, and accept the temp file's ETag until the next save (chosen).** Id, versions,
+  links and log are right without extra rules, and the mount hardly changes.
+- **Keep the old file, and return the new ETag to the mount.** No migration. But the mount must move
+  every open file, unsaved buffer and cache to the new ETag while reads are running. The review found
+  four ways to get that wrong, one of which loses unsaved data. Old mounts would fail at the second
+  save by rename.
+- **Keep the temp file, and give it the old versions.** The id still changes, the log still shows the
+  false delete, and links need code of their own.
 
 ## Costs
 
-- An inline file's content (up to the inline limit) is copied inside Postgres on each rename-over. A
-  move of the row alone does not do that. The statement counts are pinned by a test.
-- `mv draft.md report.md` leaves `draft.md`'s versions under `draft.md`, as a deleted file, instead of
-  bringing them along.
+- A small file's content (up to the inline limit) is copied inside Postgres on each such rename.
+- Two ETags are good for one file for a while. The API guide says so.
 
 ## Tests
 
-Server (`moves.rs`, `history/`):
+Server:
 
-- id, version list, links, metadata, external key and `created_at` stay; the version number goes up
-  by one; content is the moved file's (inline text, inline binary, chunked).
-- the four ACL cases, with who can read the file and its old versions.
-- write access on the file but not on its folder: 200. No write access on either file: refused, and
-  nothing changed.
-- history on at both paths, one path, neither; equal content; two saves by rename in one minute.
-- the log rows, their order and shared `operation_id`; no `move` row.
-- **the folder restore case:** Alice saves `/wide/f` (own ACL) by rename, then restores `/wide` to a
-  moment before. `f` is there with its old content.
-- after the delete queue ran, a chunked destination still reads in full.
-- a keyed retry answers the same; `412` and `403` change nothing; two opposite rename-overs at once
-  do not deadlock.
+- **Identity:** id, versions, links, metadata, external key and creation time stay; the content is the
+  temp file's, for small text, small binary and large files.
+- **ETag:** after the rename, each place that takes a tag accepts both. After one more write, a
+  metadata change included, each refuses the temp file's.
+- **ACL:** the four cases, with who can read the file and its old versions. Write access on the file
+  but not on its folder is enough.
+- **History:** kept at both paths, at one, at neither; equal content; two saves in one minute.
+- **Folder restore:** Alice saves `/wide/f` (own ACL) by rename, then restores `/wide` to a moment
+  before. `f` is there with its old content.
+- **Log:** the rows, their order and `operation_id`.
+- **Safety:** `403` and `412` change nothing; a keyed retry; after the delete queue ran, a large
+  `report.md` still reads in full; two opposite renames at once end without a deadlock.
 
-Mount (`crates/mindmount-mount/tests/it/`), FUSE core and NFS:
+Mount, on FUSE core and NFS:
 
-- write, rename over, write on through the same descriptor, close: the second write is saved.
-- a read handle on a large temp file goes on reading after the rename.
-- reading after a save by rename sends no content request.
-- a handle on the replaced small file still reads the old content.
-- the temp file changed on another machine just before the rename: no wrong content is shown.
-- a server answer without `replaced`: works as today.
+- Rename, then write on through the same open file: the write is saved. Also with part of the file
+  unsaved before the rename.
+- Two saves by rename with no read between; then `rm`; then `echo x >` on a file saved by rename.
+- A large temp file is read on across the rename, with a read and a read-ahead in flight.
+- Reading after such a save downloads nothing, and the second open sends no request. Small and large
+  files.
+- Another mount stops listing a deleted file that had its own ACL, after a rename and after a plain
+  delete.
 
-Real mount (`docker/mount-e2e`): `mkstemp` + `os.replace`, `sed -i` and a vim save keep the node id and
-add a version.
+Real mount: `mkstemp` + `os.replace`, `sed -i` and a vim save keep the id and add a version.
+
+## What goes away
+
+`keep_replaced_acl`, `acl_kept_from`, the check of the destination's folder that rule 2 added, and the
+replaced-file delete with its history step in `store/moves.rs`. Log rows that already have
+`acl_kept_from` stay.
 
 ## Documents
 
-Server spec ("Move": Overwrite and Audit, invariant 4, History), mount spec ("Rename"), API,
+Server spec ("Move", invariant 4, History, conditional requests), mount spec ("Rename"), the API,
 authentication, file history and mount guides, and a note in the earlier spec that rule 2 is replaced.
