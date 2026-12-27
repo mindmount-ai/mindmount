@@ -108,6 +108,12 @@ Moving or deleting a folder that has its own ACL, or holds one that has, needs w
 folder above it too. If Alice can write in `/projects/a` but not in `/projects`, she can change
 every file in `a`, but she cannot move or delete `a`. Admins are not limited.
 
+Deleting a folder (`mindmount rm -r`, or `POST /v1/delete-folder`) deletes its ACL too. If only
+Alice can read `/team/private`, and it is deleted and made again, the new `/team/private` has the
+ACL of `/team`, so everyone who reads `/team` can read what is put there. To clear a private folder
+and keep it private, delete the files in it instead: the empty folder keeps its ACL. A mount does
+this: `rm -r` there deletes the files, and a folder with its own ACL stays, empty, with that ACL.
+
 A file's own ACL survives a save by rename. If only Alice can read `/wide/secret.md` in a folder
 everyone reads, and her editor writes a temp file and renames it over `secret.md`, still only
 Alice can read it.

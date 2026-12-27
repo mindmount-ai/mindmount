@@ -8,7 +8,8 @@ mindmount is a multi-tenant file service for AI agents. Files, folders and links
 - **ACL**: the nearest carrier (anchor or file) decides; entries name a `user`, `group`, or the
   whole `tenant`. A carrier with no entries is admin-only.
 - **Links** (admin-only) point at a file or folder. Access is checked on the target. Search
-  follows a link only when it was created with `traverse: true`.
+  follows a link only when it was created with `traverse: true`. Deleting a file or folder also
+  removes every link to it, wherever the link is, even in a folder the caller cannot see.
 - **File history**: in a folder whose history policy is on, every change of a file is kept as
   a version that can be read, compared and restored (see [File history](file-history.md)).
 - **Change feed**: a mount keeps one websocket to the server (`GET /v1/feed`) and subscribes

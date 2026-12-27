@@ -79,6 +79,12 @@ Conditional and retried requests:
   is deleted, and its own external key, metadata, ACL and links go with it. The change log shows a
   `write` and a `delete` with one `operation_id`, and no `move`. Until the destination's next write,
   the moved file's last `ETag` is accepted for it as well as its own.
+- `DELETE /v1/files/{path}` and `POST /v1/delete-folder` also remove every link to what they delete,
+  even a link in a folder the caller cannot see. The change log shows an `unlink` for each.
+- **External keys** (`x-mindmount-external-key` on a `PUT`, `external_key` in a batch put) are unique
+  in the tenant. A key that a file at another path has is refused with `409 external_key_conflict`,
+  even when the caller cannot see that file, so do not put secrets in keys. For example, use
+  `doc-4821`, not a customer's name.
 - **Executable files:** a file's entry has `executable`, `false` for a new file. Set it with
   `PATCH /v1/executable` (`{"path": "/run.sh", "executable": true}`), or while writing: the header
   `x-mindmount-executable: true` on a `PUT`, or `executable` in a batch put or in a move over a file.
