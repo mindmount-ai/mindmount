@@ -25,6 +25,7 @@ async fn move_to(app: &TestApp, from: &str, to: &str, overwrite: bool) {
         to: p(to),
         overwrite,
         target_if_match: None,
+        executable: None,
     };
     let response = app.root().move_path(&request).await;
     let status = response.status();

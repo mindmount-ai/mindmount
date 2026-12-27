@@ -19,6 +19,7 @@ mod content_hash;
 mod db;
 mod edit;
 mod errors;
+mod executable;
 mod faults;
 mod feed;
 mod files_delete;

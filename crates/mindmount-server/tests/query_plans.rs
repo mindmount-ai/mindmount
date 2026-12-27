@@ -919,6 +919,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(vec![None::<Value>])
                 .bind(vec![None::<String>])
                 .bind("s")
+                .bind(vec![None::<bool>])
         })
         .await;
     // A batch with a delete keeps Postgres's own choice of plans (`Batch::opening`), so the
@@ -940,6 +941,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(vec![None::<Value>])
                 .bind(vec![None::<String>])
                 .bind("s")
+                .bind(vec![None::<bool>])
         })
         .await;
     let plan = &update[2];

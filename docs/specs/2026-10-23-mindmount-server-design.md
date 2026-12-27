@@ -56,7 +56,7 @@ and enforces every rule behind one HTTP API.
 - Object storage other than S3-compatible (the `BlobStore` trait allows GCS and Azure later).
 - A local-disk blob backend.
 - Rate limiting. That belongs to the gateway in front of `mindmount`.
-- Executable bits, `chmod`, hard links, extended attributes.
+- Permission bits other than a file's executable flag, hard links, extended attributes.
 
 ## Architecture
 
@@ -244,6 +244,7 @@ CREATE TABLE nodes (
     history_since  TIMESTAMPTZ,       -- anchor: when history last turned on under it
     history_until  TIMESTAMPTZ,       -- anchor: when history last turned off under it
     metadata       JSONB NOT NULL DEFAULT '{}',   -- opaque to mindmount
+    executable     BOOLEAN NOT NULL DEFAULT false, -- a file's; no part of its version
     created_by     TEXT NOT NULL,
     modified_by    TEXT NOT NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -560,6 +561,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
 | `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
 | `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
+| `PATCH /v1/executable` | `{path, executable, node_id?}`: set whether the file at `path` is executable, following links like a write. The version and the ETag stay. Writes a `metadata` audit row when the flag changes; `412` when the path holds another file than `node_id`. A `PUT` (`X-Mindmount-Executable`), a batch put and a move over a file (`executable`) can set it too (`2026-12-27-executable-files.md`). |
 | `GET /v1/stat?path=&at=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. Without `at`, a path with no link on it costs one statement (lookup and access together) in one short transaction; a path with a link resolves hop by hop. With `at` (`fs:versions`): the entry as it was (path, size, hash, the version's start change, `updated_at`, principal, actor, op). |
 | `GET /v1/list?path=&at=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. With `at` (`fs:versions`): the point-in-time view of the folder, its direct files and folders as they were (see "History access"). |
 | `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Only text carries `content`: binary files and files stored in S3 return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |

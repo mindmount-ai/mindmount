@@ -70,6 +70,7 @@ async fn move_to(app: &TestApp, from: &str, to: &str) {
         to: p(to),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     let response = app.root().move_path(&body).await;
     assert!(response.status().is_success(), "{}", response.status());

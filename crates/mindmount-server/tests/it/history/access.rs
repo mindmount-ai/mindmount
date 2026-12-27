@@ -72,6 +72,7 @@ async fn move_as(actor: &Actor<'_>, app: &TestApp, from: &str, to: &str) {
         to: p(to),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     let response = actor.move_path(&request).await;
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());

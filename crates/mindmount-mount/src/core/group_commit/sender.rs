@@ -1332,6 +1332,7 @@ fn batch_put(put: &CopiedPut, body: String) -> BatchItem {
         Condition::MustNotExist => (None, Some(IF_NONE_MATCH_ANY.to_owned())),
     };
     BatchItem::Put(BatchPut {
+        executable: None,
         path: put.path.clone(),
         body,
         if_match,

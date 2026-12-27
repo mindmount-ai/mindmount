@@ -342,6 +342,7 @@ async fn a_subtree_over_the_cap_is_too_large_to_delete_or_move() {
             to: p("/moved"),
             overwrite: false,
             target_if_match: None,
+            executable: None,
         })
         .await;
     let error = common::assert_refused(refused, 413, ErrorCode::TooLarge).await;
@@ -356,6 +357,7 @@ async fn a_subtree_over_the_cap_is_too_large_to_delete_or_move() {
             to: p("/moved"),
             overwrite: false,
             target_if_match: None,
+            executable: None,
         })
         .await;
     assert_eq!(moved.status(), 200);

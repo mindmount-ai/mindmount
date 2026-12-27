@@ -155,6 +155,7 @@ pub async fn restore_file(
                         .then(|| guess_media_type(&resolved.physical))
                         .flatten(),
                     metadata: None,
+                    executable: None,
                     external_key: None,
                     precondition,
                     kind: WriteKind::Restore,

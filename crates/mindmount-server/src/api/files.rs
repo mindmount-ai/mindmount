@@ -16,7 +16,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 
 use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
-    byte_range, check_read_if_match, client_holds, content_hash, content_length,
+    byte_range, check_read_if_match, client_holds, content_hash, content_length, executable,
     json_object_header, media_type_for, names_another_tag, precondition,
 };
 use super::idempotency::{or_replay, success_status};
@@ -110,6 +110,7 @@ pub(super) struct WriteFields {
     precondition: Precondition,
     media_type: Option<String>,
     metadata: Option<serde_json::Value>,
+    executable: Option<bool>,
     external_key: Option<String>,
     expected: ExpectedContent,
     /// The answer carries the written file's manifest (`?manifest`).
@@ -137,6 +138,7 @@ impl WriteFields {
             precondition,
             media_type: media_type_for(headers, path),
             metadata,
+            executable: executable(headers)?,
             external_key,
             expected,
             with_manifest: false,
@@ -166,6 +168,7 @@ impl WriteFields {
             destination,
             media_type: self.media_type,
             metadata: self.metadata,
+            executable: self.executable,
             external_key: self.external_key,
             precondition: self.precondition,
             with_manifest: self.with_manifest,
@@ -179,6 +182,7 @@ impl WriteFields {
             content: WriteContent::Ingested(content),
             media_type: self.media_type,
             metadata: self.metadata,
+            executable: self.executable,
             external_key: self.external_key,
             precondition: self.precondition,
             kind: self.kind,
@@ -195,6 +199,7 @@ impl WriteFields {
             precondition: write.precondition,
             media_type: write.media_type,
             metadata: write.metadata,
+            executable: write.executable,
             external_key: write.external_key,
             expected: ExpectedContent::default(),
             with_manifest: write.with_manifest,
@@ -209,6 +214,7 @@ impl WriteFields {
             precondition: Precondition::IfMatch { node_id, version },
             media_type: None,
             metadata: None,
+            executable: None,
             external_key: None,
             expected: ExpectedContent::default(),
             with_manifest: false,
@@ -385,7 +391,7 @@ async fn copy_file(
 
 #[utoipa::path(
     put, path = "/v1/files/{path}",
-    params(FilePath, ("x-mindmount-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-mindmount-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the file must have (lowercase hex); `422 content_mismatch` otherwise"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`): the entry's fields plus `manifest`"), ("x-mindmount-copy-source" = Option<String>, Header, description = "Copy the file at this path (percent-encoded, with its leading `/`) by reference, with no body; `404` when it is missing or not readable"), ("x-mindmount-copy-source-if-match" = Option<String>, Header, description = "With `x-mindmount-copy-source`: the source's ETag; `412` once the source changed")),
+    params(FilePath, ("x-mindmount-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-mindmount-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), ("x-mindmount-executable" = Option<bool>, Header, description = "Whether the file is executable; without it a replaced file keeps its flag"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`"), ("x-mindmount-content-hash" = Option<String>, Header, description = "The content hash the file must have (lowercase hex); `422 content_mismatch` otherwise"), ("manifest" = Option<bool>, Query, description = "Answer the written file's manifest too (`WrittenWithManifest`): the entry's fields plus `manifest`"), ("x-mindmount-copy-source" = Option<String>, Header, description = "Copy the file at this path (percent-encoded, with its leading `/`) by reference, with no body; `404` when it is missing or not readable"), ("x-mindmount-copy-source-if-match" = Option<String>, Header, description = "With `x-mindmount-copy-source`: the source's ETag; `412` once the source changed")),
     request_body(content = Vec<u8>, description = "File content; empty for a copy", content_type = "application/octet-stream"),
     responses((status = 200, description = "Replaced: the entry, with `?manifest` a `WrittenWithManifest`", body = crate::openapi::bodies::WrittenBody), (status = 201, description = "Created: the entry, with `?manifest` a `WrittenWithManifest`", body = crate::openapi::bodies::WrittenBody), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, UnprocessableContent, Unavailable),
     tag = "files"

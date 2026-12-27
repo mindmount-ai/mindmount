@@ -125,6 +125,7 @@ async fn move_file(app: &TestApp, from: &str, to: &str) {
         to: p(to),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     let response = app.root().move_path(&request).await;
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());

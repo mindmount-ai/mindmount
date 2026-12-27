@@ -370,6 +370,7 @@ async fn a_link_node_row_is_a_link_row() {
             to: p("/moved.md"),
             overwrite: false,
             target_if_match: None,
+            executable: None,
         })
         .await;
     assert!(moved.status().is_success(), "{}", moved.status());

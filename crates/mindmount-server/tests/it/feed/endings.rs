@@ -445,6 +445,7 @@ async fn change(app: &TestApp, top: &str, row: &Row) {
                         to: p(&format!("{top}/moved")),
                         overwrite: false,
                         target_if_match: None,
+                        executable: None,
                     })
                     .await;
                 assert!(moved.status().is_success(), "{}", moved.status());

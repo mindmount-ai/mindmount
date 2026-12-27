@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use mindmount_proto::content_hash::ContentHash;
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
-use mindmount_proto::wire::CONTENT_HASH_HEADER;
+use mindmount_proto::wire::{CONTENT_HASH_HEADER, EXECUTABLE_HEADER};
 
 use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
@@ -141,6 +141,17 @@ pub fn json_header(
     let value = serde_json::from_slice(&decoded)
         .map_err(|_| AppError::invalid_request(format!("{name} must be JSON")))?;
     Ok(Some(value))
+}
+
+/// `x-mindmount-executable`: whether the written file is executable.
+pub fn executable(headers: &HeaderMap) -> AppResult<Option<bool>> {
+    text_header(headers, EXECUTABLE_HEADER)?
+        .map(|raw| {
+            raw.trim().parse().map_err(|_| {
+                AppError::invalid_request(format!("{EXECUTABLE_HEADER} must be true or false"))
+            })
+        })
+        .transpose()
 }
 
 /// A file's metadata is a JSON object; arrays and scalars are rejected.

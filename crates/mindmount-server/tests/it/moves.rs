@@ -13,6 +13,7 @@ fn move_body(from: &str, to: &str, overwrite: bool) -> MoveRequest {
         to: p(to),
         overwrite,
         target_if_match: None,
+        executable: None,
     }
 }
 
@@ -534,6 +535,7 @@ async fn conditional_move(
         to: p(to),
         overwrite,
         target_if_match: target_if_match.map(ETag::from),
+        executable: None,
     };
     actor.move_path(&body).await
 }

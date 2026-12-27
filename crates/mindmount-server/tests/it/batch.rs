@@ -2985,6 +2985,7 @@ async fn a_batch_outside_history_ends_the_newest_versions_like_single_requests()
             to: common::p(&format!("/plain{root}/out.md")),
             overwrite: false,
             target_if_match: None,
+            executable: None,
         };
         assert_eq!(app.root().move_path(&request).await.status(), 200);
         invariant::check(&app, None).await;

@@ -710,6 +710,7 @@ async fn versions_copy_blocks_with_the_chunk_ids() {
         to: p("/docs/moved.bin"),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     let response = app.root().move_path(&moved).await;
     assert!(response.status().is_success(), "{}", response.status());

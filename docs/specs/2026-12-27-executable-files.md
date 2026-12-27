@@ -53,7 +53,7 @@ agents as a normal user. The help text of `--no-exec` says what it does not stop
   point-in-time read. A server from before this change leaves it out.
 - `PATCH /v1/executable` with `{path, executable, node_id?}` sets it, and answers with the entry. It
   needs write access to the file and follows links, as `PATCH /v1/metadata` does. With `node_id`, it
-  answers `409` and changes nothing when the path holds another file. A flag that already has the
+  answers `412` and changes nothing when the path holds another file. A flag that already has the
   value changes nothing and writes no row to the change log.
 - A save can set it too: `PUT` with the header `x-mindmount-executable: true` or `false`, and a put in
   a batch with the field `executable`. Without them the save keeps the flag.
@@ -171,8 +171,7 @@ config. `git config core.fileMode true` turns the bit on for them.
 
 - **Server:** the default; set and clear; no write access; the version and ETag stay; each kind of save
   keeps it; a move to a free name and over a file; one `metadata` row, and none without a change; a
-  feed line after it; another file at the path; the migration from an empty database and from the one
-  before it.
+  feed line after it; another file at the path; the migration from an empty database.
 - **Mount core:** each rule above, with `--no-exec` for `chmod`, create and rename, a server that leaves
   `executable` out (no field in a batch or a move), a `chmod` before, during and after the first save,
   `rm` and create of one name, two mounts that change the flag at once, and an unmount right after a

@@ -154,6 +154,19 @@ pub struct SetMetadataRequest {
     pub if_version: Option<Version>,
 }
 
+/// Sets whether a file is executable. The version, the ETag and the times stay.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetExecutableRequest {
+    pub path: FsPath,
+    pub executable: bool,
+    /// The file the path must still hold; `version_conflict` otherwise.
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<uuid::Uuid>))]
+    #[serde(default)]
+    pub node_id: Option<NodeId>,
+}
+
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +194,10 @@ pub struct MoveRequest {
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
     #[serde(default)]
     pub target_if_match: Option<ETag>,
+    /// For a file moved onto a file: whether the destination is executable afterwards. Without
+    /// it the destination keeps its flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -257,6 +274,9 @@ pub struct BatchPut {
     pub metadata: Option<serde_json::Value>,
     #[serde(default)]
     pub external_key: Option<String>,
+    /// As the `x-mindmount-executable` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 /// A `DELETE` in a batch.

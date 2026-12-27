@@ -57,9 +57,10 @@ fn update_files_sql() -> String {
          SET ({REPLACED_FILE_COLUMNS})
              = (u.text, u.bytes, NULL, NULL, u.hash, u.size, coalesce(u.media, n.media_type),
                 coalesce(u.meta, n.metadata), coalesce(u.ekey, n.external_key),
-                n.version + 1, $10, now())
+                n.version + 1, $10, now(), coalesce(u.exec, n.executable))
          FROM unnest($2::uuid[], $3::text[], $4::bytea[], $5::bytea[], $6::bigint[], $7::text[],
-                     $8::jsonb[], $9::text[]) AS u(id, text, bytes, hash, size, media, meta, ekey)
+                     $8::jsonb[], $9::text[], $11::bool[])
+              AS u(id, text, bytes, hash, size, media, meta, ekey, exec)
          WHERE n.tenant_id = $1 AND n.id = u.id"
     )
 }
@@ -74,10 +75,11 @@ pub fn insert_files_returning_sql() -> String {
     format!(
         "INSERT INTO nodes AS n ({NEW_FILE_COLUMNS})
          SELECT $1, u.path, 'file', u.acl, u.ekey, u.text, u.bytes, NULL::uuid[], NULL::bytea,
-                u.hash, u.size, u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11
+                u.hash, u.size, u.media, coalesce(u.meta, '{{}}'::jsonb), $11, $11,
+                coalesce(u.exec, false)
          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bytea[],
-                     $7::bigint[], $8::text[], $9::jsonb[], $10::text[])
-              AS u(path, acl, text, bytes, hash, size, media, meta, ekey)
+                     $7::bigint[], $8::text[], $9::jsonb[], $10::text[], $12::bool[])
+              AS u(path, acl, text, bytes, hash, size, media, meta, ekey, exec)
          RETURNING {FILE_RETURNING}"
     )
 }
@@ -950,6 +952,7 @@ async fn update_files(
         .iter()
         .map(|put| put.put.metadata.as_ref())
         .collect();
+    let executable: Vec<Option<bool>> = updates.iter().map(|put| put.put.executable).collect();
     let keys: Vec<Option<&str>> = updates
         .iter()
         .map(|put| put.put.external_key.as_deref())
@@ -965,6 +968,7 @@ async fn update_files(
         .bind(&metadata)
         .bind(&keys)
         .bind(principal)
+        .bind(&executable)
         .fetch_all(&mut *conn)
         .await
         .db("update_files")
@@ -994,6 +998,7 @@ async fn insert_files(
         .iter()
         .map(|put| put.put.metadata.as_ref())
         .collect();
+    let executable: Vec<Option<bool>> = inserts.iter().map(|put| put.put.executable).collect();
     let keys: Vec<Option<&str>> = inserts
         .iter()
         .map(|put| put.put.external_key.as_deref())
@@ -1010,6 +1015,7 @@ async fn insert_files(
         .bind(&metadata)
         .bind(&keys)
         .bind(principal)
+        .bind(&executable)
         .fetch_all(&mut *conn)
         .await
         .db("insert_files")

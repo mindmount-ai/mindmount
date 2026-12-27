@@ -183,6 +183,7 @@ async fn file_with_expired_versions(app: &TestApp) -> BTreeSet<Uuid> {
         to: common::p("/plain/a.bin"),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     assert!(app.root().move_path(&moved).await.status().is_success());
     clock::age(app, 2 * DAY_MINUTES).await;

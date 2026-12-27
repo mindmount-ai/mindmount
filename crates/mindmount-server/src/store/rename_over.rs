@@ -30,6 +30,8 @@ pub(super) struct RenameOver<'l> {
     moved: &'l NodeRow,
     moved_locked: LockedFile,
     replaced: &'l NodeRow,
+    /// Whether the replaced file is executable afterwards; `None` keeps its flag.
+    executable: Option<bool>,
 }
 
 impl<'l> RenameOver<'l> {
@@ -42,6 +44,7 @@ impl<'l> RenameOver<'l> {
         destination: &'l Resolved,
         replaced: &'l NodeRow,
         target_precondition: Precondition,
+        executable: Option<bool>,
     ) -> AppResult<Option<Self>> {
         let Some(moved) = source
             .node
@@ -67,6 +70,7 @@ impl<'l> RenameOver<'l> {
             moved,
             moved_locked,
             replaced,
+            executable,
         }))
     }
 
@@ -90,6 +94,7 @@ impl<'l> RenameOver<'l> {
             content: WriteContent::Copied(&content),
             media_type: self.moved.media_type.clone(),
             metadata: None,
+            executable: self.executable,
             external_key: None,
             precondition: Precondition::None,
             kind: WriteKind::Replace,

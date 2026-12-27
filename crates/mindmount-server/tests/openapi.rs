@@ -15,7 +15,7 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::{Layer, Registry};
 
 /// Every `/v1` path routed in `api::routes`.
-const EXPECTED_PATHS: [&str; 23] = [
+const EXPECTED_PATHS: [&str; 24] = [
     "/v1/files/{path}",
     "/v1/stat",
     "/v1/list",
@@ -34,6 +34,7 @@ const EXPECTED_PATHS: [&str; 23] = [
     "/v1/links",
     "/v1/edit",
     "/v1/metadata",
+    "/v1/executable",
     "/v1/move",
     "/v1/delete-folder",
     "/v1/batch",
@@ -44,7 +45,7 @@ const EXPECTED_PATHS: [&str; 23] = [
 /// The method routes in `api::routes`: files GET/HEAD/PUT/DELETE/PATCH (5), settings GET/PUT (2),
 /// acl GET/PUT/DELETE (3), anchors GET/PUT/DELETE (3), links POST/DELETE (2), and one each
 /// for the other 18 paths.
-const EXPECTED_OPERATIONS: usize = 33;
+const EXPECTED_OPERATIONS: usize = 34;
 
 const OPENAPI_METHODS: [&str; 5] = ["get", "head", "put", "post", "delete"];
 const OPENAPI_PATCH: &str = "patch";

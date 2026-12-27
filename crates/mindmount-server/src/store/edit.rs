@@ -1,5 +1,6 @@
 use bytes::Bytes;
-use mindmount_proto::api::{EditRequest, SetMetadataRequest};
+use mindmount_proto::api::{EditRequest, SetExecutableRequest, SetMetadataRequest};
+use mindmount_proto::error::ErrorCode;
 use mindmount_proto::types::EntryMeta;
 
 use super::access::Need;
@@ -22,6 +23,9 @@ use crate::store::operation::Operation;
 const SET_METADATA_SQL: &str =
     "UPDATE nodes SET metadata = $3, version = version + 1, modified_by = $4, modified_at = now()
              WHERE tenant_id = $1 AND id = $2";
+
+const SET_EXECUTABLE_SQL: &str = "UPDATE nodes SET executable = $3
+             WHERE tenant_id = $1 AND id = $2 AND executable <> $3";
 
 /// Length of the edited text, or `None` on overflow.
 fn edited_len(text_len: usize, replaced: usize, old_len: usize, new_len: usize) -> Option<u64> {
@@ -188,6 +192,7 @@ fn edited_write<'a>(
         content: WriteContent::Ingested(content),
         media_type: None,
         metadata: None,
+        executable: None,
         external_key: None,
         precondition,
         kind: WriteKind::Edit,
@@ -256,9 +261,62 @@ pub async fn set_metadata(
     .await
 }
 
+/// Sets whether the file at the requested path (following links like a write) is executable. Its
+/// version stays: with a new ETag, a save another program is making would fail.
+pub async fn set_executable(
+    state: &AppState,
+    op: &Operation,
+    body: &SetExecutableRequest,
+) -> AppResult<EntryMeta> {
+    let target = LockPath {
+        path: &body.path,
+        follow: FollowFinal::Yes,
+    };
+    with_locked_retry(
+        state,
+        op.tenant,
+        target,
+        "the executable flag",
+        |Locked { tx, resolved, .. }| {
+            Box::pin(async move {
+                let (node, _) = op
+                    .access()
+                    .check_existing_file(tx, resolved, Need::Write)
+                    .await?;
+                if body.node_id.is_some_and(|expected| expected != node.id) {
+                    return Err(AppError::new(
+                        ErrorCode::VersionConflict,
+                        "the path holds another file",
+                    ));
+                }
+                let changed = sqlx::query(SET_EXECUTABLE_SQL)
+                    .bind(op.tenant)
+                    .bind(node.id)
+                    .bind(body.executable)
+                    .execute(&mut *tx)
+                    .await
+                    .db("set_executable")?
+                    .rows_affected()
+                    > 0;
+                if changed {
+                    record_change(
+                        tx,
+                        op.tenant,
+                        &op.ctx,
+                        &ChangeRecord::metadata(node.id, &resolved.physical, node.carrier_id),
+                    )
+                    .await?;
+                }
+                let updated = fetch_node(tx, op.tenant, node.id).await?;
+                Ok(updated.to_entry_after_change(&body.path))
+            })
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
-    use mindmount_proto::error::ErrorCode;
     use mindmount_proto::path::FsPath;
 
     use super::*;

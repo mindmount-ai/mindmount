@@ -43,6 +43,7 @@ pub struct CopyRequest<'a> {
     pub destination: &'a FsPath,
     pub media_type: Option<String>,
     pub metadata: Option<serde_json::Value>,
+    pub executable: Option<bool>,
     pub external_key: Option<String>,
     /// What the destination must be for the copy to go ahead.
     pub precondition: Precondition,
@@ -68,6 +69,7 @@ impl CopyRequest<'_> {
             content: WriteContent::Copied(content),
             media_type: self.media_type.clone(),
             metadata: self.metadata.clone(),
+            executable: self.executable,
             external_key: self.external_key.clone(),
             precondition: self.precondition,
             kind: WriteKind::Replace,

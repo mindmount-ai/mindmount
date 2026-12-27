@@ -110,6 +110,9 @@ pub struct EntryMeta {
     pub link_target: Option<FsPath>,
     pub traverse: Option<bool>,
     pub metadata: Option<serde_json::Value>,
+    /// Whether a file is executable. `None` for a folder, a link and a point-in-time read, and
+    /// from a server that does not store it.
+    pub executable: Option<bool>,
 }
 
 impl EntryMeta {
@@ -134,6 +137,7 @@ impl EntryMeta {
             link_target: None,
             traverse: None,
             metadata: None,
+            executable: None,
         }
     }
 }

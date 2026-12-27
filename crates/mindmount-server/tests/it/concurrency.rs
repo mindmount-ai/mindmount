@@ -117,6 +117,7 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) -> u16 {
         to: p(to),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     app.root().move_path(&body).await.status().as_u16()
 }
@@ -512,6 +513,7 @@ async fn conditional_replace(app: &TestApp, target_etag: ETag) -> u16 {
         to: p("/t.md"),
         overwrite: true,
         target_if_match: Some(target_etag),
+        executable: None,
     };
     app.root()
         .request(Method::POST, "/v1/move")
