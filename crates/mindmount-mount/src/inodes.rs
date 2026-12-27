@@ -43,6 +43,9 @@ pub struct Inode {
     /// The last lookup of the path answered "not found", which the kernel may remember: a
     /// folder deleted elsewhere keeps its inode here.
     pub answered_absent: bool,
+    /// Whether a file the server does not have (new, local-only or deleted) is executable. A
+    /// new file's first save carries it.
+    pub executable: bool,
 }
 
 /// Inode numbers ↔ server paths. Inodes live for the mount's lifetime (`forget` is
@@ -85,6 +88,7 @@ impl InodeTable {
                 names_known_until: None,
                 changed_here: None,
                 answered_absent: false,
+                executable: false,
             },
         );
         table
@@ -211,6 +215,7 @@ impl InodeTable {
                 names_known_until: None,
                 changed_here: None,
                 answered_absent: false,
+                executable: false,
             },
         );
         ino
@@ -222,6 +227,7 @@ impl InodeTable {
             inode.origin = origin;
             inode.orphaned = false;
             inode.answered_absent = false;
+            inode.executable = false;
         }
         self.local.insert(path.clone());
         ino
@@ -313,6 +319,17 @@ impl InodeTable {
     #[cfg(test)]
     fn is_noted_emptied(&self, folder: &FsPath) -> bool {
         self.emptied_by_this_mount.contains(folder)
+    }
+
+    /// Sets whether a file only this mount has is executable.
+    pub fn set_executable(&mut self, ino: Ino, executable: bool) {
+        if let Some(inode) = self.by_ino.get_mut(&ino) {
+            inode.executable = executable;
+        }
+    }
+
+    pub fn is_executable(&self, ino: Ino) -> bool {
+        self.by_ino.get(&ino).is_some_and(|inode| inode.executable)
     }
 
     /// Notes what a lookup of `path` answered.

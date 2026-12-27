@@ -44,6 +44,10 @@ pub struct MountArgs {
     /// Refuse every write locally.
     #[arg(long)]
     pub read_only: bool,
+    /// Show no file as executable, so `./script` is refused, for root too. It does not stop
+    /// `bash script`.
+    #[arg(long)]
+    pub no_exec: bool,
     /// How the mount reaches the kernel [default: fuse on Linux, nfs on macOS].
     #[arg(long, value_enum)]
     pub backend: Option<BackendArg>,
@@ -188,6 +192,7 @@ fn mount_config(
     };
     let mut config = MountConfig::new(args.root.clone(), cache_dir, owner);
     config.read_only = args.read_only;
+    config.no_exec = args.no_exec;
     config.server_label = connection.server.clone();
     config.token_file = connection.token_file.clone();
     // Before `apply`, so a `local_only_names` setting wins over the backend's default.
@@ -215,6 +220,7 @@ mod tests {
             mountpoint: "/mnt/fs".into(),
             root: FsPath::parse("/team").unwrap(),
             read_only: true,
+            no_exec: true,
             uid: Some(1000),
             gid: Some(2000),
             backend: None,
@@ -235,6 +241,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.root.as_str(), "/team");
         assert!(config.read_only);
+        assert!(config.no_exec);
         assert_eq!(
             config.owner,
             EntryOwner {

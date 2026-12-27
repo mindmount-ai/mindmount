@@ -22,6 +22,10 @@ pub const FIRST_DYNAMIC_INO: Ino = Ino(16);
 
 pub const FILE_WRITABLE_MODE: u16 = 0o644;
 pub const FILE_READ_ONLY_MODE: u16 = 0o444;
+/// Added to a file's mode when it is executable: an `x` for every `r`.
+pub const EXECUTABLE_BITS: u16 = 0o111;
+/// The bit of a `chmod` or a create that makes a file executable: its owner's `x`.
+const OWNER_EXECUTE: u32 = 0o100;
 pub const DIR_WRITABLE_MODE: u16 = 0o755;
 pub const DIR_READ_ONLY_MODE: u16 = 0o555;
 pub const SYMLINK_MODE: u16 = 0o777;
@@ -93,13 +97,26 @@ pub struct Owner {
     pub gid: u32,
     /// `--read-only`: every entry shows without write bits.
     pub read_only: bool,
+    /// `--no-exec`: no file shows as executable.
+    pub no_exec: bool,
 }
 
-pub fn mode_for(kind: Kind, can_write: bool, owner: Owner) -> u16 {
+/// Whether a file with this mode is executable (spec "Executable files").
+pub fn is_executable(mode: u32) -> bool {
+    mode & OWNER_EXECUTE != 0
+}
+
+/// Never a setuid, setgid or sticky bit: a program runs as the user who starts it.
+pub fn mode_for(kind: Kind, can_write: bool, executable: bool, owner: Owner) -> u16 {
     let writable = can_write && !owner.read_only;
+    let execute = if executable && !owner.no_exec {
+        EXECUTABLE_BITS
+    } else {
+        0
+    };
     match (kind, writable) {
-        (Kind::File, true) => FILE_WRITABLE_MODE,
-        (Kind::File, false) => FILE_READ_ONLY_MODE,
+        (Kind::File, true) => FILE_WRITABLE_MODE | execute,
+        (Kind::File, false) => FILE_READ_ONLY_MODE | execute,
         (Kind::Dir, true) => DIR_WRITABLE_MODE,
         (Kind::Dir, false) => DIR_READ_ONLY_MODE,
         (Kind::Symlink, _) => SYMLINK_MODE,
@@ -119,6 +136,7 @@ impl Attr {
         size: u64,
         mtime: SystemTime,
         can_write: bool,
+        executable: bool,
         owner: Owner,
     ) -> Attr {
         Attr {
@@ -126,7 +144,7 @@ impl Attr {
             kind,
             size,
             mtime,
-            perm: mode_for(kind, can_write, owner),
+            perm: mode_for(kind, can_write, executable, owner),
             uid: owner.uid,
             gid: owner.gid,
         }
@@ -140,7 +158,16 @@ impl Attr {
             Kind::Symlink => link_text.map_or(0, |t| t.len() as u64),
             Kind::Dir => 0,
         };
-        Attr::new(ino, kind, size, mtime_of(meta), meta.can_write, owner)
+        let executable = meta.executable.unwrap_or(false);
+        Attr::new(
+            ino,
+            kind,
+            size,
+            mtime_of(meta),
+            meta.can_write,
+            executable,
+            owner,
+        )
     }
 }
 
@@ -152,6 +179,8 @@ pub struct OpenMode {
     pub truncate: bool,
     pub append: bool,
     pub exclusive: bool,
+    /// A create's mode makes the new file executable; ignored when the file exists.
+    pub executable: bool,
 }
 
 impl OpenMode {
@@ -163,6 +192,7 @@ impl OpenMode {
             truncate: flags & libc::O_TRUNC != 0,
             append: flags & libc::O_APPEND != 0,
             exclusive: flags & libc::O_EXCL != 0,
+            executable: false,
         }
     }
 
@@ -186,10 +216,12 @@ pub struct StatFs {
     pub name_max: u32,
 }
 
-/// `setattr` changes the mount acts on; mode, owner and times are accepted and not stored.
+/// `setattr` changes the mount acts on: the size, and of the mode whether a file is executable.
+/// The rest of the mode, owner and times are accepted and not stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SetAttr {
     pub size: Option<u64>,
+    pub executable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,14 +327,35 @@ mod tests {
             uid: 1,
             gid: 1,
             read_only: false,
+            no_exec: false,
         };
-        assert_eq!(mode_for(Kind::File, true, owner), 0o644);
-        assert_eq!(mode_for(Kind::File, false, owner), 0o444);
-        assert_eq!(mode_for(Kind::Dir, false, owner), 0o555);
+        assert_eq!(mode_for(Kind::File, true, false, owner), 0o644);
+        assert_eq!(mode_for(Kind::File, false, false, owner), 0o444);
+        assert_eq!(mode_for(Kind::Dir, false, false, owner), 0o555);
         let read_only = Owner {
             read_only: true,
+            no_exec: false,
             ..owner
         };
-        assert_eq!(mode_for(Kind::Dir, true, read_only), 0o555);
+        assert_eq!(mode_for(Kind::Dir, true, false, read_only), 0o555);
+    }
+
+    #[test]
+    fn an_executable_file_has_an_x_for_every_r_and_nothing_more() {
+        let owner = Owner {
+            uid: 0,
+            gid: 0,
+            read_only: false,
+            no_exec: false,
+        };
+        assert_eq!(mode_for(Kind::File, true, true, owner), 0o755);
+        assert_eq!(mode_for(Kind::File, false, true, owner), 0o555);
+        let no_exec = Owner {
+            no_exec: true,
+            ..owner
+        };
+        assert_eq!(mode_for(Kind::File, true, true, no_exec), 0o644);
+        assert_eq!(mode_for(Kind::Dir, true, false, no_exec), 0o755);
+        assert!(is_executable(0o6755) && !is_executable(0o4644) && !is_executable(0o011));
     }
 }

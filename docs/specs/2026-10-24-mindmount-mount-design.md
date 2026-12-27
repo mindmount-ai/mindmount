@@ -70,7 +70,7 @@ until close, every error as `EIO`, no client timeout. This design avoids each.
 - A local storage layer. Dependency folders and editor scratch files are rejected, not
   stored locally (may be revisited after real use).
 - Conflict copies or merging. A losing save is rejected.
-- Executable bits, `chmod`, owners, hard links, symlink creation, extended attributes,
+- Modes other than "executable", owners, hard links, symlink creation, extended attributes,
   special files.
 - The sandbox pod spec, token issuing and rotation. The mount reads a token file; who
   writes it is the integration's job.
@@ -953,15 +953,16 @@ uploads happen").
 ### Permissions and modes
 
 - Files show `rw-r--r--` when `can_write`, else `r--r--r--`; folders `rwxr-xr-x` or
-  `r-xr-xr-x`. No executable files (run scripts through their interpreter).
+  `r-xr-xr-x`. An executable file has an `x` for every `r`; `--no-exec` hides it
+  (`2026-12-27-executable-files.md`).
 - With `default_permissions`, the kernel returns `EACCES` for writes to read-only entries
   without a request. A server `403` also returns `EACCES`; the server stays the
   authority.
 - `create` and `mkdir` in a folder whose fresh record says it is not writable answer
   `EACCES` at once, for root too (the kernel skips mode bits for root), with no request.
   A folder without a fresh record, or one local to the mount, is not refused here.
-- `chmod`, `chown` and timestamp changes succeed and are not stored, so `cp -p` and
-  editors work.
+- `chmod` stores whether a file is executable (its owner's `x` bit). Other mode bits, `chown`
+  and timestamp changes succeed and are not stored, so `cp -p` and editors work.
 - **Ownership and access across containers.** The mount uses `allow_other` (allowed for
   a root mounter; a non-root mounter needs `user_allow_other` in `/etc/fuse.conf`), so
   the sandbox's user can reach it. Every entry is shown as owned by `--uid`/`--gid`

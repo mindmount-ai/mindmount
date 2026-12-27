@@ -82,7 +82,8 @@ read-only mount `EROFS`. Every other `chmod` succeeds as today, on folders too.
 - **The file is on the server:** the mount sends `PATCH /v1/executable` with the file's id and waits for
   the answer. A failure is the error of `chmod`.
 - **The file's first save is still waiting:** the flag joins that save. It is shown at once.
-- **The first save is on its way:** `chmod` waits for it, then sends the request.
+- **A save is on its way, the first or a later one:** `chmod` waits for it, then sends the request.
+  The answer of that save would otherwise show the flag from before the `chmod`.
 - **The file was deleted while open:** the flag stays in this mount.
 
 **Creating a file.** `git`, `cp` and compilers create a file with mode `755` and never call `chmod`. So

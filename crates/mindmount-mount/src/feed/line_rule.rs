@@ -18,6 +18,8 @@ pub enum Held {
         version: Option<Version>,
         kind: NodeKind,
         size: Option<i64>,
+        /// A file's flag, which has no version. A record without it counts as not executable.
+        executable: bool,
     },
     /// A listing of the folder without the name.
     ListedWithout,
@@ -30,6 +32,7 @@ impl Held {
             version: meta.version,
             kind: meta.kind,
             size: meta.size_bytes,
+            executable: meta.executable.unwrap_or(false),
         }
     }
 }
@@ -55,6 +58,8 @@ pub enum LineAction {
 ///    held. This covers the mount's own changes, with no mount id.
 /// 3. **An `entry` for the held node at a lower or equal version is ignored**: the mount holds
 ///    newer state, such as its own save v6 acknowledged before a v5 line arrives.
+///    With another executable flag at the same version it drops the record: the flag has no
+///    version, so nothing tells which state is newer.
 /// 4. **An `entry` for the held node at a higher version, or any line where nothing is held,
 ///    is applied.** Where nothing is held the line can be older than the server only by
 ///    changes committed after its check, and those arrive as lines of the next check.
@@ -76,15 +81,19 @@ pub fn decide(held: &Held, line: &Line) -> LineAction {
             Held::Entry {
                 node_id: Some(node_id),
                 version: Some(held_version),
+                executable,
                 ..
             },
             Some(EntryMeta {
                 node_id: Some(line_node),
                 version: Some(line_version),
+                executable: line_executable,
                 ..
             }),
         ) if line_node == node_id => {
-            if line_version <= held_version {
+            if line_version == held_version && line_executable.unwrap_or(false) != *executable {
+                LineAction::Drop
+            } else if line_version <= held_version {
                 LineAction::Ignore
             } else {
                 LineAction::Apply
@@ -141,6 +150,28 @@ mod tests {
         assert_eq!(
             decide(&Held::ListedWithout, &gone_line()),
             LineAction::Ignore
+        );
+    }
+
+    #[test]
+    fn another_flag_at_the_same_version_drops_the_record() {
+        let held = file(NodeId::new_v4(), 3, 10);
+        let with_flag = |executable| {
+            let mut meta = held.clone();
+            meta.executable = executable;
+            meta
+        };
+        let on = with_flag(Some(true));
+        for (known, sent) in [(&held, &on), (&on, &held), (&with_flag(Some(false)), &on)] {
+            assert_eq!(
+                decide(&Held::entry(known), &entry_line(sent)),
+                LineAction::Drop
+            );
+        }
+        assert_eq!(
+            decide(&Held::entry(&held), &entry_line(&with_flag(Some(false)))),
+            LineAction::Ignore,
+            "a server that leaves the flag out says the same"
         );
     }
 

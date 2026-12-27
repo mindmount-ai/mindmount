@@ -146,13 +146,17 @@ impl MountCore {
         Ok(written)
     }
 
-    /// Only a size change is acted on; mode, owner and times are accepted and not stored. It
+    /// Acts on a size change and on whether a file is executable (`set_executable`); the rest
+    /// of the mode, owner and times are accepted and not stored. A size change
     /// cuts the open buffer, or cuts and saves a file nobody here has open. Virtual files are
     /// read-only (`EROFS`). A local-only file is cut in place; a server entry with a
     /// local-only name is never written (`EPERM`).
     pub async fn setattr(&self, ino: Ino, fh: Option<Fh>, change: SetAttr) -> Result<Entry, Errno> {
         if let Some(size) = change.size {
             self.set_size(ino, fh, size).await?;
+        }
+        if let Some(executable) = change.executable {
+            self.set_executable(ino, executable).await?;
         }
         self.getattr(ino).await
     }

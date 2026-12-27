@@ -353,15 +353,17 @@ impl MountCore {
         }
 
         let source = self.resolve_rename_source(&from, known_source).await?;
-        let request = self.move_request(&from, &to, replace_plan(source.kind(), target)?);
+        let mut request = self.move_request(&from, &to, replace_plan(source.kind(), target)?);
         let change = match source {
             RenameSource::LocalFolder => OwnChange::MovedLocalFolder { to: to.clone() },
             RenameSource::PendingCreate(ino) => {
                 self.upload_pending_create(guard_of(&inodes, ino)).await?;
+                request.executable = self.executable_for_move(&request).await?;
                 self.move_on_server(&request).await?;
                 OwnChange::Moved { to: to.clone() }
             }
             RenameSource::Server(_) => {
+                request.executable = self.executable_for_move(&request).await?;
                 self.move_on_server(&request).await?;
                 OwnChange::Moved { to: to.clone() }
             }
@@ -409,7 +411,7 @@ impl MountCore {
     /// An upload whose response was lost (Concurrency model rule 4) is settled before the
     /// file's name changes: its retry is matched to the request's path, so after a move or
     /// delete it would no longer replay and would fail as a false `ESTALE`.
-    async fn settle_pending_upload(&self, inode: &InodeGuard) -> Result<(), Errno> {
+    pub(super) async fn settle_pending_upload(&self, inode: &InodeGuard) -> Result<(), Errno> {
         let Some(state) = self.write_state(inode.ino()) else {
             return Ok(());
         };
@@ -481,6 +483,16 @@ impl MountCore {
             target_if_match,
             executable: None,
         }
+    }
+
+    /// The flag a rename over a file sends: that of the moved file, as on a local disk. `None`
+    /// keeps the replaced file's: for any other move, on a `--no-exec` mount, which shows no
+    /// flag for a program to copy, and for a server that does not store it.
+    async fn executable_for_move(&self, request: &MoveRequest) -> Result<Option<bool>, Errno> {
+        if !request.overwrite || self.inner.config.no_exec {
+            return Ok(None);
+        }
+        Ok(self.existing_meta(&request.from).await?.executable)
     }
 
     async fn move_on_server(&self, request: &MoveRequest) -> Result<(), Errno> {

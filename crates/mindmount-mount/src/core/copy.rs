@@ -181,7 +181,14 @@ impl MountCore {
         let answer = self
             .inner
             .remote
-            .copy(&source.path, &source.etag, path, condition, Uuid::new_v4())
+            .copy(
+                &source.path,
+                &source.etag,
+                path,
+                condition,
+                Uuid::new_v4(),
+                self.new_file_executable(inode.ino()),
+            )
             .await;
         let (meta, manifest) = match answer {
             Ok(answer) => answer,

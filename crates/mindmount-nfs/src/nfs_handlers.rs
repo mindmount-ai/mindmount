@@ -489,6 +489,9 @@ pub async fn nfsproc3_fsinfo(
 // The ACCESS bits a read-only file system keeps (RFC 1813 lists the others).
 const ACCESS3_READ: u32 = 0x0001;
 const ACCESS3_LOOKUP: u32 = 0x0002;
+const ACCESS3_EXECUTE: u32 = 0x0020;
+/// Any `x` bit of a mode.
+const ANY_EXECUTE: u32 = 0o111;
 /*
 
  ACCESS3res NFSPROC3_ACCESS(ACCESS3args) = 4;
@@ -538,13 +541,20 @@ pub async fn nfsproc3_access(
     }
     let id = id.unwrap();
 
+    let mut may_execute = false;
     let obj_attr = match context.vfs.getattr(id).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
+        Ok(v) => {
+            may_execute = v.mode & ANY_EXECUTE != 0;
+            nfs::post_op_attr::attributes(v)
+        },
         Err(_) => nfs::post_op_attr::Void,
     };
     // TODO better checks here
     if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
-        access &= ACCESS3_READ | ACCESS3_LOOKUP;
+        access &= ACCESS3_READ | ACCESS3_LOOKUP | ACCESS3_EXECUTE;
+    }
+    if !may_execute {
+        access &= !ACCESS3_EXECUTE;
     }
     debug!(" {:?} ---> {:?}", xid, access);
     make_success_reply(xid).serialize(output)?;

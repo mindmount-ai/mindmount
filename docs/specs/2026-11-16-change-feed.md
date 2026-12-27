@@ -204,7 +204,9 @@ reversibility.
      - a line that matches what the mount holds is ignored (this covers the mount's own
        changes, with no mount id);
      - an `entry` for the node the mount holds at a lower or equal version is ignored (an own
-       save v6 acknowledged before a v5 line arrives stays v6);
+       save v6 acknowledged before a v5 line arrives stays v6). At an equal version with another
+       `executable` flag it drops the record instead: the flag has no version
+       (`2026-12-27-executable-files.md`);
      - an `entry` for the node the mount holds at a higher version, or a line for a path the
        mount holds no record of, is applied in place;
      - every other line that differs from what the mount holds (another node, a `gone`, an

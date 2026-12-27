@@ -115,7 +115,8 @@ close. The mount treats that rename as the delete it is: nothing of such a file 
 server. So a file you `mv` to a name of that form is deleted.
 
 **Locks, links and modes.** File locks (`flock`, `fcntl`) are local to your machine, as on
-Linux. Symlinks cannot be created and there are no executable bits. Strict POSIX details
+Linux. Symlinks cannot be created. `chmod +x` works as on Linux
+(see [Executable files](mount.md#executable-files)). Strict POSIX details
 (change times, modes, ownership) do not match FUSE; there is no pjdfstest pass list for NFS.
 `--uid` and `--gid` show as plain numbers when no local user has them.
 

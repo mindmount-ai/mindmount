@@ -16,6 +16,7 @@ use crate::core::{Handle, MountCore, OwnChange, Placement, RecordOnFailure};
 use crate::errno::{Errno, Op};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
+use crate::remote::PutFields;
 
 impl MountCore {
     /// Spec "Creating": a create lives in this mount until its first save. An exclusive
@@ -57,10 +58,12 @@ impl MountCore {
 
         let buffer = self.new_buffer(&path)?;
         let (state, server_record) = if claim_at_once {
-            let (state, record) = self.claim_now(&path, buffer).await?;
+            let (state, record) = self.claim_now(&path, buffer, mode).await?;
             (state, Some(record))
         } else {
-            (self.create_local(&path, buffer, mode.exclusive), None)
+            let state = self.create_local(&path, buffer, mode.exclusive);
+            self.set_new_file_executable(state.ino(), mode);
+            (state, None)
         };
         let ino = state.ino();
         self.note_change_above(&path);
@@ -96,6 +99,7 @@ impl MountCore {
         &self,
         path: &FsPath,
         buffer: WriteBuffer,
+        mode: OpenMode,
     ) -> Result<(WriteState, EntryMeta), Errno> {
         let meta = self
             .inner
@@ -103,10 +107,13 @@ impl MountCore {
             .put(
                 path,
                 reqwest::Body::from(Bytes::new()),
-                Some(0),
+                PutFields {
+                    content_length: Some(0),
+                    content_hash: Some(empty_content_hash()),
+                    executable: Some(mode.executable && !self.inner.config.no_exec),
+                },
                 WriteCondition::IfAbsent,
                 Uuid::new_v4(),
-                Some(empty_content_hash()),
             )
             .await
             .map_err(|error| {

@@ -13,7 +13,7 @@ see [The mount on macOS](macos.md). Never run the FUSE mount on a macOS or Windo
 tested.
 
 ```
-mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only]
+mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only] [--no-exec]
                [--token-file F | --token JWT] [--tenant T]
                [--uid N --gid N] [--backend fuse|nfs] [--cache-dir D] [--config F] [-q|--quiet]
 ```
@@ -24,6 +24,10 @@ mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only]
 - `--root` (default `/`): the server path shown at the mount point. Several subtrees mean
   several mounts.
 - `--read-only`: every write returns `EROFS` locally, with no request.
+- `--no-exec`: no file shows as executable, so `./run.sh` is refused, for root too. It does not
+  stop `bash run.sh` or `python x.py`: those only read the file. Use it on a machine where an
+  administrator works as root in a folder that agents can write. See
+  [Executable files](#executable-files).
 - A `create` or `mkdir` in a folder the server shows as not writable returns `EACCES` at once, for
   root too, with no request.
 - `--token-file` (`MINDMOUNT_TOKEN_FILE`): a JWT file, re-read when it changes and after a
@@ -222,7 +226,7 @@ How it behaves:
 - Links appear as symlinks. They cannot be created through the mount. A link whose target
   is outside the mount root (`--root`) reads as `[../…/].mindmount/outside-root/<target>`,
   which never resolves, so it can never reach a file on the host.
-- There are no executable bits: run scripts with their interpreter.
+- Of a file's mode only "executable" is stored; see [Executable files](#executable-files).
 - Some names are rejected when creating a path below the mount root and return `EPERM`:
   `__pycache__`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.cache`, `*.swp`, `*.swo`,
   `*~`, `.#*` and `4913`. `node_modules`, `.venv`, `venv`, `target` and `.git` are allowed. Replace
@@ -273,6 +277,23 @@ most `shutdown_flush_deadline_secs` plus 5 s. If someone unmounts it instead, ev
 already closed: written data its own close did not save was discarded and listed in
 `/.mindmount/errors`, so there is nothing left to save and the mount exits.
 
+## Executable files
+
+`chmod +x run.sh` makes a file executable, for every mount and every user who can read it.
+`git checkout`, `cp`, compilers and `sed -i` keep the flag as on a local disk.
+
+- The server stores one flag per file. The owner's `x` bit sets it, so `chmod 700` shows as
+  `rwxr-xr-x`. Other mode bits, and `chmod` on a folder, succeed and change nothing.
+- **A program runs as the user who starts it.** Setuid and setgid bits are never stored or
+  shown, and the mount is `nosuid`.
+- `chmod +x` needs write access to the file (`EACCES`), and fails on a `--read-only` mount
+  (`EROFS`).
+- The flag is shared: a script that one agent makes executable runs on every machine, as
+  whoever starts it there. Do not run files that agents can write as root. `--no-exec` refuses
+  `./run.sh` on one machine.
+- With `--no-exec`, `git status` shows executable scripts as changed;
+  `git config core.fileMode false` stops that.
+
 ## Mount settings
 
 The `--config` TOML file may set any of these keys; leave out the ones you do not need.
@@ -311,7 +332,8 @@ A TTL of 0 is refused: it turned `ls -l` on 20,000 entries into 100,000 requests
   closes the file or calls `msync` (`fsx` with mmap operations passes). A write through
   a mapping after the file's last descriptor was closed, with no `msync`, is not
   uploaded: it is discarded when the mapping goes away and listed in `/.mindmount/errors`.
-- Hard links, symlink creation, special files, owners and modes are not supported.
+- Hard links, symlink creation, special files, owners and modes (except "executable") are not
+  supported.
 - A mount does not tell its processes apart for conflicts: one mount, one actor.
 - A create inside an empty folder that a rename is replacing is not held back (only the
   rename's source is).

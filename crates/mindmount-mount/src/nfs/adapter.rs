@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use bytes::Bytes;
 use mindmount_nfs::nfs::{
-    cookieverf3, fattr3, fileid3, filename3, nfspath3, nfsstat3, sattr3, set_size3,
+    cookieverf3, fattr3, fileid3, filename3, nfspath3, nfsstat3, sattr3, set_mode3, set_size3,
 };
 use mindmount_nfs::vfs::{CreateHow, DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 
@@ -20,7 +20,7 @@ use super::errors::{nfsstat_of, nfsstat_of_id};
 use super::folder_times::FolderTimes;
 use super::listings::Listings;
 use super::sessions::Sessions;
-use crate::attr::{Attr, Ino, Kind, Lookup, OpenMode, ROOT_INO};
+use crate::attr::{Attr, Ino, Kind, Lookup, OpenMode, ROOT_INO, is_executable};
 use crate::core::{Binding, MountCore, ShutdownReport, VirtualNode, slice_at};
 use crate::errno::Errno;
 use crate::shutdown_order::ShutdownCore;
@@ -275,12 +275,18 @@ impl NFSFileSystem for NfsMount {
         Ok(self.fattr(&attr))
     }
 
-    /// The size goes through the file's write session; mode, owner and times are accepted
-    /// and not stored, as on FUSE (git's `0444` object files write normally).
+    /// The size goes through the file's write session, and the mode's executable bit as on
+    /// FUSE; owner and times are accepted and not stored, as there (git's `0444` object files write normally).
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
         let ino = self.known(id)?;
         if self.core.inner.config.read_only {
             return Err(nfsstat3::NFS3ERR_ROFS);
+        }
+        if let set_mode3::mode(mode) = setattr.mode {
+            self.core
+                .set_executable(ino, is_executable(mode))
+                .await
+                .map_err(nfsstat_of_id)?;
         }
         let attr = match setattr.size {
             set_size3::size(size) => self.sessions.set_size(ino, size).await,
@@ -338,6 +344,7 @@ impl NFSFileSystem for NfsMount {
                 let mode = OpenMode {
                     write: true,
                     exclusive: matches!(how, CreateHow::Exclusive),
+                    executable: creates_executable(&how),
                     ..OpenMode::default()
                 };
                 match self.core.create(folder, name, mode).await {
@@ -470,6 +477,16 @@ impl NFSFileSystem for NfsMount {
         let ino = self.known(id)?;
         let target = self.core.readlink(ino).await.map_err(nfsstat_of_id)?;
         Ok(target.into_bytes().into())
+    }
+}
+
+/// An exclusive create carries no mode; the client's `SETATTR` follows.
+fn creates_executable(how: &CreateHow) -> bool {
+    match how {
+        CreateHow::Unchecked(attrs) | CreateHow::Guarded(attrs) => {
+            matches!(attrs.mode, set_mode3::mode(mode) if is_executable(mode))
+        }
+        CreateHow::Exclusive => false,
     }
 }
 

@@ -8,7 +8,8 @@ use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, Manifest, WrittenWithManifest};
 use mindmount_proto::wire::{
-    CONTENT_HASH_HEADER, COPY_SOURCE_HEADER, COPY_SOURCE_IF_MATCH_HEADER, MANIFEST_QUERY, routes,
+    CONTENT_HASH_HEADER, COPY_SOURCE_HEADER, COPY_SOURCE_IF_MATCH_HEADER, EXECUTABLE_HEADER,
+    MANIFEST_QUERY, routes,
 };
 use reqwest::header::HeaderMap;
 use reqwest::{Method, Response, StatusCode};
@@ -55,6 +56,8 @@ pub struct WriteOptions {
     /// The content hash the written file must have: sent as `x-mindmount-content-hash`, so
     /// the server stores nothing (`422 content_mismatch`) when the body arrived changed.
     pub content_hash: Option<ContentHash>,
+    /// Whether the written file is executable; `None` keeps the flag it has.
+    pub executable: Option<bool>,
 }
 
 impl WriteOptions {
@@ -69,6 +72,9 @@ impl WriteOptions {
             WriteCondition::IfAbsent => builder.header(reqwest::header::IF_NONE_MATCH, ANY_ETAG),
         }
         .idempotent(self.idempotency_key);
+        if let Some(executable) = self.executable {
+            builder = builder.header(EXECUTABLE_HEADER, executable.to_string());
+        }
         if let Some(media_type) = &self.media_type {
             builder = builder.header(reqwest::header::CONTENT_TYPE, media_type);
         }

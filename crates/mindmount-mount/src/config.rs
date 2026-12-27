@@ -120,6 +120,8 @@ pub struct MountConfig {
     /// The server path shown at the mount point.
     pub root: FsPath,
     pub read_only: bool,
+    /// Shows no file as executable, and ignores the executable bit of `chmod` and creates.
+    pub no_exec: bool,
     pub owner: EntryOwner,
     pub attr_ttl: Duration,
     pub negative_ttl: Duration,
@@ -158,6 +160,7 @@ impl MountConfig {
         Self {
             root,
             read_only: false,
+            no_exec: false,
             owner,
             attr_ttl: DEFAULT_ATTR_TTL,
             negative_ttl: DEFAULT_NEGATIVE_TTL,

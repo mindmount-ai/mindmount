@@ -818,6 +818,8 @@ struct CopiedPut {
     state: Arc<AsyncMutex<WriteState>>,
     body: Bytes,
     hash: ContentHash,
+    /// A new file's flag, once the server is known to store it.
+    executable: Option<bool>,
     send: GroupSend,
 }
 
@@ -924,7 +926,15 @@ impl MountCore {
             self.let_go_if_unheld(&mut state, &shared);
             return Copied::Nothing;
         }
-        if !self.may_queue(&state) {
+        let executable = self.new_file_executable(ino);
+        let server_knows_executable = self.server_knows_executable();
+        // An older server refuses a whole batch for the field; it ignores a `PUT`'s header. Only
+        // for a free name: a save that also replaces a deleted file has the delete's condition,
+        // which a `PUT` here does not send. That file was seen, so its server is known.
+        let needs_a_put = executable == Some(true)
+            && !server_knows_executable
+            && entry.condition == Condition::MustNotExist;
+        if needs_a_put || !self.may_queue(&state) {
             replay_lost_key(&mut state, &entry);
             drop(state);
             return Copied::Direct(LeftOver {
@@ -956,6 +966,7 @@ impl MountCore {
             state: shared,
             body,
             hash,
+            executable: executable.filter(|_| server_knows_executable),
             send,
         }))
     }
@@ -1332,7 +1343,7 @@ fn batch_put(put: &CopiedPut, body: String) -> BatchItem {
         Condition::MustNotExist => (None, Some(IF_NONE_MATCH_ANY.to_owned())),
     };
     BatchItem::Put(BatchPut {
-        executable: None,
+        executable: put.executable,
         path: put.path.clone(),
         body,
         if_match,

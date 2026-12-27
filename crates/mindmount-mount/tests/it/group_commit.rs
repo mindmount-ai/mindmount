@@ -205,7 +205,10 @@ async fn truncate_of_a_closed_file_waits_for_the_queue() {
     h.write_file("/f.txt", b"queued content").await.unwrap();
     assert!(h.server_lacks("/f.txt").await);
     let ino = h.ino("/f.txt").await;
-    let cut = SetAttr { size: Some(6) };
+    let cut = SetAttr {
+        size: Some(6),
+        ..SetAttr::default()
+    };
     let entry = h.core.setattr(ino, None, cut).await.unwrap();
     assert_eq!(entry.attr.size, 6);
     assert_eq!(h.server_bytes("/f.txt").await, b"queued");
@@ -291,7 +294,10 @@ async fn a_save_left_to_release_does_not_race_the_batch_carrying_its_file() {
     let ino = entry.attr.ino;
     let opened = h.core.open(ino, write_mode()).await.unwrap();
     let size = DEFAULT_INLINE_MAX_BYTES as u64 + 1;
-    let grow = SetAttr { size: Some(size) };
+    let grow = SetAttr {
+        size: Some(size),
+        ..SetAttr::default()
+    };
     h.core.setattr(ino, Some(opened.fh), grow).await.unwrap();
     h.core.flush(opened.fh).await.unwrap();
     let release = tokio::spawn({
@@ -327,7 +333,10 @@ async fn a_slow_left_over_save_does_not_hold_up_the_queue() {
     h.core.release(touched.fh).await;
     let opened = h.core.open(entry.attr.ino, write_mode()).await.unwrap();
     let size = DEFAULT_INLINE_MAX_BYTES as u64 + 1;
-    let grow = SetAttr { size: Some(size) };
+    let grow = SetAttr {
+        size: Some(size),
+        ..SetAttr::default()
+    };
     h.core
         .setattr(entry.attr.ino, Some(opened.fh), grow)
         .await

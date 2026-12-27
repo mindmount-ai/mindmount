@@ -340,6 +340,7 @@ impl MountCore {
             size,
             SystemTime::now(),
             false,
+            false,
             self.owner(),
         ))
     }
