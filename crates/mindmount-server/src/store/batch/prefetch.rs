@@ -41,7 +41,8 @@ pub const BATCH_PREFETCH_SQL: &str = concat!(
     nodes_below_sql!(),
     "),
      locked AS (
-         SELECT id, version, chunk_ids, history_change_id FROM nodes
+         SELECT id, version, chunk_ids, history_change_id, moved_in_tags, moved_in_version
+         FROM nodes
          WHERE tenant_id = $1 AND id = ANY($6::uuid[]) FOR UPDATE
      ),
      recalled AS (

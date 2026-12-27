@@ -92,6 +92,9 @@ the same one: the carrier of the moved or deleted folder's parent.
 
 ## Rule 2: a replaced file's own ACL stays
 
+**Replaced** by `2026-12-27-keep-a-file-on-rename-over.md`, in the same release: the replaced file
+itself stays, and its ACL with it.
+
 > When `POST /v1/move` with `overwrite` replaces a file that has its own ACL, the moved file takes
 > those entries as its own ACL.
 

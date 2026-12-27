@@ -369,6 +369,73 @@ pub struct LockedFile {
     pub chunk_ids: Option<Vec<Uuid>>,
     /// The file's newest version in its history, if any.
     pub history_change_id: Option<ChangeId>,
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub moved_in: MovedIn,
+}
+
+impl LockedFile {
+    /// Whether the current-version tag of `node_id` at `version` names the content of this
+    /// file, whose id is `id`: its own tag, or one that came with its content.
+    pub fn is_named_by(&self, id: NodeId, node_id: NodeId, version: Version) -> bool {
+        (id, self.version) == (node_id, version)
+            || self
+                .moved_in
+                .names(self.version, &ETag::current(node_id, version))
+    }
+}
+
+/// The tags of the files renamed over a file, which name its content until its next write
+/// (`store::rename_over`).
+#[derive(Debug, Clone, Default, sqlx::FromRow, serde::Deserialize)]
+pub struct MovedIn {
+    #[sqlx(rename = "moved_in_tags")]
+    #[serde(rename = "moved_in_tags")]
+    tags: Option<Vec<String>>,
+    /// The version of the file that took the content.
+    #[sqlx(rename = "moved_in_version")]
+    #[serde(rename = "moved_in_version")]
+    version: Option<Version>,
+}
+
+impl MovedIn {
+    /// The tags that count while the file is at `current`.
+    pub fn tags_at(&self, current: Version) -> &[String] {
+        match &self.tags {
+            Some(tags) if self.version == Some(current) => tags,
+            _ => &[],
+        }
+    }
+
+    pub fn names(&self, current: Version, tag: &ETag) -> bool {
+        self.tags_at(current)
+            .iter()
+            .any(|moved| moved == tag.as_str())
+    }
+}
+
+/// The tags besides its own that name the current content of the file `id` (`MovedIn`). Reads
+/// ask only once a tag they were sent is not the file's own.
+pub(crate) async fn moved_in_tags(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: NodeId,
+) -> AppResult<Vec<ETag>> {
+    let tags: Option<Vec<String>> = sqlx::query_scalar(
+        "SELECT moved_in_tags FROM nodes
+         WHERE tenant_id = $1 AND id = $2 AND moved_in_version = version",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .db("moved_in_tags")?
+    .flatten();
+    Ok(tags
+        .unwrap_or_default()
+        .into_iter()
+        .map(ETag::from)
+        .collect())
 }
 
 /// Locks the file `id` and reads what a writer needs from it, in the one statement the write
@@ -379,7 +446,7 @@ pub(crate) async fn locked_file(
     id: NodeId,
 ) -> AppResult<LockedFile> {
     sqlx::query_as(
-        "SELECT version, chunk_ids, history_change_id FROM nodes
+        "SELECT version, chunk_ids, history_change_id, moved_in_tags, moved_in_version FROM nodes
          WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(tenant)
@@ -410,7 +477,7 @@ pub(crate) async fn locked_files(
         return Ok(HashMap::new());
     }
     let rows: Vec<LockedRow> = sqlx::query_as(
-        "SELECT id, version, chunk_ids, history_change_id FROM nodes
+        "SELECT id, version, chunk_ids, history_change_id, moved_in_tags, moved_in_version FROM nodes
          WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE",
     )
     .bind(tenant)

@@ -21,7 +21,8 @@ Nothing else keeps history, and nothing else gets slower.
   object is deleted only once no file and no version holds its id). Saves by the same
   principal and actor in the same clock minute merge into one version, and a save that
   changes nothing makes none; the audit log still records every save. A move, a delete and a
-  restore are versions too.
+  restore are versions too. A file renamed over another, as many editors save, is a save of the
+  file it replaces, so that file's history goes on.
 - **Reading the past.** A moment is a change id or an RFC 3339 time. `mindmount history
   <path>` lists the versions of the file now at the path, following renames; for a folder (or
   with `-r`) it shows the change log, and an empty log prints a notice. Each row names who did

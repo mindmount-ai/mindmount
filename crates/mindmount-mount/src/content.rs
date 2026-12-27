@@ -166,6 +166,32 @@ impl ContentCache {
         })
     }
 
+    /// Moves the cached content of `from` to `to`, another name of the same bytes, and opens it.
+    /// Another open may have moved it first, so `to` is opened when `from` is gone; `None` when
+    /// neither is cached.
+    pub fn rename(&self, from: &ContentKey, to: ContentKey) -> Option<File> {
+        self.move_entry(from, to);
+        self.get(&to)
+    }
+
+    fn move_entry(&self, from: &ContentKey, to: ContentKey) {
+        let mut index = self.index.lock().unwrap();
+        let Some(size) = index.sizes.remove(from) else {
+            return;
+        };
+        index.used -= size;
+        let old_path = self.dir.join(from.file_name());
+        if std::fs::rename(&old_path, self.dir.join(to.file_name())).is_err() {
+            // Not counted any more, so it must not stay on disk.
+            let _ = std::fs::remove_file(&old_path);
+            return;
+        }
+        if let Some(replaced) = index.sizes.insert(to, size) {
+            index.used -= replaced;
+        }
+        index.used += size;
+    }
+
     fn store(
         &self,
         key: ContentKey,
@@ -296,6 +322,26 @@ mod tests {
         assert!(!cache.contains(&changed));
         assert_eq!(read_all(cache.get(&current).unwrap()), b"saved");
         assert_eq!(cache.used_bytes(), 5);
+    }
+
+    #[test]
+    fn renamed_content_is_cached_under_its_new_key_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ContentCache::new(dir.path().join("c"), 1 << 20).unwrap();
+        let [from, to] = [1, 2].map(|v| ContentKey::whole(NodeId::new_v4(), Version::new(v)));
+        assert!(cache.rename(&from, to).is_none(), "nothing cached");
+        cache.insert(from, b"saved").unwrap();
+        cache.insert(to, b"the same key, cached before").unwrap();
+
+        assert_eq!(read_all(cache.rename(&from, to).unwrap()), b"saved");
+        assert!(!cache.contains(&from));
+        assert_eq!(read_all(cache.get(&to).unwrap()), b"saved");
+        assert_eq!(cache.used_bytes(), 5);
+
+        let second = cache
+            .rename(&from, to)
+            .expect("another open renamed it first");
+        assert_eq!(read_all(second), b"saved");
     }
 
     /// A source whose content is distinct at every offset, so a misplaced read shows.

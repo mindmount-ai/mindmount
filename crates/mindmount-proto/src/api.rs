@@ -173,6 +173,8 @@ pub struct EditRequest {
 pub struct MoveRequest {
     pub from: FsPath,
     pub to: FsPath,
+    /// A file moved onto a file is saved into it: the destination keeps its id, versions and
+    /// ACL, and the moved file is deleted.
     #[serde(default)]
     pub overwrite: bool,
     /// With `overwrite`, replace the destination only while its ETag is this one.

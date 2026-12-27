@@ -102,8 +102,8 @@ pub async fn edit_file(
                     .access()
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
-                let version = locked_file(tx, op.tenant, node.id).await?.version;
-                Precondition::if_version(edit.if_version).check(Some((node.id, version)))?;
+                let locked = locked_file(tx, op.tenant, node.id).await?;
+                Precondition::if_version(edit.if_version).check(Some((node.id, &locked)))?;
 
                 let text = read_text(
                     state,
@@ -116,7 +116,7 @@ pub async fn edit_file(
                 let edited = apply_edit(&text, edit, limits.upload.edit_blob_max_bytes)?;
                 let precondition = Precondition::IfMatch {
                     node_id: node.id,
-                    version,
+                    version: locked.version,
                 };
                 if edited.len() > settings.inline_max_bytes {
                     // Nothing is written: the commit that follows ends the transaction as a
@@ -231,8 +231,8 @@ pub async fn set_metadata(
                     .access()
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
-                let version = locked_file(tx, op.tenant, node.id).await?.version;
-                Precondition::if_version(body.if_version).check(Some((node.id, version)))?;
+                let locked = locked_file(tx, op.tenant, node.id).await?;
+                Precondition::if_version(body.if_version).check(Some((node.id, &locked)))?;
                 sqlx::query(SET_METADATA_SQL)
                     .bind(op.tenant)
                     .bind(node.id)

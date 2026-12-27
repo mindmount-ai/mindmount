@@ -14,7 +14,7 @@ use super::access::Need;
 use super::advisory_locks::lock_paths;
 use super::idempotency::KeyedOperation;
 use super::locking::{LockTarget, Locked, with_locked_retry};
-use super::node::locked_file;
+use super::node::{MovedIn, locked_file};
 use super::object_queue::queue_dropped;
 use super::operation::Operation;
 use super::preconditions::Precondition;
@@ -115,6 +115,7 @@ pub async fn commit_copy(
                 let held = lock_rows(tx, op.tenant, occupant, source_node.id, source).await?;
                 if let Some(tag) = &copy.source_if_match
                     && *tag != ETag::current(source_node.id, held.version)
+                    && !held.moved_in.names(held.version, tag)
                 {
                     return Err(AppError::changed_since_read());
                 }
@@ -186,9 +187,10 @@ impl LockTarget for LockCopy<'_> {
 }
 
 /// The source's content, read from its row while the copy holds it.
-struct HeldSource {
+pub(super) struct HeldSource {
     version: Version,
-    content: HeldContent,
+    moved_in: MovedIn,
+    pub content: HeldContent,
 }
 
 /// The node-row step of a copy, before the write: the destination's file row
@@ -228,7 +230,7 @@ macro_rules! lock_source_sql {
     ($lock:literal) => {
         concat!(
             "SELECT version, chunk_ids, content_blocks, content_bytes, content_text, \
-                    content_hash, size_bytes
+                    content_hash, size_bytes, moved_in_tags, moved_in_version
              FROM nodes WHERE tenant_id = $1 AND id = $2 AND kind = 'file' ",
             $lock
         )
@@ -237,12 +239,15 @@ macro_rules! lock_source_sql {
 
 /// A copy's source row, held until the copy commits: a save of the source waits for it.
 pub const LOCK_SOURCE_FOR_SHARE_SQL: &str = lock_source_sql!("FOR SHARE");
-/// The source row of a copy onto itself, which the write then updates.
+/// The source row of a copy onto itself, which the write then updates, or of a rename over
+/// another file, which then deletes it.
 pub const LOCK_SOURCE_FOR_UPDATE_SQL: &str = lock_source_sql!("FOR UPDATE");
 
 #[derive(sqlx::FromRow)]
 struct SourceRow {
     version: Version,
+    #[sqlx(flatten)]
+    moved_in: MovedIn,
     chunk_ids: Option<Vec<Uuid>>,
     content_blocks: Option<Vec<u8>>,
     content_bytes: Option<Vec<u8>>,
@@ -255,7 +260,7 @@ struct SourceRow {
 /// bytes or its text (the column it is in, so its searchable text comes along). The source's
 /// path lock keeps the row in place, so a row gone is an internal error, answered as
 /// `not_found` all the same.
-async fn lock_source(
+pub(super) async fn lock_source(
     conn: &mut PgConnection,
     tenant: TenantId,
     source: NodeId,
@@ -281,6 +286,7 @@ async fn lock_source(
     };
     Ok(HeldSource {
         version: row.version,
+        moved_in: row.moved_in,
         content: HeldContent { stored, hash, size },
     })
 }

@@ -248,9 +248,8 @@ impl MountCore {
                 self.store_whole(ino, path, recorded, bytes, etag).await?
             }
             Fetched::NotModified => {
-                let still_cached = cached.and_then(|CachedWhole { key, etag }| {
-                    self.inner.content.get(&key).map(|file| (key, etag, file))
-                });
+                let still_cached =
+                    cached.and_then(|cached| self.cached_as_recorded(cached, recorded, if_match));
                 match still_cached {
                     Some(found) => found,
                     // Evicted between the check and the answer: fetch it plainly.
@@ -272,6 +271,27 @@ impl MountCore {
             }
         };
         Ok(WholeOpen::Opened(self.install_whole(ino, key, etag, file)?))
+    }
+
+    /// The cached copy the server just answered `304` for. When the request was pinned to the
+    /// recorded version too, both name the same bytes (the file took the content of a file
+    /// renamed over it), so the copy moves to the recorded version, and the next open finds it
+    /// without a request.
+    fn cached_as_recorded(
+        &self,
+        cached: CachedWhole,
+        recorded: Option<ContentKey>,
+        if_match: Option<&ETag>,
+    ) -> Option<(ContentKey, ETag, std::fs::File)> {
+        let content = &self.inner.content;
+        match (recorded, if_match) {
+            (Some(key), Some(etag)) if key != cached.key => content
+                .rename(&cached.key, key)
+                .map(|file| (key, etag.clone(), file)),
+            _ => content
+                .get(&cached.key)
+                .map(|file| (cached.key, cached.etag, file)),
+        }
     }
 
     /// `None` when the file is no longer the version `if_match` names (`412`). Not logged:

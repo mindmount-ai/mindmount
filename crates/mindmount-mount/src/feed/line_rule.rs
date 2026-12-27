@@ -61,9 +61,8 @@ pub enum LineAction {
 /// 5. **Every other line drops the record**: another node, a `gone` where an entry is held,
 ///    an `entry` where an absence or a listing without the name is held. A line is built at
 ///    check time, and an answer or the mount's own save can land after that and before the
-///    line. Versions order the states of one node only, and a delete and re-create or a save by
-///    rename-over (editors do it) is a new node, so nothing tells which state is newer. A
-///    dropped record costs one request and is never wrong.
+///    line. Versions order the states of one node only, and a delete and re-create is a new
+///    node, so nothing tells which state is newer. A dropped record costs one request and is never wrong.
 pub fn decide(held: &Held, line: &Line) -> LineAction {
     let meta = match line {
         Line::Relist { .. } | Line::Ended { .. } => return LineAction::Apply,
@@ -182,12 +181,12 @@ mod tests {
 
     #[test]
     fn a_line_for_another_node_drops_the_record() {
-        // An editor saves by writing a new file and renaming it over the old one: the mount
-        // holds its own save (node B, version 1), then a line about the old node A arrives at a
-        // higher version. Versions order one node only, so A's version says nothing about B.
-        let editor_save = Held::entry(&file(NodeId::new_v4(), 1, 10));
+        // The file was deleted and written again: the mount holds its own save (node B, version
+        // 1), then a line about the old node A arrives at a higher version. Versions order one
+        // node only, so A's version says nothing about B.
+        let written_again = Held::entry(&file(NodeId::new_v4(), 1, 10));
         assert_eq!(
-            decide(&editor_save, &entry_line(&file(NodeId::new_v4(), 7, 10))),
+            decide(&written_again, &entry_line(&file(NodeId::new_v4(), 7, 10))),
             LineAction::Drop
         );
     }

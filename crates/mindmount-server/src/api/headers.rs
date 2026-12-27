@@ -58,11 +58,20 @@ impl IfMatch {
     }
 }
 
-/// `If-Match` on a read: absent, or naming `tag` (or `*`), passes; anything else is `412`.
-/// Callers run it after access checks, so a hidden file still answers `404`.
-pub fn check_read_if_match(headers: &HeaderMap, tag: &ETag) -> AppResult<()> {
-    if if_match_passes(headers, tag)? {
-        return Ok(());
+/// Whether a read's conditions name some tag but not `tag`, so that another tag of the same
+/// content could decide them.
+pub fn names_another_tag(headers: &HeaderMap, tag: &ETag) -> AppResult<bool> {
+    let holds_another = headers.contains_key(header::IF_NONE_MATCH) && !client_holds(headers, tag);
+    Ok(holds_another || !if_match_passes(headers, tag)?)
+}
+
+/// `If-Match` on a read: absent, or naming one of `tags` (or `*`), passes; anything else is
+/// `412`. Callers run it after access checks, so a hidden file still answers `404`.
+pub fn check_read_if_match(headers: &HeaderMap, tags: &[ETag]) -> AppResult<()> {
+    for tag in tags {
+        if if_match_passes(headers, tag)? {
+            return Ok(());
+        }
     }
     Err(AppError::changed_since_read())
 }
@@ -223,10 +232,19 @@ mod tests {
     #[test]
     fn a_read_passes_on_any_listed_tag_or_a_star() {
         let tag = ETag::current(NodeId::new_v4(), Version::new(3));
-        assert!(check_read_if_match(&HeaderMap::new(), &tag).is_ok());
-        assert!(check_read_if_match(&with_if_match(&format!("\"x\", {tag}")), &tag).is_ok());
-        assert!(check_read_if_match(&with_if_match("\"x\", *"), &tag).is_ok());
-        let stale = check_read_if_match(&with_if_match("\"x\""), &tag).unwrap_err();
+        assert!(check_read_if_match(&HeaderMap::new(), std::slice::from_ref(&tag)).is_ok());
+        assert!(
+            check_read_if_match(
+                &with_if_match(&format!("\"x\", {tag}")),
+                std::slice::from_ref(&tag)
+            )
+            .is_ok()
+        );
+        assert!(
+            check_read_if_match(&with_if_match("\"x\", *"), std::slice::from_ref(&tag)).is_ok()
+        );
+        let stale =
+            check_read_if_match(&with_if_match("\"x\""), std::slice::from_ref(&tag)).unwrap_err();
         assert_eq!(stale.code, ErrorCode::VersionConflict);
     }
 

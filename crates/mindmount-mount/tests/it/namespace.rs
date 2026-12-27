@@ -39,6 +39,101 @@ async fn an_editor_save_is_one_upload_and_one_move() {
     assert!(h.server_lacks("/doc.md.tmp").await);
 }
 
+/// The server keeps the replaced file, so the mount's next requests name the temp file's last
+/// version, which the server accepts until the next save.
+#[tokio::test]
+async fn a_file_saved_by_rename_can_be_saved_written_and_deleted_again() {
+    let h = Harness::new().await;
+    let node_id = h.put("/doc.md", "v1").await.node_id;
+    for content in [b"v2", b"v3"] {
+        editor_save(&h, "/doc.md", content).await.unwrap();
+        assert_eq!(h.server_bytes("/doc.md").await, content);
+    }
+    h.write_file("/doc.md", b"v4").await.unwrap();
+    h.settle().await;
+    assert_eq!(h.server_bytes("/doc.md").await, b"v4");
+    editor_save(&h, "/doc.md", b"v5").await.unwrap();
+    let kept = h.api().stat(&p("/doc.md")).await.unwrap();
+    assert_eq!(kept.node_id, node_id, "every save kept the file");
+
+    h.core.unlink(ROOT_INO, "doc.md").await.unwrap();
+    h.settle().await;
+    assert!(h.server_lacks("/doc.md").await);
+}
+
+/// `tmp` is opened, renamed over `target` and written on: both what was unsaved at the rename
+/// and what comes after it land in `target`.
+#[tokio::test]
+async fn writes_through_a_file_renamed_over_another_are_saved() {
+    let h = Harness::new().await;
+    h.put("/target", "old").await;
+    let (_, opened) = h.core.create(ROOT_INO, "tmp", write_mode()).await.unwrap();
+    let fh = opened.fh;
+    let write = async |at, text: &'static str| {
+        let bytes = Bytes::from_static(text.as_bytes());
+        h.core.write(fh, at, bytes).await.unwrap();
+    };
+    write(0, "one ").await;
+    h.core.flush(fh).await.unwrap();
+    write(4, "two ").await;
+    h.core
+        .rename(ROOT_INO, "tmp", ROOT_INO, "target", false)
+        .await
+        .unwrap();
+    write(8, "three ").await;
+    h.core.flush(fh).await.unwrap();
+    write(14, "four").await;
+    h.core.flush(fh).await.unwrap();
+    h.core.release(fh).await;
+    h.settle().await;
+    assert_eq!(h.server_bytes("/target").await, b"one two three four");
+}
+
+/// `a` renamed over `b`, then `b` over `c`, with `a` still open.
+#[tokio::test]
+async fn writes_through_a_file_renamed_twice_are_saved() {
+    let h = Harness::new().await;
+    for path in ["/a", "/b", "/c"] {
+        h.put(path, "old").await;
+    }
+    let a = h.ino("/a").await;
+    let fh = h.core.open(a, write_mode()).await.unwrap().fh;
+    for (from, to) in [("a", "b"), ("b", "c")] {
+        h.core
+            .rename(ROOT_INO, from, ROOT_INO, to, false)
+            .await
+            .unwrap();
+    }
+    h.core
+        .write(fh, 0, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    h.core.flush(fh).await.unwrap();
+    h.core.release(fh).await;
+    h.settle().await;
+    assert_eq!(h.server_bytes("/c").await, b"new");
+}
+
+/// The first read asks whether the cached copy still holds, and the second asks nothing.
+#[tokio::test]
+async fn a_file_saved_by_rename_is_read_from_the_cache() {
+    let h = Harness::new().await;
+    h.put("/doc.md", "v1").await;
+    editor_save(&h, "/doc.md", b"v2").await.unwrap();
+    h.settle().await;
+
+    let before = h.counts();
+    assert_eq!(h.read_file("/doc.md").await.unwrap(), b"v2");
+    let used = h.counts().since(&before);
+    assert_eq!(used[RequestKind::Get], 1, "{used:?}");
+    let cached = h.cached_content_files();
+    assert_eq!(cached.len(), 1, "a download adds a copy: {cached:?}");
+
+    let before = h.counts();
+    assert_eq!(h.read_file("/doc.md").await.unwrap(), b"v2");
+    assert_eq!(h.counts().since(&before)[RequestKind::Get], 0);
+}
+
 #[tokio::test]
 async fn replacing_a_target_changed_elsewhere_is_rejected() {
     let h = Harness::with_short_freshness().await;

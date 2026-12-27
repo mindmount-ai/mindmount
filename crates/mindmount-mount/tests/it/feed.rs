@@ -510,7 +510,7 @@ async fn own_delete_and_recreate_is_not_rolled_back() {
 }
 
 #[tokio::test]
-async fn a_rename_over_line_arriving_late_never_rolls_back() {
+async fn a_line_about_an_earlier_file_arriving_late_never_rolls_back() {
     let h = Harness::new().await;
     let current = h.put("/p/f", "third version").await;
     let mut fake = fake::FakeFeed::start(fake::Script::Auto).await;
@@ -521,7 +521,8 @@ async fn a_rename_over_line_arriving_late_never_rolls_back() {
     assert_eq!(size_of(&h, file).await, 13);
     wait_confirmed(&h, "/p").await;
 
-    // An editor's earlier save by rename-over: another node, built before this mount's stat.
+    // The file before it was deleted and written again: another node, built before this mount's
+    // stat.
     let mut earlier = current.clone();
     earlier.node_id = Some(NodeId::new_v4());
     earlier.version = Some(Version::new(1));
@@ -1473,6 +1474,47 @@ async fn a_file_moved_over_one_the_caller_cannot_read_leaves_its_old_folder() {
         .await
         .unwrap();
     wait_for("the old name to go", FEED_LIMIT, async || {
+        is_missing(&lookup(&h, folder, "draft").await)
+    })
+    .await;
+}
+
+/// The entries of a file with its own ACL go with the file, so no line about it reaches the
+/// callers who could read it: they learn of the delete by listing the folder again.
+#[tokio::test]
+async fn a_deleted_file_with_its_own_acl_leaves_its_folder() {
+    let h = Harness::as_user("bob").await;
+    h.put("/p/draft", "x").await;
+    h.put("/p/other", "x").await;
+    h.server.restrict("/p/draft", "bob").await;
+    let _feed = h.core.start_feed();
+    wait_connected(&h).await;
+    let folder = h.ino("/p").await;
+    assert!(is_found(&lookup(&h, folder, "draft").await));
+    wait_confirmed(&h, "/p").await;
+
+    h.server.client().delete(&p("/p/draft")).await.unwrap();
+    wait_for("the deleted file to go", FEED_LIMIT, async || {
+        is_missing(&lookup(&h, folder, "draft").await)
+    })
+    .await;
+
+    // Renamed over a file in another folder, where nothing tells this folder of it.
+    h.put("/p/draft", "x").await;
+    h.put("/q/f", "x").await;
+    h.server.restrict("/p/draft", "bob").await;
+    h.server.restrict("/q/f", "bob").await;
+    wait_for("the new file to show", FEED_LIMIT, async || {
+        is_found(&lookup(&h, folder, "draft").await)
+    })
+    .await;
+    wait_confirmed(&h, "/p").await;
+    let client = h.server.client();
+    client
+        .move_path(&p("/p/draft"), &p("/q/f"), true)
+        .await
+        .unwrap();
+    wait_for("the renamed file to go", FEED_LIMIT, async || {
         is_missing(&lookup(&h, folder, "draft").await)
     })
     .await;

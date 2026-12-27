@@ -17,8 +17,8 @@ import urllib.parse
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      answers_trusted_by_feed, cache_bytes, delta, editor_save, errors_of, get, put,
-                      requests_of, run_bounded, status_value, sync_mount, toxiproxy,
+                      answers_trusted_by_feed, cache_bytes, delta, editor_save, errors_of, get, node_id,
+                      put, requests_of, run_bounded, status_value, sync_mount, toxiproxy,
                       wait_until, wait_until_visible, batch_put)
 
 MIB = 1024 * 1024
@@ -86,6 +86,7 @@ def test_cat_into_a_new_file_is_one_copy_request(folder):
 
 def test_mkstemp_fchmod_replace(folder):
     put(f"{folder}/report.txt", "old")
+    kept = node_id(f"{folder}/report.txt")
     directory = f"{MOUNT_A}{folder}"
     fd, temp = tempfile.mkstemp(dir=directory)
     os.fchmod(fd, 0o644)
@@ -94,7 +95,40 @@ def test_mkstemp_fchmod_replace(folder):
     os.replace(temp, f"{directory}/report.txt")
     sync_mount(MOUNT_A)
     assert get(f"{folder}/report.txt") == b"new"
+    assert node_id(f"{folder}/report.txt") == kept
     assert sorted(os.listdir(directory)) == ["report.txt"]
+
+
+def test_a_file_renamed_over_another_is_written_on(folder):
+    put(f"{folder}/log.txt", "old")
+    kept = node_id(f"{folder}/log.txt")
+    target = f"{MOUNT_A}{folder}/log.txt"
+    with open(f"{target}.new", "w") as file:
+        for text in ["one ", "two "]:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+            if text == "one ":
+                os.rename(f"{target}.new", target)
+        file.write("three")
+    with open(target) as file:
+        assert file.read() == "one two three"
+    sync_mount(MOUNT_A)
+    assert get(f"{folder}/log.txt") == b"one two three"
+
+    # The next saves and the delete of a file saved this way, with no read in between.
+    for content in ["four", "five"]:
+        editor_save(target, content)
+    with open(target, "w") as file:
+        file.write("six")
+    sync_mount(MOUNT_A)
+    assert get(f"{folder}/log.txt") == b"six"
+    assert node_id(f"{folder}/log.txt") == kept
+    editor_save(target, "seven")
+    os.remove(target)
+    sync_mount(MOUNT_A)
+    assert not server_holds(f"{folder}/log.txt", b"seven")
+    assert not os.path.exists(target)
 
 
 def test_a_save_by_rename_keeps_the_files_own_acl(folder):

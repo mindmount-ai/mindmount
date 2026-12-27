@@ -199,9 +199,8 @@ reversibility.
    - **A line never replaces newer state** (spec review, two rounds). A line is built at check
      time; an HTTP answer, or the mount's own save, can land after that and before the line
      arrives, and the in-flight guard cannot see a request that already finished. Versions
-     order states of one node only: a delete and re-create, or a save by rename-over (editors
-     do it, and each save is a new node), gives a new node that no version comparison can
-     place before or after the one held. So:
+     order states of one node only: a delete and re-create gives a new node that no version
+     comparison can place before or after the one held. So:
      - a line that matches what the mount holds is ignored (this covers the mount's own
        changes, with no mount id);
      - an `entry` for the node the mount holds at a lower or equal version is ignored (an own
@@ -1136,8 +1135,8 @@ Each test maps to a hard gate or to a decision.
   a stale `entry` (lower version) ignored; an own save v6 acknowledged, then a v5 line: the
   record stays v6 and the next save is accepted; the editor sequence (B saves N2, the check
   stats N2, B saves N3, A's stat answers N3, the N2 line arrives: A holds no record, and the
-  next stat gives N3); a line for another node (a rename-over save
-  elsewhere, or this mount's delete and re-create) drops the record and never rolls it back;
+  next stat gives N3); a line for another node (a delete and re-create
+  elsewhere, or on this mount) drops the record and never rolls it back;
   a `gone` for an implicit child drops its record; reconnect: confirmed folders resubscribe
   from the last cursor, requested ones from their own trust cursor; `start_over` resets every
   trust cursor;
@@ -1187,6 +1186,6 @@ Each test maps to a hard gate or to a decision.
   cursor, no racing line, snapshot age, not a link) live in one function with one doc comment
   giving each condition and its reason, and each condition gets its own core test case (proxy
   pre-review). The same for the line rule of decision 5: one function, an ordered list, and
-  the reason for "drop, don't replace" (versions order one node only; a rename-over save is a
-  new node).
+  the reason for "drop, don't replace" (versions order one node only; a delete and
+  re-create is a new node).
 - How the subtree snapshot takes lines (update in place, or drop the folder from it).

@@ -1,5 +1,6 @@
 use mindmount_proto::ids::{NodeId, Version};
 
+use super::node::LockedFile;
 use crate::error::{AppError, AppResult};
 
 /// How errors name the node a precondition guards.
@@ -25,18 +26,18 @@ impl Precondition {
         version.map_or(Self::None, Self::IfVersion)
     }
 
-    /// Checks the file at a path against `existing`: its id and locked version, or `None`
+    /// Checks the file at a path against `existing`: its id and its locked row, or `None`
     /// when the path is free.
-    pub fn check(self, existing: Option<(NodeId, Version)>) -> AppResult<()> {
+    pub fn check(self, existing: Option<(NodeId, &LockedFile)>) -> AppResult<()> {
         self.check_named(FILE, existing)
     }
 
     /// `check` for the file a move would replace.
-    pub fn check_destination(self, existing: Option<(NodeId, Version)>) -> AppResult<()> {
+    pub fn check_destination(self, existing: Option<(NodeId, &LockedFile)>) -> AppResult<()> {
         self.check_named(DESTINATION, existing)
     }
 
-    fn check_named(self, subject: &str, existing: Option<(NodeId, Version)>) -> AppResult<()> {
+    fn check_named(self, subject: &str, existing: Option<(NodeId, &LockedFile)>) -> AppResult<()> {
         let changed = || {
             Err(AppError::version_conflict(format!(
                 "{subject} changed since it was read"
@@ -50,15 +51,15 @@ impl Precondition {
             (Self::IfMatch { .. } | Self::IfVersion(_), None) => Err(AppError::version_conflict(
                 format!("{subject} does not exist"),
             )),
-            (Self::IfMatch { node_id, version }, Some((id, current))) => {
-                if node_id == id && version == current {
+            (Self::IfMatch { node_id, version }, Some((id, file))) => {
+                if file.is_named_by(id, node_id, version) {
                     Ok(())
                 } else {
                     changed()
                 }
             }
-            (Self::IfVersion(expected), Some((_, current))) => {
-                if expected == current {
+            (Self::IfVersion(expected), Some((_, file))) => {
+                if expected == file.version {
                     Ok(())
                 } else {
                     changed()
@@ -73,9 +74,19 @@ mod tests {
     use mindmount_proto::error::ErrorCode;
 
     use super::*;
+    use crate::store::node::MovedIn;
 
     const VERSION: Version = Version::new(3);
     const NEXT_VERSION: Version = Version::new(4);
+
+    fn at(version: Version) -> LockedFile {
+        LockedFile {
+            version,
+            chunk_ids: None,
+            history_change_id: None,
+            moved_in: MovedIn::default(),
+        }
+    }
 
     fn assert_conflict(result: AppResult<()>, message: &str) {
         let error = result.expect_err("the precondition should fail");
@@ -94,7 +105,7 @@ mod tests {
     fn unconditional_accepts_anything() {
         let id = NodeId::new_v4();
         assert!(Precondition::None.check(None).is_ok());
-        assert!(Precondition::None.check(Some((id, VERSION))).is_ok());
+        assert!(Precondition::None.check(Some((id, &at(VERSION)))).is_ok());
         assert!(Precondition::None.check_destination(None).is_ok());
     }
 
@@ -102,7 +113,7 @@ mod tests {
     fn create_only_needs_a_free_path() {
         assert!(Precondition::CreateOnly.check(None).is_ok());
         assert_conflict(
-            Precondition::CreateOnly.check(Some((NodeId::new_v4(), VERSION))),
+            Precondition::CreateOnly.check(Some((NodeId::new_v4(), &at(VERSION)))),
             "file already exists",
         );
     }
@@ -110,14 +121,14 @@ mod tests {
     #[test]
     fn if_match_needs_the_same_node_at_the_same_version() {
         let id = NodeId::new_v4();
-        assert!(if_match(id).check(Some((id, VERSION))).is_ok());
+        assert!(if_match(id).check(Some((id, &at(VERSION)))).is_ok());
         assert_conflict(if_match(id).check(None), "file does not exist");
         assert_conflict(
-            if_match(id).check(Some((id, NEXT_VERSION))),
+            if_match(id).check(Some((id, &at(NEXT_VERSION)))),
             "file changed since it was read",
         );
         assert_conflict(
-            if_match(id).check(Some((NodeId::new_v4(), VERSION))),
+            if_match(id).check(Some((NodeId::new_v4(), &at(VERSION)))),
             "file changed since it was read",
         );
     }
@@ -126,10 +137,10 @@ mod tests {
     fn if_version_needs_the_same_version() {
         let id = NodeId::new_v4();
         let precondition = Precondition::IfVersion(VERSION);
-        assert!(precondition.check(Some((id, VERSION))).is_ok());
+        assert!(precondition.check(Some((id, &at(VERSION)))).is_ok());
         assert_conflict(precondition.check(None), "file does not exist");
         assert_conflict(
-            precondition.check(Some((id, NEXT_VERSION))),
+            precondition.check(Some((id, &at(NEXT_VERSION)))),
             "file changed since it was read",
         );
     }
@@ -146,13 +157,17 @@ mod tests {
     #[test]
     fn a_destination_is_named_as_one() {
         let id = NodeId::new_v4();
-        assert!(if_match(id).check_destination(Some((id, VERSION))).is_ok());
+        assert!(
+            if_match(id)
+                .check_destination(Some((id, &at(VERSION))))
+                .is_ok()
+        );
         assert_conflict(
             if_match(id).check_destination(None),
             "destination does not exist",
         );
         assert_conflict(
-            if_match(id).check_destination(Some((id, NEXT_VERSION))),
+            if_match(id).check_destination(Some((id, &at(NEXT_VERSION)))),
             "destination changed since it was read",
         );
     }

@@ -235,35 +235,6 @@ async fn replace_entries(
     Ok(())
 }
 
-/// Replaces `to`'s entries with a copy of `from`'s, `granted_by` and `created_at` included.
-pub(crate) async fn copy_entries(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    from: CarrierId,
-    to: CarrierId,
-) -> AppResult<()> {
-    sqlx::query("DELETE FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2")
-        .bind(tenant)
-        .bind(to)
-        .execute(&mut *conn)
-        .await
-        .db("copy_entries")?;
-    sqlx::query(
-        "INSERT INTO acl_entries (tenant_id, acl_node_id, principal_type, principal_id,
-                                  can_read, can_write, granted_by, created_at)
-         SELECT tenant_id, $3, principal_type, principal_id, can_read, can_write, granted_by,
-                created_at
-         FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2",
-    )
-    .bind(tenant)
-    .bind(from)
-    .bind(to)
-    .execute(&mut *conn)
-    .await
-    .db("copy_entries")?;
-    Ok(())
-}
-
 #[derive(sqlx::FromRow)]
 struct AclEntryRow {
     principal_type: String,
@@ -439,33 +410,6 @@ pub async fn remove_acl(state: &AppState, op: &Operation, path: &FsPath) -> AppR
         },
     )
     .await
-}
-
-/// The `acl` audit row of a carrier whose entries a move replaced, at its path before the move.
-pub(crate) async fn audit_entries_replaced(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    request: &RequestContext,
-    node_id: NodeId,
-    physical: &FsPath,
-) -> AppResult<()> {
-    let carrier_id = node_id.as_carrier();
-    let entries = load_entries(conn, tenant, carrier_id).await?;
-    record_change(
-        conn,
-        tenant,
-        &acl_audit_context(request, &entries)?,
-        &ChangeRecord::acl(
-            node_id,
-            physical,
-            CarrierChange {
-                from: carrier_id,
-                to: carrier_id,
-            },
-        ),
-    )
-    .await?;
-    Ok(())
 }
 
 /// The `acl` audit row for `node` no longer being a carrier: its nodes inherit from
