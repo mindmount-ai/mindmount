@@ -48,8 +48,8 @@ folder. Bob makes a new `/priv/notes`, which everyone reads.
 | `/priv`, had Bob not used the path | back, only Alice reads it (the folder's ACL) | only Alice: the folder's ACL is back |
 | `/priv`, with Bob's file there | back, only Alice reads it (its own ACL) | everyone: Bob's file is not hidden |
 
-(In the last row, if the history of `/priv` is on, Bob's file is deleted, as a folder restore does
-with files that were not there then. The outcome for `f` is the same.)
+(In the last row, if the history of `/priv` is on, the restore deletes Bob's file, as it does with any
+file that was not there then. Nothing is left in the way, so the folder's ACL comes back.)
 
 ### The rule
 
@@ -132,7 +132,7 @@ refuses this without `--overwrite`; with it, the file there keeps its ACL.
   folder with its own ACL", and the same check on the single delete, the batch delete and a rename
   over another file.
 - A folder restore deletes files that were not there then. For one with its own ACL it needs the
-  same access; without it the restore is refused as "part of the folder is not writable".
+  same access, or the whole restore is refused with the same error.
 - **Error:** `403 forbidden`, "moving or deleting a file or folder with its own ACL needs write
   access on the folder above it".
 - Admins are not limited. A file that inherits costs no extra query.
