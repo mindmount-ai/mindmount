@@ -68,6 +68,7 @@ use mindmount_server::store::purge::{
     PURGE_CANDIDATES_SQL, PURGE_FOLDER_ROWS_SQL,
 };
 use mindmount_server::store::restore::FOLDER_CHANGED_SINCE_SQL;
+use mindmount_server::store::restore::last_acl::{DELETED_FOLDERS_SQL, LAST_ENTRIES_SQL};
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
@@ -1852,6 +1853,16 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
         .await;
     planner
         .check("delete carriers", DELETE_CARRIERS_SQL, |q| {
+            q.bind(tenant).bind(vec![seeded.doc])
+        })
+        .await;
+    planner
+        .check("last ACL entries", LAST_ENTRIES_SQL, |q| {
+            q.bind(tenant).bind(vec![seeded.doc])
+        })
+        .await;
+    planner
+        .check("deleted folders", DELETED_FOLDERS_SQL, |q| {
             q.bind(tenant).bind(vec![seeded.doc])
         })
         .await;

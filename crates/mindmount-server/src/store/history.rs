@@ -313,6 +313,24 @@ impl VisibleFiles {
     }
 }
 
+/// Each deleted node among `nodes`, the carrier recorded on its newest `delete` change, and
+/// whether that carrier's node still exists (`DELETE_CARRIERS_SQL`).
+pub(crate) async fn delete_carriers(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    nodes: &[NodeId],
+) -> AppResult<Vec<(NodeId, CarrierId, bool)>> {
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(DELETE_CARRIERS_SQL)
+        .bind(tenant)
+        .bind(nodes)
+        .fetch_all(&mut *conn)
+        .await
+        .db("delete_carriers")
+}
+
 /// `node_ids` filtered to the files whose history the caller may see (`VisibleFiles`). A node
 /// with neither a live row nor a delete change is left out, whoever asks. The token's `paths`
 /// are the caller's to apply to the paths an answer shows.
@@ -337,16 +355,7 @@ pub async fn file_visibility(
         .copied()
         .filter(|id| !live_ids.contains(id))
         .collect();
-    let recorded: Vec<(NodeId, CarrierId, bool)> = if deleted.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_as(DELETE_CARRIERS_SQL)
-            .bind(tenant)
-            .bind(&deleted)
-            .fetch_all(&mut *conn)
-            .await
-            .db("delete_carriers")?
-    };
+    let recorded = delete_carriers(conn, tenant, &deleted).await?;
     let admin = matches!(readable, Readable::All);
     let mut visible: HashSet<NodeId> = live
         .into_iter()

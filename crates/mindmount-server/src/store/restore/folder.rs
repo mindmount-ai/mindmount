@@ -3,7 +3,8 @@
 //! deleted and moved-out files return and files the view does not have are deleted (each has
 //! a version, so nothing without one goes); in a folder not versioned now a file only returns
 //! to a free path. A link, an anchor, a folder or a file that may not be replaced on a path
-//! the view needs refuses the whole restore. Links and anchors are never touched. Content is
+//! the view needs refuses the whole restore. Links and anchors are never touched; a deleted folder
+//! with its own ACL can come back for the files it governed (`last_acl`). Content is
 //! reused (a version's manifest is copied, or its inline bytes are), so no S3 call runs.
 
 use std::collections::{BTreeMap, HashSet};
@@ -17,9 +18,11 @@ use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
 use super::RestoreAuditFields;
+use super::last_acl::{DeletedFolder, LastAcls, deleted_folders, folders_to_return};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, Readable, check_requested_path, paths_allow};
+use crate::store::acl::{grant, return_carrier_folder};
 use crate::store::at::{self, ViewFile, no_history};
 use crate::store::files::{DeletedFile, delete_file_locked};
 use crate::store::folder_versions::{AffectedFolders, FolderEnds, lock_folders, update_folders};
@@ -138,8 +141,20 @@ struct Plan<'a> {
     writes: Vec<(&'a ViewFile, &'a NodeRow)>,
     /// The carriers above the deleted files that have their own ACL.
     above_deletes: HashSet<CarrierId>,
-    /// Files whose path is free once the deletes ran, with the carrier there.
-    returns: Vec<(&'a ViewFile, CarrierId)>,
+    /// Files whose path is free once the deletes ran, with the deepest node above them that
+    /// stays, below the folder.
+    returns: Vec<(&'a ViewFile, Option<&'a NodeRow>)>,
+    /// The nodes at and below the folder that the restore does not delete.
+    staying: Vec<&'a NodeRow>,
+}
+
+/// Who gets access to what a restore brings back, decided before its first write.
+struct Granted {
+    last: LastAcls,
+    /// The deleted folders that come back with their ACL, in path order.
+    folders: Vec<DeletedFolder>,
+    /// The carrier above each of `Plan::returns`, once `folders` are back.
+    above: Vec<CarrierId>,
 }
 
 impl<'a> Plan<'a> {
@@ -185,15 +200,10 @@ impl<'a> Plan<'a> {
                 .filter_map(|above| by_path.get(above.as_str()).copied())
                 .collect()
         };
-        let carrier_above = |above: &[&NodeRow]| {
-            above
-                .last()
-                .map_or(folder.carrier_id, |node| node.carrier_id)
-        };
         let above_deletes = deletes
             .iter()
             .filter(|node| node.is_carrier())
-            .map(|node| carrier_above(&nodes_above(&node.path)))
+            .map(|node| carrier_of(folder, nodes_above(&node.path).last().copied()))
             .collect();
         let stays = |node: &&NodeRow| !deleted.contains(&node.id);
 
@@ -239,8 +249,9 @@ impl<'a> Plan<'a> {
                 taken.add(&shown, sees(node));
                 continue;
             }
-            returns.push((file, carrier_above(&above)));
+            returns.push((file, above.last().copied()));
         }
+        let staying = folder.node.iter().chain(live).filter(stays).collect();
         let plan = Self {
             folder,
             policies,
@@ -248,6 +259,7 @@ impl<'a> Plan<'a> {
             writes,
             above_deletes,
             returns,
+            staying,
         };
         Ok((plan, taken))
     }
@@ -280,7 +292,8 @@ impl<'a> Plan<'a> {
         let mut carriers: HashSet<CarrierId> = HashSet::new();
         carriers.extend(self.deletes.iter().map(|node| node.carrier_id));
         carriers.extend(self.writes.iter().map(|(_, node)| node.carrier_id));
-        carriers.extend(self.returns.iter().map(|(_, carrier)| *carrier));
+        let above = |(_, above): &(_, Option<&NodeRow>)| carrier_of(self.folder, *above);
+        carriers.extend(self.returns.iter().map(above));
         for carrier in carriers {
             let perm = access.perm(conn, carrier).await?;
             if !perm.read || !perm.write {
@@ -321,6 +334,10 @@ impl<'a> Plan<'a> {
         row_ids.dedup();
         let rows = locked_files(conn, tenant, &row_ids).await?;
         refuse_incoming_links(conn, op, &deleted, readable).await?;
+        // A source gone now, or one this restore deletes (a file moved inside the folder), comes
+        // back as itself; a live one elsewhere is copied.
+        let undelete = |id: NodeId| !rows.contains_key(&id) || deleted.contains(&id);
+        let granted = self.grant_access(conn, tenant, undelete).await?;
 
         let sources: Vec<ChangeId> = self
             .writes
@@ -359,20 +376,31 @@ impl<'a> Plan<'a> {
             last_change = last_change.max(Some(change));
             answer.deleted.push(resolved.requested);
         }
+        for folder in &granted.folders {
+            let entries = granted.last.entries(folder.id);
+            let live = self.staying_above(&folder.path);
+            let from = carrier_above(self.folder, &folder.path, live, &granted.folders);
+            let change =
+                return_carrier_folder(conn, op, folder.id, &folder.path, from, entries).await?;
+            last_change = last_change.max(Some(change));
+        }
         for (file, node) in &self.writes {
             let resolved = self.resolved_at(&file.path, Some((*node).clone()), node.carrier_id)?;
             let change = restore_one(conn, op, file, &resolved, None, &mut dropped).await?;
             last_change = last_change.max(Some(change));
             answer.written.push(resolved.requested);
         }
-        for (file, carrier) in &self.returns {
-            let resolved = self.resolved_at(&file.path, None, *carrier)?;
-            // A source gone now, or one this restore deleted (a file moved inside the
-            // folder), comes back as itself; a live one elsewhere is copied.
-            let undelete = !rows.contains_key(&file.node_id) || deleted.contains(&file.node_id);
-            let reinsert = undelete.then_some(file.node_id);
+        for ((file, _), above) in self.returns.iter().zip(&granted.above) {
+            let reinsert = undelete(file.node_id).then_some(file.node_id);
+            let own_acl = reinsert.and_then(|id| granted.last.own_acl(id, *above));
+            let own = file.node_id.as_carrier();
+            let carrier = if own_acl.is_some() { own } else { *above };
+            let resolved = self.resolved_at(&file.path, None, carrier)?;
             let change = restore_one(conn, op, file, &resolved, reinsert, &mut dropped).await?;
             last_change = last_change.max(Some(change));
+            if let Some(entries) = own_acl {
+                grant(conn, op, own, &file.path, *above, entries).await?;
+            }
             answer.returned.push(resolved.requested);
         }
         if let Some(change) = last_change {
@@ -383,6 +411,89 @@ impl<'a> Plan<'a> {
         answer.returned.sort();
         answer.deleted.sort();
         Ok(answer)
+    }
+
+    /// Decides who gets access to the files that come back as themselves (`undelete`): the folders
+    /// that return with their ACL and the carrier above each file. A file that would write such a
+    /// file's content into a different one, open to more people, takes the path (`Taken`).
+    async fn grant_access(
+        &self,
+        conn: &mut PgConnection,
+        tenant: TenantId,
+        undelete: impl Fn(NodeId) -> bool,
+    ) -> AppResult<Granted> {
+        let replaced: Vec<(&ViewFile, &NodeRow)> = self
+            .writes
+            .iter()
+            .copied()
+            .filter(|(file, node)| node.id != file.node_id && undelete(file.node_id))
+            .collect();
+        let returning = || {
+            self.returns
+                .iter()
+                .map(|(file, _)| *file)
+                .filter(|file| undelete(file.node_id))
+        };
+        let files: Vec<NodeId> = returning()
+            .chain(replaced.iter().map(|(file, _)| *file))
+            .map(|file| file.node_id)
+            .collect();
+        let deleting = self
+            .deletes
+            .iter()
+            .map(|node| (node.id, node.carrier_id))
+            .collect();
+        let mut last = LastAcls::of(conn, tenant, &files, &deleting).await?;
+
+        let inherited: Vec<(&FsPath, CarrierId)> = returning()
+            .filter_map(|file| Some((&file.path, last.inherited_from(file.node_id)?)))
+            .collect();
+        let mut carriers: Vec<CarrierId> = inherited.iter().map(|(_, carrier)| *carrier).collect();
+        carriers.sort();
+        carriers.dedup();
+        let gone = deleted_folders(conn, tenant, &carriers).await?;
+        let folders = folders_to_return(&self.folder.physical, gone, &inherited, &self.staying);
+        let above: Vec<CarrierId> = self
+            .returns
+            .iter()
+            .map(|(file, above)| carrier_above(self.folder, &file.path, *above, &folders))
+            .collect();
+
+        let placed = self
+            .returns
+            .iter()
+            .zip(&above)
+            .map(|((file, _), above)| (file.node_id, *above))
+            .filter(|(file, _)| undelete(*file))
+            .chain(
+                replaced
+                    .iter()
+                    .map(|(file, node)| (file.node_id, node.carrier_id)),
+            );
+        let returned = folders.iter().map(|folder| folder.id);
+        last.load_entries(conn, tenant, placed, returned).await?;
+
+        let mut taken = Taken::default();
+        for (file, node) in replaced {
+            if last.opens(file.node_id, node.carrier_id) {
+                taken.add(&shown_at(self.folder, &file.path)?, true);
+            }
+        }
+        taken.refuse()?;
+        Ok(Granted {
+            last,
+            folders,
+            above,
+        })
+    }
+
+    /// The deepest node that stays at or above `path`, from the restored folder down.
+    fn staying_above(&self, path: &FsPath) -> Option<&'a NodeRow> {
+        self.staying
+            .iter()
+            .copied()
+            .filter(|node| path.is_same_or_descendant_of(&node.path))
+            .max_by_key(|node| node.path.as_str().len())
     }
 
     /// The route to a file of the folder at `physical`, as a single-file write would resolve
@@ -402,6 +513,34 @@ impl<'a> Plan<'a> {
             history: self.policies.at(physical),
             policies: self.policies.clone(),
         })
+    }
+}
+
+/// The carrier that the deepest live node above a path gives it, or the folder's when no node
+/// is between them.
+fn carrier_of(folder: &Resolved, above: Option<&NodeRow>) -> CarrierId {
+    above.map_or(folder.carrier_id, |node| node.carrier_id)
+}
+
+/// The carrier above `path` once `returning` are back: the deepest of them above it, unless
+/// `live`, the deepest live node above it, is deeper. Every node below a returning folder has a
+/// carrier below that folder (`folders_to_return`), so the deeper of the two decides.
+fn carrier_above(
+    folder: &Resolved,
+    path: &FsPath,
+    live: Option<&NodeRow>,
+    returning: &[DeletedFolder],
+) -> CarrierId {
+    let back = returning
+        .iter()
+        .filter(|back| back.path != *path && path.is_same_or_descendant_of(&back.path))
+        .max_by_key(|back| back.path.as_str().len());
+    match (back, live) {
+        (Some(back), Some(node)) if node.path.is_same_or_descendant_of(&back.path) => {
+            node.carrier_id
+        }
+        (Some(back), _) => back.id,
+        (None, live) => carrier_of(folder, live),
     }
 }
 

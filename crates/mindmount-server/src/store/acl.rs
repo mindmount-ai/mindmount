@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use mindmount_proto::api::{AclEntry, AclResponse, PrincipalType, ReadableIdsResponse};
-use mindmount_proto::ids::{CarrierId, NodeId};
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use serde::Serialize;
@@ -101,16 +101,8 @@ pub async fn make_carrier_locked(
             (node.id.as_carrier(), node.carrier_id, false)
         }
         None => {
-            let anchor: NodeId = sqlx::query_scalar(
-                "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
-                 VALUES ($1, $2, $3, 'dir', $2, $4, $4) RETURNING id",
-            )
-            .bind(tenant)
-            .bind(NodeId::new_v4())
-            .bind(resolved.physical.as_str())
-            .bind(principal)
-            .fetch_one(&mut *conn)
-            .await.db("make_carrier_locked")?;
+            let anchor = NodeId::new_v4();
+            insert_carrier_folder(conn, tenant, anchor, &resolved.physical, principal).await?;
             (anchor.as_carrier(), resolved.carrier_id, true)
         }
     };
@@ -287,6 +279,91 @@ struct AclAuditFields<'a> {
 
 impl AuditFields for AclAuditFields<'_> {}
 
+/// Gives the carrier at `physical` these `entries`, and records them with the carrier `from` that
+/// governed the path before.
+pub(crate) async fn grant(
+    conn: &mut PgConnection,
+    op: &Operation,
+    carrier: CarrierId,
+    physical: &FsPath,
+    from: CarrierId,
+    entries: &[AclEntry],
+) -> AppResult<ChangeId> {
+    replace_entries(conn, op.tenant, carrier, entries, &op.ctx.principal).await?;
+    record_change(
+        conn,
+        op.tenant,
+        &acl_audit_context(&op.ctx, entries)?,
+        &ChangeRecord::acl(
+            carrier.node(),
+            physical,
+            CarrierChange { from, to: carrier },
+        ),
+    )
+    .await
+}
+
+/// Puts back the deleted folder `carrier` at `physical` with its own ACL, audited as a folder that
+/// `set_acl` creates. The caller holds the path locks, nothing is at `physical`, and no node below
+/// it inherits from `from`, the carrier above.
+pub(crate) async fn return_carrier_folder(
+    conn: &mut PgConnection,
+    op: &Operation,
+    carrier: CarrierId,
+    physical: &FsPath,
+    from: CarrierId,
+    entries: &[AclEntry],
+) -> AppResult<ChangeId> {
+    insert_carrier_folder(conn, op.tenant, carrier.node(), physical, &op.ctx.principal).await?;
+    audit_created_for_acl(conn, op, carrier, physical).await?;
+    grant(conn, op, carrier, physical, from, entries).await
+}
+
+/// The `policy` row of a folder created only to carry an ACL.
+async fn audit_created_for_acl(
+    conn: &mut PgConnection,
+    op: &Operation,
+    carrier: CarrierId,
+    physical: &FsPath,
+) -> AppResult<ChangeId> {
+    let anchor = AnchorRecord {
+        anchor_id: carrier.node(),
+        physical,
+        carrier_id: carrier,
+        old_carrier_id: None,
+    };
+    audit_policy(
+        conn,
+        op.tenant,
+        &op.ctx,
+        &anchor,
+        AnchorChange::CreatedForAcl,
+    )
+    .await
+}
+
+/// A folder's row that is its own carrier.
+async fn insert_carrier_folder(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: NodeId,
+    physical: &FsPath,
+    principal: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+         VALUES ($1, $2, $3, 'dir', $2, $4, $4)",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(physical.as_str())
+    .bind(principal)
+    .execute(&mut *conn)
+    .await
+    .db("insert_carrier_folder")?;
+    Ok(())
+}
+
 /// Replaces the explicit entries at `path`, making it a carrier first if it is not one.
 /// The caller must hold `fs:admin` and have passed `check_requested_path`.
 pub async fn set_acl(
@@ -313,37 +390,13 @@ pub async fn set_acl(
                     anchor_created,
                 } = make_carrier_locked(tx, op.tenant, resolved, &op.ctx.principal).await?;
                 if anchor_created {
-                    let change_id = audit_policy(
-                        tx,
-                        op.tenant,
-                        &op.ctx,
-                        &AnchorRecord {
-                            anchor_id: carrier_id.node(),
-                            physical: &resolved.physical,
-                            carrier_id,
-                            old_carrier_id: None,
-                        },
-                        AnchorChange::CreatedForAcl,
-                    )
-                    .await?;
+                    let change_id =
+                        audit_created_for_acl(tx, op, carrier_id, &resolved.physical).await?;
                     let folders = affected_folders(resolved, &[&resolved.physical]);
                     lock_and_update_folders(tx, op.tenant, change_id, &folders).await?;
                 }
-                replace_entries(tx, op.tenant, carrier_id, entries, &op.ctx.principal).await?;
-                record_change(
-                    tx,
-                    op.tenant,
-                    &acl_audit_context(&op.ctx, entries)?,
-                    &ChangeRecord::acl(
-                        carrier_id.node(),
-                        &resolved.physical,
-                        CarrierChange {
-                            from: resolved.carrier_id,
-                            to: carrier_id,
-                        },
-                    ),
-                )
-                .await?;
+                let from = resolved.carrier_id;
+                grant(tx, op, carrier_id, &resolved.physical, from, entries).await?;
                 Ok(AclResponse {
                     path: path.clone(),
                     carrier_path: resolved.physical.clone(),
