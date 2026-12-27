@@ -110,8 +110,9 @@ every file in `a`, but she cannot move or delete `a`. Admins are not limited.
 
 A file's own ACL survives a save by rename. If only Alice can read `/wide/secret.md` in a folder
 everyone reads, and her editor writes a temp file and renames it over `secret.md`, still only
-Alice can read it. If the temp file has its own ACL too, the replaced file's ACL wins. Replacing
-such a file needs write access on its folder as well as on the file.
+Alice can read it, also when the temp file has its own ACL. If only the renamed file has its own
+ACL, the replaced file takes it: content that was private stays private, and people who could read
+the replaced file no longer can.
 
 Until the rename, the temp file has the folder's ACL, so everyone who reads `/wide` can read the
 new content for that time, or for longer if the editor stops before the rename. Keep secret files

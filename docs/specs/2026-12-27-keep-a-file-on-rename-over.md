@@ -1,6 +1,6 @@
 # Keep a file when another is renamed over it
 
-Status: draft, reviewed. Follows `2026-12-27-parent-write-and-kept-permissions.md` and replaces its
+**Status:** approved by the owner on 2026-12-27, and built. Follows `2026-12-27-parent-write-and-kept-permissions.md` and replaces its
 rule 2.
 
 ## Problem
@@ -25,6 +25,7 @@ Programs see no difference: one that still has the temp file open goes on readin
 ### Not in scope
 
 - Saves that replace nothing: rename `f` to a backup name (or delete it), then create a new `f`.
+  Some editors do this, vim among them in some setups.
 - Telling an editor's save from `mv draft.md report.md`. The server cannot, so the rule covers both.
 - Joining version lists that earlier renames already split.
 - Folder moves, and moves to a free name. They stay as they are.
@@ -57,13 +58,14 @@ save by rename, or `rm report.md`, would fail the same way.
 So the server accepts either ETag for `report.md`: its own, or the last one of the temp file. Both
 name the same bytes.
 
-- It is stored on the row of `report.md`: the temp file's id and version, and the version of
-  `report.md` that took the content. It counts only while `report.md` is still at that version. So
+- It is stored on the row of `report.md`, with the version of `report.md` that took the content. It counts only while `report.md` is still at that version. So
   the next write ends it, and no writer has to remember to clear it.
 - It counts wherever the server compares a tag with the current version: `If-Match` on reads,
   writes, deltas and deletes, `If-None-Match` on reads, a move's `target_if_match`, a copy's source
   tag, and the same fields in a batch and a file restore. One function does the comparison for all.
 - Answers always carry the file's own ETag.
+- It is a list, for a chain: `a` is renamed over `b`, then `b` over `c`, and a program still has `a`
+  open. `c` then accepts the last ETags of both. At most 8 are kept, the newest first.
 - Lost updates are still caught. Once anyone else saves `report.md`, the temp file's ETag fails with
   `412`, like any old one.
 
@@ -111,7 +113,7 @@ One small change, for speed. Nothing else in the mount needs to know.
 
 After the rename, the mount's cached copy is stored under the temp file's id and version. At the next
 open it asks "changed since this ETag?". The server knows the ETag and answers `304 Not Modified`, so
-nothing is downloaded. The change: the mount then keeps the copy under the new version too, so later
+nothing is downloaded. The change: the mount then keeps the copy under the new version, so later
 opens send no request, as today. If this fails, the cost is one request.
 
 **Handles on the replaced file** keep reading its old content, as today. A large file that is not in
@@ -141,7 +143,7 @@ the cache fails with `ESTALE`, also as today.
 
 ## Migration and upgrade
 
-A new migration adds three nullable columns to `nodes`. Existing rows need no change.
+A new migration adds two nullable columns to `nodes`. Existing rows need no change.
 
 Server and mounts can be upgraded in any order. An old mount works: the server accepts the ETags it
 sends. It only sends one small request more when it opens such a file. Going back to an old server is
@@ -161,7 +163,7 @@ safe as well: it ignores the columns, and renames work as before.
 ## Costs
 
 - A small file's content (up to the inline limit) is copied inside Postgres on each such rename.
-- Two ETags are good for one file for a while. The API guide says so.
+- More than one ETag is good for a file for a while. The API guide says so.
 
 ## Tests
 
@@ -191,7 +193,10 @@ Mount, on FUSE core and NFS:
 - Another mount stops listing a deleted file that had its own ACL, after a rename and after a plain
   delete.
 
-Real mount: `mkstemp` + `os.replace`, `sed -i` and a vim save keep the id and add a version.
+- A program that writes on after two such renames in a chain.
+
+Real mount, FUSE and NFS: a save through a temp file keeps the id; writing on after the rename; more
+saves and a delete with no read between.
 
 ## What goes away
 

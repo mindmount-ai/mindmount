@@ -210,10 +210,11 @@ How it behaves:
   mount reloads its token fails the batch's files the same way, with the error a single save
   would get: they are sent again only once written again. After the last close, unsaved
   written data that was never queued is discarded and listed in `/.mindmount/errors`.
-- A file renamed over one with its own ACL keeps the replaced file's ACL, so an editor that saves
-  through a temp file does not change who can read the file. Until the rename, the temp file has the
+- Renaming a file over another is a save of the file it replaces, so an editor that saves through a
+  temp file keeps the file's history, links and ACL. Until the rename, the temp file has the
   folder's ACL. A program that first renames the old
-  file to a backup name, or deletes it, loses the ACL: the new file takes its folder's. For files
+  file to a backup name, or deletes it, makes a new file: its history starts again, and it has its
+  folder's ACL. For files
   such a program writes, set the ACL on the folder.
 - A save or create inside a folder being renamed waits for the rename and lands under the
   new name.

@@ -783,7 +783,10 @@ on the same mount later read version 8, A's save succeeds against version 8.
 ### Rename
 
 - `rename` onto an existing file is a server move with `overwrite: true` and
-  `target_if_match` set to the target's base ETag.
+  `target_if_match` set to the target's base ETag. The server keeps the target's node and takes
+  the source's content, and it accepts the source's last ETag for the target until the next save.
+  So open handles, unsaved writes, ranged reads and base ETags go on with what they have. The next
+  open revalidates the cached copy (`304`) and keeps it under the target's version.
 - `rename` to a name believed free uses `overwrite: false`; if someone created it in the
   meantime the move fails and the mount returns `ESTALE`.
 - A folder rename is a folder move. Renaming a folder that is, or contains, a folder with its own

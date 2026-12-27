@@ -232,6 +232,8 @@ CREATE TABLE nodes (
     content_bytes  BYTEA COMPRESSION lz4,   -- file: original bytes of a small binary file
     chunk_ids      UUID[],            -- file over the inline limit: its chunk ids in order, with content_blocks its manifest
     content_blocks BYTEA,             -- file in S3: its block hashes, 32 bytes per chunk
+    moved_in_tags  TEXT[],            -- file: the tags of files moved over it (see "Version tags")
+    moved_in_version BIGINT,          -- the version at which they count
     content_hash   BYTEA,             -- file: the content hash, inline or in S3
     size_bytes     BIGINT,            -- file: exact byte size
     media_type     TEXT,
@@ -496,8 +498,8 @@ tests cover each one:
    entries. When the folder is, or contains, a folder with its own ACL, the writer also needs
    write access on the carrier that governs the folder's parent, so write access inside a
    folder is not enough to take away the folder an admin set up. One operation of a writer does
-   change entries: a file moved over one with its own ACL takes over that file's entries, which
-   leaves the ACL of the path as the admin set it.
+   change entries: a file with its own ACL that is moved over one without gives it a copy of its
+   entries, so content an admin kept private does not become readable.
 5. Every file has exactly one of inline content (`content_text` or `content_bytes`) or a
    manifest (`chunk_ids`), plus `content_hash` and `size_bytes`.
 6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
@@ -534,6 +536,10 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
     `If-None-Match: *` (create only), never both; any other `If-None-Match` is `400`.
   - Reads accept `If-None-Match` with one tag, a list, weak tags or `*`, and return `304` when
     any names the current version.
+  - After a file is moved over another, the moved file's last tag names the replaced file's
+    content too, until that file's next write. Every place that takes a tag accepts it
+    (`nodes.moved_in_tags`, counted only while `version` is `moved_in_version`; at most 8 tags,
+    for a chain of moves). Answers always carry the file's own tag.
 - **Request headers:**
   - `X-Mindmount-Metadata`: base64 of UTF-8 JSON, at most 4 KB. Stored in `nodes.metadata`.
     Larger metadata goes through `PATCH /v1/metadata`.
@@ -968,22 +974,22 @@ upload.
   - an existing destination, unless `overwrite` is set (file onto file only);
   - a folder move whose rebased descendant paths would exceed the path limits;
   - a move that would leave a link targeting one of its own ancestors.
-- **Overwrite** replaces the destination like a Unix rename: the destination file is
-  deleted. If it was its own carrier, the moved file becomes its own carrier with a copy of its
-  entries (`granted_by` and `created_at` included), in place of any the moved file had, and the
-  caller also needs write access on the destination folder's carrier. So a save by rename does
-  not change who can read or write the path. Otherwise the moved file takes the destination
-  folder's carrier, unless it is its own carrier.
+- **Overwrite** is a save of the destination file, since many programs save by renaming a temp
+  file over the old one. The destination keeps its node (id, versions, links, metadata, external
+  key, ACL) and takes the moved file's content, by reference when it is in S3, and its media type;
+  the moved file is deleted. The caller needs write access on both files. When only the moved file
+  is its own carrier, the destination becomes one with a copy of its entries. Design:
+  `docs/specs/2026-12-27-keep-a-file-on-rename-over.md`.
 - **Links** reference targets by ID, so links into the moved subtree keep working.
 - **Locks:** exclusive advisory locks on the physical `from` and `to`, shared locks on
   their ancestors, then resolve again under the locks as in "Writes". Writes inside the
   folder hold a shared lock on it as an ancestor, so a move and a concurrent write to the
   same folder are serialized.
 - **Audit:** one `move` row per moved node, sharing an `operation_id`, recording both the
-  new carrier (`acl_node_id`) and the old one (`old_acl_node_id`). When the moved file keeps a
-  replaced file's ACL, the row's context is `{"acl_kept_from": "<replaced node id>"}`, and if the
-  moved file had its own ACL, an `acl` row at its old path comes first with its new entries. In a folder whose history is
-  on, a move also makes a move version per moved file.
+  new carrier (`acl_node_id`) and the old one (`old_acl_node_id`). In a folder whose history is
+  on, a move also makes a move version per moved file. A move over a file writes no `move` row: it
+  writes a `write` row for the destination and a `delete` row for the moved file (with an `acl` row
+  first when the destination takes its entries), and versions as a save and a delete do.
 
 ### Delete
 
