@@ -113,8 +113,12 @@ everyone reads, and her editor writes a temp file and renames it over `secret.md
 Alice can read it. If the temp file has its own ACL too, the replaced file's ACL wins. Replacing
 such a file needs write access on its folder as well as on the file.
 
-A top-level folder is protected this way only when the root is closed, because the default root
-lets everyone write. Before you rely on the ACL of a folder such as `/team`, close the root:
+Until the rename, the temp file has the folder's ACL, so everyone who reads `/wide` can read the
+new content for that time, or for longer if the editor stops before the rename. Keep secret files
+in a folder with its own ACL.
+
+A top-level folder is protected from being moved or deleted only when the root is closed, because
+the default root lets everyone write. Before you rely on the ACL of a folder such as `/team`, close the root:
 
 ```bash
 mindmount acl set /      # no entries: admins only

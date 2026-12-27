@@ -126,6 +126,12 @@ the same one: the carrier of the moved or deleted folder's parent.
   entries over but cannot choose them. The invariant's text gets this exception.
 - **Old versions** of the replaced file stay visible to admins only, as today: they belong to a
   file whose carrier is gone. A later spec on keeping the id solves it.
+- **A folder restore** by a caller who is not an admin can delete such a file. Alice saves
+  `/wide/f` by rename, then restores `/wide` to a moment before the save. She cannot see the old
+  `f`, so the restore treats the new one as not there then and deletes it. Today it does so too,
+  but the new file has the folder's ACL and Alice can restore it; with its own ACL kept, only an
+  admin can. Keeping the file's id on a save by rename removes the cause, so that design must
+  cover this case.
 - **The mount** needs no change: it already saves by rename through this route.
 
 ### Approaches
