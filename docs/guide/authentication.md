@@ -108,6 +108,11 @@ Moving or deleting a folder that has its own ACL, or holds one that has, needs w
 folder above it too. If Alice can write in `/projects/a` but not in `/projects`, she can change
 every file in `a`, but she cannot move or delete `a`. Admins are not limited.
 
+A file's own ACL survives a save by rename. If only Alice can read `/wide/secret.md` in a folder
+everyone reads, and her editor writes a temp file and renames it over `secret.md`, still only
+Alice can read it. If the temp file has its own ACL too, the replaced file's ACL wins. Replacing
+such a file needs write access on its folder as well as on the file.
+
 A top-level folder is protected this way only when the root is closed, because the default root
 lets everyone write. Before you rely on the ACL of a folder such as `/team`, close the root:
 

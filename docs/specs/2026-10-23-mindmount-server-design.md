@@ -495,7 +495,9 @@ tests cover each one:
    because a link grants nothing beyond its target's ACL and a moved carrier keeps its
    entries. When the folder is, or contains, a folder with its own ACL, the writer also needs
    write access on the carrier that governs the folder's parent, so write access inside a
-   folder is not enough to take away the folder an admin set up.
+   folder is not enough to take away the folder an admin set up. One operation of a writer does
+   change entries: a file moved over one with its own ACL takes over that file's entries, which
+   leaves the ACL of the path as the admin set it.
 5. Every file has exactly one of inline content (`content_text` or `content_bytes`) or a
    manifest (`chunk_ids`), plus `content_hash` and `size_bytes`.
 6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
@@ -967,15 +969,20 @@ upload.
   - a folder move whose rebased descendant paths would exceed the path limits;
   - a move that would leave a link targeting one of its own ancestors.
 - **Overwrite** replaces the destination like a Unix rename: the destination file is
-  deleted, and its ACL goes with it if it was its own carrier. The moved file then takes
-  the destination folder's carrier, unless it is its own carrier.
+  deleted. If it was its own carrier, the moved file becomes its own carrier with a copy of its
+  entries (`granted_by` and `created_at` included), in place of any the moved file had, and the
+  caller also needs write access on the destination folder's carrier. So a save by rename does
+  not change who can read or write the path. Otherwise the moved file takes the destination
+  folder's carrier, unless it is its own carrier.
 - **Links** reference targets by ID, so links into the moved subtree keep working.
 - **Locks:** exclusive advisory locks on the physical `from` and `to`, shared locks on
   their ancestors, then resolve again under the locks as in "Writes". Writes inside the
   folder hold a shared lock on it as an ancestor, so a move and a concurrent write to the
   same folder are serialized.
 - **Audit:** one `move` row per moved node, sharing an `operation_id`, recording both the
-  new carrier (`acl_node_id`) and the old one (`old_acl_node_id`). In a folder whose history is
+  new carrier (`acl_node_id`) and the old one (`old_acl_node_id`). When the moved file keeps a
+  replaced file's ACL, the row's context is `{"acl_kept_from": "<replaced node id>"}`, and if the
+  moved file had its own ACL, an `acl` row at its old path comes first with its new entries. In a folder whose history is
   on, a move also makes a move version per moved file.
 
 ### Delete
