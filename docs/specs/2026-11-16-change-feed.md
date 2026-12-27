@@ -970,7 +970,12 @@ listing and every record in it.
 
 **Kernel** (note decision 6). The kernel timeouts stay at 1 s. For a line that changes what the
 mount holds, the feed task calls `inval_entry(parent inode, name)` and `inval_inode(inode)`
-when the mount has those inodes. `KernelNotifier` gains `inval_entry` (`notify.rs`). The feed
+when the mount has those inodes. A name that still leads to the same folder is not dropped, only the
+folder's attributes: Linux tells every program standing in a folder whose name was dropped that it
+was deleted, and `git` then fails with "unable to get current working directory". That covers the
+mount's own folder once its first file is saved, or its last one deleted while the mount keeps it. A
+folder deleted elsewhere is dropped, and so is a name whose last lookup answered "not found", so one
+made again shows at once. `KernelNotifier` gains `inval_entry` (`notify.rs`). The feed
 task never holds a mount lock or waits for a FUSE request while it calls the kernel: the
 kernel takes the folder's lock for `inval_entry`, and a FUSE request in that folder may be
 waiting on the mount.

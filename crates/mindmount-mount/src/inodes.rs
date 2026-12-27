@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant, SystemTime};
 
 use mindmount_proto::path::FsPath;
+use mindmount_proto::types::NodeKind;
 
 use crate::attr::{Attr, FIRST_DYNAMIC_INO, Ino, Kind, ROOT_INO};
 
@@ -39,6 +40,9 @@ pub struct Inode {
     /// and server while its first file's save is queued: without this its time would jump
     /// at an unrelated moment (spec "Times of a pending change").
     pub changed_here: Option<SystemTime>,
+    /// The last lookup of the path answered "not found", which the kernel may remember: a
+    /// folder deleted elsewhere keeps its inode here.
+    pub answered_absent: bool,
 }
 
 /// Inode numbers ↔ server paths. Inodes live for the mount's lifetime (`forget` is
@@ -80,6 +84,7 @@ impl InodeTable {
                 last_attr: None,
                 names_known_until: None,
                 changed_here: None,
+                answered_absent: false,
             },
         );
         table
@@ -205,6 +210,7 @@ impl InodeTable {
                 last_attr: None,
                 names_known_until: None,
                 changed_here: None,
+                answered_absent: false,
             },
         );
         ino
@@ -215,6 +221,7 @@ impl InodeTable {
         if let Some(inode) = self.by_ino.get_mut(&ino) {
             inode.origin = origin;
             inode.orphaned = false;
+            inode.answered_absent = false;
         }
         self.local.insert(path.clone());
         ino
@@ -306,6 +313,32 @@ impl InodeTable {
     #[cfg(test)]
     fn is_noted_emptied(&self, folder: &FsPath) -> bool {
         self.emptied_by_this_mount.contains(folder)
+    }
+
+    /// Notes what a lookup of `path` answered.
+    pub fn note_answer(&mut self, path: &FsPath, found: bool) {
+        if let Some(ino) = self.by_path.get(path)
+            && let Some(inode) = self.by_ino.get_mut(ino)
+        {
+            inode.answered_absent = !found;
+        }
+    }
+
+    /// Whether the kernel's name for `path` still leads to the folder this mount has there,
+    /// after the server reported `on_server` at it (`None`: nothing). It does for a folder the
+    /// server has, and for one only this mount has or keeps because it emptied it.
+    pub fn still_names_folder(&self, path: &FsPath, on_server: Option<NodeKind>) -> bool {
+        let Some(inode) = self.get_at(path) else {
+            return false;
+        };
+        if inode.kind != Kind::Dir || inode.answered_absent {
+            return false;
+        }
+        inode.origin != Origin::Server
+            || match on_server {
+                Some(kind) => kind == NodeKind::Dir,
+                None => self.emptied_by_this_mount.contains(path),
+            }
     }
 
     /// Drops the note on `folder`; returns whether there was one.

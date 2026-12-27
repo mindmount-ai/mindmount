@@ -149,7 +149,7 @@ impl MountCore {
                 }
             }
         }
-        self.kernel_calls_for(path)
+        self.kernel_calls_for(path, meta)
     }
 
     /// `ended`: everything cached at and below `folder` goes, the folder's own entry too (a
@@ -160,11 +160,16 @@ impl MountCore {
         self.inner.prefetcher.drop_folder(folder, true);
     }
 
-    /// The kernel's name for `path` and its inode's attributes, when this mount has them.
-    fn kernel_calls_for(&self, path: &FsPath) -> Vec<KernelCall> {
+    /// The kernel's name for `path` and its inode's attributes, when this mount has them. A
+    /// name that still leads to the same folder stays: once it is dropped, Linux tells every
+    /// program standing in the folder that it was deleted.
+    fn kernel_calls_for(&self, path: &FsPath, meta: Option<&EntryMeta>) -> Vec<KernelCall> {
         let inodes = self.inner.inodes.lock();
         let mut calls = Vec::new();
-        if let Some(parent) = path.parent().and_then(|parent| inodes.find(&parent)) {
+        let on_server = meta.map(|meta| meta.kind);
+        if !inodes.still_names_folder(path, on_server)
+            && let Some(parent) = path.parent().and_then(|parent| inodes.find(&parent))
+        {
             calls.push(KernelCall::Entry {
                 parent,
                 name: OsString::from(path.name()),

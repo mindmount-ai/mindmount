@@ -99,6 +99,32 @@ def test_mkstemp_fchmod_replace(folder):
     assert sorted(os.listdir(directory)) == ["report.txt"]
 
 
+# Longer than the change feed takes to report a change back to the mount that made it.
+FEED_ROUND_TRIP_SECONDS = 2
+
+
+def test_a_folder_filled_and_emptied_stays_the_working_directory(folder):
+    put(f"{folder}/seed", "x")
+    os.listdir(f"{MOUNT_A}{folder}")  # the mount subscribes the parent
+    time.sleep(PAST_FRESHNESS_SECONDS)
+    made = f"{MOUNT_A}{folder}/made"
+    script = f"""
+        stands() {{
+            sleep {FEED_ROUND_TRIP_SECONDS}
+            [ "$(readlink /proc/$$/cwd)" = {made} ] || {{ echo "lost $1"; exit 1; }}
+        }}
+        mkdir {made} && cd {made} || exit 1
+        echo x > a; stands "after the first file"
+        rm a; stands "after the last file"
+        echo y > b; stands "after a file again"
+        git init -q . && git -c user.name=a -c user.email=a@example.com commit -q --allow-empty -m one
+    """
+    environment = os.environ | {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
+                                "GIT_CONFIG_VALUE_0": "*"}
+    done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=environment)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
 def test_a_file_renamed_over_another_is_written_on(folder):
     put(f"{folder}/log.txt", "old")
     kept = node_id(f"{folder}/log.txt")
