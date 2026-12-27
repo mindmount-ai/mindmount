@@ -1,7 +1,8 @@
 # A restore brings the ACL back, and removing a file needs its folder: design
 
-**Status:** both rules agreed with the owner on 2026-12-27; how they apply to private folders was
-settled in review. Code facts are from `main` at `701a9f0`. One PR, rule 2 first.
+**Status:** both rules agreed with the owner on 2026-12-27. How rule 1 treats a folder path that is in
+use (the example's last row) is this design's default, for the owner to confirm in the PR. Code facts
+are from `main` at `701a9f0`. One PR, rule 2 first.
 
 A **carrier** is a file or folder with its own ACL; everything else takes the ACL of the nearest
 carrier above it (`docs/glossary.md`).
@@ -21,8 +22,8 @@ Throwaway tests on `main` showed both problems.
 
 ## Goals
 
-- A restore that brings a deleted file back never lets more people read it than its last ACL did,
-  unless an admin has since set another ACL there, or the caller names another place for it.
+- A restore that brings a deleted file back gives nobody access that the file's last ACL did not give,
+  unless the caller names another place for it.
 - Removing a name from a folder needs write access on that folder, for files as for folders.
 
 ## Not in this design
@@ -53,67 +54,75 @@ file that was not there then. Nothing is left in the way, so the folder's ACL co
 
 ### The rule
 
-Take the carrier `C` that governed the file when it was deleted.
+The file's **last ACL** is the one that governed it when it was deleted: its own, or that of the carrier
+it inherited from.
 
-1. **`C` was the file itself.** The file comes back with its own ACL, also with `--to`, as `mv`
-   keeps it.
-2. **The caller names another path (`--to`)** and the file inherited: it takes the ACL of the
-   destination, as `mv` does.
-3. **`C` is still a carrier above the path.** The file inherits from the nearest carrier, as today.
-   If an admin set an ACL between `C` and the file since, that one counts.
-4. **`C` is gone, and an admin has set an ACL at its old path or between it and the file.** That ACL
-   counts, as when a file is moved over an existing one.
-5. **`C` is gone, and this restores a folder at or above its old path.** The folder comes back as a
-   carrier with its ACL and its node id, if no node is at its path and no node below it would change
-   carrier. The file inherits from it. (Two gone carriers of one path: the later one comes back.)
-6. **Anything else:** the file comes back with an ACL of its own, a copy of `C`'s. This covers one
-   file restored alone, a folder path in use, `C` moved away or no longer a carrier, and a file
-   whose restore path `C` never covered (`/pub/f` moved to `/priv/f`, deleted, restored at `/pub/f`).
+1. **It had its own ACL:** it gets that back, also with `--to`, as `mv` keeps it.
+2. **It inherited, and the caller names another path (`--to`):** it takes the ACL of the destination, as
+   with `mv`.
+3. **It inherited otherwise:** it inherits again if the carrier above it now is the same one, or grants
+   nothing the last ACL did not. If not, it comes back with a copy of its last ACL as its own.
 
-Case 6 is the safe default: nobody's other files change, nothing is refused, and the worst result is
-an ACL an admin removes with one command. A later change to the folder's ACL does not reach such a
-file.
+Before 3 is decided, a **folder restore brings back the carrier folders** its files need: a folder with
+its own ACL that was deleted, that governed a file coming back below it, and that lies at or below the
+restored folder. It returns with its ACL and its node id, unless its path is in use or a node below it
+would change carrier. Of two such folders at one path, the later one returns.
 
-**Alternatives.** *Only case 6*, never making a folder again: simplest, but a restored private folder
-would publish new files put in it. *Refusing when the path is in use*: the advice would be to
-restore elsewhere, which can publish the file. *Remaking the folder for a single file too*: the path
-lock covers only the file, so a save beside it at the same moment could keep the old carrier and
-stay public. A folder restore already holds the lock on everything below it.
+"Grants nothing the last ACL did not" compares entries: each entry of the carrier above must be covered
+by one of the last ACL, for the same principal or for `tenant:*`, with at least the same rights. It is
+strict: when unsure the file gets the copy. So:
+
+| Only Alice read `/priv/f`; now | `f` comes back |
+|---|---|
+| `/priv` still has its ACL | inheriting, as today |
+| an admin opened `/priv` to Bob | inheriting: the same carrier |
+| `/priv` was made again, open to everyone, by anyone | with a copy of the old ACL |
+| `/priv` was made again and closed to Alice too | inheriting: the new ACL is tighter |
+| `/priv` was moved, or lost its ACL | with a copy of the old ACL |
+| `f` was last in `/priv`, and is restored to `/pub/f`, where it was before | with a copy of `/priv`'s ACL |
+
+A copy has a cost: later changes to the folder's ACL do not reach that file, and a folder restore can
+make up to one per file (1,000). To get the folder's ACL back instead, move what is at the path away and
+restore the folder. The file-history guide says so.
+
+**Alternatives.** *Only copies*, never bringing a folder back: new files in a restored private folder
+would be public. *Refusing when the path is in use*: the way out would be to restore elsewhere, which can
+publish the file. *Bringing the folder back for a single file too*: the path lock covers only the file, so
+a save beside it at the same moment could keep the old carrier. A folder restore holds the lock on
+everything below it. *Deciding by which ACL was set when, and where*: four leaks were found in review.
 
 ### Which entries
 
-- A carrier's **last** entries: its current ones while it is a carrier, else those of its newest
-  `acl` row in the change log. Not those at the moment being restored: that could give access back to
-  someone removed since. `granted_by` is kept.
-- The log has what this needs and is never pruned, so files deleted before the upgrade are covered
-  and there is no migration. Every `delete` row records the carrier, and every `PUT /v1/acl` writes
-  an `acl` row with the full list. Rows that *remove* an ACL also hold an empty list, so only rows
-  whose carrier is the node itself count.
-- **No such row:** an empty ACL, admins only. This is for files and folders alike.
+- A carrier's entries now while it is one, else those of its newest `acl` row in the change log, which
+  is never pruned: so files deleted before the upgrade are covered, and there is no migration. Not the
+  entries at the moment being restored: that could give access back to someone removed since.
+- Every `PUT /v1/acl` writes an `acl` row with the full list. Rows that *remove* an ACL hold an empty
+  list too, so only rows whose carrier is the node itself count.
+- **No such row:** an empty ACL, admins only.
 
-A deleted file is matched to `C` by its newest `delete` row. A file that the restore itself deletes
-and puts back at an older path (it was moved inside the folder) is matched to its carrier now.
+A deleted file's carrier is on its newest `delete` row. For a file that the restore itself deletes and
+puts back at an older path (it was moved inside the folder) it is the carrier it has now.
 
 ### A different file at the path
 
-A folder restore writes an old version over the file that is there now. If that file is not the
-deleted one, inherits its ACL, and the deleted one would come back with an ACL of its own (cases 1
-and 6), the path counts as taken and the restore is refused with `409 already_exists`, as for any
-taken path. Otherwise Alice's text would land in Bob's public file. A single-file restore already
-refuses this without `--overwrite`; with it, the file there keeps its ACL.
+A folder restore writes an old version over the file that is there now. When that is not the file that
+was deleted, the old text gets the ACL of the file there. So the same comparison applies: if that ACL
+grants something the deleted file's last ACL did not, the path counts as taken and the restore is refused
+with `409 already_exists`, as for any taken path. A single-file restore already refuses a different file
+without `--overwrite`; with it, the file there keeps its ACL.
 
 ### Who, and what is recorded
 
-- When `C` is gone, only `fs:admin` sees the deleted file, so only an admin meets cases 4 and 5. A
-  caller who still reads `C` can meet case 6 when `C` moved, and case 1 for a file moved within the
-  folder. They gain nothing: the file has the entries it had.
-- The ACL is there from the file's first row, in the restore's transaction. Each carrier made writes
-  an `acl` row, so the log shows who has access and mounts refresh. A folder made again also writes
-  the `policy` row that `PUT /v1/acl` writes for a new anchor.
-- The folder's old node id comes back because the other files deleted with it name it in the log:
+- When the carrier's node is gone, only `fs:admin` sees the deleted file, as today. Others can meet the
+  new steps when the carrier was moved or the file moved within the restored folder. They gain nothing:
+  the comparison sees to that.
+- The ACL is there when the restore commits, never later. Each new carrier writes an `acl` row, so the log
+  shows who has access and mounts refresh, and `granted_by` names who restored. A folder that returns also
+  writes the `policy` row that `PUT /v1/acl` writes for a new anchor.
+- The folder returns with its old node id because the other files deleted with it name it in the log:
   their history is again visible to those who read the folder.
-- **Cost:** one extra statement per restore for the deleted files' carriers, and one for the entries
-  of those that are gone, whatever the number of files.
+- **Cost:** a fixed number of extra statements per restore, whatever the number of files, and none for a
+  file that lands under the carrier it had.
 
 ## Rule 2: removing a file that has its own ACL
 
@@ -142,17 +151,19 @@ refuses this without `--overwrite`; with it, the file there keeps its ACL.
 
 ## Compatibility
 
-No wire or schema change. Calls that succeeded now answer 403 or 409 as above.
+No wire or schema change. Calls that succeeded now answer 403 or 409 as above. Files an earlier restore
+already made public are not repaired.
 
 ## Tests
 
 Each fails on `main` first.
 
-- Restore: one test per case, 1 to 6, and per row of the example, reading as Alice and Bob, the file
-  and its version list. Case 5 again after case 6 for the same folder.
+- Restore: each row of both tables, for one file and by the folder, reading as Alice and Bob: the file,
+  its version list, and who has access. The folder after one of its files was restored alone.
 - An ACL changed after the restored version: the newer one returns. No `acl` row: admins only.
-- A different file at the path: `409`, and Bob's file unchanged; the same content or the same ACL
-  still restores.
+- A different file at the path, with and without its own ACL: `409` and nothing changed; the same content,
+  or a tighter ACL, still restores.
+- A caller who is not an admin restoring after the carrier moved.
 - Removal: each row of the second table, singly, in a batch (both of its code paths), and by a
   folder restore.
 - The carrier and history invariants hold after each; the feed tells a mount about the new ACL.
