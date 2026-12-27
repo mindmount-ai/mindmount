@@ -66,6 +66,10 @@ def get(path):
     return api("GET", f"/v1/files{path}")[1]
 
 
+def node_id(path):
+    return json.loads(api("GET", f"/v1/stat?path={path}")[1])["node_id"]
+
+
 # The server's cap on items per batch (`BATCH_MAX_ITEMS`).
 BATCH_MAX_ITEMS = 1000
 

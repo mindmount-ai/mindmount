@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 
-from conftest import MOUNT_NFS, api, batch_put, get, put, wait_until
+from conftest import MOUNT_NFS, api, batch_put, get, node_id, put, wait_until
 
 MIB = 1024 * 1024
 # A save happens 1 s after the last WRITE; the kernel's write-back may hold pages a little
@@ -135,6 +135,7 @@ def test_editor_style_save(folder):
     wait_visible(f"{folder}/notes.md")
     target = f"{MOUNT_NFS}{folder}/notes.md"
     assert open(target).read() == "v1"
+    kept = node_id(f"{folder}/notes.md")
 
     temp = f"{MOUNT_NFS}{folder}/.notes.md.tmp"
     with open(temp, "w") as file:
@@ -144,6 +145,7 @@ def test_editor_style_save(folder):
     os.replace(temp, target)
     assert open(target).read() == "v2 from the editor"
     wait_for_save(f"{folder}/notes.md", b"v2 from the editor")
+    assert node_id(f"{folder}/notes.md") == kept
     assert ".notes.md.tmp" not in listed_names(folder)
 
 

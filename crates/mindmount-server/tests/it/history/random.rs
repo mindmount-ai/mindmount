@@ -44,11 +44,11 @@ use crate::common::{self, ADMIN_SCOPES, Actor, TestApp, clock, p};
 use crate::folders::delete_folder;
 
 /// The seeds every `cargo test` runs.
-const FIXED_SEEDS: [u64; 4] = [1, 2, 3, 4];
+const FIXED_SEEDS: [u64; 5] = [1, 2, 3, 4, 5];
 const STEPS: usize = 60;
 /// `MINDMOUNT_HISTORY_SEEDS=<n>` runs `n` more seeds, from `FIRST_EXTRA_SEED` on.
 const SEEDS_VAR: &str = "MINDMOUNT_HISTORY_SEEDS";
-const FIRST_EXTRA_SEED: u64 = 5;
+const FIRST_EXTRA_SEED: u64 = 6;
 /// How many extra seeds run at once.
 const EXTRA_SEEDS_AT_ONCE: usize = 4;
 const SEED_LIMIT: Duration = Duration::from_secs(300);
@@ -1399,7 +1399,7 @@ const WEIGHTS: [(Step, u32); 26] = [
     (Step::AgeMinutes, 2),
     (Step::Expire, 3),
     (Step::PurgeBefore, 1),
-    (Step::PurgePath, 1),
+    (Step::PurgePath, 2),
     (Step::DeleteWorker, 1),
     (Step::TwoSessions, 11),
 ];
@@ -2095,6 +2095,12 @@ impl Driver<'_> {
             (versions, bytes),
             "purge {path}"
         );
+        // The purge's own row names the file at `path`, so it is that file's newest change.
+        let n = self.latest().await;
+        self.world.at(n);
+        if let Some(file) = self.world.files.get_mut(path) {
+            file.last_change = n;
+        }
     }
 
     async fn purge_before(&mut self) -> Option<Touched> {

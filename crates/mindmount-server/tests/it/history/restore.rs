@@ -1244,3 +1244,32 @@ async fn if_unchanged_since_sees_a_move_out_of_the_folder() {
     refused(&app, &guarded, 412, ErrorCode::VersionConflict).await;
     missing(&app, "/docs/a.md").await;
 }
+
+/// Alice may write `/wide/f`, which has its own ACL. She saves it by rename, then restores the
+/// folder to the moment before: the file is still the same one, so it gets its old content back
+/// rather than being deleted as one that did not exist then.
+#[tokio::test]
+async fn a_folder_restore_undoes_a_save_by_rename_of_a_file_with_its_own_acl() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/wide", 30).await;
+    seed(&app, "/wide/f", "old").await;
+    seed(&app, "/wide/tmp", "new").await;
+    app.db_make_carrier("/wide/f", &[crate::folders::ALICE_WRITES])
+        .await;
+    next_minute(&app).await;
+    let before = latest(&app).await;
+    let alice = app.user("alice").scope(RESTORER);
+    let save = MoveRequest {
+        from: p("/wide/tmp"),
+        to: p("/wide/f"),
+        overwrite: true,
+        target_if_match: None,
+    };
+    assert_eq!(alice.move_path(&save).await.status(), 200);
+
+    let restored = post(&alice, &request("/wide", before)).await;
+    assert_eq!(restored.status(), 200, "{}", restored.text().await.unwrap());
+    let read = alice.get_file("/wide/f").await;
+    assert_eq!(read.text().await.unwrap(), "old");
+    invariant::check(&app, None).await;
+}
