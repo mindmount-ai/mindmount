@@ -232,7 +232,7 @@ async fn a_folder_move_writes_one_version_per_file_with_its_destination_policy()
 }
 
 #[tokio::test]
-async fn moving_over_a_file_in_a_versioned_folder_writes_its_delete_version() {
+async fn moving_over_a_file_in_a_versioned_folder_is_a_save_of_it() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     seed(&app, "/docs/a.md", "a").await;
@@ -243,23 +243,58 @@ async fn moving_over_a_file_in_a_versioned_folder_writes_its_delete_version() {
 
     move_to(&app, "/docs/c.bin", "/docs/b.bin", true).await;
     let versions = versions_at(&app, "/docs/b.bin").await;
-    assert_eq!(kinds(&versions), ["create", "delete", "move"]);
+    assert_eq!(kinds(&versions), ["create", "save"]);
     assert_eq!(versions[0].chunk_set(), Some(replaced.clone()));
-    assert_eq!(versions[1].superseded_by, Some(versions[1].change_id));
-    assert_eq!(versions[2].chunk_set(), Some(moved));
+    assert_eq!(versions[1].chunk_set(), Some(moved.clone()));
+    assert_eq!(versions[1].superseded_by, None);
+    assert_eq!(
+        kinds(&versions_at(&app, "/docs/c.bin").await),
+        ["create", "delete"]
+    );
     assert_eq!(
         queued(&app).await,
-        replaced,
-        "the replaced file's chunks, which its version still holds"
+        replaced.union(&moved).copied().collect(),
+        "the worker keeps them: versions still hold them"
     );
 
+    super::restore::next_minute(&app).await;
     move_to(&app, "/docs/a.md", "/docs/b.bin", true).await;
     let again = versions_at(&app, "/docs/b.bin").await;
+    assert_eq!(kinds(&again), ["create", "save", "save"]);
+    assert_eq!(contents(&again)[2], Some(&b"a"[..]));
+}
+
+/// Two saves by rename of one person in one minute are one version, and one with the same
+/// content makes none, as with any save.
+#[tokio::test]
+async fn saves_by_rename_merge_like_other_saves() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/f", "one").await;
+    super::restore::next_minute(&app).await;
+    super::write::same_minute(&app).await;
+    for body in ["two", "three", "three"] {
+        seed(&app, "/plain/tmp", body).await;
+        move_to(&app, "/plain/tmp", "/docs/f", true).await;
+    }
+    let versions = versions_at(&app, "/docs/f").await;
+    assert_eq!(kinds(&versions), ["create", "save"]);
+    assert_eq!(contents(&versions)[1], Some(&b"three"[..]));
+}
+
+/// Each file follows its own folder's policy.
+#[tokio::test]
+async fn a_save_by_rename_out_of_a_versioned_folder_keeps_history_there_only() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/draft", "new").await;
+    seed(&app, "/plain/f", "old").await;
+    move_to(&app, "/docs/draft", "/plain/f", true).await;
     assert_eq!(
-        kinds(&again),
-        ["create", "delete", "move", "delete", "move"]
+        kinds(&versions_at(&app, "/docs/draft").await),
+        ["create", "delete"]
     );
-    assert_eq!(contents(&again)[4], Some(&b"a"[..]));
+    assert!(versions_at(&app, "/plain/f").await.is_empty());
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
-use mindmount_proto::ids::{NodeId, Version};
+use mindmount_proto::ids::{ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
 
 use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation};
@@ -32,6 +32,7 @@ use crate::openapi::params::{FilePath, IdempotencyHeader};
 use crate::store::access::Need;
 use crate::store::files::read_base;
 use crate::store::idempotency::KeyedOperation;
+use crate::store::node::moved_in_tags;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::settings;
@@ -102,10 +103,16 @@ pub(crate) async fn load_base(
     let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Write)
         .await?;
-    if (node.id, node.version) != if_match {
-        return Err(AppError::changed_since_read());
-    }
     let node = node.clone();
+    if (node.id, node.version) != if_match {
+        let sent = ETag::current(if_match.0, if_match.1);
+        if !moved_in_tags(&mut tx, op.tenant, node.id)
+            .await?
+            .contains(&sent)
+        {
+            return Err(AppError::changed_since_read());
+        }
+    }
     let stored = read_base(&mut tx, op.tenant, node.id).await?;
     let settings =
         settings::effective(&mut tx, op.tenant, &state.config.limits.tenant_defaults).await?;

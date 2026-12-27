@@ -441,25 +441,26 @@ pub async fn remove_acl(state: &AppState, op: &Operation, path: &FsPath) -> AppR
     .await
 }
 
-/// The `acl` audit row of a carrier whose entries a move replaced, at its path before the move.
-pub(crate) async fn audit_entries_replaced(
+/// The `acl` audit row of `node`, which was no carrier and has just been given a copy of another
+/// file's entries.
+pub(crate) async fn audit_entries_copied(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
-    node_id: NodeId,
+    node: &NodeRow,
     physical: &FsPath,
 ) -> AppResult<()> {
-    let carrier_id = node_id.as_carrier();
+    let carrier_id = node.id.as_carrier();
     let entries = load_entries(conn, tenant, carrier_id).await?;
     record_change(
         conn,
         tenant,
         &acl_audit_context(request, &entries)?,
         &ChangeRecord::acl(
-            node_id,
+            node.id,
             physical,
             CarrierChange {
-                from: carrier_id,
+                from: node.carrier_id,
                 to: carrier_id,
             },
         ),

@@ -3,6 +3,7 @@ use crate::common;
 use std::time::Duration;
 
 use common::{Harness, PAST_FRESHNESS, short_freshness};
+use mindmount_mount::attr::ROOT_INO;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{MountConfig, OpenMode, RANGE_BYTES};
@@ -46,6 +47,46 @@ async fn opening_a_large_file_fetches_nothing_and_head_reads_one_range() {
     assert_eq!(&head[..], &data[..4096]);
     assert_eq!(h.counts().since(&before)[RequestKind::Range], 1);
     h.core.release(opened.fh).await;
+}
+
+/// A reader of a large file is not cut off when the file is renamed over another: ranges not
+/// read yet are asked for with the version it opened, and so are those of reads in flight.
+#[tokio::test]
+async fn a_large_file_is_read_on_after_it_is_renamed_over_another() {
+    let h = large_harness().await;
+    let data = pattern(FILE_LEN, 5);
+    h.put("/new.bin", data.clone()).await;
+    h.put("/big.bin", pattern(FILE_LEN, 6)).await;
+    let ino = h.ino("/new.bin").await;
+    let fh = h.core.open(ino, OpenMode::read_only()).await.unwrap().fh;
+    // Two reads in sequence start the read-ahead.
+    let mut read = Vec::new();
+    for at in [0, RANGE] {
+        read.extend_from_slice(&h.core.read(fh, at, RANGE_U32).await.unwrap());
+    }
+    let (renamed, during) = tokio::join!(
+        h.core
+            .rename(ROOT_INO, "new.bin", ROOT_INO, "big.bin", false),
+        h.core.read(fh, 2 * RANGE, RANGE_U32),
+    );
+    renamed.unwrap();
+    read.extend_from_slice(&during.unwrap());
+    while read.len() < FILE_LEN {
+        let next = h.core.read(fh, read.len() as u64, RANGE_U32).await.unwrap();
+        assert!(!next.is_empty(), "cut off at {}", read.len());
+        read.extend_from_slice(&next);
+    }
+    assert!(read == data);
+    h.core.release(fh).await;
+
+    let before = h.counts();
+    assert!(h.read_file("/big.bin").await.unwrap() == data);
+    let used = h.counts().since(&before);
+    assert_eq!(
+        used[RequestKind::Range],
+        0,
+        "its ranges are cached: {used:?}"
+    );
 }
 
 #[tokio::test]

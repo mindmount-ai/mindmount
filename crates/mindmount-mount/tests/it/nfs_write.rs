@@ -307,6 +307,32 @@ async fn nfs_rename_over_a_read_file_serves_the_new_content() {
     );
 }
 
+/// The client goes on writing to the file it renamed over another, then deletes it.
+#[tokio::test]
+async fn nfs_writes_after_a_rename_over_a_file_are_saved() {
+    let h = Harness::nfs().await;
+    let kept = h.put("/target.txt", "old content").await.node_id;
+    let mount = h.nfs_mount(SAVE_IDLE);
+    let root = mount.root_dir();
+    let tmp = create(&mount, root, "tmp.txt", unchecked()).await;
+    mount.write(tmp, 0, b"new").await.unwrap();
+    mount
+        .rename(root, &nfs_name("tmp.txt"), root, &nfs_name("target.txt"))
+        .await
+        .unwrap();
+    mount.write(tmp, 3, b" content").await.unwrap();
+    wait_for("the later write to be saved", WAIT_LIMIT, async || {
+        h.server_bytes("/target.txt").await == b"new content"
+    })
+    .await;
+    let entry = h.api().stat(&p("/target.txt")).await.unwrap();
+    assert_eq!(entry.node_id, kept);
+
+    mount.remove(root, &nfs_name("target.txt")).await.unwrap();
+    h.settle().await;
+    assert!(h.server_lacks("/target.txt").await);
+}
+
 #[tokio::test]
 async fn nfs_remove_with_a_session_uploads_nothing() {
     let h = Harness::nfs().await;

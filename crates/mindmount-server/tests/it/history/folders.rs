@@ -338,13 +338,13 @@ async fn links_removed_with_their_target_end_their_folders() {
         ("/docs/one/l", "/plain/one.md"),
         ("/docs/batch/l", "/plain/batch.md"),
         ("/docs/folder/l", "/plain/sub/f.md"),
-        ("/docs/moved/l", "/plain/over.md"),
+        ("/docs/moved/l", "/plain/mover.md"),
     ] {
         seed(&app, target, "t").await;
         app.link(link, target, false).await;
         invariant::check(&app, None).await;
     }
-    seed(&app, "/plain/mover.md", "m").await;
+    seed(&app, "/plain/over.md", "o").await;
 
     delete(&app, "/plain/one.md").await;
     assert_eq!(ended(&app, "/docs/one").await, [true], "a single delete");
@@ -372,7 +372,7 @@ async fn links_removed_with_their_target_end_their_folders() {
     assert_eq!(
         ended(&app, "/docs/moved").await,
         [true],
-        "a move that replaces"
+        "a rename over a file deletes the renamed one"
     );
 }
 

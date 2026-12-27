@@ -762,7 +762,7 @@ pub(crate) async fn write_locked(
     };
     write
         .precondition
-        .check(existing.as_ref().map(|(id, locked)| (*id, locked.version)))?;
+        .check(existing.as_ref().map(|(id, locked)| (*id, locked)))?;
     if existing.is_none() {
         reject_implicit_folder(conn, op.tenant, &op.caller, resolved).await?;
     }

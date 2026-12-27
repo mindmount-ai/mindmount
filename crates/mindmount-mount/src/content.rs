@@ -166,6 +166,28 @@ impl ContentCache {
         })
     }
 
+    /// Moves the cached content of `from` to `to`, another name of the same bytes, and opens it;
+    /// `None` when nothing is cached for `from`.
+    pub fn rename(&self, from: &ContentKey, to: ContentKey) -> Option<File> {
+        {
+            let mut index = self.index.lock().unwrap();
+            let size = index.sizes.remove(from)?;
+            index.used -= size;
+            let moved = std::fs::rename(
+                self.dir.join(from.file_name()),
+                self.dir.join(to.file_name()),
+            );
+            if moved.is_err() {
+                return None;
+            }
+            if let Some(old_size) = index.sizes.insert(to, size) {
+                index.used -= old_size;
+            }
+            index.used += size;
+        }
+        self.get(&to)
+    }
+
     fn store(
         &self,
         key: ContentKey,
@@ -295,6 +317,21 @@ mod tests {
 
         assert!(!cache.contains(&changed));
         assert_eq!(read_all(cache.get(&current).unwrap()), b"saved");
+        assert_eq!(cache.used_bytes(), 5);
+    }
+
+    #[test]
+    fn renamed_content_is_cached_under_its_new_key_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ContentCache::new(dir.path().join("c"), 1 << 20).unwrap();
+        let [from, to] = [1, 2].map(|v| ContentKey::whole(NodeId::new_v4(), Version::new(v)));
+        assert!(cache.rename(&from, to).is_none(), "nothing cached");
+        cache.insert(from, b"saved").unwrap();
+        cache.insert(to, b"the same key, cached before").unwrap();
+
+        assert_eq!(read_all(cache.rename(&from, to).unwrap()), b"saved");
+        assert!(!cache.contains(&from));
+        assert_eq!(read_all(cache.get(&to).unwrap()), b"saved");
         assert_eq!(cache.used_bytes(), 5);
     }
 

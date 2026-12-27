@@ -210,7 +210,7 @@ pub(crate) async fn delete_and_remember(
         .check_existing_file(conn, resolved, Need::Write)
         .await?;
     let locked = locked_file(conn, op.tenant, node.id).await?;
-    precondition.check(Some((node.id, locked.version)))?;
+    precondition.check(Some((node.id, &locked)))?;
     let deleted = DeletedFile {
         node,
         resolved,
@@ -241,13 +241,13 @@ pub struct DeletedFile<'a> {
 
 /// What `delete_file_rows` removed: the file's `delete` change, and the links that targeted
 /// it, which the foreign-key cascade removed with it.
-pub(crate) struct DeletedRows {
-    pub change_id: ChangeId,
-    pub links: Vec<LinkRow>,
+struct DeletedRows {
+    change_id: ChangeId,
+    links: Vec<LinkRow>,
 }
 
 impl DeletedRows {
-    pub fn link_paths(&self) -> Vec<&FsPath> {
+    fn link_paths(&self) -> Vec<&FsPath> {
         self.links.iter().map(|link| &link.path).collect()
     }
 }
@@ -255,7 +255,7 @@ impl DeletedRows {
 /// Deletes one file row and audits `delete`, plus `unlink` for every link that targeted it
 /// (the foreign-key cascade removes those links). No history statement: the caller runs
 /// those after its other row writes.
-pub(crate) async fn delete_file_rows(
+async fn delete_file_rows(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,

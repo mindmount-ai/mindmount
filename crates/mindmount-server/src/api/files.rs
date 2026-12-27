@@ -17,7 +17,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
     byte_range, check_read_if_match, client_holds, content_hash, content_length,
-    json_object_header, media_type_for, precondition,
+    json_object_header, media_type_for, names_another_tag, precondition,
 };
 use super::idempotency::{or_replay, success_status};
 use super::responses::{manifest_response, not_modified_response, written_answer_response};
@@ -44,7 +44,7 @@ use crate::store::files::{delete_file, read_base};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::ids::TenantId;
 use crate::store::media::guess_media_type;
-use crate::store::node::NodeRow;
+use crate::store::node::{NodeRow, moved_in_tags};
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
@@ -601,8 +601,14 @@ async fn build_read(
         recorded_size,
         body,
     } = source;
-    check_read_if_match(options.headers, &etag)?;
-    if client_holds(options.headers, &etag) {
+    let mut tags = vec![etag.clone()];
+    if let StoredBody::Node(node_id) = body
+        && names_another_tag(options.headers, &etag)?
+    {
+        tags.extend(moved_in_tags(conn, tenant, node_id).await?);
+    }
+    check_read_if_match(options.headers, &tags)?;
+    if tags.iter().any(|tag| client_holds(options.headers, tag)) {
         return Ok(FileRead::NotModified { etag });
     }
     let (payload, size) = match options.want {

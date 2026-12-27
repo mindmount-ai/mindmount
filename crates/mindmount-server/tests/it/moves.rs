@@ -4,7 +4,7 @@ use crate::folders::{ALICE_WRITES, NO_WRITE_ABOVE};
 use common::{Actor, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p};
 use mindmount_proto::api::{MoveRequest, MoveResponse};
 use mindmount_proto::error::{ApiError, ErrorCode};
-use mindmount_proto::ids::{ETag, NodeId};
+use mindmount_proto::ids::ETag;
 use serde_json::{Value, json};
 
 fn move_body(from: &str, to: &str, overwrite: bool) -> MoveRequest {
@@ -719,15 +719,6 @@ async fn own_acl(app: &TestApp, path: &str) -> Option<Vec<Value>> {
     entries.map(|entries| entries.as_array().unwrap().clone())
 }
 
-async fn node_id(app: &TestApp, path: &str) -> NodeId {
-    sqlx::query_scalar("SELECT id FROM nodes WHERE tenant_id = $1 AND path = $2")
-        .bind(app.tenant_id().await)
-        .bind(path)
-        .fetch_one(app.owner_pool().await)
-        .await
-        .unwrap()
-}
-
 /// The `op` rows of the change log since `after`, oldest first: id, path and context.
 async fn changes_after(app: &TestApp, after: i64, op: &str) -> Vec<(i64, String, Option<Value>)> {
     sqlx::query_as(
@@ -808,26 +799,12 @@ async fn the_replaced_files_acl_wins_over_the_moved_files_own() {
     assert_hidden(&app, "bob", "/wide/f").await;
     assert_eq!(own_acl(&app, "/wide/f").await, acl);
 
-    // The moved file's own ACL did change, so the log says so, before the move.
-    let acl_rows = changes_after(&app, before, "acl").await;
-    let [(acl_change, path, Some(context))] = acl_rows.as_slice() else {
-        panic!("one acl row with a context: {acl_rows:?}");
-    };
-    assert_eq!(path, "/wide/tmp");
-    assert_eq!(
-        context["acl_entries"],
-        json!([
-            {"principal_type": "user", "principal_id": "alice", "can_read": true, "can_write": true},
-            {"principal_type": "user", "principal_id": "carol", "can_read": true, "can_write": false},
-        ])
-    );
-    let moves = changes_after(&app, before, "move").await;
-    assert!(*acl_change < moves[0].0);
+    assert_eq!(changes_after(&app, before, "acl").await, []);
     assert_carrier_invariant(&app).await;
 }
 
 #[tokio::test]
-async fn a_moved_files_own_acl_stays_over_a_file_without_one() {
+async fn a_moved_files_own_acl_goes_to_a_file_without_one() {
     let app = app_with_a_file_and_its_new_content().await;
     app.db_make_carrier("/wide/tmp", &[ALICE_WRITES]).await;
     let acl = own_acl(&app, "/wide/tmp").await;
@@ -837,58 +814,54 @@ async fn a_moved_files_own_acl_stays_over_a_file_without_one() {
     assert_eq!(moved.status(), 200);
     assert_hidden(&app, "bob", "/wide/f").await;
     assert_eq!(own_acl(&app, "/wide/f").await, acl);
-    assert_eq!(changes_after(&app, before, "acl").await, []);
+    let acl_rows = changes_after(&app, before, "acl").await;
+    let [(acl_change, path, Some(context))] = acl_rows.as_slice() else {
+        panic!("one acl row with a context: {acl_rows:?}");
+    };
+    assert_eq!(path, "/wide/f");
+    assert_eq!(
+        context["acl_entries"],
+        json!([
+            {"principal_type": "user", "principal_id": "alice", "can_read": true, "can_write": true},
+        ])
+    );
+    let writes = changes_after(&app, before, "write").await;
+    assert!(*acl_change < writes[0].0, "private before the new content");
     assert_carrier_invariant(&app).await;
 }
 
+/// Write access on the file is enough, as for a `PUT`: the folder still holds the same file.
 #[tokio::test]
-async fn the_log_names_the_file_an_acl_was_kept_from() {
-    let app = app_with_a_file_and_its_new_content().await;
-    app.db_make_carrier("/wide/f", &[ALICE_WRITES]).await;
-    let replaced = node_id(&app, "/wide/f").await;
-    let before = count(&app, LAST_CHANGE).await;
-
-    let moved = move_as(&app.user("alice"), "/wide/tmp", "/wide/f", true).await;
-    assert_eq!(moved.status(), 200);
-    let contexts = async |op| -> Vec<Option<Value>> {
-        let rows = changes_after(&app, before, op).await;
-        rows.into_iter().map(|(_, _, context)| context).collect()
-    };
-    assert_eq!(
-        contexts("move").await,
-        [Some(json!({"acl_kept_from": replaced}))]
-    );
-    assert_eq!(contexts("delete").await, [None]);
-    assert_eq!(contexts("acl").await, []);
-}
-
-#[tokio::test]
-async fn replacing_a_file_with_its_own_acl_needs_write_access_on_its_folder() {
+async fn a_save_by_rename_needs_no_write_access_on_the_folder() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/dst/f", "old").await;
-    app.root().seed_text("/plain", "new").await;
-    app.root().seed_text("/own", "new").await;
+    app.root().seed_text("/tmp", "new").await;
     app.db_make_carrier("/dst", &[("user", "alice", true, false)])
         .await;
     app.db_make_carrier("/dst/f", &[ALICE_WRITES, CAROL_READS])
         .await;
-    app.db_make_carrier("/own", &[ALICE_WRITES]).await;
-    let acls = (own_acl(&app, "/dst/f").await, own_acl(&app, "/own").await);
-    let before = count(&app, LAST_CHANGE).await;
 
     let alice = app.user("alice");
-    for from in ["/plain", "/own"] {
-        common::assert_refused(
-            move_as(&alice, from, "/dst/f", true).await,
-            403,
-            ErrorCode::Forbidden,
-        )
+    let moved = move_as(&alice, "/tmp", "/dst/f", true).await;
+    assert_eq!(moved.status(), 200);
+    assert_eq!(text(&app.user("carol"), "/dst/f").await, "new");
+}
+
+#[tokio::test]
+async fn a_save_by_rename_needs_write_access_on_the_file() {
+    let app = app_with_a_file_and_its_new_content().await;
+    app.db_make_carrier("/wide/f", &[("user", "alice", true, false)])
         .await;
-        assert_eq!(text(&alice, from).await, "new");
-        assert_eq!(text(&alice, "/dst/f").await, "old");
-    }
-    let after = (own_acl(&app, "/dst/f").await, own_acl(&app, "/own").await);
-    assert_eq!(after, acls);
+    let before = count(&app, LAST_CHANGE).await;
+    let alice = app.user("alice");
+    common::assert_refused(
+        move_as(&alice, "/wide/tmp", "/wide/f", true).await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(text(&alice, "/wide/f").await, "old");
+    assert_eq!(text(&alice, "/wide/tmp").await, "new");
     assert_eq!(count(&app, LAST_CHANGE).await, before, "nothing is logged");
 }
 

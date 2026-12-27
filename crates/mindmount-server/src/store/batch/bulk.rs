@@ -533,7 +533,7 @@ impl ItemCheck<'_, '_, '_> {
         }
         let existing = self.prefetched.existing_file(resolved)?;
         // As `write_locked`: the precondition before the nodes below a new path.
-        precondition.check(existing.map(|(id, locked)| (id, locked.version)))?;
+        precondition.check(existing)?;
         reject_nodes_below(resolved, below, &self.prefetched.readable)?;
         let external_key = put.external_key.as_deref();
         self.ledger.check(
@@ -591,7 +591,7 @@ impl ItemCheck<'_, '_, '_> {
             .check_existing_file(conn, resolved, Need::Write)
             .await?;
         let locked = self.prefetched.locked_file(node.id)?;
-        precondition.check(Some((node.id, locked.version)))?;
+        precondition.check(Some((node.id, locked)))?;
         self.ledger.check(
             &self.prefetched.recorded,
             &self.rules.op.ctx.principal,

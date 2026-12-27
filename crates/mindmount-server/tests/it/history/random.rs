@@ -1354,6 +1354,7 @@ enum Step {
     PairOtherActor,
     NewFolder,
     MoveFile,
+    RenameOver,
     MoveFolder,
     DeleteFile,
     DeleteFolder,
@@ -1374,7 +1375,7 @@ enum Step {
     TwoSessions,
 }
 
-const WEIGHTS: [(Step, u32); 25] = [
+const WEIGHTS: [(Step, u32); 26] = [
     (Step::SaveSmall, 12),
     (Step::SaveLarge, 5),
     (Step::SameHash, 3),
@@ -1382,6 +1383,7 @@ const WEIGHTS: [(Step, u32); 25] = [
     (Step::PairOtherActor, 4),
     (Step::NewFolder, 3),
     (Step::MoveFile, 7),
+    (Step::RenameOver, 5),
     (Step::MoveFolder, 3),
     (Step::DeleteFile, 5),
     (Step::DeleteFolder, 2),
@@ -1399,7 +1401,7 @@ const WEIGHTS: [(Step, u32); 25] = [
     (Step::PurgeBefore, 1),
     (Step::PurgePath, 1),
     (Step::DeleteWorker, 1),
-    (Step::TwoSessions, 9),
+    (Step::TwoSessions, 11),
 ];
 
 struct Driver<'a> {
@@ -1517,6 +1519,7 @@ impl Driver<'_> {
             Step::PairOtherActor => self.pair(ALICE).await,
             Step::NewFolder => self.new_folder().await,
             Step::MoveFile => self.move_file().await,
+            Step::RenameOver => self.rename_over().await,
             Step::MoveFolder => self.move_folder().await,
             Step::DeleteFile => self.delete_file().await,
             Step::DeleteFolder => self.delete_folder().await,
@@ -1733,11 +1736,11 @@ impl Driver<'_> {
         Some(vec![path])
     }
 
-    async fn move_request(&self, from: &str, to: &str) {
+    async fn move_request(&self, from: &str, to: &str, overwrite: bool) {
         let request = MoveRequest {
             from: p(from),
             to: p(to),
-            overwrite: false,
+            overwrite,
             target_if_match: None,
         };
         let response = self.app.root().move_path(&request).await;
@@ -1750,9 +1753,36 @@ impl Driver<'_> {
         let from = self.pick(&self.existing_files())?;
         let to = self.pick(&self.free_files())?;
         self.note(format!("move {from} to {to}"));
-        self.move_request(&from, &to).await;
+        self.move_request(&from, &to, false).await;
         let n = self.latest().await;
         self.world.move_path(&from, &to, n);
+        Some(vec![from, to])
+    }
+
+    /// A file renamed over another: a save of the one replaced, then a delete of the one moved.
+    async fn rename_over(&mut self) -> Option<Touched> {
+        let from = self.pick(&self.existing_files())?;
+        let others: Vec<String> = self
+            .existing_files()
+            .into_iter()
+            .filter(|path| *path != from)
+            .collect();
+        let to = self.pick(&others)?;
+        self.note(format!("rename {from} over {to}"));
+        self.no_merge(&to, ROOT).await;
+        self.move_request(&from, &to, true).await;
+        let saved: i64 = sqlx::query_scalar(
+            "SELECT max(id) FROM changes WHERE tenant_id = $1 AND path = $2 AND op = 'write'",
+        )
+        .bind(self.tenant)
+        .bind(&to)
+        .fetch_one(self.app.owner_pool().await)
+        .await
+        .unwrap();
+        let content = self.world.files[&from].content.clone();
+        self.world.save(&to, content, ROOT, saved);
+        let deleted = self.latest().await;
+        self.world.delete(&from, deleted);
         Some(vec![from, to])
     }
 
@@ -1799,7 +1829,7 @@ impl Driver<'_> {
             .keys()
             .any(|path| at_or_under(path, &from));
         self.note(format!("move folder {from} to {to}"));
-        self.move_request(&from, &to).await;
+        self.move_request(&from, &to, false).await;
         let n = self.latest().await;
         self.world.move_path(&from, &to, n);
         if moves_anchor {
