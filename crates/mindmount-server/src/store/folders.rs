@@ -210,9 +210,10 @@ async fn record_folder_delete_history(
 }
 
 /// Deletes the folder at `path` and everything under it in one transaction, all or nothing:
-/// the caller needs write access on every carrier in the subtree. Links elsewhere that point
-/// into it go with it, and the chunk ids of its files are queued in the same transaction. The caller
-/// must hold `fs:write` and have passed `check_requested_path`.
+/// the caller needs write access on every carrier in the subtree, and above a folder with its
+/// own ACL (`Access::check_subtree_removable`). Links elsewhere that point into it go with it,
+/// and the chunk ids of its files are queued in the same transaction. The caller must hold
+/// `fs:write` and have passed `check_requested_path`.
 pub async fn delete_folder(
     state: &AppState,
     op: &Operation,
@@ -233,7 +234,10 @@ pub async fn delete_folder(
                 check_folder_target(tx, &mut access, resolved).await?;
                 let max_nodes = state.config.limits.listing.max_subtree_nodes;
                 let rows = subtree(tx, op.tenant, &resolved.physical, max_nodes).await?;
-                access.check_subtree_writable(tx, &rows).await?;
+                let max_hops = state.config.limits.links.max_link_hops;
+                access
+                    .check_subtree_removable(tx, &resolved.physical, &rows, max_hops)
+                    .await?;
 
                 let outside_links =
                     links_into_from_outside(tx, op.tenant, &resolved.physical, &rows).await?;

@@ -493,7 +493,9 @@ tests cover each one:
    require `fs:admin`. A writer may still move or delete a folder that contains links or
    anchors when it can write every carrier in it: those operations never widen access,
    because a link grants nothing beyond its target's ACL and a moved carrier keeps its
-   entries.
+   entries. When the folder is, or contains, a folder with its own ACL, the writer also needs
+   write access on the carrier that governs the folder's parent, so write access inside a
+   folder is not enough to take away the folder an admin set up.
 5. Every file has exactly one of inline content (`content_text` or `content_bytes`) or a
    manifest (`chunk_ids`), plus `content_hash` and `size_bytes`.
 6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
@@ -956,7 +958,9 @@ upload.
   - Moved nodes whose carrier lay outside the moved subtree take the destination's carrier.
   - Anchors inside the subtree keep their entries.
 - **All or nothing:** the caller needs write access on the destination and on every moved
-  node. Otherwise the error is `forbidden` and nothing moves.
+  node. When the source is, or contains, a folder with its own ACL, the caller also needs write
+  access on the carrier that governs the source's parent. Otherwise the error is `forbidden` and
+  nothing moves. Design: `docs/specs/2026-12-27-parent-write-and-kept-permissions.md`.
 - **Rejected:**
   - a folder moved into itself;
   - an existing destination, unless `overwrite` is set (file onto file only);
@@ -979,7 +983,8 @@ upload.
 - **File:** delete the row and write a `delete` audit row with the last content hash. In a
   folder whose history is on, also a delete version.
 - **Folder:** all or nothing, like a move. It needs write access on every carrier in the
-  subtree, including anchors (see invariant 4). It takes an exclusive advisory lock on the
+  subtree, including anchors, and the same access above a folder with its own ACL as a move (see
+  invariant 4). It takes an exclusive advisory lock on the
   folder path and shared locks on its ancestors.
 - **Links:** links targeting deleted nodes are removed by the cascade. Each gets an
   `unlink` audit row in the same transaction; the service collects them before the delete.

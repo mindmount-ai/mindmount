@@ -786,7 +786,8 @@ on the same mount later read version 8, A's save succeeds against version 8.
   `target_if_match` set to the target's base ETag.
 - `rename` to a name believed free uses `overwrite: false`; if someone created it in the
   meantime the move fails and the mount returns `ESTALE`.
-- A folder rename is a folder move.
+- A folder rename is a folder move. Renaming a folder that is, or contains, a folder with its own
+  ACL needs write access above it on the server, else it fails with `EACCES`.
 - A save or create at or below a path being renamed waits for the rename and then uses
   the new path (see "Lock order").
 - Renaming onto a rejected name returns `EPERM`.

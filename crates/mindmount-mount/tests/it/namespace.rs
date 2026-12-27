@@ -885,3 +885,21 @@ async fn concurrent_renames_and_saves_never_deadlock() {
         assert_eq!(h.server_bytes(&found[0]).await, last.as_bytes());
     }
 }
+
+#[tokio::test]
+async fn renaming_a_folder_with_its_own_acl_without_write_access_above_it_is_eacces() {
+    let h = Harness::as_user("alice").await;
+    h.put("/projects/a/f", "x").await;
+    h.put("/home/x", "x").await;
+    h.server.set_acl("/projects", &[]).await;
+    h.server.restrict("/projects/a", "alice").await;
+    h.server.restrict("/home", "alice").await;
+    let projects = h.ino("/projects").await;
+    let home = h.ino("/home").await;
+
+    assert_eq!(
+        h.core.rename(projects, "a", home, "a", false).await,
+        Err(Errno::EACCES)
+    );
+    assert_eq!(h.read_file("/projects/a/f").await.unwrap(), b"x");
+}

@@ -6,6 +6,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
+use super::acl::parent_carrier;
 use super::listing::has_readable_descendant;
 use super::node::{LinkTarget, NodeRow};
 use super::resolver::Resolved;
@@ -573,9 +574,41 @@ impl<'a> Access<'a> {
         }
     }
 
+    /// Whether the caller may move or delete the subtree at the physical path `root`: write
+    /// access on every carrier in it and, when it holds a folder with its own ACL, on the
+    /// carrier that governs `root`'s parent. As in Unix, removing a folder changes the folder
+    /// above it; without this, write access inside a folder would be enough to take away the
+    /// folder and the ACL an admin gave it.
+    ///
+    /// One lookup covers every depth: a carrier folder nested in another has a parent governed
+    /// by a carrier of the subtree, which the first check covers. Only the outermost ones have
+    /// a parent governed from outside, and `root`'s parent has the same carrier.
+    pub async fn check_subtree_removable(
+        &mut self,
+        conn: &mut PgConnection,
+        root: &FsPath,
+        rows: &[SubtreeRow],
+        max_hops: u8,
+    ) -> AppResult<()> {
+        self.check_subtree_writable(conn, rows).await?;
+        let holds_carrier_folder = rows
+            .iter()
+            .any(|row| row.kind == NodeKind::Dir && row.is_carrier());
+        if self.caller.bypasses_acl() || !holds_carrier_folder {
+            return Ok(());
+        }
+        let above = parent_carrier(conn, self.tenant, root, max_hops).await?;
+        if !self.perm(conn, above).await?.write {
+            return Err(AppError::forbidden(
+                "moving or deleting a folder with its own ACL needs write access on the folder above it",
+            ));
+        }
+        Ok(())
+    }
+
     /// All or nothing: the caller must be able to write every carrier the subtree's nodes
     /// use.
-    pub async fn check_subtree_writable(
+    async fn check_subtree_writable(
         &mut self,
         conn: &mut PgConnection,
         rows: &[SubtreeRow],
