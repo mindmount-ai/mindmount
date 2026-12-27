@@ -1477,3 +1477,24 @@ async fn a_file_moved_over_one_the_caller_cannot_read_leaves_its_old_folder() {
     })
     .await;
 }
+
+/// The entries of a file with its own ACL go with the file, so no line about it reaches the
+/// callers who could read it: they learn of the delete by listing the folder again.
+#[tokio::test]
+async fn a_deleted_file_with_its_own_acl_leaves_its_folder() {
+    let h = Harness::as_user("bob").await;
+    h.put("/p/draft", "x").await;
+    h.put("/p/other", "x").await;
+    h.server.restrict("/p/draft", "bob").await;
+    let _feed = h.core.start_feed();
+    wait_connected(&h).await;
+    let folder = h.ino("/p").await;
+    assert!(is_found(&lookup(&h, folder, "draft").await));
+    wait_confirmed(&h, "/p").await;
+
+    h.server.client().delete(&p("/p/draft")).await.unwrap();
+    wait_for("the deleted file to go", FEED_LIMIT, async || {
+        is_missing(&lookup(&h, folder, "draft").await)
+    })
+    .await;
+}

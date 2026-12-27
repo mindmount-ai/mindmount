@@ -147,6 +147,8 @@ impl TenantMatcher<'_> {
             // The access change also changes answers above it: the anchor's own entry, the
             // write bit, and whether an implicit folder above is visible.
             self.relist_ancestors(&row.path);
+        } else if removes_an_acl(row) {
+            self.relist_ancestors(&row.path);
         } else if row.op == ChangeOp::Policy {
             // An anchor made or removed with no carrier change writes only this row, no
             // `create` or `delete`, and policy rows give no content lines: the folders above
@@ -259,6 +261,13 @@ fn is_access_row(row: &FeedRow) -> bool {
         ChangeOp::Policy => row.old_carrier.is_some_and(|old| old != row.carrier),
         _ => false,
     }
+}
+
+/// The delete of a node with its own ACL. Its entries went with it, so the carrier filter
+/// passes its line to admins only: the folders above learn of the delete by listing again,
+/// which names nothing.
+fn removes_an_acl(row: &FeedRow) -> bool {
+    row.op == ChangeOp::Delete && row.carrier == row.node_id.as_carrier()
 }
 
 /// Admin rows: they change no entry a line could carry.
@@ -454,6 +463,26 @@ mod tests {
             let matched = match_rows(&hub, &[row(tenant, op, "/p/a/b/f").done()]);
             assert!(matched.per_tenant.is_empty(), "{op:?}: {matched:?}");
         }
+    }
+
+    #[test]
+    fn a_deleted_node_with_its_own_acl_relists_the_folders_above() {
+        let tenant = TenantId::new_v4();
+        let hub = hub_with(tenant, &["/", "/p"]);
+        let own = row(tenant, ChangeOp::Delete, "/p/f").gone().done();
+        assert_eq!(
+            only(&match_rows(&hub, &[own]), tenant).relists,
+            [path("/"), path("/p")]
+        );
+        let inherits = row(tenant, ChangeOp::Delete, "/p/f")
+            .carrier(NodeId::new_v4().as_carrier())
+            .gone()
+            .done();
+        assert!(
+            only(&match_rows(&hub, &[inherits]), tenant)
+                .relists
+                .is_empty()
+        );
     }
 
     #[test]
