@@ -373,17 +373,31 @@ pub async fn move_path(
     .await
 }
 
-/// The move once both paths are locked: the checks in the concealment order, then the
-/// replaced file's delete, the rebase, its audit rows and the keyed answer.
-async fn move_locked(
+/// A move that passed every check, before its first write.
+struct CheckedMove<'l> {
+    /// The moved nodes, as they were before the move.
+    rows: Vec<SubtreeRow>,
+    rebase: Rebase<'l>,
+    replacement: Option<Replacement<'l>>,
+}
+
+/// A file that takes the place of another.
+struct Replacement<'l> {
+    replaced: &'l NodeRow,
+    /// The replaced file, as the move row-locked it.
+    locked: LockedFile,
+}
+
+/// Every check of a move, in the concealment order, before its first write. `Access` lives only
+/// here: its cache must not outlive a write to the entries it read.
+async fn check_move<'l>(
     conn: &mut PgConnection,
     op: &Operation,
     options: MoveOptions,
     max_hops: u8,
     max_nodes: usize,
-    settings: &WriteSettings,
-    locked: &LockedMove,
-) -> AppResult<MoveResponse> {
+    locked: &'l LockedMove,
+) -> AppResult<CheckedMove<'l>> {
     let LockedMove {
         source,
         destination,
@@ -401,12 +415,11 @@ async fn move_locked(
     {
         return Err(AppError::invalid_request("cannot move a path into itself").at(to));
     }
-    let replaced =
+    let replacement =
         replaced_destination(conn, &mut access, source, destination, found, options).await?;
     let rows = subtree(conn, op.tenant, &source.physical, max_nodes).await?;
-    let replaced_node = replaced.as_ref().map(|(file, _)| *file);
-    let carrier_id =
-        destination_carrier(conn, op.tenant, destination, replaced_node, max_hops).await?;
+    let replaced = replacement.as_ref().map(|replacement| replacement.replaced);
+    let carrier_id = destination_carrier(conn, op.tenant, destination, replaced, max_hops).await?;
     let rebase = Rebase {
         source: &source.physical,
         destination: &destination.physical,
@@ -423,13 +436,40 @@ async fn move_locked(
     check_destination_carrier_writable(conn, &mut access, &rows, &rebase).await?;
     check_rebased_lengths(&rows, &source.physical, &destination.physical)
         .map_err(|error| error.at(to))?;
+    Ok(CheckedMove {
+        rows,
+        rebase,
+        replacement,
+    })
+}
 
-    let replaced = match &replaced {
-        Some((file, locked)) => {
+/// The move once both paths are locked: its checks, then the replaced file's delete, the
+/// rebase, its audit rows and the keyed answer.
+async fn move_locked(
+    conn: &mut PgConnection,
+    op: &Operation,
+    options: MoveOptions,
+    max_hops: u8,
+    max_nodes: usize,
+    settings: &WriteSettings,
+    locked: &LockedMove,
+) -> AppResult<MoveResponse> {
+    let CheckedMove {
+        rows,
+        rebase,
+        replacement,
+    } = check_move(conn, op, options, max_hops, max_nodes, locked).await?;
+    let LockedMove {
+        source,
+        destination,
+    } = locked;
+
+    let replaced = match &replacement {
+        Some(Replacement { replaced, locked }) => {
             let deleted =
-                delete_file_rows(conn, op.tenant, &op.ctx, file, &destination.physical).await?;
+                delete_file_rows(conn, op.tenant, &op.ctx, replaced, &destination.physical).await?;
             Some(ReplacedFile {
-                node: file,
+                node: replaced,
                 locked,
                 deleted,
             })
@@ -451,7 +491,7 @@ async fn move_locked(
     record_move_history(conn, op.tenant, &history).await?;
     let response = MoveResponse {
         from: source.requested.clone(),
-        to: to.clone(),
+        to: destination.requested.clone(),
         moved: rows.len() as u64,
     };
     remember_move(
@@ -635,7 +675,7 @@ async fn replaced_destination<'r>(
     destination: &'r Resolved,
     found: Destination<'r>,
     options: MoveOptions,
-) -> AppResult<Option<(&'r NodeRow, LockedFile)>> {
+) -> AppResult<Option<Replacement<'r>>> {
     let to = &destination.requested;
     let source_is_file = source
         .node
@@ -656,7 +696,10 @@ async fn replaced_destination<'r>(
                 .target_precondition
                 .check_destination(Some((file.id, locked.version)))
                 .map_err(|error| error.at(to))?;
-            Ok(Some((file, locked)))
+            Ok(Some(Replacement {
+                replaced: file,
+                locked,
+            }))
         }
         Destination::File(_) | Destination::Occupied => Err(AppError::already_exists(to)),
     }
