@@ -261,7 +261,7 @@ impl Text for EntryMeta {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         writeln!(out, "path\t{}", Escaped(self.path.as_str()))?;
         writeln!(out, "kind\t{}", self.kind)?;
-        let optional: [(&str, Option<String>); 12] = [
+        let optional: [(&str, Option<String>); 13] = [
             ("size_bytes", self.size_bytes.map(|v| v.to_string())),
             ("version", self.version.map(|v| v.to_string())),
             (
@@ -279,6 +279,7 @@ impl Text for EntryMeta {
                 "link_target",
                 self.link_target.as_ref().map(ToString::to_string),
             ),
+            ("executable", self.executable.map(|flag| flag.to_string())),
             ("metadata", self.metadata.as_ref().map(ToString::to_string)),
         ];
         for (name, value) in optional {

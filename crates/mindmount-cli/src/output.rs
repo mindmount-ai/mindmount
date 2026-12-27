@@ -315,6 +315,7 @@ pub(crate) mod tests {
             "acl_id": ID_2,
             "link_target": null,
             "traverse": null,
+            "executable": null,
             "metadata": {"owner": "bob"}
         })
     }
