@@ -684,9 +684,9 @@ impl MountCore {
         }
     }
 
-    /// A create or mkdir in a folder whose fresh record says `can_write: false` is `EACCES` at
-    /// once, for root too: the server would refuse the upload, and a later save must not be
-    /// the first to tell. A local folder or one without a fresh record is not refused here.
+    /// A create, mkdir or unlink in a folder whose fresh record says `can_write: false` is
+    /// `EACCES` at once, for root too: the server would refuse it, and the save or delete sent
+    /// later must not be the first to tell. A local folder or one without a fresh record is not refused here.
     pub(crate) fn check_parent_writable(&self, parent: &FsPath) -> Result<(), Errno> {
         if self.local_entry(parent).is_some() {
             return Ok(());

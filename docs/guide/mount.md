@@ -28,7 +28,7 @@ mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only] [--no-e
   stop `bash run.sh` or `python x.py`: those only read the file. Use it on a machine where an
   administrator works as root in a folder that agents can write. See
   [Executable files](#executable-files).
-- A `create` or `mkdir` in a folder the server shows as not writable returns `EACCES` at once, for
+- A `create`, `mkdir` or `rm` in a folder the server shows as not writable returns `EACCES` at once, for
   root too, with no request.
 - `--token-file` (`MINDMOUNT_TOKEN_FILE`): a JWT file, re-read when it changes and after a
   `401` (the request is then retried once). It conflicts with `--token`, as for every command.
