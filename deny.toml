@@ -1,9 +1,20 @@
-# cargo-deny: `cargo deny check licenses bans` (CI's licences job). Every dependency must carry
+# cargo-deny: `cargo deny check advisories licenses bans` (CI's licences job). No dependency may
+# have a known security advisory, except the ones listed with a reason; every dependency must carry
 # one of the permissive licences below; the workspace is Apache-2.0, and the vendored NFS server
 # (crates/mindmount-nfs) BSD-3-Clause.
 
 [graph]
 all-features = true
+
+[advisories]
+version = 2
+# Each entry says why the advisory does not reach mindmount. Take it out once an update fixes it.
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa, through jsonwebtoken: the leak is of a private key. The server only verifies RS256 tokens, with public keys; `token mint` signs with Ed25519. No fixed release." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5, through jsonwebtoken's p256 and p384: the leak is of secret integers. The server only verifies ES256 tokens, with public keys. Fixed only in 0.7, which these versions cannot use." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.4, through jsonwebtoken's ed25519-dalek 2: 4.1.4 has the fix (see its changelog), but the advisory lists only 5.1.0. The server's own copy is past 5.1.0." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono: a notice that it is unmaintained, not a vulnerability. sqlx and object_store use it too." },
+]
 
 [licenses]
 version = 2
