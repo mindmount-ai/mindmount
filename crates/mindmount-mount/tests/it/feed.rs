@@ -29,7 +29,7 @@ use mindmount_testkit::TestServer;
 /// How long a change made elsewhere may take to show (the spec's goal).
 const WITHIN: Duration = Duration::from_secs(1);
 /// How long a test waits for the feed to do something it must do before it fails.
-const FEED_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const FEED_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 
 /// Awaits `future` for at most `FEED_LIMIT`: a bug fails the test, naming `what`, instead of
@@ -47,7 +47,7 @@ async fn wait_connected(h: &Harness) {
     .await;
 }
 
-async fn wait_confirmed(h: &Harness, folder: &str) {
+pub(crate) async fn wait_confirmed(h: &Harness, folder: &str) {
     let folder = p(folder);
     wait_for("the folder's confirmation", FEED_LIMIT, async || {
         h.core.feed_confirmed(&folder)
@@ -64,7 +64,7 @@ async fn wait_line(h: &Harness, before: u64) {
 }
 
 /// A mount on a fresh server whose feed is connected.
-async fn feed_mount() -> (Harness, FeedTask) {
+pub(crate) async fn feed_mount() -> (Harness, FeedTask) {
     let h = Harness::new().await;
     let feed = h.core.start_feed();
     wait_connected(&h).await;

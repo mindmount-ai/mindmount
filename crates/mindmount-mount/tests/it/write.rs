@@ -319,7 +319,14 @@ async fn truncate_without_an_open_handle_saves_immediately() {
     let ino = h.ino("/t.txt").await;
     let entry = h
         .core
-        .setattr(ino, None, SetAttr { size: Some(2) })
+        .setattr(
+            ino,
+            None,
+            SetAttr {
+                size: Some(2),
+                ..SetAttr::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(entry.attr.size, 2);
@@ -725,6 +732,7 @@ async fn writing_past_the_largest_file_size_is_efbig() {
     );
     let too_big = SetAttr {
         size: Some(MAX_FILE_BYTES + 1),
+        ..SetAttr::default()
     };
     assert_eq!(
         h.core
@@ -742,7 +750,14 @@ async fn truncating_a_status_file_is_erofs() {
     for ino in [ERRORS_FILE_INO, STATUS_FILE_INO] {
         assert_eq!(
             h.core
-                .setattr(ino, None, SetAttr { size: Some(0) })
+                .setattr(
+                    ino,
+                    None,
+                    SetAttr {
+                        size: Some(0),
+                        ..SetAttr::default()
+                    }
+                )
                 .await
                 .unwrap_err(),
             Errno::EROFS

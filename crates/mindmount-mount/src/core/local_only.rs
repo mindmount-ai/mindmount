@@ -141,6 +141,7 @@ impl MountCore {
             file: Arc::new(file),
         });
         if created {
+            self.set_new_file_executable(ino, mode);
             self.note_change_above(path);
         }
         let attr = self.local_only_attr(ino, Kind::File);
@@ -195,7 +196,8 @@ impl MountCore {
         match std::fs::metadata(self.local_content_path(ino)) {
             Ok(meta) => {
                 let mtime = meta.modified().unwrap_or_else(|_| SystemTime::now());
-                Attr::new(ino, kind, meta.len(), mtime, true, self.owner())
+                let executable = self.inner.inodes.lock().is_executable(ino);
+                Attr::new(ino, kind, meta.len(), mtime, true, executable, self.owner())
             }
             Err(_) => self.local_attr(ino, kind, 0),
         }

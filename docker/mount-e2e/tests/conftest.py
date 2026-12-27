@@ -18,6 +18,7 @@ MOUNT_A = "/share/a/fs"
 MOUNT_B = "/share/b/fs"
 MOUNT_RO = "/share/ro/fs"
 # Mounts the server folder /rooted, so a server path outside it is outside the mount root.
+# It also runs with --no-exec.
 MOUNT_ROOTED = "/share/rooted/fs"
 # The NFS backend (`--backend nfs`), with the benchmark's rejected names (../mount-bench/mount.toml).
 MOUNT_NFS = "/share/nfs/fs"

@@ -114,7 +114,14 @@ async fn cut_then_regrow_saves_zeros_not_base_bytes() {
     let opened = h.core.open(ino, read_write()).await.unwrap();
     let cut = 100;
     h.core
-        .setattr(ino, Some(opened.fh), SetAttr { size: Some(cut) })
+        .setattr(
+            ino,
+            Some(opened.fh),
+            SetAttr {
+                size: Some(cut),
+                ..SetAttr::default()
+            },
+        )
         .await
         .unwrap();
     let regrow_at = 2 * MIB as u64;
@@ -173,7 +180,14 @@ async fn truncate_of_a_closed_file_loads_nothing() {
     let ino = h.ino("/f.bin").await;
     let before = h.counts();
     h.core
-        .setattr(ino, None, SetAttr { size: Some(0) })
+        .setattr(
+            ino,
+            None,
+            SetAttr {
+                size: Some(0),
+                ..SetAttr::default()
+            },
+        )
         .await
         .unwrap();
     let used = h.counts().since(&before);

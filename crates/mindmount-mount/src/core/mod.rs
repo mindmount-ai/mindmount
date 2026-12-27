@@ -1,6 +1,7 @@
 mod binding;
 mod copy;
 mod dir;
+mod executable;
 mod feed_lines;
 mod file_table;
 mod group_commit;
@@ -85,6 +86,8 @@ pub(crate) struct Inner {
     /// This mount's own, locked folder under `config.cache_dir` (Concurrency model rule 5).
     pub work_dir: MountDir,
     pub remote: Remote,
+    /// The server sent a file's executable flag, so it takes the field in a batch and a move.
+    pub server_knows_executable: AtomicBool,
     pub notifier: Arc<dyn KernelNotifier>,
     pub inodes: Inodes,
     pub meta: Metadata,
@@ -186,6 +189,7 @@ impl MountCore {
         let inner = Inner {
             work_dir,
             remote: Remote::new(client, config.max_in_flight),
+            server_knows_executable: AtomicBool::new(false),
             notifier,
             inodes: Inodes::new(InodeTable::new(config.root.clone())),
             meta: Metadata::new(MetaCache::with_feed(
@@ -380,6 +384,7 @@ impl MountCore {
             uid: c.owner.uid,
             gid: c.owner.gid,
             read_only: c.read_only,
+            no_exec: c.no_exec,
         }
     }
 
@@ -468,7 +473,8 @@ impl MountCore {
     pub(crate) fn local_attr(&self, ino: Ino, kind: Kind, size: u64) -> Attr {
         let changed = self.folder_changed_here(ino, kind);
         let mtime = changed.unwrap_or_else(SystemTime::now);
-        Attr::new(ino, kind, size, mtime, true, self.owner())
+        let executable = kind == Kind::File && self.inner.inodes.lock().is_executable(ino);
+        Attr::new(ino, kind, size, mtime, true, executable, self.owner())
     }
 
     /// When this mount last changed what folder `ino` holds; `None` for a file.
@@ -495,6 +501,7 @@ impl MountCore {
     /// so the kernel never sees its number with another type. A local-only entry at `path`
     /// is the exception: the server's entry wins and it is dropped (spec "Local-only names").
     pub(crate) fn attr_of(&self, path: &FsPath, meta: &EntryMeta) -> Attr {
+        self.note_server_knows_executable(meta);
         self.server_entry_wins(path);
         let ino = self.inner.inodes.lock().ino_for(path, Kind::of(meta));
         if let Some(local) = self.local_entry(path)

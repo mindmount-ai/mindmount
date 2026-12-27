@@ -200,6 +200,13 @@ mkdir "$MNT/repo"
 )
 echo "git init, add, commit, status: $(elapsed "$t0")s"
 
+step "chmod +x"
+printf '#!/bin/sh\necho ran\n' >"$MNT/run.sh"
+"$MNT/run.sh" 2>/dev/null && fail "a script ran without its executable bit"
+chmod +x "$MNT/run.sh"
+[[ "$("$MNT/run.sh")" == ran ]] || fail "an executable script did not run"
+mount | grep -F " on $MNT " | grep -q nosuid || fail "the mount is not nosuid"
+
 step ".DS_Store stays off the server"
 printf 'finder noise' >"$MNT/.DS_Store"
 [[ -e "$MNT/.DS_Store" ]] || fail ".DS_Store did not read back locally"

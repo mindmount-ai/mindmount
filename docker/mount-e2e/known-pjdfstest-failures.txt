@@ -1,7 +1,8 @@
 # pjdfstest failures the mount is expected to have, one per line: <dir>/<file>.t  # <reason>  (every failure of that script)
 # or <dir>/<file>.t:<n>  # <reason>  (that one test). An entry that no longer fails is an error too.
 # Reasons (docs/guide/mount.md "Limitations"; spec "Folders", "Links", "Permissions and modes"):
-#   modes not stored    chmod succeeds and is not stored; modes come from can_write.
+#   modes not stored    chmod stores only whether a file is executable; the rest of the mode comes
+#                       from can_write.
 #   owners not stored   chown succeeds and is not stored; every entry shows --uid/--gid,
 #                       so tests that hand a folder to another user then act as that user fail.
 #   hard links          link(2) returns EPERM.

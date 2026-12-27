@@ -68,6 +68,7 @@ async fn cut(h: &Harness, ino: Ino, fh: Fh, len: usize, model: &mut Vec<u8>) {
             Some(fh),
             SetAttr {
                 size: Some(len as u64),
+                ..SetAttr::default()
             },
         )
         .await
@@ -316,6 +317,7 @@ async fn a_closed_file_truncate_is_a_delta() {
             None,
             SetAttr {
                 size: Some((FILE_LEN / 2) as u64),
+                ..SetAttr::default()
             },
         )
         .await

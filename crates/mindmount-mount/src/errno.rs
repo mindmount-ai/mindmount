@@ -65,6 +65,8 @@ pub enum Op {
     ExclusiveCreate,
     Delete,
     Move,
+    /// Whether a file is executable (`chmod`).
+    SetExecutable,
 }
 
 impl Op {
@@ -81,6 +83,7 @@ impl Op {
             Op::ExclusiveCreate => "create",
             Op::Delete => "delete",
             Op::Move => "rename",
+            Op::SetExecutable => "chmod",
         }
     }
 }
@@ -140,7 +143,7 @@ pub fn errno_for(error: &ClientError, op: Op) -> Errno {
 fn api_errno(status: u16, error: Option<&ApiError>, op: Op) -> Errno {
     let conflict = || match op {
         Op::ExclusiveCreate => Errno::EEXIST,
-        Op::Read | Op::Load | Op::Save | Op::Delete | Op::Move => Errno::ESTALE,
+        Op::Read | Op::Load | Op::Save | Op::Delete | Op::Move | Op::SetExecutable => Errno::ESTALE,
         Op::Lookup | Op::Fetch | Op::List | Op::RmdirCheck => Errno::EIO,
     };
     match error.map(|e| e.code) {

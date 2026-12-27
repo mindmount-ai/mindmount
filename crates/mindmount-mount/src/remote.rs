@@ -13,7 +13,8 @@ use mindmount_client::{
     BatchRequest, Client, ClientError, Fetched, ReadBatchPage, WriteCondition, WriteOptions,
     reqwest,
 };
-use mindmount_proto::api::{BatchItemResult, MoveRequest, ReadBatchRequest};
+use mindmount_proto::NodeId;
+use mindmount_proto::api::{BatchItemResult, MoveRequest, ReadBatchRequest, SetExecutableRequest};
 use mindmount_proto::content_hash::ContentHash;
 #[cfg(any(test, feature = "test-seams"))]
 use mindmount_proto::error::ApiError;
@@ -113,6 +114,7 @@ request_kinds! {
     Patch => "patch",
     Delete => "delete",
     Move => "move",
+    SetExecutable => "chmod",
     Copy => "copy",
     ReadBatch => "read_batch",
     Batch => "batch",
@@ -332,6 +334,17 @@ struct Refusal {
     kind: RequestKind,
     status: u16,
     error: ApiError,
+}
+
+/// What a `PUT` says about its body and the file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PutFields {
+    /// Must be set for a streamed body: its upload deadline comes from it.
+    pub content_length: Option<u64>,
+    /// The hash of the body, checked by the server (`422` on a mismatch).
+    pub content_hash: Option<ContentHash>,
+    /// A new file's flag; `None` keeps the one the file has.
+    pub executable: Option<bool>,
 }
 
 impl Remote {
@@ -561,23 +574,21 @@ impl Remote {
         answer
     }
 
-    /// `content_length` must be set for a streamed body (its upload deadline comes from it).
-    /// `content_hash`, the hash of the body, is checked by the server (`422` on a mismatch).
     pub async fn put(
         &self,
         path: &FsPath,
         body: reqwest::Body,
-        content_length: Option<u64>,
+        sent: PutFields,
         condition: WriteCondition,
         key: Uuid,
-        content_hash: Option<ContentHash>,
     ) -> RemoteResult<Fresh<EntryMeta>> {
         let options = WriteOptions {
             condition,
             idempotency_key: Some(key),
             media_type: None,
-            content_length,
-            content_hash,
+            content_length: sent.content_length,
+            content_hash: sent.content_hash,
+            executable: sent.executable,
         };
         self.call(RequestKind::Put, self.client.put_with(path, body, &options))
             .await
@@ -589,17 +600,17 @@ impl Remote {
         &self,
         path: &FsPath,
         body: reqwest::Body,
-        content_length: Option<u64>,
+        sent: PutFields,
         condition: WriteCondition,
         key: Uuid,
-        content_hash: Option<ContentHash>,
     ) -> RemoteResult<(Fresh<EntryMeta>, Manifest)> {
         let options = WriteOptions {
             condition,
             idempotency_key: Some(key),
             media_type: None,
-            content_length,
-            content_hash,
+            content_length: sent.content_length,
+            content_hash: sent.content_hash,
+            executable: sent.executable,
         };
         self.call(
             RequestKind::Put,
@@ -619,10 +630,12 @@ impl Remote {
         dest: &FsPath,
         condition: WriteCondition,
         key: Uuid,
+        executable: Option<bool>,
     ) -> RemoteResult<(Fresh<EntryMeta>, Manifest)> {
         let options = WriteOptions {
             condition,
             idempotency_key: Some(key),
+            executable,
             ..WriteOptions::default()
         };
         self.call(
@@ -684,9 +697,7 @@ impl Remote {
         let options = WriteOptions {
             condition,
             idempotency_key: Some(key),
-            media_type: None,
-            content_length: None,
-            content_hash: None,
+            ..WriteOptions::default()
         };
         self.call(RequestKind::Delete, self.client.delete_with(path, &options))
             .await
@@ -708,6 +719,26 @@ impl Remote {
         self.call(RequestKind::Move, self.client.move_with(request, Some(key)))
             .await
             .map(|_| ())
+    }
+
+    /// Sets whether the file `node_id` at `path` is executable.
+    pub async fn set_executable(
+        &self,
+        path: &FsPath,
+        executable: bool,
+        node_id: Option<NodeId>,
+    ) -> RemoteResult<Fresh<EntryMeta>> {
+        let request = SetExecutableRequest {
+            path: path.clone(),
+            executable,
+            node_id,
+        };
+        self.call(
+            RequestKind::SetExecutable,
+            self.client.set_executable(&request),
+        )
+        .await
+        .map(Fresh)
     }
 
     pub async fn read_batch_page(
@@ -759,7 +790,7 @@ mod tests {
         counters.record(RequestKind::ReadBatch);
         assert_eq!(
             counters.snapshot().to_string(),
-            "stat=0 list=0 get=0 range=0 manifest=0 put=0 patch=0 delete=0 move=2 copy=0 read_batch=1 batch=0 total=3"
+            "stat=0 list=0 get=0 range=0 manifest=0 put=0 patch=0 delete=0 move=2 chmod=0 copy=0 read_batch=1 batch=0 total=3"
         );
     }
 

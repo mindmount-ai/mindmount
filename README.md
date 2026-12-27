@@ -195,7 +195,7 @@ container.
 ## Status and limitations
 
 - **Pre-release.** Interfaces may change.
-- **The mount is not a local disk.** No executable bits (run scripts with their interpreter),
+- **The mount is not a local disk.** Of file modes only `chmod +x` is stored, there are
   no hard links, and a save that loses a race with another writer fails rather than making a
   conflict copy. Some cache and editor-swap names, such as `__pycache__` and `*.swp`, are
   refused. See the [mount limitations](docs/guide/mount.md#limitations).

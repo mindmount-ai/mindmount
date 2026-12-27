@@ -843,7 +843,14 @@ async fn truncating_an_unlinked_open_file_cuts_its_buffer() {
     h.core.unlink(ROOT_INO, "f.txt").await.unwrap();
     let attr = h
         .core
-        .setattr(ino, Some(opened.fh), SetAttr { size: Some(2) })
+        .setattr(
+            ino,
+            Some(opened.fh),
+            SetAttr {
+                size: Some(2),
+                ..SetAttr::default()
+            },
+        )
         .await
         .unwrap()
         .attr;

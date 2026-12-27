@@ -647,6 +647,11 @@ impl WriteState {
 
     /// The save is queued, or a batch in flight carries it: the sender, not the last
     /// release, lets go of this state (spec "Holding the file").
+    pub fn is_sending(&self) -> bool {
+        self.group.sending.is_some()
+    }
+
+    /// Queued for a batch, or carried by the batch in flight.
     pub fn in_group_commit(&self) -> bool {
         self.group.queued || self.group.sending.is_some()
     }

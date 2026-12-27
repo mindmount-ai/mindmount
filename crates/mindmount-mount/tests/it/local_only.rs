@@ -120,7 +120,10 @@ async fn truncate_of_a_local_only_file_is_local() {
     let h = Harness::nfs().await;
     let ino = create_file(&h, ROOT_INO, ".DS_Store", b"0123456789").await;
     let before = h.counts();
-    let cut = SetAttr { size: Some(4) };
+    let cut = SetAttr {
+        size: Some(4),
+        ..SetAttr::default()
+    };
     assert_eq!(h.core.setattr(ino, None, cut).await.unwrap().attr.size, 4);
     assert_eq!(h.read_file("/.DS_Store").await.unwrap(), b"0123");
 
@@ -277,7 +280,10 @@ async fn server_ds_store_is_readable_and_deletable_but_not_writable() {
         h.core.open(ino, truncate_mode()).await.err(),
         Some(Errno::EPERM)
     );
-    let cut = SetAttr { size: Some(0) };
+    let cut = SetAttr {
+        size: Some(0),
+        ..SetAttr::default()
+    };
     assert_eq!(
         h.core.setattr(ino, None, cut).await.err(),
         Some(Errno::EPERM)

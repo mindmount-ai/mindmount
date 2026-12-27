@@ -19,7 +19,9 @@ use fuser::{
 };
 use tokio::runtime::Handle;
 
-use crate::attr::{Attr, BLOCK_SIZE, Entry, Fh, Ino, Kind, Lookup, OpenMode, Opened, SetAttr};
+use crate::attr::{
+    Attr, BLOCK_SIZE, Entry, Fh, Ino, Kind, Lookup, OpenMode, Opened, SetAttr, is_executable,
+};
 use crate::core::MountCore;
 use crate::errno::Errno;
 use crate::notify::KernelNotifier;
@@ -333,12 +335,13 @@ impl Filesystem for Mindmount {
         );
     }
 
-    /// Only the size is acted on; mode, owner and times are accepted and not stored.
+    /// Acts on the size and on the mode's executable bit; owner and times are accepted and not
+    /// stored.
     fn setattr(
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
+        mode: Option<u32>,
         _uid: Option<u32>,
         _gid: Option<u32>,
         size: Option<u64>,
@@ -352,8 +355,9 @@ impl Filesystem for Mindmount {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        let executable = mode.map(is_executable);
         self.respond(reply, move |core| async move {
-            core.setattr(ino.into(), fh.map(Fh::from), SetAttr { size })
+            core.setattr(ino.into(), fh.map(Fh::from), SetAttr { size, executable })
                 .await
         });
     }
@@ -482,7 +486,7 @@ impl Filesystem for Mindmount {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
+        permissions: u32,
         _umask: u32,
         flags: i32,
         reply: ReplyCreate,
@@ -490,6 +494,7 @@ impl Filesystem for Mindmount {
         let name = name_of(name);
         let mode = OpenMode {
             write: true,
+            executable: is_executable(permissions),
             ..OpenMode::from_flags(flags)
         };
         self.respond(reply, move |core| async move {

@@ -22,6 +22,7 @@ const MIN_ACTIMEO_SECS: u64 = 1;
 
 /// The `-o` value for `mount_nfs` (macOS) or `mount -t nfs` (Linux). `actimeo` is the
 /// attribute TTL rounded up to whole seconds, at least 1. The server has no lock manager:
+/// `nosuid`: a program on the mount runs as the user who starts it, whatever the server says.
 /// macOS keeps locks in its own kernel (`locallocks`; `nolocks` makes `flock` fail), Linux
 /// too (`nolock`), and the server has no ACLs (`noacl`).
 pub fn mount_options(os: Os, port: u16, attr_ttl: Duration, read_only: bool) -> String {
@@ -30,7 +31,7 @@ pub fn mount_options(os: Os, port: u16, attr_ttl: Duration, read_only: bool) -> 
         .div_ceil(Duration::from_secs(1).as_nanos())
         .max(u128::from(MIN_ACTIMEO_SECS));
     let mut options = format!(
-        "vers=3,tcp,port={port},mountport={port},soft,timeo={TIMEO_DECISECONDS},\
+        "nosuid,nodev,vers=3,tcp,port={port},mountport={port},soft,timeo={TIMEO_DECISECONDS},\
          retrans={RETRANS},actimeo={actimeo},rsize={TRANSFER_BYTES},wsize={TRANSFER_BYTES}"
     );
     options.push_str(match os {
@@ -76,7 +77,7 @@ mod tests {
     fn options_for_linux() {
         assert_eq!(
             mount_options(Os::Linux, 40123, SECOND, false),
-            "vers=3,tcp,port=40123,mountport=40123,soft,timeo=600,retrans=2,actimeo=1,\
+            "nosuid,nodev,vers=3,tcp,port=40123,mountport=40123,soft,timeo=600,retrans=2,actimeo=1,\
              rsize=1048576,wsize=1048576,nolock,noacl"
         );
     }
@@ -85,7 +86,7 @@ mod tests {
     fn options_for_macos() {
         assert_eq!(
             mount_options(Os::MacOs, 40123, SECOND, false),
-            "vers=3,tcp,port=40123,mountport=40123,soft,timeo=600,retrans=2,actimeo=1,\
+            "nosuid,nodev,vers=3,tcp,port=40123,mountport=40123,soft,timeo=600,retrans=2,actimeo=1,\
              rsize=1048576,wsize=1048576,locallocks"
         );
     }

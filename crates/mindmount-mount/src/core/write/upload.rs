@@ -17,7 +17,7 @@ use crate::core::write::rewrite::{Rewrite, RewriteDelta, delta_body};
 use crate::core::{Binding, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op, errno_for, is_no_answer};
 use crate::locks::InodeGuard;
-use crate::remote::{Fresh, RemoteResult};
+use crate::remote::{Fresh, PutFields, RemoteResult};
 
 /// A commit sends at most this many requests: a replay of a lost upload plus the current
 /// content (Concurrency model rule 4).
@@ -358,17 +358,20 @@ impl MountCore {
             kind: SaveKind::Put,
             with_manifest,
         });
+        let sent = PutFields {
+            content_length: Some(len),
+            content_hash: Some(hash),
+            executable: self.new_file_executable(state.ino()),
+        };
         let remote = &self.inner.remote;
         let (result, manifest) = if with_manifest {
             split_manifest(
                 remote
-                    .put_with_manifest(path, body, Some(len), condition, key, Some(hash))
+                    .put_with_manifest(path, body, sent, condition, key)
                     .await,
             )
         } else {
-            let answer = remote
-                .put(path, body, Some(len), condition, key, Some(hash))
-                .await;
+            let answer = remote.put(path, body, sent, condition, key).await;
             (answer, None)
         };
         Ok(Attempt {

@@ -158,3 +158,9 @@ compresses full-page images in the write-ahead log.
 8. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
    `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
    to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces.
+
+9. **Agents, root and executable files.** An agent with write access can make a script
+   executable, and it then runs on every machine that mounts the folder, as the user who starts
+   it. Run agents as a normal user, and use `mindmount mount --no-exec` on machines where an
+   administrator works as root. It refuses `./run.sh`, not `bash run.sh`
+   (see [Executable files](mount.md#executable-files)).

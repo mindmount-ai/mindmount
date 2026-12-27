@@ -10,6 +10,7 @@ mod copy;
 mod delta;
 mod dirs;
 mod emptied_folders;
+mod executable;
 mod failures;
 mod feed;
 mod folder_prefetch;
