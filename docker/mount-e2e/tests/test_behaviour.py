@@ -97,6 +97,21 @@ def test_mkstemp_fchmod_replace(folder):
     assert sorted(os.listdir(directory)) == ["report.txt"]
 
 
+def test_a_save_by_rename_keeps_the_files_own_acl(folder):
+    path = f"{folder}/secret.txt"
+    put(path, "old")
+    entries = [{"principal_type": "user", "principal_id": "alice", "can_read": True, "can_write": True}]
+    api("PUT", "/v1/acl", {"path": path, "entries": entries})
+    temp = f"{MOUNT_A}{folder}/secret.txt.new"
+    with open(temp, "w") as file:
+        file.write("new")
+    os.replace(temp, f"{MOUNT_A}{path}")
+    sync_mount(MOUNT_A)
+    assert get(path) == b"new"
+    acl = json.loads(api("GET", f"/v1/acl?path={path}")[1])
+    assert acl["explicit"] is True and acl["entries"] == entries, acl
+
+
 def test_editor_style_save_lands(folder):
     # Its request budget is checked by bench.py ("editor-style save").
     put(f"{folder}/doc.md", "v1")

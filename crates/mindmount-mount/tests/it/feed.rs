@@ -1451,3 +1451,29 @@ mod fake {
         Message::text(serde_json::to_string(message).unwrap())
     }
 }
+
+/// Moving a file with its own ACL over another one with its own ACL gives it the replaced
+/// file's. A caller who could read only the moved file still learns that its old name is gone.
+#[tokio::test]
+async fn a_file_moved_over_one_the_caller_cannot_read_leaves_its_old_folder() {
+    let h = Harness::as_user("bob").await;
+    h.put("/p/draft", "new").await;
+    h.put("/q/report", "old").await;
+    h.server.restrict("/p/draft", "bob").await;
+    h.server.restrict("/q/report", "alice").await;
+    let _feed = h.core.start_feed();
+    wait_connected(&h).await;
+    let folder = h.ino("/p").await;
+    assert!(is_found(&lookup(&h, folder, "draft").await));
+    wait_confirmed(&h, "/p").await;
+
+    h.server
+        .client()
+        .move_path(&p("/p/draft"), &p("/q/report"), true)
+        .await
+        .unwrap();
+    wait_for("the old name to go", FEED_LIMIT, async || {
+        is_missing(&lookup(&h, folder, "draft").await)
+    })
+    .await;
+}

@@ -5,12 +5,13 @@ use mindmount_proto::api::MoveResponse;
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::{FsPath, MAX_PATH_BYTES, MAX_PATH_DEPTH, PathError};
 use mindmount_proto::types::{NodeKind, VersionKind};
+use serde::Serialize;
 use sqlx::PgConnection;
 
 use super::access::{Access, Need, Target};
-use super::acl::parent_carrier;
+use super::acl::{audit_entries_replaced, copy_entries, parent_carrier};
 use super::advisory_locks::lock_paths;
-use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_changes};
+use super::audit::{AuditFields, CarrierChange, ChangeRecord, RequestContext, record_changes};
 use super::files::{DeletedRows, delete_file_rows};
 use super::folder_versions::{
     AffectedFolders, FolderEnds, lock_folders, removed_anchors, update_folders,
@@ -69,7 +70,8 @@ struct Rebase<'a> {
     destination: &'a FsPath,
     /// Carriers inside the subtree: they keep their entries and their nodes.
     inner_carriers: Vec<CarrierId>,
-    /// The carrier every other moved node inherits from at the destination.
+    /// The carrier of every moved node not in `inner_carriers`: the destination folder's, or
+    /// the moved file itself when it keeps a replaced file's ACL.
     destination_carrier: CarrierId,
 }
 
@@ -186,18 +188,21 @@ async fn check_destination<'r>(
     access.check(conn, destination, Need::Write).await?;
     Ok(Destination::Free)
 }
-/// The caller needs write access on the destination: every moved node that does not keep an
-/// inner carrier ends up governed by the destination's carrier.
-async fn check_destination_carrier_writable(
+/// The caller needs write access on the destination folder's carrier when a moved node ends up
+/// governed by it, or when the move replaces a file with its own ACL: that ACL stays, but the
+/// folder's file is another one.
+async fn check_destination_folder_writable(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
     rows: &[SubtreeRow],
-    rebase: &Rebase<'_>,
+    inner_carriers: &[CarrierId],
+    folder_carrier: CarrierId,
+    keeps_acl: bool,
 ) -> AppResult<()> {
     let inherits_destination = rows
         .iter()
-        .any(|row| !rebase.inner_carriers.contains(&row.carrier_id));
-    if inherits_destination && !access.perm(conn, rebase.destination_carrier).await?.write {
+        .any(|row| !inner_carriers.contains(&row.carrier_id));
+    if (keeps_acl || inherits_destination) && !access.perm(conn, folder_carrier).await?.write {
         return Err(AppError::forbidden("no write access at the destination"));
     }
     Ok(())
@@ -373,17 +378,39 @@ pub async fn move_path(
     .await
 }
 
-/// The move once both paths are locked: the checks in the concealment order, then the
-/// replaced file's delete, the rebase, its audit rows and the keyed answer.
-async fn move_locked(
+/// A move that passed every check, before its first write.
+struct CheckedMove<'l> {
+    /// The moved nodes, as they were before the move.
+    rows: Vec<SubtreeRow>,
+    rebase: Rebase<'l>,
+    replacement: Option<Replacement<'l>>,
+}
+
+/// A file that takes the place of another.
+struct Replacement<'l> {
+    moved: &'l NodeRow,
+    replaced: &'l NodeRow,
+    /// The replaced file, as the move row-locked it.
+    locked: LockedFile,
+}
+
+impl Replacement<'_> {
+    /// Whether the moved file takes over the replaced file's ACL: that file has its own.
+    fn keeps_acl(&self) -> bool {
+        self.replaced.is_carrier()
+    }
+}
+
+/// Every check of a move, in the concealment order, before its first write. `Access` lives only
+/// here: its cache must not outlive a write to the entries it read.
+async fn check_move<'l>(
     conn: &mut PgConnection,
     op: &Operation,
     options: MoveOptions,
     max_hops: u8,
     max_nodes: usize,
-    settings: &WriteSettings,
-    locked: &LockedMove,
-) -> AppResult<MoveResponse> {
+    locked: &'l LockedMove,
+) -> AppResult<CheckedMove<'l>> {
     let LockedMove {
         source,
         destination,
@@ -401,35 +428,81 @@ async fn move_locked(
     {
         return Err(AppError::invalid_request("cannot move a path into itself").at(to));
     }
-    let replaced =
+    let replacement =
         replaced_destination(conn, &mut access, source, destination, found, options).await?;
     let rows = subtree(conn, op.tenant, &source.physical, max_nodes).await?;
-    let replaced_node = replaced.as_ref().map(|(file, _)| *file);
-    let carrier_id =
-        destination_carrier(conn, op.tenant, destination, replaced_node, max_hops).await?;
-    let rebase = Rebase {
-        source: &source.physical,
-        destination: &destination.physical,
-        inner_carriers: rows
-            .iter()
-            .filter(|row| row.is_carrier())
-            .map(|row| row.carrier_id)
-            .collect(),
-        destination_carrier: carrier_id,
-    };
+    let replaced = replacement.as_ref().map(|replacement| replacement.replaced);
+    let folder_carrier =
+        destination_folder_carrier(conn, op.tenant, destination, replaced, max_hops).await?;
+    let inner_carriers: Vec<CarrierId> = rows
+        .iter()
+        .filter(|row| row.is_carrier())
+        .map(|row| row.carrier_id)
+        .collect();
+    let keeping = replacement.as_ref().filter(|new| new.keeps_acl());
     access
         .check_subtree_removable(conn, &source.physical, &rows, max_hops)
         .await?;
-    check_destination_carrier_writable(conn, &mut access, &rows, &rebase).await?;
+    check_destination_folder_writable(
+        conn,
+        &mut access,
+        &rows,
+        &inner_carriers,
+        folder_carrier,
+        keeping.is_some(),
+    )
+    .await?;
     check_rebased_lengths(&rows, &source.physical, &destination.physical)
         .map_err(|error| error.at(to))?;
+    let rebase = Rebase {
+        source: &source.physical,
+        destination: &destination.physical,
+        inner_carriers,
+        destination_carrier: keeping.map_or(folder_carrier, |new| new.moved.id.as_carrier()),
+    };
+    Ok(CheckedMove {
+        rows,
+        rebase,
+        replacement,
+    })
+}
 
-    let replaced = match &replaced {
-        Some((file, locked)) => {
+/// The move once both paths are locked: its checks, then the replaced file's delete, the
+/// rebase, its audit rows and the keyed answer.
+async fn move_locked(
+    conn: &mut PgConnection,
+    op: &Operation,
+    options: MoveOptions,
+    max_hops: u8,
+    max_nodes: usize,
+    settings: &WriteSettings,
+    locked: &LockedMove,
+) -> AppResult<MoveResponse> {
+    let CheckedMove {
+        rows,
+        rebase,
+        replacement,
+    } = check_move(conn, op, options, max_hops, max_nodes, locked).await?;
+    let LockedMove {
+        source,
+        destination,
+    } = locked;
+
+    // Before the delete, which removes the replaced file's entries (`ON DELETE CASCADE`).
+    let move_ctx = match &replacement {
+        Some(new) if new.keeps_acl() => {
+            keep_replaced_acl(conn, op, &source.physical, new.moved, new.replaced).await?
+        }
+        _ => op.ctx.clone(),
+    };
+    let replaced = match &replacement {
+        Some(Replacement {
+            replaced, locked, ..
+        }) => {
             let deleted =
-                delete_file_rows(conn, op.tenant, &op.ctx, file, &destination.physical).await?;
+                delete_file_rows(conn, op.tenant, &op.ctx, replaced, &destination.physical).await?;
             Some(ReplacedFile {
-                node: file,
+                node: replaced,
                 locked,
                 deleted,
             })
@@ -438,7 +511,7 @@ async fn move_locked(
     };
     let written = apply_rebase(conn, op.tenant, &rebase, &op.ctx.principal).await?;
     reject_link_inside_its_target(conn, op.tenant, destination).await?;
-    let changes = record_moves(conn, op.tenant, &op.ctx, &rows, &rebase).await?;
+    let changes = record_moves(conn, op.tenant, &move_ctx, &rows, &rebase).await?;
     let history = MoveHistory {
         source,
         destination,
@@ -451,7 +524,7 @@ async fn move_locked(
     record_move_history(conn, op.tenant, &history).await?;
     let response = MoveResponse {
         from: source.requested.clone(),
-        to: to.clone(),
+        to: destination.requested.clone(),
         moved: rows.len() as u64,
     };
     remember_move(
@@ -464,6 +537,39 @@ async fn move_locked(
     .await?;
     Ok(response)
 }
+
+/// Gives `moved` the entries of `replaced`, so that a save by rename does not change who can
+/// read or write the path. When `moved` had its own ACL, which this replaces, that change is
+/// audited at `source`, its path before the move. Returns the context of the `move` row.
+async fn keep_replaced_acl(
+    conn: &mut PgConnection,
+    op: &Operation,
+    source: &FsPath,
+    moved: &NodeRow,
+    replaced: &NodeRow,
+) -> AppResult<RequestContext> {
+    copy_entries(
+        conn,
+        op.tenant,
+        replaced.id.as_carrier(),
+        moved.id.as_carrier(),
+    )
+    .await?;
+    if moved.is_carrier() {
+        audit_entries_replaced(conn, op.tenant, &op.ctx, moved.id, source).await?;
+    }
+    op.ctx.with_audit_fields(&KeptAclFields {
+        acl_kept_from: replaced.id,
+    })
+}
+
+/// The context of a `move` row whose file took over a replaced file's ACL.
+#[derive(Serialize)]
+struct KeptAclFields {
+    acl_kept_from: NodeId,
+}
+
+impl AuditFields for KeptAclFields {}
 
 /// The file a move replaced, as it was row-locked and deleted.
 struct ReplacedFile<'a> {
@@ -631,41 +737,44 @@ async fn record_move_history(
 async fn replaced_destination<'r>(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
-    source: &Resolved,
+    source: &'r Resolved,
     destination: &'r Resolved,
     found: Destination<'r>,
     options: MoveOptions,
-) -> AppResult<Option<(&'r NodeRow, LockedFile)>> {
+) -> AppResult<Option<Replacement<'r>>> {
     let to = &destination.requested;
-    let source_is_file = source
+    let moved_file = source
         .node
         .as_ref()
-        .is_some_and(|node| node.kind == NodeKind::File);
-    match found {
-        Destination::Free => {
+        .filter(|node| node.kind == NodeKind::File);
+    match (found, moved_file) {
+        (Destination::Free, _) => {
             options
                 .target_precondition
                 .check_destination(None)
                 .map_err(|error| error.at(to))?;
             Ok(None)
         }
-        Destination::File(file) if options.overwrite && source_is_file => {
+        (Destination::File(file), Some(moved)) if options.overwrite => {
             access.check(conn, destination, Need::Write).await?;
             let locked = locked_file(conn, access.tenant, file.id).await?;
             options
                 .target_precondition
                 .check_destination(Some((file.id, locked.version)))
                 .map_err(|error| error.at(to))?;
-            Ok(Some((file, locked)))
+            Ok(Some(Replacement {
+                moved,
+                replaced: file,
+                locked,
+            }))
         }
-        Destination::File(_) | Destination::Occupied => Err(AppError::already_exists(to)),
+        (Destination::File(_) | Destination::Occupied, _) => Err(AppError::already_exists(to)),
     }
 }
 
-/// The carrier the moved nodes inherit from at the destination. A replaced file that carries
-/// its own entries takes them with it, like a Unix rename: the moved file then inherits from
-/// the destination folder.
-async fn destination_carrier(
+/// The carrier that governs the destination's folder. `destination.carrier_id` is that one
+/// unless the replaced file has its own ACL.
+async fn destination_folder_carrier(
     conn: &mut PgConnection,
     tenant: TenantId,
     destination: &Resolved,
