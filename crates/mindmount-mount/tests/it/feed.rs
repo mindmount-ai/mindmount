@@ -1519,3 +1519,79 @@ async fn a_deleted_file_with_its_own_acl_leaves_its_folder() {
     })
     .await;
 }
+
+/// How often the kernel was told to drop the name `name` in `folder`.
+fn name_drops(h: &Harness, folder: Ino, name: &str) -> usize {
+    let entries = h.notifier.invalidated_entries();
+    entries
+        .iter()
+        .filter(|(parent, dropped)| *parent == folder && dropped.to_str() == Some(name))
+        .count()
+}
+
+/// Waits until the feed task refreshed the attributes of `ino` more than `before` times: the
+/// last kernel call of a line about it.
+async fn wait_refreshed(h: &Harness, ino: Ino, before: usize) {
+    wait_for("the folder's line", FEED_LIMIT, async || {
+        refreshes(h, ino) > before
+    })
+    .await;
+}
+
+fn refreshes(h: &Harness, ino: Ino) -> usize {
+    let inodes = h.notifier.invalidated_inodes();
+    inodes.iter().filter(|refreshed| **refreshed == ino).count()
+}
+
+/// A program stands in a folder this mount made. Its first file puts the folder on the server
+/// and its last file's delete takes it off again; the mount shows the folder all along. Linux
+/// reports a folder whose name was dropped as deleted to whoever stands in it, so the lines
+/// about it drop no name.
+#[tokio::test]
+async fn the_kernel_keeps_the_name_of_a_folder_made_filled_and_emptied_here() {
+    let (h, _feed) = feed_mount().await;
+    h.put("/p/seed", "x").await;
+    let parent = h.ino("/p").await;
+    h.names_in(parent).await;
+    wait_confirmed(&h, "/p").await;
+    let made = h.core.mkdir(parent, "made").await.unwrap().attr.ino;
+
+    h.write_file("/p/made/a", b"x").await.unwrap();
+    h.settle().await;
+    wait_refreshed(&h, made, 0).await;
+    assert_eq!(name_drops(&h, parent, "made"), 0, "after the first file");
+
+    let before = refreshes(&h, made);
+    h.core.unlink(made, "a").await.unwrap();
+    h.settle().await;
+    wait_refreshed(&h, made, before).await;
+    assert_eq!(name_drops(&h, parent, "made"), 0, "after the last file");
+    assert_eq!(h.ino("/p/made").await, made);
+}
+
+/// A folder deleted elsewhere goes, and one made again shows although the kernel remembers
+/// that the name was not found.
+#[tokio::test]
+async fn the_kernel_drops_the_name_of_a_folder_deleted_or_made_again_elsewhere() {
+    let (h, _feed) = feed_mount().await;
+    h.put("/p/seed", "x").await;
+    h.put("/p/d/f", "x").await;
+    let parent = h.ino("/p").await;
+    h.names_in(parent).await;
+    h.ino("/p/d").await;
+    wait_confirmed(&h, "/p").await;
+
+    h.server.client().delete(&p("/p/d/f")).await.unwrap();
+    wait_for("the deleted folder's name to go", FEED_LIMIT, async || {
+        name_drops(&h, parent, "d") == 1
+    })
+    .await;
+    assert!(is_missing(&lookup(&h, parent, "d").await));
+
+    h.put("/p/d/f", "x").await;
+    wait_for("the \"not found\" to go", FEED_LIMIT, async || {
+        name_drops(&h, parent, "d") == 2
+    })
+    .await;
+    assert!(is_found(&lookup(&h, parent, "d").await));
+}

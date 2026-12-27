@@ -45,24 +45,31 @@ impl MountCore {
             });
         }
         let path = self.child_path(parent, name)?;
+        let answer = self.lookup_path(&path).await?;
+        let found = matches!(answer, Lookup::Found(_));
+        self.inner.inodes.lock().note_answer(&path, found);
+        Ok(answer)
+    }
+
+    async fn lookup_path(&self, path: &FsPath) -> Result<Lookup, Errno> {
         // A lookup uses the folder it looks in (spec "Subscribing").
-        self.inner.feed.use_parent(&path);
-        if let Some(entry) = self.local_entry(&path) {
+        self.inner.feed.use_parent(path);
+        if let Some(entry) = self.local_entry(path) {
             return Ok(Lookup::Found(entry));
         }
-        if let Some(absent) = self.lookup_in_local_only_folder(&path) {
+        if let Some(absent) = self.lookup_in_local_only_folder(path) {
             return Ok(absent);
         }
-        if let Some(left) = self.absent_in_new_folder(&path) {
+        if let Some(left) = self.absent_in_new_folder(path) {
             return Ok(Lookup::NotFound { cache_for: left });
         }
-        let cache_for = match self.server_meta_for_lookup(&path).await? {
+        let cache_for = match self.server_meta_for_lookup(path).await? {
             LookupMeta::Found(meta) => {
-                return Ok(Lookup::Found(self.entry(self.attr_of(&path, &meta))));
+                return Ok(Lookup::Found(self.entry(self.attr_of(path, &meta))));
             }
             LookupMeta::Absent { cache_for } => cache_for,
         };
-        match self.keep_emptied_folder(&path) {
+        match self.keep_emptied_folder(path) {
             Some(entry) => Ok(Lookup::Found(entry)),
             None => Ok(Lookup::NotFound { cache_for }),
         }
