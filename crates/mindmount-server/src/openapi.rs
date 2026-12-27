@@ -31,6 +31,7 @@ use crate::api::{admin, batch, browse, feed, files, history, patch, search, tree
         tree_ops::delete_folder_handler,
         tree_ops::edit_handler,
         tree_ops::metadata_handler,
+        tree_ops::executable_handler,
         batch::batch_handler,
         batch::read_batch_handler,
         batch::lookup_handler,

@@ -63,6 +63,7 @@ async fn move_with(
         to: p(to),
         overwrite,
         target_if_match: None,
+        executable: None,
     };
     keyed(actor.request(Method::POST, "/v1/move").json(&body), key)
         .send()
@@ -266,6 +267,7 @@ async fn a_retried_conditional_overwriting_move_replays_the_move() {
         to: p("/dst.md"),
         overwrite: true,
         target_if_match: Some(target_etag),
+        executable: None,
     };
     let key = Uuid::new_v4();
     let send = || {

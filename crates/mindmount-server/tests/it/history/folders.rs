@@ -301,6 +301,7 @@ async fn a_folder_move_ends_the_old_folders_and_starts_the_new_ones() {
         to: p("/docs/z"),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     expect_ok(
         &app,
@@ -363,6 +364,7 @@ async fn links_removed_with_their_target_end_their_folders() {
         to: p("/plain/over.md"),
         overwrite: true,
         target_if_match: None,
+        executable: None,
     };
     expect_ok(
         &app,

@@ -20,6 +20,7 @@ async fn rename_if(app: &TestApp, from: &str, to: &str, target: Option<&ETag>) -
         to: p(to),
         overwrite: true,
         target_if_match: target.cloned(),
+        executable: None,
     };
     app.root().move_path(&request).await
 }

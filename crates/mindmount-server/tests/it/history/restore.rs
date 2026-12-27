@@ -652,6 +652,7 @@ async fn if_unchanged_since_sees_a_move_away_from_the_destination() {
             to: p("/docs/z.md"),
             overwrite: false,
             target_if_match: None,
+            executable: None,
         })
         .await;
     assert_eq!(moved.status(), 200);
@@ -801,6 +802,7 @@ async fn move_file(app: &TestApp, from: &str, to: &str) {
         to: p(to),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     assert_eq!(app.root().move_path(&body).await.status(), 200);
     invariant::check(app, None).await;
@@ -1264,6 +1266,7 @@ async fn a_folder_restore_undoes_a_save_by_rename_of_a_file_with_its_own_acl() {
         to: p("/wide/f"),
         overwrite: true,
         target_if_match: None,
+        executable: None,
     };
     assert_eq!(alice.move_path(&save).await.status(), 200);
 
@@ -1296,6 +1299,7 @@ async fn a_rename_over_a_file_opens_it_to_no_reader_of_the_moved_file() {
         to: p("/team/report.md"),
         overwrite: true,
         target_if_match: None,
+        executable: None,
     };
     let saved = app.user("alice").scope(RESTORER).move_path(&save).await;
     assert_eq!(saved.status(), 200);

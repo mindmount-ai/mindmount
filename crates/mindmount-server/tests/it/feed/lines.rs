@@ -215,6 +215,7 @@ async fn move_path(app: &TestApp, from: &str, to: &str) {
             to: p(to),
             overwrite: false,
             target_if_match: None,
+            executable: None,
         })
         .await;
     assert!(response.status().is_success(), "{}", response.status());

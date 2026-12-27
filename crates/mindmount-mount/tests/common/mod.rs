@@ -242,6 +242,7 @@ impl Harness {
             for (index, (path, content)) in chunk.iter().enumerate() {
                 let part = index.to_string();
                 request.items.push(BatchItem::Put(BatchPut {
+                    executable: None,
                     path: path.clone(),
                     body: part.clone(),
                     if_match: None,

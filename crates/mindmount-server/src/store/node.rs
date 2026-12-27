@@ -18,7 +18,7 @@ use mindmount_proto::content_hash::ContentHash;
 pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
      t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.content_hash, n.size_bytes, n.media_type, \
      n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
-     n.history, n.history_window_days, n.history_since, n.history_until";
+     n.history, n.history_window_days, n.history_since, n.history_until, n.executable";
 
 /// `NODE_COLUMNS` for a file row just written by `INSERT INTO nodes AS n` or `UPDATE nodes n`
 /// with `RETURNING`: a file is no link, so the link-target columns are `NULL` of their types,
@@ -27,7 +27,7 @@ pub const FILE_RETURNING: &str = "n.id, n.path, n.kind, n.target_id, NULL::text 
      NULL::uuid AS target_carrier, NULL::text AS target_kind, n.traverse, n.acl_node_id, \
      n.external_key, n.content_hash, n.size_bytes, n.media_type, \
      n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
-     n.history, n.history_window_days, n.history_since, n.history_until";
+     n.history, n.history_window_days, n.history_since, n.history_until, n.executable";
 
 pub const NODE_FROM: &str =
     "nodes n LEFT JOIN nodes t ON t.tenant_id = n.tenant_id AND t.id = n.target_id";
@@ -141,6 +141,8 @@ pub struct NodeRow {
     pub modified_at: DateTime<Utc>,
     /// An anchor's history policy; `Inherit` for every other node.
     pub history: HistoryFlag,
+    /// Whether a file is executable; `false` for every other node.
+    pub executable: bool,
 }
 
 impl<'r> FromRow<'r, PgRow> for NodeRow {
@@ -164,6 +166,7 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             created_at: row.try_get("created_at")?,
             modified_at: row.try_get("modified_at")?,
             history: history_flag(row)?,
+            executable: row.try_get("executable")?,
         })
     }
 }
@@ -228,6 +231,7 @@ impl NodeRow {
             link_target: self.target.as_ref().map(|target| target.path.clone()),
             traverse: self.traverse,
             metadata: Some(self.metadata.clone()),
+            executable: (self.kind == NodeKind::File).then_some(self.executable),
         }
     }
 }
@@ -257,6 +261,7 @@ pub(crate) fn test_node(path: &str, kind: NodeKind, carrier_id: CarrierId) -> No
             since: None,
             until: None,
         },
+        executable: false,
     }
 }
 

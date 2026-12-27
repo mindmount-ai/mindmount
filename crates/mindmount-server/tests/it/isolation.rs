@@ -436,11 +436,16 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         .request(Method::PATCH, "/v1/metadata", "/v1/metadata")
         .json(&metadata);
     common::assert_refused(sent(patched).await, 404, ErrorCode::NotFound).await;
+    let executable = b
+        .request(Method::PATCH, "/v1/executable", "/v1/executable")
+        .json(&serde_json::json!({"path": SECRET_PATH, "executable": true}));
+    common::assert_refused(sent(executable).await, 404, ErrorCode::NotFound).await;
     let moved = MoveRequest {
         from: p("/kept"),
         to: p("/taken"),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     common::assert_refused(
         sent(b.request(Method::POST, "/v1/move", "/v1/move").json(&moved)).await,
@@ -449,6 +454,7 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     )
     .await;
     let conditional = MoveRequest {
+        executable: None,
         from: p("/kept/secret.md"),
         to: p(SECRET_PATH),
         overwrite: true,

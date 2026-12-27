@@ -479,6 +479,7 @@ impl MountCore {
             to: to.clone(),
             overwrite,
             target_if_match,
+            executable: None,
         }
     }
 

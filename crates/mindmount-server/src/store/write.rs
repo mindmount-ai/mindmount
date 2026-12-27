@@ -44,6 +44,8 @@ pub struct WriteRequest<'a> {
     pub media_type: Option<String>,
     /// Replaces the stored metadata object; `None` keeps it (a new file gets `{}`).
     pub metadata: Option<serde_json::Value>,
+    /// Sets whether the file is executable; `None` keeps it (a new file is not).
+    pub executable: Option<bool>,
     /// Sets the external key; `None` keeps the stored one.
     pub external_key: Option<String>,
     /// What the file must be for the write to go ahead.
@@ -592,7 +594,7 @@ impl Content<'_> {
 /// the two agree on the values too.
 pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, external_key, \
      content_text, content_bytes, chunk_ids, content_blocks, content_hash, size_bytes, \
-     media_type, metadata, created_by, modified_by";
+     media_type, metadata, created_by, modified_by, executable";
 
 /// The columns an existing file's row is updated in, in the order of the values each update
 /// gives (`SET ({REPLACED_FILE_COLUMNS}) = (...)`). The single-file and the batch update both
@@ -600,14 +602,15 @@ pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, e
 /// the two agree on the values too.
 pub(crate) const REPLACED_FILE_COLUMNS: &str = "content_text, content_bytes, chunk_ids, \
      content_blocks, content_hash, size_bytes, media_type, metadata, external_key, version, modified_by, \
-     modified_at";
+     modified_at, executable";
 
 /// The update of an existing file's content and attributes; `upsert_node` ends it.
 fn update_file_sql() -> String {
     format!(
         "UPDATE nodes SET ({REPLACED_FILE_COLUMNS})
              = ($3, $4, $5, $6, $7, $8, coalesce($9, media_type), coalesce($10, metadata),
-                coalesce($11, external_key), version + 1, $12, now())
+                coalesce($11, external_key), version + 1, $12, now(),
+                coalesce($13, executable))
          WHERE tenant_id = $1 AND id = $2"
     )
 }
@@ -620,7 +623,7 @@ const INSERT_RESTORED_FILE_SQL: &str = "INSERT INTO nodes (id, version, NEW_FILE
             coalesce((SELECT max(c.id) + 1 FROM changes c
                       WHERE c.tenant_id = $1 AND c.node_id = $14::uuid), 1),
             $1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, $10, $11, coalesce($12, '{}'::jsonb),
-            $13, $13
+            $13, $13, false
      RETURNING id";
 
 /// A deleted file brought back at two paths at once: the second insert of its id. `nodes` is
@@ -673,6 +676,7 @@ async fn upsert_node(
             .bind(&write.metadata)
             .bind(&write.external_key)
             .bind(&request.principal)
+            .bind(write.executable)
             .fetch_optional(&mut *conn)
             .await
         }
@@ -680,7 +684,7 @@ async fn upsert_node(
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO nodes ({NEW_FILE_COLUMNS})
                  VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                         coalesce($12, '{{}}'::jsonb), $13, $13)
+                         coalesce($12, '{{}}'::jsonb), $13, $13, coalesce($14, false))
                  RETURNING id"
             )))
             .bind(tenant)
@@ -696,6 +700,7 @@ async fn upsert_node(
             .bind(&write.media_type)
             .bind(&write.metadata)
             .bind(&request.principal)
+            .bind(write.executable)
             .fetch_optional(&mut *conn)
             .await
         }

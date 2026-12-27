@@ -98,6 +98,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
                 .layer(buffered()),
         )
         .route(routes::METADATA, patch(tree_ops::metadata_handler))
+        .route(routes::EXECUTABLE, patch(tree_ops::executable_handler))
         .route(routes::MOVE, post(tree_ops::move_handler))
         .route(routes::DELETE_FOLDER, post(tree_ops::delete_folder_handler))
         .route(

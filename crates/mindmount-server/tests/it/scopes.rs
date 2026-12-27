@@ -98,6 +98,8 @@ fn write_cases() -> Vec<ScopeCase> {
             .json(json!({"path": FILE_PATH, "old": "a", "new": "b"})),
         ScopeCase::new(Method::PATCH, "/v1/metadata", READ_ONLY)
             .json(json!({"path": FILE_PATH, "metadata": {}})),
+        ScopeCase::new(Method::PATCH, "/v1/executable", READ_ONLY)
+            .json(json!({"path": FILE_PATH, "executable": true})),
         ScopeCase::new(Method::POST, "/v1/move", READ_ONLY)
             .json(json!({"from": FILE_PATH, "to": "/a/g.md"})),
         ScopeCase::new(Method::POST, "/v1/delete-folder", READ_ONLY).json(json!({"path": "/a"})),
@@ -389,6 +391,7 @@ async fn bulk_change_statements_keep_principal_and_actor_apart() {
             to: common::p("/moved.md"),
             overwrite: false,
             target_if_match: None,
+            executable: None,
         })
         .await;
     assert_eq!(moved.status(), StatusCode::OK);

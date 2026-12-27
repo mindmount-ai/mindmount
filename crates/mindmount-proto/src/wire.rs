@@ -18,6 +18,8 @@ use crate::types::ChangeOp;
 
 pub const TENANT_HEADER: &str = "x-mindmount-tenant";
 pub const METADATA_HEADER: &str = "x-mindmount-metadata";
+/// `true` or `false`: whether the written file is executable. Without it the file keeps its flag.
+pub const EXECUTABLE_HEADER: &str = "x-mindmount-executable";
 pub const EXTERNAL_KEY_HEADER: &str = "x-mindmount-external-key";
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 /// The content hash (`content_hash`, lowercase hex) the written file must have: the server
@@ -59,6 +61,7 @@ pub mod routes {
     pub const LINKS: &str = "/v1/links";
     pub const EDIT: &str = "/v1/edit";
     pub const METADATA: &str = "/v1/metadata";
+    pub const EXECUTABLE: &str = "/v1/executable";
     pub const MOVE: &str = "/v1/move";
     pub const DELETE_FOLDER: &str = "/v1/delete-folder";
     pub const BATCH: &str = "/v1/batch";

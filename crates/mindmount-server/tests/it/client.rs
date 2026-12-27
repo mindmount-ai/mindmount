@@ -1246,6 +1246,7 @@ async fn conditional_writes_report_conflicts() {
         to: p("/w.md"),
         overwrite: true,
         target_if_match: patched.etag.clone(),
+        executable: None,
     };
     fs.move_with(&replace, None).await.unwrap();
     assert_eq!(fs.read(&p("/w.md")).await.unwrap().as_ref(), b"new");
@@ -1414,6 +1415,7 @@ async fn a_keyed_move_whose_response_is_lost_is_answered_by_the_retry() {
         to: p("/m-dst.md"),
         overwrite: true,
         target_if_match: None,
+        executable: None,
     };
     let moved = fs.move_with(&request, Some(Uuid::new_v4())).await.unwrap();
     assert_eq!(moved.to, p("/m-dst.md"));
@@ -1424,6 +1426,7 @@ async fn a_keyed_move_whose_response_is_lost_is_answered_by_the_retry() {
 /// A put of `content` at `path`, its body part named after the item's place in the batch.
 fn put_item(path: &str, part: &str, key: Option<Uuid>) -> BatchItem {
     BatchItem::Put(BatchPut {
+        executable: None,
         path: p(path),
         body: part.to_owned(),
         if_match: None,

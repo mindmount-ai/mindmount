@@ -6,7 +6,7 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 
 - files: `GET`/`PUT`/`PATCH`/`DELETE /v1/files/{path}`, `/v1/stat`, `/v1/list`, `/v1/lookup`,
   `/v1/edit`, `/v1/batch`, `/v1/read-batch`;
-- structure: `/v1/move`, `/v1/delete-folder`, `/v1/metadata`, `/v1/links`, `/v1/anchors`;
+- structure: `/v1/move`, `/v1/delete-folder`, `/v1/metadata`, `/v1/executable`, `/v1/links`, `/v1/anchors`;
 - permissions and settings: `/v1/acl`, `/v1/acl/readable-ids`, `/v1/tenant/settings`;
 - search: `/v1/glob`, `/v1/grep`, `/v1/tree`;
 - history: `/v1/changes` (filters `since`, `until`, `principal`, `actor`, `op`, `path` with
@@ -38,7 +38,7 @@ Conditional and retried requests:
 - `POST /v1/batch` writes and deletes many files in one request (`multipart/form-data`): a
   first part `items`, JSON `{"items": [...]}` with `{"op": "put", "path", "body"}` or
   `{"op": "delete", "path"}` and the optional `if_match`, `if_none_match` (`"*"`), `key`,
-  `media_type`, `metadata` and `external_key`, then one `application/octet-stream` part per
+  `media_type`, `metadata`, `external_key` and `executable`, then one `application/octet-stream` part per
   put, named as its item's `body`. It answers `200` with one result per item, in order, each
   the status and entry or error its single-file route would give, plus the tenant's
   `inline_max_bytes`. At most 1,000 items, and put bodies of at most 64 MiB in all (the
@@ -79,6 +79,10 @@ Conditional and retried requests:
   is deleted, and its own external key, metadata, ACL and links go with it. The change log shows a
   `write` and a `delete` with one `operation_id`, and no `move`. Until the destination's next write,
   the moved file's last `ETag` is accepted for it as well as its own.
+- **Executable files:** a file's entry has `executable`, `false` for a new file. Set it with
+  `PATCH /v1/executable` (`{"path": "/run.sh", "executable": true}`), or while writing: the header
+  `x-mindmount-executable: true` on a `PUT`, or `executable` in a batch put or in a move over a file.
+  Otherwise every save keeps it. It is no part of the file's version, so the ETag stays.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's
   `next_cursor`), caps inline content with the read-batch field `inline_max_bytes` (`0`: metadata only),
   and with `include_links_and_anchors` also returns links and readable anchors. Only text files carry

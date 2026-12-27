@@ -1,5 +1,6 @@
 use mindmount_proto::api::{
-    DeleteFolderRequest, DeleteFolderResponse, MoveRequest, MoveResponse, SetMetadataRequest,
+    DeleteFolderRequest, DeleteFolderResponse, MoveRequest, MoveResponse, SetExecutableRequest,
+    SetMetadataRequest,
 };
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, ListResponse};
@@ -83,6 +84,7 @@ impl Client {
             to: to.clone(),
             overwrite,
             target_if_match: None,
+            executable: None,
         };
         self.move_with(&request, None).await
     }
@@ -101,5 +103,13 @@ impl Client {
     pub async fn set_metadata(&self, request: &SetMetadataRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::PATCH, routes::METADATA).json(request);
         self.json(builder, Call::metadata(Retry::No)).await
+    }
+
+    /// Sets whether a file is executable. Setting it twice is setting it once, so it is retried.
+    pub async fn set_executable(&self, request: &SetExecutableRequest) -> Result<EntryMeta> {
+        let builder = self
+            .request(Method::PATCH, routes::EXECUTABLE)
+            .json(request);
+        self.json(builder, Call::metadata(Retry::Yes)).await
     }
 }

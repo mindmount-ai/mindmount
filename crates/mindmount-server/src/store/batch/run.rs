@@ -472,6 +472,7 @@ async fn run_put(
             .clone()
             .or_else(|| guess_media_type(&put.path)),
         metadata: put.metadata.clone(),
+        executable: put.executable,
         external_key: put.external_key.clone(),
         precondition,
         kind: WriteKind::Replace,
@@ -680,6 +681,7 @@ mod tests {
             key: None,
             media_type: None,
             metadata: None,
+            executable: None,
             external_key: None,
         })
     }

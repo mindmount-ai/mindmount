@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mindmount_proto::api::{
     DeleteFolderRequest, DeleteFolderResponse, EditRequest, MoveRequest, MoveResponse,
-    SetMetadataRequest,
+    SetExecutableRequest, SetMetadataRequest,
 };
 
 use super::extract::{ApiJson, IdempotencyKey, Mutation};
@@ -17,7 +17,7 @@ use crate::openapi::error_responses::{
 };
 use crate::openapi::params::IdempotencyHeader;
 use crate::store::access::check_requested_path;
-use crate::store::edit::{edit_file, set_metadata};
+use crate::store::edit::{edit_file, set_executable, set_metadata};
 use crate::store::folders::delete_folder;
 use crate::store::idempotency::KeyedOperation;
 use crate::store::moves::{MoveOptions, move_path};
@@ -55,6 +55,7 @@ pub async fn move_handler(
     let op = op.with_idempotency_key(key);
     let options = MoveOptions {
         overwrite: body.overwrite,
+        executable: body.executable,
         target_precondition: target_condition(&body)?,
     };
     let moved = move_path(&state, &op, &body.from, &body.to, options)
@@ -111,5 +112,22 @@ pub async fn metadata_handler(
 ) -> AppResult<Response> {
     check_requested_path(&op.caller, &body.path)?;
     let entry = set_metadata(&state, &op, &body).await?;
+    Ok(entry_response(StatusCode::OK, entry))
+}
+
+/// Sets whether a file is executable. Its version and ETag stay.
+#[utoipa::path(
+    patch, path = "/v1/executable",
+    request_body = mindmount_proto::api::SetExecutableRequest,
+    responses((status = 200, body = mindmount_proto::types::EntryMeta), BadRequest, NotFound, Conflict),
+    tag = "tree"
+)]
+pub async fn executable_handler(
+    State(state): State<AppState>,
+    Mutation(op): Mutation,
+    ApiJson(body): ApiJson<SetExecutableRequest>,
+) -> AppResult<Response> {
+    check_requested_path(&op.caller, &body.path)?;
+    let entry = set_executable(&state, &op, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))
 }

@@ -418,6 +418,7 @@ async fn restore_one(
             .then(|| guess_media_type(&resolved.physical))
             .flatten(),
         metadata: None,
+        executable: None,
         external_key: None,
         precondition: Precondition::None,
         kind: WriteKind::Restore,

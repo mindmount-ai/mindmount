@@ -337,6 +337,8 @@ async fn record_moves(
 pub struct MoveOptions {
     /// A file moved onto a file is a save of that file (`store::rename_over`).
     pub overwrite: bool,
+    /// For a file moved onto a file: whether the destination is executable afterwards.
+    pub executable: Option<bool>,
     /// With `overwrite`, what the destination file must still be.
     pub target_precondition: Precondition,
 }
@@ -416,6 +418,11 @@ async fn check_move<'l>(
         rename_over(conn, &mut access, source, destination, found, options).await?
     {
         return Ok(CheckedMove::RenameOver(rename));
+    }
+    if options.executable.is_some() {
+        return Err(AppError::invalid_request(
+            "executable needs a file moved over a file",
+        ));
     }
     let rows = subtree(conn, op.tenant, &source.physical, max_nodes).await?;
     let inner_carriers: Vec<CarrierId> = rows
@@ -658,10 +665,18 @@ async fn rename_over<'r>(
         Destination::File(file) if options.overwrite => file,
         Destination::File(_) | Destination::Occupied => return Err(AppError::already_exists(to)),
     };
-    RenameOver::check(conn, access, source, destination, replaced, precondition)
-        .await?
-        .ok_or_else(|| AppError::already_exists(to))
-        .map(Some)
+    RenameOver::check(
+        conn,
+        access,
+        source,
+        destination,
+        replaced,
+        precondition,
+        options.executable,
+    )
+    .await?
+    .ok_or_else(|| AppError::already_exists(to))
+    .map(Some)
 }
 
 /// Records, for a keyed request, the answer the move gives.

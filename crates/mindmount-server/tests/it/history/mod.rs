@@ -57,6 +57,7 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) {
         to: p(to),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     assert_eq!(app.root().move_path(&body).await.status(), 200);
 }
@@ -277,6 +278,7 @@ async fn a_hidden_destination_does_not_select_the_move() {
         to: p("/team/y.md"),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     let moved = app
         .root()
@@ -471,6 +473,7 @@ async fn moves_from_outside_the_token_paths_redact_or_hide_the_outside_side() {
         to: p("/work/a.md"),
         overwrite: false,
         target_if_match: None,
+        executable: None,
     };
     let moved = app
         .bearer(&admin, Method::POST, "/v1/move")
@@ -506,6 +509,7 @@ async fn a_page_filtered_entirely_still_carries_a_cursor() {
             to: p(&format!("/work/sub/f{i}.md")),
             overwrite: false,
             target_if_match: None,
+            executable: None,
         };
         let moved = app
             .bearer(&admin, Method::POST, "/v1/move")
