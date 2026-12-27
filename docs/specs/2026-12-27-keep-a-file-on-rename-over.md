@@ -17,8 +17,7 @@ one file replacing another. `report.md` has 10 versions, and an editor saves it 
 ## Goal
 
 Renaming a file over an existing file is a save of the existing file. `report.md` keeps its id,
-versions, links, metadata and external key, and gets the temp file's content. It keeps its ACL too,
-with one exception (see "ACL"). The temp file ends as a deleted file at its old path.
+versions, links, metadata and external key, and gets the temp file's content. It keeps its ACL too. The temp file ends as a deleted file at its old path.
 
 Programs see no difference: one that still has the temp file open goes on reading and writing.
 
@@ -35,12 +34,11 @@ Programs see no difference: one that still has the temp file open goes on readin
 When `POST /v1/move` with `overwrite` moves a file onto a file, one transaction does this:
 
 1. **Check** as today, in the same order. The caller needs write access on both files.
-2. **ACL**, only in the exception below.
-3. **Save** the temp file's content into `report.md`. Large content is taken over by reference, so
+2. **Save** the temp file's content into `report.md`. Large content is taken over by reference, so
    nothing is uploaded or copied in S3. The version number goes up by one. `media_type` becomes the
    temp file's, if it has one.
-4. **Remember the temp file's last ETag** on `report.md` (next section).
-5. **Delete** the temp file, as `DELETE /v1/files` does.
+3. **Remember the temp file's last ETag** on `report.md` (next section).
+4. **Delete** the temp file and its own ACL, as `DELETE /v1/files` does.
 
 This reuses the write of a server-side copy (`store/copy.rs`) and the file delete (`store/files.rs`).
 
@@ -75,16 +73,16 @@ name the same bytes.
 |---|---|---|
 | yes | no or yes | that of `report.md` stays |
 | no | no | `report.md` keeps its folder's |
-| no | yes | `report.md` takes over the temp file's ACL |
+| no | yes | `report.md` keeps its folder's; the temp file's ACL ends with it |
 
-The last row is the exception, and it is how a move works today. Example: everyone can read
-`report.md`, and Alice renames a file only she can read over it.
+So a rename over a file does what `cp` followed by `rm` does, and never changes who can read
+`report.md`. Example: `/team` is readable by Alice and Carol, and Alice renames `/share/draft.md`, which
+only she and Bob can read, over `/team/report.md`. Alice and Carol read the new content; Bob does not.
+Alice could do the same with a copy: write access always includes read access.
 
-- With the exception, her content stays private. Everyone else loses `report.md` and its old versions.
-- Without it, the whole folder could read what she kept private.
-
-Only an admin can give a file its own ACL, so an editor's temp file does not have one. The entries are
-copied, and `report.md` gets its own ACL, before the content is written. An `acl` row records it.
+An earlier version gave `report.md` the temp file's ACL in the last row, to keep that content private.
+The final review found that Bob could then read all old versions of `report.md`. The owner chose this
+rule on 2026-12-27. A file moved to a free name keeps its own ACL, as before.
 
 ### History
 
@@ -96,7 +94,7 @@ copied, and `report.md` gets its own ACL, before the content is written. An `acl
 
 ### Log and change feed
 
-Rows with one `operation_id`, in this order: `acl` on `report.md` (the exception only), `write` on
+Rows with one `operation_id`, in this order: `write` on
 `report.md`, `delete` on the temp file, and `unlink` for each link to the temp file. There is no `move`
 row, and nothing writes `acl_kept_from` any more. Neither row names the other path, because someone
 who can read `report.md` may not be allowed to know where the content came from.
@@ -173,7 +171,8 @@ Server:
   temp file's, for small text, small binary and large files.
 - **ETag:** after the rename, each place that takes a tag accepts both. After one more write, a
   metadata change included, each refuses the temp file's.
-- **ACL:** the four cases, with who can read the file and its old versions. Write access on the file
+- **ACL:** the four cases, with who can read the file; a reader of only the temp file reads no old
+  version. Write access on the file
   but not on its folder is enough.
 - **History:** kept at both paths, at one, at neither; equal content; two saves in one minute.
 - **Folder restore:** Alice saves `/wide/f` (own ACL) by rename, then restores `/wide` to a moment

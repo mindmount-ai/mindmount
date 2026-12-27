@@ -5,7 +5,7 @@ use common::{Actor, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count,
 use mindmount_proto::api::{MoveRequest, MoveResponse};
 use mindmount_proto::error::{ApiError, ErrorCode};
 use mindmount_proto::ids::ETag;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 fn move_body(from: &str, to: &str, overwrite: bool) -> MoveRequest {
     MoveRequest {
@@ -803,30 +803,22 @@ async fn the_replaced_files_acl_wins_over_the_moved_files_own() {
     assert_carrier_invariant(&app).await;
 }
 
+/// As with `cp` and `rm`: the moved file's own ACL ends with it.
 #[tokio::test]
-async fn a_moved_files_own_acl_goes_to_a_file_without_one() {
+async fn a_file_without_its_own_acl_keeps_its_folders_after_an_overwrite() {
     let app = app_with_a_file_and_its_new_content().await;
-    app.db_make_carrier("/wide/tmp", &[ALICE_WRITES]).await;
-    let acl = own_acl(&app, "/wide/tmp").await;
+    app.db_make_carrier("/wide", &[ALICE_WRITES, CAROL_READS])
+        .await;
+    app.db_make_carrier("/wide/tmp", &[ALICE_WRITES, BOB_READS])
+        .await;
     let before = count(&app, LAST_CHANGE).await;
 
     let moved = move_as(&app.user("alice"), "/wide/tmp", "/wide/f", true).await;
     assert_eq!(moved.status(), 200);
+    assert_eq!(text(&app.user("carol"), "/wide/f").await, "new");
     assert_hidden(&app, "bob", "/wide/f").await;
-    assert_eq!(own_acl(&app, "/wide/f").await, acl);
-    let acl_rows = changes_after(&app, before, "acl").await;
-    let [(acl_change, path, Some(context))] = acl_rows.as_slice() else {
-        panic!("one acl row with a context: {acl_rows:?}");
-    };
-    assert_eq!(path, "/wide/f");
-    assert_eq!(
-        context["acl_entries"],
-        json!([
-            {"principal_type": "user", "principal_id": "alice", "can_read": true, "can_write": true},
-        ])
-    );
-    let writes = changes_after(&app, before, "write").await;
-    assert!(*acl_change < writes[0].0, "private before the new content");
+    assert_eq!(own_acl(&app, "/wide/f").await, None);
+    assert_eq!(changes_after(&app, before, "acl").await, []);
     assert_carrier_invariant(&app).await;
 }
 

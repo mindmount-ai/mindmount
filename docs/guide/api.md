@@ -76,7 +76,7 @@ Conditional and retried requests:
   while it is still that version.
 - A move of a file over a file is a save of the destination: it keeps its id, versions, links,
   metadata, external key and ACL, and takes the moved file's content and media type. The moved file
-  is deleted, and its own external key, metadata and links go with it. The change log shows a
+  is deleted, and its own external key, metadata, ACL and links go with it. The change log shows a
   `write` and a `delete` with one `operation_id`, and no `move`. Until the destination's next write,
   the moved file's last `ETag` is accepted for it as well as its own.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's

@@ -497,9 +497,7 @@ tests cover each one:
    because a link grants nothing beyond its target's ACL and a moved carrier keeps its
    entries. When the folder is, or contains, a folder with its own ACL, the writer also needs
    write access on the carrier that governs the folder's parent, so write access inside a
-   folder is not enough to take away the folder an admin set up. One operation of a writer does
-   change entries: a file with its own ACL that is moved over one without gives it a copy of its
-   entries, so content an admin kept private does not become readable.
+   folder is not enough to take away the folder an admin set up.
 5. Every file has exactly one of inline content (`content_text` or `content_bytes`) or a
    manifest (`chunk_ids`), plus `content_hash` and `size_bytes`.
 6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
@@ -977,8 +975,9 @@ upload.
 - **Overwrite** is a save of the destination file, since many programs save by renaming a temp
   file over the old one. The destination keeps its node (id, versions, links, metadata, external
   key, ACL) and takes the moved file's content, by reference when it is in S3, and its media type;
-  the moved file is deleted. The caller needs write access on both files. When only the moved file
-  is its own carrier, the destination becomes one with a copy of its entries. Design:
+  the moved file is deleted, and its own ACL entries with it. The caller needs write access on both
+  files. So it does what a copy and a delete do, and never changes who can read the destination.
+  A file moved to a free path keeps its own ACL. Design:
   `docs/specs/2026-12-27-keep-a-file-on-rename-over.md`.
 - **Links** reference targets by ID, so links into the moved subtree keep working.
 - **Locks:** exclusive advisory locks on the physical `from` and `to`, shared locks on
@@ -988,8 +987,7 @@ upload.
 - **Audit:** one `move` row per moved node, sharing an `operation_id`, recording both the
   new carrier (`acl_node_id`) and the old one (`old_acl_node_id`). In a folder whose history is
   on, a move also makes a move version per moved file. A move over a file writes no `move` row: it
-  writes a `write` row for the destination and a `delete` row for the moved file (with an `acl` row
-  first when the destination takes its entries), and versions as a save and a delete do.
+  writes a `write` row for the destination and a `delete` row for the moved file, and versions as a save and a delete do.
 
 ### Delete
 

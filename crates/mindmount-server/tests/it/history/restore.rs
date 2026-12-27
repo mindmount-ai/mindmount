@@ -1273,3 +1273,40 @@ async fn a_folder_restore_undoes_a_save_by_rename_of_a_file_with_its_own_acl() {
     assert_eq!(read.text().await.unwrap(), "old");
     invariant::check(&app, None).await;
 }
+
+/// Bob may read Alice's draft, but not `/team`. The draft renamed over a file of `/team` gives
+/// him neither the file nor what it held before.
+#[tokio::test]
+async fn a_rename_over_a_file_opens_it_to_no_reader_of_the_moved_file() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/team", 30).await;
+    seed(&app, "/team/report.md", "for the team only").await;
+    seed(&app, "/share/draft.md", "for bob too").await;
+    app.db_make_carrier("/team", &[("user", "alice", true, true)])
+        .await;
+    app.db_make_carrier(
+        "/share/draft.md",
+        &[("user", "alice", true, true), ("user", "bob", true, false)],
+    )
+    .await;
+    next_minute(&app).await;
+    let before = latest(&app).await;
+    let save = MoveRequest {
+        from: p("/share/draft.md"),
+        to: p("/team/report.md"),
+        overwrite: true,
+        target_if_match: None,
+    };
+    let saved = app.user("alice").scope(RESTORER).move_path(&save).await;
+    assert_eq!(saved.status(), 200);
+
+    let bob = app.user("bob").scope("fs:read fs:versions");
+    assert_eq!(bob.get_file("/team/report.md").await.status(), 404);
+    let old = bob
+        .request(Method::GET, &Actor::file_url("/team/report.md"))
+        .query(&[("at", before.to_string())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 404, "{}", old.text().await.unwrap());
+}

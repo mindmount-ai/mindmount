@@ -1,13 +1,13 @@
 //! A file renamed over another (`docs/specs/2026-12-27-keep-a-file-on-rename-over.md`): how many
 //! programs save. The replaced file keeps its id, versions, links and ACL and takes the moved
-//! file's content; the moved file is deleted.
+//! file's content; the moved file is deleted, and its own ACL with it. So a save never changes who
+//! can read a file, as with a copy and a delete.
 
 use mindmount_proto::ids::ETag;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
 use super::access::{Access, Need};
-use super::acl::{audit_entries_copied, copy_entries, make_carrier_locked};
 use super::copy::{LOCK_SOURCE_FOR_UPDATE_SQL, lock_source};
 use super::files::{DeletedFile, delete_file_locked};
 use super::node::{LockedFile, NodeRow, locked_files};
@@ -72,9 +72,6 @@ impl<'l> RenameOver<'l> {
 
     /// Saves the moved file's content into the replaced file, then deletes the moved file.
     pub(super) async fn apply(&self, conn: &mut PgConnection, op: &Operation) -> AppResult<()> {
-        if self.moved.is_carrier() && !self.replaced.is_carrier() {
-            self.take_acl(conn, op).await?;
-        }
         let held = lock_source(
             conn,
             op.tenant,
@@ -109,28 +106,6 @@ impl<'l> RenameOver<'l> {
         };
         delete_file_locked(conn, op.tenant, &op.ctx, &deleted, Locks::Own, &mut dropped).await?;
         queue_dropped(conn, op.tenant, &dropped).await
-    }
-
-    /// Gives the replaced file, which uses its folder's ACL, the moved file's own. Without it,
-    /// whoever reads the folder could read content that was kept from them. It comes before the
-    /// content, so that no row of the log shows the content under the folder's ACL.
-    async fn take_acl(&self, conn: &mut PgConnection, op: &Operation) -> AppResult<()> {
-        make_carrier_locked(conn, op.tenant, self.destination, &op.ctx.principal).await?;
-        copy_entries(
-            conn,
-            op.tenant,
-            self.moved.id.as_carrier(),
-            self.replaced.id.as_carrier(),
-        )
-        .await?;
-        audit_entries_copied(
-            conn,
-            op.tenant,
-            &op.ctx,
-            self.replaced,
-            &self.destination.physical,
-        )
-        .await
     }
 
     /// Records the moved file's tag, and those that counted for it, as names of the content the
