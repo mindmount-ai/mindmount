@@ -48,9 +48,23 @@ Nothing else keeps history, and nothing else gets slower.
   files that did not exist then (recoverably); in a folder without history it only returns files
   where the path is free. A link, an anchor or a path the restore needs that something else
   holds refuses the whole restore. It writes at most `limits.history.max_restore_files` (1,000)
-  files. Anchors are never restored, so a deleted folder that had its own ACL returns its files
-  under the ACL of the folder above it; the caller must already read the deleted folder's ACL
-  as it was when it ended, and write the folder above.
+  files.
+- **Access after a restore.** A deleted file never comes back open to more people than when it was
+  deleted. One that had its own ACL gets it back, also with `--to`. One that took its folder's ACL does
+  so again, if that folder still has its ACL or a tighter one. Otherwise it gets its own copy of that
+  ACL. With `--to` such a file takes the ACL of the new place, as with `mv`.
+
+  Example: only Alice reads `/priv`, and the folder was deleted. `mindmount restore /priv/f --at ...`
+  brings `f` back with its own copy: only Alice reads it, but a new file in `/priv` is open to whoever
+  reads the folder above. `mindmount restore /priv --at ...` also brings the folder's ACL back, so new
+  files are private too.
+
+  A folder's ACL cannot come back where files or an anchor made since hold the path; then each file gets
+  a copy, and later changes to the folder's ACL do not reach those files. To get the folder's ACL back,
+  move what is there away first, then restore the folder. `mindmount acl clear <file>` removes a copy
+  that you no longer want. The restore refuses (`409`) to write a private file's old content into a
+  different file that more people can read.
+- **What does not come back:** links, history policies, metadata and external keys.
 - **Purge.** `mindmount anchor purge <path> [--before <moment>]` removes history at or below a
   path, never a file's newest version. It is an admin action, and a purge of `/` holds the path
   lock and blocks writes in the tenant while it runs (bounded by `limits.max_subtree_nodes`

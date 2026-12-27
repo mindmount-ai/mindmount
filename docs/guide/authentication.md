@@ -104,9 +104,15 @@ A new tenant's root grants `tenant:*` read and write, so every token of the tena
 `fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`mindmount acl set`,
 or `PUT /v1/acl`).
 
-Moving or deleting a folder that has its own ACL, or holds one that has, needs write access on the
-folder above it too. If Alice can write in `/projects/a` but not in `/projects`, she can change
-every file in `a`, but she cannot move or delete `a`. Admins are not limited.
+Moving or deleting a file or folder that has its own ACL, or a folder that holds one, needs write
+access on the folder above it too. If Alice can write in `/projects/a` but not in `/projects`, she can
+change every file in `a`, but she cannot move or delete `a`. If she can write only the file
+`/ro/plan.md` in a folder she reads, she can edit it, but not delete it or move it away. Admins are not
+limited.
+
+A restore brings a deleted file back with the access it had: see
+[File history](file-history.md). A private folder that you delete and then make again by hand is a new
+folder, with the ACL of the folder above it.
 
 A file's own ACL survives a save by rename. If only Alice can read `/wide/secret.md` in a folder
 everyone reads, and her editor writes a temp file and renames it over `secret.md`, still only

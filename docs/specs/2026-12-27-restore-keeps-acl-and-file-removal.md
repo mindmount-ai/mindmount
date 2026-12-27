@@ -147,7 +147,9 @@ without `--overwrite`; with it, the file there keeps its ACL.
 - Admins are not limited. A file that inherits costs no extra query.
 - It protects the file's place and ACL, not its content: Alice can still save an empty file.
 - **On a mount** the folder already shows as read-only (`0555`), so `rm` and `mv` there already
-  fail with `EACCES` for ordinary users. The server now agrees with what the mount shows.
+  fail with `EACCES` for ordinary users. The kernel lets root and some NFS clients past those modes, and
+  the mount sends deletes later, so it refuses such an `rm` itself, as it does a `create`: else `rm` would
+  succeed and the file come back.
 
 ## Compatibility
 
