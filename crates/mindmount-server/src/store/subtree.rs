@@ -45,6 +45,13 @@ pub struct SubtreeRow {
     pub history: HistoryFlag,
 }
 
+impl SubtreeRow {
+    /// Whether the node has its own ACL.
+    pub fn is_carrier(&self) -> bool {
+        self.id.as_carrier() == self.carrier_id
+    }
+}
+
 /// What a move or delete of a subtree reads back from each row it writes, under the row
 /// lock that write takes: the file's newest version and, for a folder delete, the chunk ids
 /// it drops (a move returns none: its rows keep their content).

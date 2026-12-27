@@ -102,6 +102,22 @@ mindmount-server token mint --key ./dev-keys/issuer.key --tenant demo --sub alic
 
 A new tenant's root grants `tenant:*` read and write, so every token of the tenant with
 `fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`mindmount acl set`,
-or `PUT /v1/acl`). `mindmount` comes from the [release](../../README.md#install). The server
+or `PUT /v1/acl`).
+
+Moving or deleting a folder that has its own ACL, or holds one that has, needs write access on the
+folder above it too. If Alice can write in `/projects/a` but not in `/projects`, she can change
+every file in `a`, but she cannot move or delete `a`. Admins are not limited.
+
+A top-level folder is protected this way only when the root is closed, because the default root
+lets everyone write. Before you rely on the ACL of a folder such as `/team`, close the root:
+
+```bash
+mindmount acl set /      # no entries: admins only
+```
+
+After that, only admins can create top-level entries, and anything without an ACL of its own or
+above it is for admins only. A folder on the way to something a caller can read stays visible.
+
+`mindmount` comes from the [release](../../README.md#install). The server
 ships as an image only, so where `mindmount-server` is not installed, run
 `cargo run -p mindmount-server --` from the checkout.

@@ -1,4 +1,5 @@
 use crate::common;
+use crate::folders::{ALICE_WRITES, NO_WRITE_ABOVE};
 
 use common::{Actor, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p};
 use mindmount_proto::api::{MoveRequest, MoveResponse};
@@ -680,4 +681,92 @@ async fn a_target_condition_on_a_hidden_destination_answers_like_without_it() {
     .await;
     common::assert_refused(plain, 404, ErrorCode::NotFound).await;
     common::assert_refused(conditional, 404, ErrorCode::NotFound).await;
+}
+
+#[tokio::test]
+async fn moving_a_folder_with_its_own_acl_needs_write_access_above_it() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/projects/a/f.md", "x").await;
+    app.root().seed_text("/home/h.md", "x").await;
+    app.db_make_carrier("/projects", &[]).await;
+    app.db_make_carrier("/projects/a", &[ALICE_WRITES]).await;
+    app.db_make_carrier("/home", &[ALICE_WRITES]).await;
+    let alice = app.user("alice");
+
+    let refused = common::assert_refused(
+        move_as(&alice, "/projects/a", "/home/a", false).await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(refused.message, NO_WRITE_ABOVE);
+    assert_eq!(text(&alice, "/projects/a/f.md").await, "x");
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes WHERE op = 'move'").await,
+        0
+    );
+
+    app.db_make_carrier("/projects", &[ALICE_WRITES]).await;
+    assert_eq!(
+        move_as(&alice, "/projects/a", "/home/a", false)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(own_entries(&app, "/home/a").await, 1);
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn a_folder_with_its_own_acl_moves_inside_a_writable_folder() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/projects/a/own/f.md", "x").await;
+    app.db_make_carrier("/projects", &[]).await;
+    app.db_make_carrier("/projects/a", &[ALICE_WRITES]).await;
+    app.db_make_carrier("/projects/a/own", &[ALICE_WRITES])
+        .await;
+    assert_eq!(
+        move_as(
+            &app.user("alice"),
+            "/projects/a/own",
+            "/projects/a/renamed",
+            false
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(own_entries(&app, "/projects/a/renamed").await, 1);
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn moving_a_plain_folder_holding_folders_with_their_own_acl_needs_write_access_above_it() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/lock/mid/one/f.md", "x").await;
+    app.root().seed_text("/home/h.md", "x").await;
+    app.db_make_carrier("/lock", &[]).await;
+    app.db_make_carrier("/lock/mid/one", &[ALICE_WRITES]).await;
+    app.db_make_carrier("/home", &[ALICE_WRITES]).await;
+    let refused = common::assert_refused(
+        move_as(&app.user("alice"), "/lock/mid", "/home/mid", false).await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(refused.message, NO_WRITE_ABOVE);
+}
+
+/// How many ACL entries the node at `path` carries itself.
+async fn own_entries(app: &TestApp, path: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM acl_entries e
+         JOIN nodes n ON n.tenant_id = e.tenant_id AND n.id = e.acl_node_id
+         WHERE n.tenant_id = $1 AND n.path = $2 AND n.acl_node_id = n.id",
+    )
+    .bind(app.tenant_id().await)
+    .bind(path)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap()
 }

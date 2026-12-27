@@ -412,12 +412,14 @@ async fn move_locked(
         destination: &destination.physical,
         inner_carriers: rows
             .iter()
-            .filter(|row| row.id.as_carrier() == row.carrier_id)
+            .filter(|row| row.is_carrier())
             .map(|row| row.carrier_id)
             .collect(),
         destination_carrier: carrier_id,
     };
-    access.check_subtree_writable(conn, &rows).await?;
+    access
+        .check_subtree_removable(conn, &source.physical, &rows, max_hops)
+        .await?;
     check_destination_carrier_writable(conn, &mut access, &rows, &rebase).await?;
     check_rebased_lengths(&rows, &source.physical, &destination.physical)
         .map_err(|error| error.at(to))?;

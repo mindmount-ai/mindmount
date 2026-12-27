@@ -7,6 +7,12 @@ use mindmount_proto::api::{
 use mindmount_proto::error::ErrorCode;
 use reqwest::Method;
 
+/// The refusal of a move or delete of a folder with its own ACL without write access above it.
+pub(crate) const NO_WRITE_ABOVE: &str =
+    "moving or deleting a folder with its own ACL needs write access on the folder above it";
+/// Alice's entry in an ACL that lets her read and write.
+pub(crate) const ALICE_WRITES: (&str, &str, bool, bool) = ("user", "alice", true, true);
+
 pub(crate) async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
         .request(Method::POST, "/v1/delete-folder")
@@ -354,4 +360,144 @@ async fn a_subtree_over_the_cap_is_too_large_to_delete_or_move() {
         .await;
     assert_eq!(moved.status(), 200);
     assert_eq!(delete_folder(app.root(), "/moved").await.status(), 200);
+}
+
+#[tokio::test]
+async fn deleting_a_folder_with_its_own_acl_needs_write_access_above_it() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/projects/a/f.md", "x").await;
+    app.db_make_carrier("/projects", &[]).await;
+    app.db_make_carrier("/projects/a", &[ALICE_WRITES]).await;
+
+    let refused = common::assert_refused(
+        delete_folder(app.user("alice"), "/projects/a").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(refused.message, NO_WRITE_ABOVE);
+    assert_eq!(
+        app.user("alice")
+            .get_file("/projects/a/f.md")
+            .await
+            .status(),
+        200,
+        "the file and Alice's entry are kept"
+    );
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes WHERE op = 'delete'").await,
+        0
+    );
+
+    app.db_make_carrier("/projects", &[ALICE_WRITES]).await;
+    assert_eq!(
+        delete_folder(app.user("alice"), "/projects/a")
+            .await
+            .status(),
+        200
+    );
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn a_plain_folder_holding_folders_with_their_own_acl_needs_write_access_above_it() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/lock/mid/one/f.md", "x").await;
+    app.db_make_carrier("/lock", &[]).await;
+    app.db_make_carrier("/lock/mid/one", &[ALICE_WRITES]).await;
+
+    let refused = common::assert_refused(
+        delete_folder(app.user("alice"), "/lock/mid").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(refused.message, NO_WRITE_ABOVE);
+    assert_eq!(
+        app.user("alice")
+            .get_file("/lock/mid/one/f.md")
+            .await
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn folders_inside_a_writable_folder_are_deleted_as_before() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/projects/a/plain/f.md", "x").await;
+    app.root().seed_text("/projects/a/own/f.md", "x").await;
+    app.db_make_carrier("/projects", &[]).await;
+    app.db_make_carrier("/projects/a", &[ALICE_WRITES]).await;
+    app.db_make_carrier("/projects/a/own", &[ALICE_WRITES])
+        .await;
+
+    for folder in ["/projects/a/plain", "/projects/a/own"] {
+        assert_eq!(
+            delete_folder(app.user("alice"), folder).await.status(),
+            200,
+            "{folder}"
+        );
+    }
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn a_folder_with_an_empty_acl_is_deleted_by_admins_only() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/projects/a/f.md", "x").await;
+    app.db_make_carrier("/projects/a", &[]).await;
+
+    common::assert_refused(
+        delete_folder(app.user("alice"), "/projects/a").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    assert_eq!(delete_folder(app.root(), "/projects/a").await.status(), 200);
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn a_history_anchor_needs_no_write_access_above_it() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/projects/a/h/f.md", "x").await;
+    app.anchor("/projects/a/h", None).await;
+    app.db_make_carrier("/projects", &[]).await;
+    app.db_make_carrier("/projects/a", &[ALICE_WRITES]).await;
+
+    assert_eq!(
+        delete_folder(app.user("alice"), "/projects/a/h")
+            .await
+            .status(),
+        200
+    );
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn a_closed_root_protects_top_level_folders() {
+    let app = TestApp::spawn().await;
+    for folder in ["/team", "/other"] {
+        app.root().seed_text(&format!("{folder}/f.md"), "x").await;
+        app.db_make_carrier(folder, &[ALICE_WRITES]).await;
+    }
+    let alice = || app.user("alice");
+    assert_eq!(
+        delete_folder(alice(), "/other").await.status(),
+        200,
+        "a new tenant's root lets everyone write"
+    );
+
+    app.db_make_carrier("/", &[]).await;
+    assert_eq!(alice().get_file("/team/f.md").await.status(), 200);
+    alice().seed_text("/team/new.md", "x").await;
+    let refused = common::assert_refused(
+        delete_folder(alice(), "/team").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(refused.message, NO_WRITE_ABOVE);
+    assert_carrier_invariant(&app).await;
 }
