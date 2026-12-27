@@ -341,3 +341,59 @@ async fn opposite_renames_at_once_end_without_a_deadlock() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_long_chain_of_renames_remembers_the_newest_eight_tags() {
+    let app = TestApp::spawn().await;
+    let mut tags = Vec::new();
+    for i in 0..10 {
+        tags.push(etag_of(
+            &app.root()
+                .put_text(&format!("/f{i}"), &format!("v{i}"))
+                .await,
+        ));
+    }
+    for i in 0..9 {
+        rename_over(&app, &format!("/f{i}"), &format!("/f{}", i + 1)).await;
+        // The file's own tag after the save, which the next rename passes on.
+        tags[i + 1] = etag_of(&app.root().get_file(&format!("/f{}", i + 1)).await);
+    }
+    for (i, tag) in tags.iter().enumerate() {
+        let read = app
+            .root()
+            .request(Method::GET, &Actor::file_url("/f9"))
+            .header("if-match", tag.as_str())
+            .send()
+            .await
+            .unwrap();
+        let expected = if i == 0 { 412 } else { 200 };
+        assert_eq!(read.status(), expected, "the tag of /f{i}");
+    }
+}
+
+/// The first answer was lost: the retry finds no source, and gets the first answer.
+#[tokio::test]
+async fn a_retried_rename_gets_the_first_answer() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/f", "old").await;
+    app.root().seed_text("/tmp", "new").await;
+    let body = json!({"from": "/tmp", "to": "/f", "overwrite": true});
+    let key = uuid::Uuid::new_v4().to_string();
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let answer = app
+            .root()
+            .request(Method::POST, "/v1/move")
+            .header("idempotency-key", &key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200);
+        answers.push(answer.text().await.unwrap());
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(text(&app, "/f").await, "new");
+    let writes = "SELECT count(*) FROM changes WHERE path = '/f' AND op = 'write'";
+    assert_eq!(count(&app, writes).await, 1, "the retry saves nothing");
+}

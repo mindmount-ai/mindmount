@@ -335,7 +335,7 @@ async fn record_moves(
 /// How a move treats an existing destination.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MoveOptions {
-    /// A file replaces a destination file like a Unix rename.
+    /// A file moved onto a file is a save of that file (`store::rename_over`).
     pub overwrite: bool,
     /// With `overwrite`, what the destination file must still be.
     pub target_precondition: Precondition,
