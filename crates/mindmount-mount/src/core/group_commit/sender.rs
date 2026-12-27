@@ -928,8 +928,12 @@ impl MountCore {
         }
         let executable = self.new_file_executable(ino);
         let server_knows_executable = self.server_knows_executable();
-        // An older server refuses a whole batch for the field; it ignores a `PUT`'s header.
-        let needs_a_put = executable == Some(true) && !server_knows_executable;
+        // An older server refuses a whole batch for the field; it ignores a `PUT`'s header. Only
+        // for a free name: a save that also replaces a deleted file has the delete's condition,
+        // which a `PUT` here does not send. That file was seen, so its server is known.
+        let needs_a_put = executable == Some(true)
+            && !server_knows_executable
+            && entry.condition == Condition::MustNotExist;
         if needs_a_put || !self.may_queue(&state) {
             replay_lost_key(&mut state, &entry);
             drop(state);

@@ -15,6 +15,12 @@ const FORWARD_CHUNK_BYTES: usize = 64 * 1024;
 /// How often a held request checks whether its mode changed.
 const HOLD_POLL: Duration = Duration::from_millis(10);
 const HEADERS_END: &[u8] = b"\r\n\r\n";
+/// What a server from before executable files does not know, and what the proxy puts in its
+/// place (as long, so no length changes): a field and a header that nothing knows.
+const NEWER_NAMES: [(&[u8], &[u8]); 2] = [
+    (b"\"executable\"", b"\"executablx\""),
+    (b"x-mindmount-executable", b"x-mindmount-executablx"),
+];
 const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +46,7 @@ pub struct Proxy {
     mode: Arc<Mutex<Mode>>,
     heads: Arc<Mutex<Vec<String>>>,
     client_bytes: Arc<AtomicU64>,
+    older_server: Arc<AtomicBool>,
 }
 
 impl Proxy {
@@ -50,6 +57,8 @@ impl Proxy {
         let mode = Arc::new(Mutex::new(Mode::Pass));
         let heads = Arc::new(Mutex::new(Vec::new()));
         let client_bytes = Arc::new(AtomicU64::new(0));
+        let older_server = Arc::new(AtomicBool::new(false));
+        let older = older_server.clone();
         let (shared, recorded, counted) = (mode.clone(), heads.clone(), client_bytes.clone());
         tokio::spawn(async move {
             loop {
@@ -60,6 +69,7 @@ impl Proxy {
                 let forwarded = Forwarded {
                     heads,
                     bytes: counted.clone(),
+                    older_server: older.clone(),
                 };
                 tokio::spawn(serve(inbound, upstream.clone(), shared.clone(), forwarded));
             }
@@ -69,7 +79,14 @@ impl Proxy {
             mode,
             heads,
             client_bytes,
+            older_server,
         }
+    }
+
+    /// From now on the server is one from before executable files: no answer has the flag, and
+    /// a request with the field is refused as an unknown field is.
+    pub fn act_as_older_server(&self) {
+        self.older_server.store(true, Ordering::SeqCst);
     }
 
     pub fn set(&self, mode: Mode) {
@@ -92,6 +109,18 @@ impl Proxy {
 struct Forwarded {
     heads: HeadRecorder,
     bytes: Arc<AtomicU64>,
+    older_server: Arc<AtomicBool>,
+}
+
+fn hide_newer_names(older_server: &AtomicBool, bytes: &mut [u8]) {
+    if !older_server.load(Ordering::SeqCst) {
+        return;
+    }
+    for (name, unknown) in NEWER_NAMES {
+        while let Some(at) = find(bytes, name) {
+            bytes[at..at + name.len()].copy_from_slice(unknown);
+        }
+    }
 }
 
 /// Where a connection's request stream is: in a head, or in a body of either framing.
@@ -193,6 +222,7 @@ async fn serve(
     let answer_tx = client_tx.clone();
     let lose_response = Arc::new(AtomicBool::new(false));
     let lose = lose_response.clone();
+    let older_server = forwarded.older_server.clone();
     let requests = async move {
         let mut chunk = vec![0u8; FORWARD_CHUNK_BYTES];
         loop {
@@ -216,6 +246,7 @@ async fn serve(
                     return;
                 }
             }
+            hide_newer_names(&forwarded.older_server, &mut chunk[..read]);
             forwarded.heads.forwarded(&chunk[..read]);
             forwarded.bytes.fetch_add(read as u64, Ordering::SeqCst);
             if server_tx.write_all(&chunk[..read]).await.is_err() {
@@ -242,6 +273,7 @@ async fn serve(
                 let _ = client_tx.lock().await.shutdown().await;
                 return ServerSide::Closed;
             }
+            hide_newer_names(&older_server, &mut chunk[..read]);
             if client_tx
                 .lock()
                 .await

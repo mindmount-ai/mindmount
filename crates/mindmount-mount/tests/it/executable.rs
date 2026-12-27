@@ -1,9 +1,12 @@
 //! Executable files on a mount (`docs/specs/2026-12-27-executable-files.md`): what shows, what
 //! `chmod` and a create store, and what a rename over a file does to the flag.
 
+use std::time::Duration;
+
 use mindmount_mount::attr::{Ino, OpenMode, ROOT_INO, SetAttr};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
+use mindmount_proto::api::PrincipalType;
 use mindmount_testkit::p;
 
 use crate::common::{Harness, exclusive_mode, wait_for, write_mode};
@@ -198,7 +201,20 @@ async fn an_exclusive_claim_and_an_unlinked_file_have_the_flag_too() {
 }
 
 #[tokio::test]
-async fn a_reader_cannot_change_the_flag_but_other_chmods_succeed() {
+async fn a_user_without_write_access_cannot_change_the_flag() {
+    let h = Harness::as_user("alice").await;
+    h.put("/s/run", "x").await;
+    h.server
+        .set_acl("/s", &[(PrincipalType::User, "alice", true, false)])
+        .await;
+    let ino = h.ino("/s/run").await;
+    let refused = h.core.setattr(ino, None, CHMOD_X).await;
+    assert_eq!(refused.unwrap_err(), Errno::EACCES);
+    assert_eq!(stored(&h, "/s/run").await, Some(false));
+}
+
+#[tokio::test]
+async fn a_read_only_mount_refuses_a_change_of_the_flag_but_no_other_chmod() {
     let h = Harness::with_config(|config| config.read_only = true).await;
     h.put("/run", "x").await;
     let ino = h.ino("/run").await;
@@ -224,4 +240,103 @@ async fn another_clients_chmod_shows_through_the_feed() {
         async || perm(&h, "/p/run").await == 0o755,
     )
     .await;
+}
+
+/// The save's answer was made before the `chmod` and still says "not executable".
+#[tokio::test]
+async fn a_save_answered_after_a_chmod_does_not_undo_it_here() {
+    let h = Harness::new().await;
+    h.put("/run", "old").await;
+    let ino = h.ino("/run").await;
+    let hold = h.core.hold_answers(RequestKind::Batch);
+    let save = async {
+        h.write_file("/run", b"new").await.unwrap();
+        h.core.send_queue_and_wait().await
+    };
+    let chmod = async {
+        hold.entered().await;
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            hold.release();
+        };
+        tokio::join!(h.core.setattr(ino, None, CHMOD_X), release).0
+    };
+    let (sent, changed) = tokio::join!(save, chmod);
+    sent.unwrap();
+    changed.unwrap();
+    assert_eq!(stored(&h, "/run").await, Some(true));
+    assert_eq!(perm(&h, "/run").await, 0o755);
+}
+
+#[tokio::test]
+async fn chmod_of_a_folder_emptied_here_succeeds() {
+    let h = Harness::new().await;
+    h.put("/d/f", "x").await;
+    let folder = h.ino("/d").await;
+    h.ino("/d/f").await;
+    h.core.unlink(folder, "f").await.unwrap();
+    h.settle().await;
+    h.core.setattr(folder, None, CHMOD_NO_X).await.unwrap();
+}
+
+/// A server from before executable files refuses the field, and a refused batch loses what no
+/// program has open.
+#[tokio::test]
+async fn an_older_server_still_gets_every_save_and_rename() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    proxy.act_as_older_server();
+    let new_content = b"#!/bin/sh";
+    create(&h, "new", executable_mode()).await;
+    h.settle().await;
+    h.core.wait_for_direct_saves().await;
+    assert_eq!(h.server_bytes("/new").await, new_content);
+
+    // The delete and the create are one save of the old file.
+    h.put("/tool", "old").await;
+    h.ino("/tool").await;
+    h.core.unlink(ROOT_INO, "tool").await.unwrap();
+    create(&h, "tool", executable_mode()).await;
+    h.settle().await;
+    h.core.wait_for_direct_saves().await;
+    assert_eq!(h.server_bytes("/tool").await, new_content);
+
+    h.put("/target", "old").await;
+    h.ino("/target").await;
+    let moved = h.core.rename(ROOT_INO, "new", ROOT_INO, "target", false);
+    moved.await.unwrap();
+    assert_eq!(h.server_bytes("/target").await, new_content);
+    let ino = h.ino("/target").await;
+    h.core.setattr(ino, None, CHMOD_X).await.unwrap();
+    assert_eq!(h.core.error_log_text(), "");
+}
+
+#[tokio::test]
+async fn an_unmount_right_after_a_copy_saves_the_flag() {
+    let h = Harness::new().await;
+    create(&h, "copy", executable_mode()).await;
+    h.core.shutdown(Duration::from_secs(10)).await;
+    assert_eq!(stored(&h, "/copy").await, Some(true));
+}
+
+#[tokio::test]
+async fn two_mounts_changing_the_flag_at_once_agree_afterwards() {
+    let h = Harness::new().await;
+    h.put("/run", "x").await;
+    let other = h.second_mount();
+    let (here, there) = (h.ino("/run").await, other.ino("/run").await);
+    let (a, b) = tokio::join!(
+        h.core.setattr(here, None, CHMOD_X),
+        other.core.setattr(there, None, CHMOD_X)
+    );
+    a.unwrap();
+    b.unwrap();
+    let (a, b) = tokio::join!(
+        h.core.setattr(here, None, CHMOD_NO_X),
+        other.core.setattr(there, None, CHMOD_NO_X)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(stored(&h, "/run").await, Some(false));
+    assert_eq!(perm(&h, "/run").await, 0o644);
+    assert_eq!(perm(&other, "/run").await, 0o644);
 }

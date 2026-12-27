@@ -43,10 +43,11 @@ impl MountCore {
     }
 
     /// `chmod`'s executable bit. Only a change of a file's flag does anything, and on a
-    /// `--no-exec` mount nothing does. A new file still to be saved keeps it for that save; one
-    /// whose save is on its way is waited for.
+    /// `--no-exec` mount nothing does. A new file still to be saved keeps it for that save. A
+    /// save on its way is waited for: a new file's may carry the old flag, and the answer of any
+    /// save shows the flag from before this change.
     pub(crate) async fn set_executable(&self, ino: Ino, executable: bool) -> Result<(), Errno> {
-        if self.inner.config.no_exec {
+        if self.inner.config.no_exec || !self.is_file(ino) {
             return Ok(());
         }
         loop {
@@ -66,15 +67,15 @@ impl MountCore {
                     self.set_executable_here(ino, executable);
                     return Ok(());
                 }
-                Origin::Server => {
-                    return self.set_executable_on_server(ino, &path, executable).await;
-                }
-                Origin::PendingCreate => {}
+                Origin::Server | Origin::PendingCreate => {}
             }
             if self.new_file_executable(ino) == Some(executable) {
                 return Ok(());
             }
-            if !self.first_save_was_sent(ino, &path).await {
+            if !self.save_was_sent(ino, &path).await {
+                if origin == Origin::Server {
+                    return self.set_executable_on_server(&path, executable).await;
+                }
                 self.set_executable_here(ino, executable);
                 return Ok(());
             }
@@ -87,15 +88,25 @@ impl MountCore {
         }
     }
 
-    /// The server may already have the file with the flag its first save carried.
-    async fn first_save_was_sent(&self, ino: Ino, path: &FsPath) -> bool {
+    fn is_file(&self, ino: Ino) -> bool {
+        let inodes = self.inner.inodes.lock();
+        inodes
+            .get(ino)
+            .is_some_and(|inode| inode.kind == Kind::File)
+    }
+
+    /// The server may already have a save of the file whose answer this mount has not applied.
+    async fn save_was_sent(&self, ino: Ino, path: &FsPath) -> bool {
         if self.inner.group_commit.retrying_at_or_below(path) {
             return true;
         }
         match self.write_state(ino) {
             Some(state) => {
                 let state = state.lock().await;
-                state.is_sending() || state.pending().is_some()
+                // As `save_now`: a state marked as sent while the queue is idle has no batch to
+                // wait for.
+                let in_batch = state.is_sending() && !self.inner.group_commit.is_idle();
+                in_batch || state.pending().is_some()
             }
             None => false,
         }
@@ -113,14 +124,9 @@ impl MountCore {
         }
     }
 
-    async fn set_executable_on_server(
-        &self,
-        ino: Ino,
-        path: &FsPath,
-        executable: bool,
-    ) -> Result<(), Errno> {
+    async fn set_executable_on_server(&self, path: &FsPath, executable: bool) -> Result<(), Errno> {
         let meta = self.existing_meta(path).await?;
-        // A folder, or a server that does not store the flag.
+        // `None`: a server that does not store the flag.
         if meta.executable.is_none_or(|now| now == executable) {
             return Ok(());
         }
@@ -150,7 +156,7 @@ impl MountCore {
         if in_flight.raced() {
             self.inner.meta.lock().invalidate(path);
         }
-        tracing::debug!(?ino, executable, "executable flag set");
+        tracing::debug!(%path, executable, "executable flag set");
         Ok(())
     }
 }

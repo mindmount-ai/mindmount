@@ -154,6 +154,28 @@ mod tests {
     }
 
     #[test]
+    fn another_flag_at_the_same_version_drops_the_record() {
+        let held = file(NodeId::new_v4(), 3, 10);
+        let with_flag = |executable| {
+            let mut meta = held.clone();
+            meta.executable = executable;
+            meta
+        };
+        let on = with_flag(Some(true));
+        for (known, sent) in [(&held, &on), (&on, &held), (&with_flag(Some(false)), &on)] {
+            assert_eq!(
+                decide(&Held::entry(known), &entry_line(sent)),
+                LineAction::Drop
+            );
+        }
+        assert_eq!(
+            decide(&Held::entry(&held), &entry_line(&with_flag(Some(false)))),
+            LineAction::Ignore,
+            "a server that leaves the flag out says the same"
+        );
+    }
+
+    #[test]
     fn an_older_or_equal_version_of_the_held_node_is_ignored() {
         let node = NodeId::new_v4();
         let own_save = Held::entry(&file(node, 6, 60));

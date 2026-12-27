@@ -121,6 +121,9 @@ compresses full-page images in the write-ahead log.
    - Use the same config and the same JWT issuers on every instance.
    - Run `mindmount-server migrate` once, connected directly to Postgres, before starting new code.
      `serve` never migrates.
+   - Migration `0003_executable_files.sql` changes what a function of the change feed returns. An
+     instance still running the old version may fail its feed checks from then on (mounts check
+     for changes every second meanwhile), so restart every instance soon after it.
    - Limits are per instance. **Connections:** N × `limits.db_max_connections`, plus room for
      `migrate` and admin sessions, must stay at or below Postgres `max_connections`;
      otherwise put PgBouncer in front. With jobs enabled, `limits.db_max_connections` must be

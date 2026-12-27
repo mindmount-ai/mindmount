@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import urllib.parse
 
 import pytest
@@ -45,8 +46,7 @@ def test_chmod_makes_a_script_run_as_the_user_who_starts_it(folder):
     script = f"{MOUNT_A}{folder}/run.sh"
     assert_refused_for_root(script)
 
-    # A setuid bit is not stored: the program does not run as the file's owner (uid 1000).
-    subprocess.run(["chmod", "4755", script], check=True)
+    subprocess.run(["chmod", "+x", script], check=True)
     assert mode_of(script) == 0o755
     assert run_as(NOBODY, script).stdout == f"ran as {NOBODY}\n"
     assert run_as(0, script).stdout == "ran as 0\n"
@@ -55,6 +55,36 @@ def test_chmod_makes_a_script_run_as_the_user_who_starts_it(folder):
 
     subprocess.run(["chmod", "-x", script], check=True)
     assert_refused_for_root(script)
+
+
+@pytest.mark.parametrize("mount", [MOUNT_A, MOUNT_NFS])
+def test_a_setuid_program_runs_as_the_user_who_starts_it(folder, mount):
+    # The kernel ignores setuid on scripts, so this needs a program. `id -u` prints the
+    # effective user; the file shows as uid 1000's.
+    put(f"{folder}/keep", "")
+    wait_until(lambda: os.path.isdir(f"{mount}{folder}"), timeout=5)
+    program = f"{mount}{folder}/id"
+    subprocess.run(["cp", "/usr/bin/id", program], check=True)
+    subprocess.run(["chmod", "6755", program], check=True)
+    assert mode_of(program) == 0o755
+    out = subprocess.run(["setpriv", "--reuid", str(NOBODY), "--regid", str(NOBODY),
+                          "--clear-groups", program, "-u"], capture_output=True, text=True, timeout=30)
+    assert out.stdout == f"{NOBODY}\n", out.stderr
+
+
+def test_no_exec_still_loads_native_libraries(folder):
+    put(f"/rooted{folder}/keep", "", wait=False)
+    wait_until(lambda: os.path.isdir(f"{MOUNT_ROOTED}{folder}"), timeout=5)
+    library = f"{MOUNT_ROOTED}{folder}/libz.so.1"
+    subprocess.run(["cp", library_path("libz.so.1"), library], check=True)
+    # In a child: a library loaded here would keep the mount's file open.
+    subprocess.run([sys.executable, "-c", "import ctypes, sys; ctypes.CDLL(sys.argv[1]).zlibVersion",
+                    library], check=True, timeout=30)
+
+
+def library_path(name):
+    listed = subprocess.run(["ldconfig", "-p"], check=True, capture_output=True, text=True).stdout
+    return next(line.split()[-1] for line in listed.splitlines() if line.split()[:1] == [name])
 
 
 @pytest.mark.parametrize("mount", [MOUNT_A, MOUNT_NFS])
