@@ -136,6 +136,8 @@ struct Plan<'a> {
     deletes: Vec<&'a NodeRow>,
     /// Files whose content differs from the view, in folders versioned now.
     writes: Vec<(&'a ViewFile, &'a NodeRow)>,
+    /// The carriers above the deleted files that have their own ACL.
+    above_deletes: HashSet<CarrierId>,
     /// Files whose path is free once the deletes ran, with the carrier there.
     returns: Vec<(&'a ViewFile, CarrierId)>,
 }
@@ -175,6 +177,24 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let deleted: HashSet<NodeId> = deletes.iter().map(|node| node.id).collect();
+        // The live nodes above a path, from the restored folder down.
+        let nodes_above = |path: &FsPath| -> Vec<&'a NodeRow> {
+            path.ancestors()
+                .iter()
+                .filter(|above| **above != folder.physical)
+                .filter_map(|above| by_path.get(above.as_str()).copied())
+                .collect()
+        };
+        let carrier_above = |above: &[&NodeRow]| {
+            above
+                .last()
+                .map_or(folder.carrier_id, |node| node.carrier_id)
+        };
+        let above_deletes = deletes
+            .iter()
+            .filter(|node| node.is_carrier())
+            .map(|node| carrier_above(&nodes_above(&node.path)))
+            .collect();
         let stays = |node: &&NodeRow| !deleted.contains(&node.id);
 
         let mut taken = Taken::default();
@@ -207,14 +227,8 @@ impl<'a> Plan<'a> {
                 ))
                 .map(|(_, node)| *node)
                 .find(stays);
-            let above: Vec<&NodeRow> = file
-                .path
-                .ancestors()
-                .iter()
-                .filter(|path| **path != folder.physical)
-                .filter_map(|path| by_path.get(path.as_str()).copied())
-                .filter(stays)
-                .collect();
+            let mut above = nodes_above(&file.path);
+            above.retain(stays);
             let blocking = below.or_else(|| {
                 above
                     .iter()
@@ -225,17 +239,14 @@ impl<'a> Plan<'a> {
                 taken.add(&shown, sees(node));
                 continue;
             }
-            // `ancestors` runs from the root down, so the last anchor is the deepest.
-            let carrier = above
-                .last()
-                .map_or(folder.carrier_id, |node| node.carrier_id);
-            returns.push((file, carrier));
+            returns.push((file, carrier_above(&above)));
         }
         let plan = Self {
             folder,
             policies,
             deletes,
             writes,
+            above_deletes,
             returns,
         };
         Ok((plan, taken))
@@ -258,8 +269,8 @@ impl<'a> Plan<'a> {
         )))
     }
 
-    /// The caller must write every carrier the restore touches, and every path it writes
-    /// must lie inside the token's paths.
+    /// The caller must write every carrier the restore touches, and the one above a file with
+    /// its own ACL that it deletes; and every path it writes must lie inside the token's paths.
     async fn check_writable(
         &self,
         conn: &mut PgConnection,
@@ -275,6 +286,9 @@ impl<'a> Plan<'a> {
             if !perm.read || !perm.write {
                 return Err(AppError::forbidden("part of the folder is not writable"));
             }
+        }
+        for carrier in &self.above_deletes {
+            access.check_removal_from(conn, *carrier).await?;
         }
         for (file, _) in &self.returns {
             check_requested_path(&op.caller, &shown_at(self.folder, &file.path)?)?;

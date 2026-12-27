@@ -8,8 +8,7 @@ use mindmount_proto::error::ErrorCode;
 use reqwest::Method;
 
 /// The refusal of a move or delete of a folder with its own ACL without write access above it.
-pub(crate) const NO_WRITE_ABOVE: &str =
-    "moving or deleting a folder with its own ACL needs write access on the folder above it";
+pub(crate) const NO_WRITE_ABOVE: &str = "moving or deleting a file or folder with its own ACL needs write access on the folder above it";
 /// Alice's entry in an ACL that lets her read and write.
 pub(crate) const ALICE_WRITES: (&str, &str, bool, bool) = ("user", "alice", true, true);
 

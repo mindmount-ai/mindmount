@@ -53,6 +53,7 @@ impl<'l> RenameOver<'l> {
         else {
             return Ok(None);
         };
+        access.check_file_removable(conn, moved).await?;
         access.check(conn, destination, Need::Write).await?;
         let mut locked = locked_files(conn, access.tenant, &[moved.id, replaced.id]).await?;
         let mut take = |id| {
