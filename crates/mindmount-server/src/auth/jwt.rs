@@ -18,6 +18,9 @@ use crate::error::{AppError, AppResult};
 const CLOCK_SKEW_SECS: u64 = 60;
 /// What a refused token is told, whether it is invalid or past its `exp`.
 pub const INVALID_OR_EXPIRED: &str = "invalid or expired token";
+/// The longest token that is decoded, so what an unauthenticated caller can make the decoder
+/// work through stays small. Common proxies stop at 8 to 16 KB for a header line.
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_HS256_SECRET_BYTES: usize = 32;
 const JWKS_REFRESH: Duration = Duration::from_secs(600);
@@ -79,6 +82,8 @@ struct VerifyKey {
     reason = "the fields are read only through Debug, by the log line"
 )]
 enum Rejection {
+    /// Longer than `MAX_TOKEN_BYTES`: the token's length.
+    TooLarge(usize),
     Header(ErrorKind),
     AlgorithmNotAllowed(Algorithm),
     NoMatchingKey(Algorithm),
@@ -349,7 +354,13 @@ impl JwtAuthenticator {
     /// has it. A key known beforehand was already tried: a second verification could not
     /// change the answer. The rejection is the second verification's when a key was
     /// obtained, the first's otherwise.
+    ///
+    /// Every token passes here first, so this is where one past `MAX_TOKEN_BYTES` is refused,
+    /// before anything of it is decoded.
     async fn verify_with_refresh(&self, token: &str) -> Result<Claims, Rejection> {
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(Rejection::TooLarge(token.len()));
+        }
         let kid = decode_header(token)
             .ok()
             .filter(|header| self.algorithm_allowed(header.alg))
@@ -657,6 +668,31 @@ mod tests {
         );
         assert!(!identity.caller.bypasses_acl());
         assert_eq!(identity.caller.paths.unwrap()[0].as_str(), "/projects/p-1");
+    }
+
+    #[tokio::test]
+    async fn a_token_past_the_size_limit_is_refused_before_it_is_decoded() {
+        let keys = generate_keypair();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        // Each group name adds a few bytes, so the last token within the limit is close to it.
+        let token_of = |groups: usize| {
+            let mut large = request(now() + 300);
+            large.groups = vec!["team".into(); groups];
+            mint_token(&keys.private_pem, &large).unwrap()
+        };
+        let first_past = (0..)
+            .find(|groups| token_of(*groups).len() > MAX_TOKEN_BYTES)
+            .unwrap();
+
+        let within = token_of(first_past - 1);
+        assert!(auth.authenticate(&bearer(&within)).await.is_ok());
+
+        let before = VERIFICATIONS.with(std::cell::Cell::get);
+        let past = bearer(&token_of(first_past));
+        let (result, log) = capture_logs_async(auth.authenticate(&past)).await;
+        assert_eq!(result.unwrap_err().message, INVALID_TOKEN);
+        assert!(log.contains("TooLarge"), "{log}");
+        assert_eq!(VERIFICATIONS.with(std::cell::Cell::get), before);
     }
 
     #[tokio::test]

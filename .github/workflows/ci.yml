@@ -46,8 +46,8 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Licences and bans
-        run: cargo deny --locked check licenses bans
+      - name: Advisories, licences and bans
+        run: cargo deny --locked check advisories licenses bans
 
   check:
     runs-on: ubuntu-24.04-arm
