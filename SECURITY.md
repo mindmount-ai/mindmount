@@ -14,5 +14,5 @@ disclose the problem publicly.
 
 ## Supported versions
 
-mindmount is pre-release and has no versioned releases yet. Only the `main` branch is supported:
-fixes land there.
+mindmount is pre-release. Fixes land on `main` and ship in the next pre-release; older pre-releases
+get no fixes of their own. Use the newest one from the repository's **Releases** page.

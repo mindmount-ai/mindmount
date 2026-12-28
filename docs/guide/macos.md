@@ -38,6 +38,10 @@ the unpacked binary first. To build from source instead, see [Contributing](../.
 - `--cache-dir` defaults to `~/Library/Caches/mindmount` (a non-root user cannot write
   `/var/cache`).
 - The mount shows in Finder like any volume.
+- The mount is open to every user and program on the Mac, whatever the permissions of the folder it
+  is in, and the server sees all of them as the mount's token. If Alice mounts with her token, Bob,
+  logged in on the same Mac, can read and change what she can. Mount only on a Mac that you alone
+  use, or use a token that can reach only what everyone on that Mac may use.
 - It runs in the foreground. Stop it with Ctrl-C, `SIGTERM` or `umount ~/work/fs`; it saves
   what is left and exits. If a program still has a file open in the mount, `umount` fails
   with "busy": the command says so and keeps serving until the program closes it or you

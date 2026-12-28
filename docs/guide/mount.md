@@ -38,7 +38,8 @@ mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only] [--no-e
 - `--uid` / `--gid`: the owner shown for every entry; give both or neither. Set them to
   the workload's user. They default to the mount process's own user and group. With FUSE
   the mount is opened to other users (`allow_other`); the kernel checks the shown modes
-  and the server checks the token. An NFS mount is open to every user of the machine.
+  and the server checks the token. An NFS mount is open to every user and
+  program of the machine, with the mount's token (see [The mount on macOS](macos.md#install-and-mount)).
 - `--backend` (`fuse` on Linux, `nfs` on macOS): how the mount reaches the kernel. `nfs` saves
   a file after a pause in its writes instead of at `close`, and keeps macOS's own files
   local (see [The mount on macOS](macos.md)). The other flags mean the same on both.
