@@ -209,6 +209,7 @@ pub(crate) async fn delete_and_remember(
     let (node, _) = access
         .check_existing_file(conn, resolved, Need::Write)
         .await?;
+    access.check_file_removable(conn, node).await?;
     let locked = locked_file(conn, op.tenant, node.id).await?;
     precondition.check(Some((node.id, &locked)))?;
     let deleted = DeletedFile {

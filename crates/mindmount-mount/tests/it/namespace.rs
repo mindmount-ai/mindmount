@@ -11,6 +11,7 @@ use mindmount_mount::attr::{Fh, Ino, ROOT_INO};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{Lookup, OpenMode, SetAttr};
+use mindmount_proto::api::PrincipalType;
 
 /// Editor-style save: write a temp file next to the target, then rename it over the target.
 async fn editor_save(h: &Harness, path: &str, content: &[u8]) -> Result<(), Errno> {
@@ -1004,4 +1005,32 @@ async fn renaming_a_folder_with_its_own_acl_without_write_access_above_it_is_eac
         Err(Errno::EACCES)
     );
     assert_eq!(h.read_file("/projects/a/f").await.unwrap(), b"x");
+}
+
+/// Alice can write the file, not the folder it is in. A delete is sent later, so the answer must
+/// not be a success that the server then refuses.
+#[tokio::test]
+async fn removing_a_file_with_its_own_acl_from_a_read_only_folder_is_eacces() {
+    let h = Harness::as_user("alice").await;
+    h.put("/ro/a", "x").await;
+    h.put("/home/x", "x").await;
+    h.server
+        .set_acl("/ro", &[(PrincipalType::User, "alice", true, false)])
+        .await;
+    h.server.restrict("/ro/a", "alice").await;
+    let ro = h.ino("/ro").await;
+    let home = h.ino("/home").await;
+
+    assert_eq!(h.core.unlink(ro, "a").await, Err(Errno::EACCES));
+    assert_eq!(
+        h.core.rename(ro, "a", home, "a", false).await,
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        h.core.rename(ro, "a", home, "x", false).await,
+        Err(Errno::EACCES)
+    );
+    h.write_file("/ro/a", b"edited").await.unwrap();
+    assert_eq!(h.server_bytes("/ro/a").await, b"edited");
+    assert_eq!(h.core.unlink(ro, "gone").await, Err(Errno::ENOENT));
 }

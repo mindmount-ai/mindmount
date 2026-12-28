@@ -789,8 +789,8 @@ on the same mount later read version 8, A's save succeeds against version 8.
   open revalidates the cached copy (`304`) and keeps it under the target's version.
 - `rename` to a name believed free uses `overwrite: false`; if someone created it in the
   meantime the move fails and the mount returns `ESTALE`.
-- A folder rename is a folder move. Renaming a folder that is, or contains, a folder with its own
-  ACL needs write access above it on the server, else it fails with `EACCES`.
+- A folder rename is a folder move. Renaming a file with its own ACL, or a folder that has or
+  contains one, needs write access above it on the server, else it fails with `EACCES`.
 - A save or create at or below a path being renamed waits for the rename and then uses
   the new path (see "Lock order").
 - Renaming onto a rejected name returns `EPERM`.
@@ -958,7 +958,7 @@ uploads happen").
 - With `default_permissions`, the kernel returns `EACCES` for writes to read-only entries
   without a request. A server `403` also returns `EACCES`; the server stays the
   authority.
-- `create` and `mkdir` in a folder whose fresh record says it is not writable answer
+- `create`, `mkdir` and `unlink` in a folder whose fresh record says it is not writable answer
   `EACCES` at once, for root too (the kernel skips mode bits for root), with no request.
   A folder without a fresh record, or one local to the mount, is not refused here.
 - `chmod` stores whether a file is executable (its owner's `x` bit). Other mode bits, `chown`

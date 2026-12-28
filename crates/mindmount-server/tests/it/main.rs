@@ -22,6 +22,7 @@ mod errors;
 mod executable;
 mod faults;
 mod feed;
+mod file_removal;
 mod files_delete;
 mod files_patch;
 mod files_read;

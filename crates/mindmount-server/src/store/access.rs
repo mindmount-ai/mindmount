@@ -16,6 +16,9 @@ use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext, Obstruction};
 use crate::store::ids::TenantId;
 
+/// The link limit for resolving a physical path: every link on the way is already followed.
+const NO_LINK_HOPS: u8 = 0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
     Read,
@@ -575,35 +578,63 @@ impl<'a> Access<'a> {
     }
 
     /// Whether the caller may move or delete the subtree at the physical path `root`: write
-    /// access on every carrier in it and, when it holds a folder with its own ACL, on the
-    /// carrier that governs `root`'s parent. As in Unix, removing a folder changes the folder
-    /// above it; without this, write access inside a folder would be enough to take away the
-    /// folder and the ACL an admin gave it.
+    /// access on every carrier in it and, when it holds a file or folder with its own ACL, on
+    /// the carrier that governs `root`'s parent (`check_write_above`).
     ///
-    /// One lookup covers every depth: a carrier folder nested in another has a parent governed
-    /// by a carrier of the subtree, which the first check covers. Only the outermost ones have
-    /// a parent governed from outside, and `root`'s parent has the same carrier.
+    /// One lookup covers every depth: a carrier nested in another has a parent governed by a
+    /// carrier of the subtree, which the first check covers. Only the outermost ones have a
+    /// parent governed from outside, and `root`'s parent has the same carrier.
     pub async fn check_subtree_removable(
         &mut self,
         conn: &mut PgConnection,
         root: &FsPath,
         rows: &[SubtreeRow],
-        max_hops: u8,
     ) -> AppResult<()> {
         self.check_subtree_writable(conn, rows).await?;
-        let holds_carrier_folder = rows
-            .iter()
-            .any(|row| row.kind == NodeKind::Dir && row.is_carrier());
-        if self.caller.bypasses_acl() || !holds_carrier_folder {
-            return Ok(());
-        }
-        let above = parent_carrier(conn, self.tenant, root, max_hops).await?;
-        if !self.perm(conn, above).await?.write {
-            return Err(AppError::forbidden(
-                "moving or deleting a folder with its own ACL needs write access on the folder above it",
-            ));
+        if rows.iter().any(SubtreeRow::is_carrier) {
+            self.check_write_above(conn, root).await?;
         }
         Ok(())
+    }
+
+    /// Whether the caller, who may write `file`, may also move or delete it: with its own ACL
+    /// that needs write access above it (`check_write_above`). A file that inherits is governed
+    /// by the same carrier as its folder, so there is nothing more to ask.
+    pub async fn check_file_removable(
+        &mut self,
+        conn: &mut PgConnection,
+        file: &NodeRow,
+    ) -> AppResult<()> {
+        if file.is_carrier() {
+            self.check_write_above(conn, &file.path).await?;
+        }
+        Ok(())
+    }
+
+    /// Write access on the carrier that governs the parent of the physical path `path`. As in
+    /// Unix, removing an entry changes the folder above it; without this, write access to a file
+    /// or folder would be enough to take it away together with the ACL an admin gave it.
+    async fn check_write_above(&mut self, conn: &mut PgConnection, path: &FsPath) -> AppResult<()> {
+        if self.caller.bypasses_acl() {
+            return Ok(());
+        }
+        let above = parent_carrier(conn, self.tenant, path, NO_LINK_HOPS).await?;
+        self.check_removal_from(conn, above).await
+    }
+
+    /// `check_write_above` for a caller that already knows the carrier `above`.
+    pub async fn check_removal_from(
+        &mut self,
+        conn: &mut PgConnection,
+        above: CarrierId,
+    ) -> AppResult<()> {
+        if self.perm(conn, above).await?.write {
+            return Ok(());
+        }
+        Err(AppError::forbidden(
+            "moving or deleting a file or folder with its own ACL needs write access on the \
+             folder above it",
+        ))
     }
 
     /// All or nothing: the caller must be able to write every carrier the subtree's nodes

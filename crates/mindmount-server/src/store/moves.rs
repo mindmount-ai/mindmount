@@ -357,7 +357,6 @@ pub async fn move_path(
             "the root cannot be moved or replaced",
         ));
     }
-    let max_hops = state.config.limits.links.max_link_hops;
     let max_nodes = state.config.limits.listing.max_subtree_nodes;
     let settings = WriteSettings::from_config(&state.config);
     let lock = LockMove { from, to };
@@ -367,9 +366,7 @@ pub async fn move_path(
         lock,
         "the move",
         |Locked { tx, resolved, .. }| {
-            Box::pin(move_locked(
-                tx, op, options, max_hops, max_nodes, &settings, resolved,
-            ))
+            Box::pin(move_locked(tx, op, options, max_nodes, &settings, resolved))
         },
     )
     .await
@@ -393,7 +390,6 @@ async fn check_move<'l>(
     conn: &mut PgConnection,
     op: &Operation,
     options: MoveOptions,
-    max_hops: u8,
     max_nodes: usize,
     locked: &'l LockedMove,
 ) -> AppResult<CheckedMove<'l>> {
@@ -431,7 +427,7 @@ async fn check_move<'l>(
         .map(|row| row.carrier_id)
         .collect();
     access
-        .check_subtree_removable(conn, &source.physical, &rows, max_hops)
+        .check_subtree_removable(conn, &source.physical, &rows)
         .await?;
     check_destination_folder_writable(
         conn,
@@ -457,12 +453,11 @@ async fn move_locked(
     conn: &mut PgConnection,
     op: &Operation,
     options: MoveOptions,
-    max_hops: u8,
     max_nodes: usize,
     settings: &WriteSettings,
     locked: &LockedMove,
 ) -> AppResult<MoveResponse> {
-    let moved = match check_move(conn, op, options, max_hops, max_nodes, locked).await? {
+    let moved = match check_move(conn, op, options, max_nodes, locked).await? {
         CheckedMove::RenameOver(rename) => {
             rename.apply(conn, op).await?;
             1

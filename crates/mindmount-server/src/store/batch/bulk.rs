@@ -592,6 +592,7 @@ impl ItemCheck<'_, '_, '_> {
             .access
             .check_existing_file(conn, resolved, Need::Write)
             .await?;
+        self.access.check_file_removable(conn, node).await?;
         let locked = self.prefetched.locked_file(node.id)?;
         precondition.check(Some((node.id, locked)))?;
         self.ledger.check(

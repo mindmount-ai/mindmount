@@ -11,6 +11,7 @@ pub(crate) mod policy;
 mod purge;
 mod random;
 pub(crate) mod restore;
+mod restore_acl;
 pub(crate) mod write;
 
 use crate::common;

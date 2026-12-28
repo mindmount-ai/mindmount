@@ -3,18 +3,21 @@
 //! copied in S3: its version's key gains a reference, or its inline bytes are copied in the
 //! write transaction, so a restore makes no S3 call.
 
-use mindmount_proto::api::{RestoreRequest, RestoreResponse};
-use mindmount_proto::ids::{ChangeId, NodeId};
+use mindmount_proto::api::{AclEntry, RestoreRequest, RestoreResponse};
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use serde::Serialize;
 use sqlx::PgConnection;
 
 mod folder;
+pub mod last_acl;
 
 pub use folder::{FOLDER_CHANGED_SINCE_SQL, restore_folder};
+use last_acl::LastAcls;
 
 use super::access::{Access, check_requested_path};
+use super::acl::grant;
 use super::at::{self, VersionRow};
 use super::audit::AuditFields;
 use super::locking::{LockPath, Locked, with_locked_retry};
@@ -23,7 +26,7 @@ use super::node::locked_file;
 use super::object_queue::queue_dropped;
 use super::operation::Operation;
 use super::preconditions::Precondition;
-use super::resolver::{FollowFinal, resolve};
+use super::resolver::{FollowFinal, Resolved, resolve};
 use super::write::{WriteContent, WriteKind, WriteRequest, WriteSettings, write_and_remember};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
@@ -92,7 +95,8 @@ async fn answering_file(
 /// `if_match` guards that file, and `if_unchanged_since` refuses when anything changed at
 /// the destination after that change. A deleted source restored to a free path comes back
 /// as itself, with its node id (an undelete); a live source restored elsewhere is a copy with
-/// a new node. The change's context names the source file and version.
+/// a new node. The change's context names the source file and version. A deleted source gets its
+/// last ACL back (`LastAcls`); at another path than its own, one it inherited stays behind.
 pub async fn restore_file(
     state: &AppState,
     op: &Operation,
@@ -147,6 +151,18 @@ pub async fn restore_file(
                 }
                 let source_live = lock_node_rows(tx, op.tenant, occupant, source.node_id).await?;
                 let undelete = occupant.is_none() && !source_live;
+                let own_acl = if undelete {
+                    let moved = req.to.is_some() && resolved.physical != source.path;
+                    own_acl_of(tx, op.tenant, source.node_id, resolved.carrier_id, moved).await?
+                } else {
+                    None
+                };
+                let above = resolved.carrier_id;
+                let own_carrier = own_acl.as_ref().map(|_| Resolved {
+                    carrier_id: source.node_id.as_carrier(),
+                    ..resolved.clone()
+                });
+                let resolved = own_carrier.as_ref().unwrap_or(resolved);
                 let write = WriteRequest {
                     path: destination,
                     content: WriteContent::FromVersion(source.change_id),
@@ -164,6 +180,10 @@ pub async fn restore_file(
                 };
                 let mut dropped = Vec::new();
                 write_and_remember(tx, op, &write, resolved, &settings, &mut dropped).await?;
+                if let Some(entries) = own_acl {
+                    let carrier = source.node_id.as_carrier();
+                    grant(tx, op, carrier, &resolved.physical, above, &entries).await?;
+                }
                 queue_dropped(tx, op.tenant, &dropped).await?;
                 Ok(undelete)
             })
@@ -182,6 +202,23 @@ pub async fn restore_file(
             ..RestoreResponse::default()
         }
     })
+}
+
+/// The ACL of its own that the deleted `file` comes back with under the carrier `above`; `None`
+/// when it inherits. `moved`: the caller named another path for it.
+async fn own_acl_of(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    file: NodeId,
+    above: CarrierId,
+    moved: bool,
+) -> AppResult<Option<Vec<AclEntry>>> {
+    let mut last = LastAcls::of(conn, tenant, &[file]).await?;
+    if moved && last.inherited_from(file).is_some() {
+        return Ok(None);
+    }
+    last.load_entries(conn, tenant, [(file, above)], []).await?;
+    Ok(last.own_acl(file, above).map(<[AclEntry]>::to_vec))
 }
 
 /// The node-row step of a restore, before its source version is locked (the lock order).

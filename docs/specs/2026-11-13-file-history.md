@@ -679,8 +679,8 @@ path are checked up front.
 `restore` change through the write path (so the version rules apply). Nothing there at `at`:
 `not_found`. A deleted file restored to a free path comes back as itself: the node row is
 inserted again with its old id, so its versions continue and `history` follows it through the
-undelete. Its own ACL entries are not revived (they went with the row); it inherits its folder's
-carrier. A restore to `to` while the source file is live is a copy and gets a new node, whose
+undelete. It gets back the ACL that governed it, or inherits where that opens it to nobody new
+(`2026-12-27-restore-keeps-acl-and-file-removal.md`). A restore to `to` while the source file is live is a copy and gets a new node, whose
 `restore` change's context names its source. A taken path is `already_exists` (409) unless `to` names another path or `overwrite` is set. `if_match`
 makes it conditional on the live file at the destination. The restored file reuses the
 version's content: its manifest (a copy of its chunk ids, so the restored file shares the
@@ -756,8 +756,9 @@ Defaults set when the folder restore was built:
   versioned now, or hidden), an entry that stays below it, or a file or link that stays
   above it inside the folder. Files the restore deletes do not count.
 - **The folder rows** start and end as of the restore's last change.
-- **A deleted restricted folder.** Anchors are never restored, so a deleted folder that had its
-  own ACL returns its files under the carrier of the folder above it (the parent's carrier).
+- **A deleted restricted folder.** A deleted folder that had its own ACL comes back with it when its
+  path is free; otherwise its files get copies of the ACL
+  (`2026-12-27-restore-keeps-acl-and-file-removal.md`). No other anchor is restored.
   The caller must already read the folder's `ended_carrier` (to be shown the view) and have
   write access on the parent's carrier (to write the files there).
 - **Links are never touched**: a file the restore would delete that a link targets refuses

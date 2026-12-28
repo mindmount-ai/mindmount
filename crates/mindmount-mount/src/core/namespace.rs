@@ -246,6 +246,9 @@ impl MountCore {
         if Kind::of(&meta) == Kind::Dir {
             return Err(Errno::EISDIR);
         }
+        if let Some(folder) = path.parent() {
+            self.check_parent_writable(&folder)?;
+        }
         let base = match &known {
             Some((inode, _)) => self.base_etag_for(inode.ino(), meta.etag.as_ref()),
             None => meta.etag.clone(),
